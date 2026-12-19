@@ -164,4 +164,32 @@ final class ClientIntegrityTests: XCTestCase {
         XCTAssertNil(CloudBackupPolicy.resolve("iCloud.example.test", signedIn: true) { _ in nil })
         XCTAssertEqual(CloudBackupPolicy.resolve("iCloud.example.test", signedIn: true) { _ in folder }, folder)
     }
+
+    /// 验证自动标题默认开关策略（仅零额外开销 DeepSeek 账号默认开启）、输出清洗及流式 Markdown 导出格式。
+    func testAutoTitlePolicySanitizationAndStreamingMarkdownExport() throws {
+        XCTAssertTrue(ChatTitleGenerator.effectiveAutoGenerateTitle(preference: nil, isUsingDeepSeekAccount: true))
+        XCTAssertFalse(ChatTitleGenerator.effectiveAutoGenerateTitle(preference: nil, isUsingDeepSeekAccount: false))
+        XCTAssertTrue(ChatTitleGenerator.effectiveAutoGenerateTitle(preference: true, isUsingDeepSeekAccount: false))
+        XCTAssertFalse(ChatTitleGenerator.effectiveAutoGenerateTitle(preference: false, isUsingDeepSeekAccount: true))
+
+        XCTAssertEqual(
+            ChatTitleGenerator.sanitize("<think>分析主题</think>\n标题：《古风长文润色指南》！\n附注"),
+            "古风长文润色指南"
+        )
+        XCTAssertEqual(ChatTitleGenerator.sanitize("### \"Swift Async Guide\"."), "Swift Async Guide")
+        XCTAssertNil(ChatTitleGenerator.sanitize("<think>无正文</think>   "))
+
+        var u1 = ChatMessage(role: .user, content: "请写一段开场白")
+        let a1 = ChatMessage(parentId: u1.id, role: .assistant, content: "雨落青瓦，长街灯火初明。", reasoning: "构思江南意象")
+        u1.selectedChildId = a1.id
+        let session = ChatSession(title: "江南夜雨", rootMessageId: u1.id, messages: [u1, a1])
+        let fileName = DeepSeekZipExporter.markdownFileName(singleTitle: session.title)
+        XCTAssertTrue(fileName.hasSuffix(".md"))
+        let url = try DeepSeekZipExporter.writeTemporaryMarkdownFile(fileName: fileName, sessions: [session])
+        defer { try? FileManager.default.removeItem(at: url) }
+        let md = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertTrue(md.contains("# 江南夜雨"))
+        XCTAssertTrue(md.contains("<details><summary>深度思考</summary>"))
+        XCTAssertTrue(md.contains("雨落青瓦，长街灯火初明。"))
+    }
 }

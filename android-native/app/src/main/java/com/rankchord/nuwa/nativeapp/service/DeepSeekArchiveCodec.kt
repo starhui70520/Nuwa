@@ -61,6 +61,18 @@ object DeepSeekArchiveCodec {
         return "nuwa-$clean-${SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)}.zip"
     }
 
+    /** 生成 Markdown 文档导出文件名：单会话使用清洗后标题，多会话使用日期戳文件名。 */
+    fun markdownExportFileName(singleTitle: String?, now: Date = Date()): String {
+        val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
+        if (singleTitle == null) return "nuwa-conversations-$date.md"
+        val clean = singleTitle.replace(Regex("""[\\/:*?"<>|\r\n\t]"""), " ")
+            .trim()
+            .replace(Regex("""\s+"""), "_")
+            .take(32)
+            .ifEmpty { "chat" }
+        return "nuwa-$clean-$date.md"
+    }
+
     /** 调用 [ArchiveOutput.verify] 校验本地备份 ZIP 的条目完整性与尾部 EOCD 结构，异常时返回 `false`。 */
     fun verifyZipArchiveIntegrity(file: File): Boolean = try {
         ArchiveOutput.verify(file)
@@ -359,6 +371,64 @@ object DeepSeekArchiveCodec {
             sb.append("**助手：**\n\n").append(r.reply.fullTextContent.trim()).append("\n\n---\n\n")
         }
         return sb.toString()
+    }
+
+    /**
+     * 将单条或多条会话按当前可见主分支流式写出为 UTF-8 Markdown 文档（恒定 O(1) 内存，支持上万条历史无 OOM）。
+     * 自动保留开场白、每轮问答正文、`<details>` 深度思考折叠块以及附件文件名清单。
+     */
+    fun writeSessionsToMarkdown(
+        output: java.io.OutputStream,
+        sessions: Iterable<ChatSession>,
+    ): Int {
+        val writer = output.bufferedWriter(Charsets.UTF_8)
+        var exported = 0
+        for (session in sessions) {
+            val visible = session.visibleMessages()
+            if (visible.isEmpty()) continue
+            if (exported > 0) writer.write("\n---\n\n")
+            writer.write("# ")
+            writer.write(session.title.ifBlank { "Nuwa 对话记录" })
+            writer.write("\n\n")
+            var roundIndex = 0
+            for (msg in visible) {
+                val isUser = msg.role == "user"
+                if (isUser) {
+                    roundIndex += 1
+                    writer.write("## 第 ")
+                    writer.write(roundIndex.toString())
+                    writer.write(" 轮\n\n")
+                    writer.write("**用户：**\n\n")
+                    val text = msg.content.trim()
+                    if (text.isNotEmpty()) {
+                        writer.write(text)
+                        writer.write("\n\n")
+                    }
+                    if (msg.files.isNotEmpty()) {
+                        writer.write("> 附件：")
+                        writer.write(msg.files.joinToString("、") { it.name.ifBlank { it.id } })
+                        writer.write("\n\n")
+                    }
+                } else {
+                    val think = msg.fullThinkingContent.trim()
+                    if (think.isNotEmpty()) {
+                        writer.write("<details><summary>深度思考</summary>\n\n")
+                        writer.write(think)
+                        writer.write("\n\n</details>\n\n")
+                    }
+                    writer.write("**助手：**\n\n")
+                    val body = msg.fullTextContent.trim()
+                    if (body.isNotEmpty()) {
+                        writer.write(body)
+                        writer.write("\n\n")
+                    }
+                    writer.write("---\n\n")
+                }
+            }
+            exported += 1
+        }
+        writer.flush()
+        return exported
     }
 
     /** 将用户勾选的若干对话轮次重新编号并串联为一条全新的独立线性 [ChatSession]，供单会话 ZIP 导出。 */

@@ -84,13 +84,25 @@ fun ExportActionSheet(
     title: String,
     subtitle: String,
     locale: AppLocale,
-    busyMode: String?, // "share" | "save" | null
+    busyMode: String?, // "share" | "save" | "backup" | null
     onShare: () -> Unit,
     onSave: () -> Unit,
     onDismiss: () -> Unit,
     onLocalBackup: (() -> Unit)? = null,
+    supportsMarkdown: Boolean = false,
+    markdownSubtitle: String? = null,
+    onShareMarkdown: (() -> Unit)? = null,
+    onSaveMarkdown: (() -> Unit)? = null,
 ) {
     val palette = LocalNuwaPalette.current
+    val english = locale == AppLocale.EN_US
+    var formatTab by remember { mutableStateOf("zip") } // "zip" | "md"
+    val isMarkdown = supportsMarkdown && formatTab == "md"
+    val activeSubtitle = if (isMarkdown) {
+        markdownSubtitle ?: if (english) "Export conversation as a readable Markdown (.md) document"
+        else "将对话导出为易阅读的 Markdown (.md) 文档"
+    } else subtitle
+
     ModalBottomSheet(
         onDismissRequest = { if (busyMode == null) onDismiss() },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -106,26 +118,41 @@ fun ExportActionSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-            Text(subtitle, fontSize = 13.sp, color = palette.labelSecondary, maxLines = 2)
+            Text(activeSubtitle, fontSize = 13.sp, color = palette.labelSecondary, maxLines = 2)
+
+            if (supportsMarkdown) {
+                SegmentedCapsuleTabs(
+                    tabs = if (english) {
+                        listOf("zip" to "Backup (.zip)", "md" to "Markdown (.md)")
+                    } else {
+                        listOf("zip" to "Nuwa 备份 (.zip)", "md" to "Markdown 文档 (.md)")
+                    },
+                    selectedKey = formatTab,
+                    onSelect = { if (busyMode == null) formatTab = it },
+                )
+            }
 
             ActionOptionCard(
                 icon = Icons.Rounded.Share,
                 title = L10n.t("exportOptionShare", locale),
-                description = L10n.t("exportOptionShareDesc", locale),
+                description = if (isMarkdown) {
+                    if (english) "Share the .md document with another app" else "将 .md 文档发送给其他应用"
+                } else L10n.t("exportOptionShareDesc", locale),
                 busy = busyMode == "share",
                 enabled = busyMode == null,
-                onClick = onShare,
+                onClick = { if (isMarkdown && onShareMarkdown != null) onShareMarkdown() else onShare() },
             )
             ActionOptionCard(
                 icon = Icons.Rounded.CreateNewFolder,
                 title = L10n.t("exportOptionSave", locale),
-                description = L10n.t("exportOptionSaveDesc", locale),
+                description = if (isMarkdown) {
+                    if (english) "Save the .md document to your device" else "将 .md 文档保存到本机文件夹"
+                } else L10n.t("exportOptionSaveDesc", locale),
                 busy = busyMode == "save",
                 enabled = busyMode == null,
-                onClick = onSave,
+                onClick = { if (isMarkdown && onSaveMarkdown != null) onSaveMarkdown() else onSave() },
             )
-            if (onLocalBackup != null) {
-                val english = locale == AppLocale.EN_US
+            if (onLocalBackup != null && !isMarkdown) {
                 ActionOptionCard(
                     icon = Icons.Rounded.CreateNewFolder,
                     title = if (english) "Save with documents and summaries" else "另存为含文档和记忆的备份",

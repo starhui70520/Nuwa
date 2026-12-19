@@ -2986,7 +2986,17 @@ test('the actual export and selection actions distinguish success, cancellation,
   await storage.saveConversations(ctx, { sessions, activeId: null })
   const history = await storage.loadConversations(ctx, true)
   const events = []
-  const page = pageMethods({ ...api, shareSessionsWithSystemPanel: async () => { events.push('shared') } },
+  const page = pageMethods({
+    ...api,
+    shareSessionsWithSystemPanel: async () => { events.push('shared') },
+    exportSessionsAsMarkdown: async (context, rows, viaShare, _locale, loadBody, current) => {
+      assert.equal(context, ctx)
+      assert.ok(current())
+      for (const row of rows) assert.equal((await loadBody(row.id)).id, row.id)
+      if (viaShare) events.push('shared-md')
+      return !cancel
+    },
+  },
     ['exportChatHistory', 'exportSidebarSelection', 'historyExportError', 'showHistoryExportCount'])
   let choice = 1
   let cancel = false

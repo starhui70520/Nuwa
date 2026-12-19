@@ -97,6 +97,8 @@ type Settings = RankChordSession & {
   icloudAutoBackup: boolean
   /** 上下文自动压缩全局总开关（默认关闭；关闭后全局禁止自动压缩，不影响已有原文记录） */
   autoCompactEnabled: boolean
+  /** 首轮完成后自动生成对话标题开关（`null` 表示未显式设置：仅 DeepSeek 官方账号默认开启，其他渠道默认关闭以防额外扣费） */
+  autoGenerateTitle: boolean | null
   platformCompactionScope: string | null
   thinking: boolean
   search: boolean
@@ -122,6 +124,7 @@ const KEYS = {
   speechEngine: 'chat-demo:speech-engine',
   icloudAutoBackup: 'chat-demo:icloud-auto-backup',
   autoCompactEnabled: 'chat-demo:auto-compact-enabled',
+  autoGenerateTitle: 'chat-demo:auto-generate-title',
   platformCompactionScope: 'chat-demo:platform-compaction-v1',
   thinking: 'chat-demo:thinking',
   search: 'chat-demo:search',
@@ -311,6 +314,17 @@ const initialAuthMode = (): AuthMode => {
   return available.length === 1 ? available[0] : 'signed-out'
 }
 
+const initialAutoGenerateTitle = (): boolean | null => {
+  const saved = read(KEYS.autoGenerateTitle)
+  if (saved === 'true') {
+    return true
+  }
+  if (saved === 'false') {
+    return false
+  }
+  return null
+}
+
 /** 全局客户端设置与鉴权状态 Zustand Store 实例。 */
 export const useSettings = create<Settings>(() => ({
   authMode: initialAuthMode(),
@@ -332,6 +346,7 @@ export const useSettings = create<Settings>(() => ({
   speechEngine: initialSpeechEngine(),
   icloudAutoBackup: read(KEYS.icloudAutoBackup) === 'true',
   autoCompactEnabled: read(KEYS.autoCompactEnabled) === 'true',
+  autoGenerateTitle: initialAutoGenerateTitle(),
   platformCompactionScope: read(KEYS.platformCompactionScope),
   thinking: read(KEYS.thinking) === 'true',
   search: read(KEYS.search) === 'true',
@@ -826,4 +841,14 @@ export const setSiderCollapsed = (siderCollapsed: boolean) => {
 export const setPlatformCompactionScope = (scope: string | null) => {
   write(KEYS.platformCompactionScope, scope)
   useSettings.setState({ platformCompactionScope: scope })
+}
+
+/** 计算当前渠道下是否启用首轮自动生成对话标题：未显式设置时仅对零额外请求开销的 DeepSeek 官方账号默认开启。 */
+export const effectiveAutoGenerateTitle = (state: Settings = useSettings.getState()): boolean =>
+  state.autoGenerateTitle ?? state.authMode === 'deepseek-account'
+
+/** 更新并持久化首轮自动生成对话标题开关。 */
+export const setAutoGenerateTitle = (autoGenerateTitle: boolean) => {
+  write(KEYS.autoGenerateTitle, String(autoGenerateTitle))
+  useSettings.setState({ autoGenerateTitle })
 }

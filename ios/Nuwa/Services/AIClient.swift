@@ -2890,3 +2890,144 @@ enum AIClient {
         return String(data: data, encoding: .utf8) ?? ""
     }
 }
+
+/// 新对话首轮完成后的轻量级对话标题总结与清洗服务（与 Android `ChatTitleGenerator` 1:1 对齐）。
+enum ChatTitleGenerator {
+    private static let maxQuestionChars = 400
+    private static let maxAnswerChars = 600
+    private static let maxCollectedChars = 512
+    private static let maxTitleChars = 32
+
+    static let systemPrompt =
+        "You summarize a chat conversation into a single concise title. " +
+        "Reply with ONLY the title in the same language as the user's message " +
+        "(at most 16 Chinese characters or 8 English words). " +
+        "No quotes, no markdown, no prefixes, no trailing punctuation, no explanation."
+
+    /// 未显式设置开关时仅对零额外调用开销的 DeepSeek 账号默认开启；其余自带 Key / RankAI 渠道默认关闭。
+    static func effectiveAutoGenerateTitle(preference: Bool?, isUsingDeepSeekAccount: Bool) -> Bool {
+        preference ?? isUsingDeepSeekAccount
+    }
+
+    static func buildUserPrompt(question: String, answer: String, locale: AppLocale) -> String {
+        let q = String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxQuestionChars))
+        let a = String(answer.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxAnswerChars))
+        if locale == .enUS {
+            return "User: \(q)\n\nAssistant: \(a)\n\nTitle:"
+        }
+        return "用户：\(q)\n\n助手：\(a)\n\n请总结一个简短标题："
+    }
+
+    static func sanitize(_ raw: String) -> String? {
+        let withoutThink = raw.replacingOccurrences(
+            of: #"(?is)<think>[\s\S]*?</think>"#,
+            with: " ",
+            options: .regularExpression
+        )
+        guard let firstLine = withoutThink
+            .components(separatedBy: .newlines)
+            .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { !$0.isEmpty }) else {
+            return nil
+        }
+        var cleaned = firstLine
+            .replacingOccurrences(of: #"^#+\s*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"^[-*•·]\s+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)^(?:标题|对话标题|题目|Title|Chat Title)\s*[:：\-—]\s*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let trailingPunct = CharacterSet(charactersIn: "。.！!？?：:；;，,")
+        while let last = cleaned.unicodeScalars.last, trailingPunct.contains(last) {
+            cleaned.unicodeScalars.removeLast()
+        }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let pairs: [(String, String)] = [
+            ("\"", "\""), ("'", "'"), ("`", "`"), ("**", "**"), ("*", "*"),
+            ("“", "”"), ("‘", "’"), ("「", "」"), ("『", "』"), ("《", "》"), ("【", "】"),
+        ]
+        var changed = true
+        while changed && cleaned.count >= 2 {
+            changed = false
+            for (open, close) in pairs {
+                if cleaned.hasPrefix(open), cleaned.hasSuffix(close), cleaned.count > open.count + close.count {
+                    cleaned = String(cleaned.dropFirst(open.count).dropLast(close.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    changed = true
+                }
+            }
+        }
+        while let last = cleaned.unicodeScalars.last, trailingPunct.contains(last) {
+            cleaned.unicodeScalars.removeLast()
+        }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let clamped = String(cleaned.prefix(maxTitleChars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return clamped.isEmpty ? nil : clamped
+    }
+
+    static func generate(
+        useAccount: Bool,
+        apiProtocol: ApiProtocol,
+        baseUrl: String,
+        secret: String,
+        model: String,
+        locale: AppLocale,
+        question: String,
+        answer: String
+    ) async -> String? {
+        guard !secret.isEmpty, !model.isEmpty else { return nil }
+        let qTrim = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aTrim = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !qTrim.isEmpty || !aTrim.isEmpty else { return nil }
+        let prompt = buildUserPrompt(question: qTrim, answer: aTrim, locale: locale)
+        let params = AIClient.StreamParams(
+            history: [],
+            compactions: nil,
+            question: ChatMessage(role: .user, content: prompt),
+            prefixReply: nil,
+            useAccount: useAccount,
+            apiProtocol: apiProtocol,
+            baseUrl: baseUrl,
+            secret: secret,
+            model: model,
+            customSystemPrompt: systemPrompt,
+            thinkingEnabled: false,
+            searchEnabled: false,
+            wantsTitle: false,
+            latestReminder: nil,
+            omitExtendedFor1M: true,
+            rejectedFileIds: [],
+            imageCap: 0,
+            openAISearchMode: .none,
+            openAIIncludeThinking: false
+        )
+        return await withTaskGroup(of: String?.self) { group in
+            group.addTask {
+                do {
+                    var out = ""
+                    for try await event in AIClient.streamChat(params) {
+                        if case .textDelta(_, let delta) = event {
+                            let remain = maxCollectedChars - out.count
+                            if remain > 0 {
+                                out.append(String(delta.prefix(remain)))
+                            }
+                            if out.count >= maxCollectedChars { break }
+                        }
+                    }
+                    return sanitize(out)
+                } catch {
+                    return nil
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+}

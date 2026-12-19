@@ -49,7 +49,9 @@ import {
   importHistory,
   maybeAutoBackupToIcloud,
   type ExportDestination,
+  type ExportFormat,
 } from '../../services/chat/backup.js'
+import { cancelAllAutoTitleJobs } from '../../services/chat/autoTitle.js'
 import {
   hasDeferredMigration,
   hasUsedOneClickMigration,
@@ -69,6 +71,7 @@ import { getRegionName, provinces, regionCodes } from '../../services/location.j
 import {
   CHAT_FONT_SIZES,
   DEFAULT_CHAT_FONT_SIZE,
+  effectiveAutoGenerateTitle,
   enableRankAIFreeAuth,
   getRankChordDisplayName,
   isChineseBrowser,
@@ -80,6 +83,7 @@ import {
   setApiModel as saveApiModel,
   setAuthMode,
   setAutoCompactEnabled,
+  setAutoGenerateTitle,
   setChatFontSize,
   setIcloudAutoBackup,
   setLocale,
@@ -537,6 +541,7 @@ const SettingsContent = ({
                   <span className={styles.rowLabel}>{t('settingsLocation')}</span>
                   <LocationInlineSelect />
                 </div>
+                <AutoGenerateTitleRow />
                 <GlobalAutoCompactRow />
                 <PlatformCompactionSwitch compact />
               </div>
@@ -2017,11 +2022,11 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
   const [status, setStatus] = useState<Status>(null)
   const busy = exportMode !== null
 
-  const onExport = async (mode: ExportDestination) => {
+  const onExport = async (mode: ExportDestination, format: ExportFormat) => {
     setExportMode(mode)
     setStatus(null)
     try {
-      const res = await exportAndSaveHistory(mode)
+      const res = await exportAndSaveHistory(mode, format)
       setModalOpen(false)
       if (res.savedPath) {
         setStatus({ key: 'historyExportSaved', params: { path: res.savedPath } })
@@ -2057,7 +2062,7 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
           title={t('exportAllLabel')}
           busy={busy}
           activeMode={exportMode}
-          onSelect={(mode) => void onExport(mode)}
+          onSelect={(mode, format) => void onExport(mode, format)}
           onClose={() => setModalOpen(false)}
         />
       ) : null}
@@ -2123,6 +2128,37 @@ const PlatformCompactionSwitch = ({ compact = false }: { compact?: boolean }) =>
       status={null}
       action={action}
     />
+  )
+}
+
+/** 应用设置分组内的首轮自动生成对话标题开关行组件 */
+const AutoGenerateTitleRow = () => {
+  const t = useTranslate()
+  const enabled = useSettings(effectiveAutoGenerateTitle)
+
+  return (
+    <div className={styles.groupRow} title={t('settingsAutoGenerateTitleHint')}>
+      <span className={styles.rowIcon}>
+        <IconSparkleOutline18 />
+      </span>
+      <span className={styles.rowLabel}>{t('settingsAutoGenerateTitleLabel')}</span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={enabled}
+        aria-label={t('settingsAutoGenerateTitleLabel')}
+        className={clsx(styles.switchTrack, enabled && styles.switchTrackOn)}
+        onClick={() => {
+          const next = !enabled
+          setAutoGenerateTitle(next)
+          if (!next) {
+            cancelAllAutoTitleJobs()
+          }
+        }}
+      >
+        <span className={styles.switchThumb} />
+      </button>
+    </div>
   )
 }
 

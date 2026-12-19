@@ -945,6 +945,7 @@ data class AppSettings(
     val useClassicTextViewForThemeFont: Boolean = false,
     val alwaysExpandThinking: Boolean = false,
     val pullUpNewChatEnabled: Boolean = true,
+    val autoGenerateTitle: Boolean? = null,
     val cachedBalance: AccountBalance? = null,
     val legacyFreeNoticeDismissed: Boolean = false,
     val sponsoredSummaryScope: String = "",
@@ -961,6 +962,12 @@ data class AppSettings(
 
     val isUsingDeepSeekAccount: Boolean
         get() = authMode == AuthMode.DEEPSEEK_ACCOUNT && dshToken.isNotBlank()
+
+    val effectiveAutoGenerateTitle: Boolean
+        get() = com.rankchord.nuwa.nativeapp.service.ChatTitleGenerator.effectiveAutoGenerateTitle(
+            autoGenerateTitle,
+            isUsingDeepSeekAccount,
+        )
 
     val isUsingRankAIFree: Boolean
         get() = authMode == AuthMode.RANKAI_FREE && isRankChordSignedIn

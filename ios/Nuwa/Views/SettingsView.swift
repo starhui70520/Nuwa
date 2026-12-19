@@ -346,7 +346,12 @@ struct SettingsView: View {
                 busyMode: exportBusyMode,
                 onSelect: { destination in exportHistory(destination, includePrivateData: false) },
                 onCancel: { if exportBusyMode == nil { showExportSheet = false } },
-                onSavePrivateBackup: { exportHistory(.save, includePrivateData: true) }
+                onSavePrivateBackup: { exportHistory(.save, includePrivateData: true) },
+                supportsMarkdown: true,
+                markdownSubtitle: settings.locale == .enUS
+                    ? "Readable Markdown document (\(chatStore.sessions.count) chats)"
+                    : "将 \(chatStore.sessions.count) 条对话导出为易阅读的 Markdown (.md) 文档",
+                onSelectMarkdown: { destination in exportHistory(destination, includePrivateData: false, asMarkdown: true) }
             )
             .environment(\.nuwaFontScale, fontScale)
         }
@@ -629,6 +634,21 @@ struct SettingsView: View {
                 )
                 .labelsHidden()
                 .accessibilityIdentifier("nuwa.settings.toggle.alwaysExpandThinking")
+            }
+            rowDivider
+            pickerRow(
+                icon: "text.badge.star",
+                label: loc == .enUS ? "Auto-generate chat title" : "自动生成对话标题"
+            ) {
+                Toggle(
+                    loc == .enUS ? "Auto-generate chat title" : "自动生成对话标题",
+                    isOn: Binding(
+                        get: { settings.effectiveAutoGenerateTitle },
+                        set: { settings.autoGenerateTitle = $0 }
+                    )
+                )
+                .labelsHidden()
+                .accessibilityIdentifier("nuwa.settings.toggle.autoGenerateTitle")
             }
             if UIDevice.current.userInterfaceIdiom == .phone {
                 let title = loc == .enUS ? "Haptic feedback" : "触感反馈"
@@ -2135,18 +2155,25 @@ struct SettingsView: View {
     }
 
     /// 异步打包全量历史会话为标准或含私有附件原件的 ZIP 归档，并在导出选择 Sheet 关闭后拉起系统保存或分享面板。
-    private func exportHistory(_ destination: ExportDestination, includePrivateData: Bool) {
+    private func exportHistory(_ destination: ExportDestination, includePrivateData: Bool, asMarkdown: Bool = false) {
         guard exportBusyMode == nil else { return }
         exportBusyMode = destination
         Task {
             do {
-                let fileURL = try await chatStore.exportAllSessionsZipURL(includePrivateData: includePrivateData && destination == .save)
+                let fileURL: URL
+                if asMarkdown {
+                    fileURL = try await chatStore.exportAllSessionsMarkdownURL()
+                } else {
+                    fileURL = try await chatStore.exportAllSessionsZipURL(includePrivateData: includePrivateData && destination == .save)
+                }
                 exportBusyMode = nil
                 showExportSheet = false
                 ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
                     if completed {
                         chatStore.showToast(
-                            settings.locale == .enUS ? "Exported chat history ZIP" : "已导出历史对话 ZIP"
+                            asMarkdown
+                                ? (settings.locale == .enUS ? "Exported Markdown document" : "已导出 Markdown 文档")
+                                : (settings.locale == .enUS ? "Exported chat history ZIP" : "已导出历史对话 ZIP")
                         )
                     }
                 }

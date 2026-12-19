@@ -659,4 +659,92 @@ enum DeepSeekZipExporter {
             return false
         }
     }
+
+    /// 生成 Markdown 文档导出文件名：单会话使用清洗后标题，多会话使用日期戳文件名。
+    static func markdownFileName(singleTitle: String?, date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let stamp = formatter.string(from: date)
+        guard let rawTitle = singleTitle else {
+            return "nuwa-conversations-\(stamp).md"
+        }
+        let clean = rawTitle
+            .replacingOccurrences(of: #"[\\/:*?"<>|\r\n\t]"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\s+"#, with: "_", options: .regularExpression)
+        let stem = clean.isEmpty ? "chat" : String(clean.prefix(32))
+        return "nuwa-\(stem)-\(stamp).md"
+    }
+
+    /// 将单条或多条会话按当前可见主分支流式写出为 UTF-8 Markdown 临时文档（恒定 O(1) 内存，支持大历史零 OOM）。
+    static func writeTemporaryMarkdownFile(
+        fileName: String,
+        sessions: [ChatSession],
+        loadSession: ((ChatSession) throws -> ChatSession)? = nil
+    ) throws -> URL {
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(".nuwa-md-\(UUID().uuidString).tmp")
+        try? FileManager.default.removeItem(at: tempURL)
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let handle = try FileHandle(forWritingTo: tempURL)
+        var exported = 0
+        do {
+            for record in sessions {
+                try Task.checkCancellation()
+                let session = try loadSession?(record) ?? record
+                let visible = session.visibleMessages()
+                guard !visible.isEmpty else { continue }
+                var chunk = ""
+                if exported > 0 { chunk += "\n---\n\n" }
+                let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                chunk += "# \(title.isEmpty ? "Nuwa 对话记录" : title)\n\n"
+                var roundIndex = 0
+                for msg in visible {
+                    if msg.role == .user {
+                        roundIndex += 1
+                        chunk += "## 第 \(roundIndex) 轮\n\n**用户：**\n\n"
+                        let text = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty { chunk += "\(text)\n\n" }
+                        if !msg.files.isEmpty {
+                            let names = msg.files.map { $0.name.isEmpty ? $0.id : $0.name }.joined(separator: "、")
+                            chunk += "> 附件：\(names)\n\n"
+                        }
+                    } else {
+                        let think = msg.fullThinkingContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !think.isEmpty {
+                            chunk += "<details><summary>深度思考</summary>\n\n\(think)\n\n</details>\n\n"
+                        }
+                        chunk += "**助手：**\n\n"
+                        let body = msg.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !body.isEmpty { chunk += "\(body)\n\n" }
+                        chunk += "---\n\n"
+                    }
+                    if chunk.utf8.count >= 32 * 1024 {
+                        try handle.write(contentsOf: Data(chunk.utf8))
+                        chunk.removeAll(keepingCapacity: true)
+                    }
+                }
+                if !chunk.isEmpty {
+                    try handle.write(contentsOf: Data(chunk.utf8))
+                }
+                exported += 1
+            }
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        guard exported > 0 else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        try? FileManager.default.removeItem(at: outURL)
+        try FileManager.default.moveItem(at: tempURL, to: outURL)
+        return outURL
+    }
 }

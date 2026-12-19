@@ -18,7 +18,11 @@ import logoUrl from '../../assets/logo.png'
 import { useTranslate } from '../../i18n/index.js'
 import { refreshBalance, useBalance } from '../../services/api/balance.js'
 import { openExternalUrl } from '../../services/externalLink.js'
-import { exportAndSaveSessions, type ExportDestination } from '../../services/chat/backup.js'
+import {
+  exportAndSaveSessions,
+  type ExportDestination,
+  type ExportFormat,
+} from '../../services/chat/backup.js'
 import { searchSessionIdsByContent } from '../../services/chat/db.js'
 import { groupSessions } from '../../services/chat/sessionGroups.js'
 import { newChat, removeSession, setSessionsPinned, useChatStore } from '../../services/chat/store.js'
@@ -297,13 +301,13 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
     exitSelectMode()
   }
 
-  const onBatchExport = async (mode: ExportDestination) => {
+  const onBatchExport = async (mode: ExportDestination, format: ExportFormat) => {
     if (validSelectedIds.length === 0 || batchExportMode !== null) {
       return
     }
     setBatchExportMode(mode)
     try {
-      const res = await exportAndSaveSessions(validSelectedIds, mode)
+      const res = await exportAndSaveSessions(validSelectedIds, mode, format)
       setBatchExportOpen(false)
       exitSelectMode()
       if (res.savedPath) {
@@ -550,7 +554,7 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
           title={t('siderBatchExportTitle', { count: validSelectedIds.length })}
           busy={batchExportMode !== null}
           activeMode={batchExportMode}
-          onSelect={(mode) => void onBatchExport(mode)}
+          onSelect={(mode, format) => void onBatchExport(mode, format)}
           onClose={() => setBatchExportOpen(false)}
         />
       ) : null}

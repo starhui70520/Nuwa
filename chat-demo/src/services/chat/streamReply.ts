@@ -55,15 +55,18 @@ import { isRetryableApiError } from '../api/errors.js'
 import { describeUploadFailure } from '../attachments.js'
 import { recordAppLog } from '../errorLog.js'
 import {
+  effectiveAutoGenerateTitle,
   getActiveSecret,
   isUsingDeepSeekAccount,
   isUsingRankAIFree,
   RANKAI_MODEL,
   useSettings,
 } from '../settings.js'
+import { scheduleAsyncSessionTitle } from './autoTitle.js'
 import {
   get,
   getSession,
+  isSessionDeleting,
   discardRolledBackSession,
   loadLocalFileBlob,
   persist,
@@ -83,7 +86,7 @@ import {
   sentFileIds,
 } from './requestFiles.js'
 import { createLatestReminder } from './latestReminder.js'
-import { applyEvent, settleReply, toRequestMessages, type RequestHistoryItem } from './reply.js'
+import { applyEvent, getReplyText, settleReply, toRequestMessages, type RequestHistoryItem } from './reply.js'
 import {
   measuredInputTokens,
   estimateTextTokens,
@@ -179,9 +182,12 @@ export const streamReply = async (
   let pendingRepair: { localIds: Set<string>; targets: Set<string>; error: ApiError } | undefined
   const controller = new AbortController()
   const releaseProvider = watchActiveProvider(controller)
-  if (!getSession(sessionId)?.title) {
+  const wantsAutoTitle = !getSession(sessionId)?.title && effectiveAutoGenerateTitle()
+  if (wantsAutoTitle) {
     titleRequests.add(controller)
   }
+  let inlineTitleApplied = false
+  let lastResolvedModel = MODEL
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
   syncStreamKeepAlive()
   let reply = initial
@@ -464,6 +470,7 @@ export const streamReply = async (
             ? RANKAI_MODEL
             : configuredModel || initial.model || (geminiMode ? DEFAULT_GEMINI_MODEL : MODEL)
         activeResolvedModel = resolvedModel
+        lastResolvedModel = resolvedModel
         // 服务端只要收到 tools 或 title.enabled 就会把用户输入上限降到 32,768 tokens；
         // 有文档附件或上下文已接近 32K 且未开搜索、未带网址时直接走 1M 通道，其他场景命中 32K 上限再降级。
         const hasUrlInQuestion = /https?:\/\//i.test(prepared.question.content)
@@ -609,6 +616,7 @@ export const streamReply = async (
             const title = event.delta.title.trim()
             updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
             titleRequests.delete(controller)
+            inlineTitleApplied = true
           }
           const applied = applyEvent(
             baseUsage !== undefined ? { ...reply, usage: requestUsage } : reply,
@@ -930,6 +938,39 @@ export const streamReply = async (
     // 已回滚并撤销的新会话不再写回空记录，避免幽灵会话与无人引用的附件原件。
     if (!rolledBackUnsentTurn) {
       persist(sessionId)
+    }
+    if (
+      stillCurrent &&
+      wantsAutoTitle &&
+      !inlineTitleApplied &&
+      !rolledBackUnsentTurn &&
+      reply.status === 'done' &&
+      reply.stopReason !== 'refusal' &&
+      !controller.signal.aborted &&
+      !get().importingHistory &&
+      effectiveAutoGenerateTitle() &&
+      !getSession(sessionId)?.title
+    ) {
+      const answerText = getReplyText(reply).trim()
+      const questionText =
+        request.question.content.trim() ||
+        request.question.files
+          .map((file) => file.name.trim())
+          .filter(Boolean)
+          .join(', ')
+      if (answerText && questionText) {
+        void scheduleAsyncSessionTitle({
+          sessionId,
+          question: questionText,
+          answer: answerText,
+          model: lastResolvedModel,
+          getSession,
+          updateSession,
+          persist,
+          isImporting: () => get().importingHistory,
+          isDeleted: isSessionDeleting,
+        })
+      }
     }
     if (stillCurrent) {
       refreshBalanceAfterReply()

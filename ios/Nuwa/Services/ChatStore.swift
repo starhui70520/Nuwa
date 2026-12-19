@@ -378,6 +378,7 @@ final class ChatStore: ObservableObject {
     private var cloudBackupTask: Task<Bool, Never>?
     private var cloudBackupGeneration = UUID()
     private var manuallyRenamedSessions: Set<UUID> = []
+    private var titleTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingSettingsSessionId: UUID?
     private var sessionsRequiring1M: Set<UUID> = []
     private var consumingPendingMigration = false
@@ -912,6 +913,7 @@ final class ChatStore: ObservableObject {
         guard !committingImport else { return }
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, let idx = sessionIndex(for: id) else { return }
+        titleTasks.removeValue(forKey: id)?.cancel()
         manuallyRenamedSessions.insert(id)
         sessions[idx].title = clean
         sessions[idx].updatedAt = Date()
@@ -997,6 +999,12 @@ final class ChatStore: ObservableObject {
         deletingHistory = true
         committingImport = true
         importingHistory = true
+        if clearAll {
+            for task in titleTasks.values { task.cancel() }
+            titleTasks.removeAll()
+        } else {
+            for id in ids { titleTasks.removeValue(forKey: id)?.cancel() }
+        }
         for id in ids { stopCompaction(id) }
         if let sid = streamingSessionId, ids.contains(sid) { stopGenerating() }
         searchBackfillTask?.cancel()
@@ -2087,6 +2095,7 @@ final class ChatStore: ObservableObject {
                         throw AttachmentDeliveryError(fileName: question.files.first?.name ?? "本轮", reason: "当前渠道已改变，请确认后重新发送")
                     }
                     let wantsTitle = initialWantsTitle && !manuallyRenamedSessions.contains(sessionId)
+                    let requestAiTitle = wantsTitle && settings.effectiveAutoGenerateTitle && !studioStore.isCharacterSession(sessionId)
                     let params = AIClient.StreamParams(
                         history: prepared.history,
                         compactions: sessionCompactions,
@@ -2100,7 +2109,7 @@ final class ChatStore: ObservableObject {
                         customSystemPrompt: effectiveSystemPrompt,
                         thinkingEnabled: thinkingEnabled,
                         searchEnabled: next?.searchEnabled ?? searchEnabled,
-                        wantsTitle: wantsTitle,
+                        wantsTitle: requestAiTitle,
                         latestReminder: latestReminder,
                         omitExtendedFor1M: omitExtendedFor1M,
                         rejectedFileIds: next?.rejectedFileIds ?? [],
@@ -2503,7 +2512,25 @@ final class ChatStore: ObservableObject {
                     }
                     draft.status = .done
                     let fallbackTitle = question.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                    commitReply(draft, sessionId: sessionId, title: pendingTitle ?? (fallbackTitle.isEmpty ? "新对话" : String(fallbackTitle.prefix(24))))
+                    let provisionalTitle = fallbackTitle.isEmpty ? "新对话" : String(fallbackTitle.prefix(24))
+                    commitReply(draft, sessionId: sessionId, title: pendingTitle ?? provisionalTitle)
+                    if requestAiTitle && pendingTitle == nil && draft.stopReason != "refusal" {
+                        let answerText = draft.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !answerText.isEmpty {
+                            scheduleAsyncTitleGeneration(
+                                sessionId: sessionId,
+                                provisionalTitle: provisionalTitle,
+                                settings: settings,
+                                useAccount: useAccount,
+                                apiProtocol: apiProtocol,
+                                baseUrl: baseUrl,
+                                secret: secret,
+                                model: settings.effectiveModel(thinkingEnabled: false),
+                                question: question.content,
+                                answer: answerText
+                            )
+                        }
+                    }
                     if let sIdxNow = sessionIndex(for: sessionId) {
                         studioStore.maybeAutoExtractCharacterMemories(
                             sessionId: sessionId,
@@ -3512,6 +3539,100 @@ final class ChatStore: ObservableObject {
                 }
             }
         }.value
+    }
+
+    func exportSingleSessionMarkdownURL(_ id: UUID) async throws -> URL {
+        let session = try await sessionForSharing(id)
+        let fileName = DeepSeekZipExporter.markdownFileName(singleTitle: session.title)
+        return try await Task.detached(priority: .userInitiated) {
+            try DeepSeekZipExporter.writeTemporaryMarkdownFile(fileName: fileName, sessions: [session])
+        }.value
+    }
+
+    func exportSelectedSessionsMarkdownURL(_ ids: Set<UUID>) async throws -> URL {
+        guard historyLoaded else { throw HistoryUnavailable() }
+        if ids.count == 1, let single = ids.first {
+            return try await exportSingleSessionMarkdownURL(single)
+        }
+        let selected = sessions.filter { ids.contains($0.id) }
+        guard !selected.isEmpty else { throw HistoryUnavailable() }
+        let url = Self.storageURL
+        let fileName = DeepSeekZipExporter.markdownFileName(singleTitle: nil)
+        return try await Task.detached(priority: .userInitiated) {
+            try ChatHistoryPersistence.withSessionLoader(legacyURL: url, consistentSnapshot: true) { read in
+                try DeepSeekZipExporter.writeTemporaryMarkdownFile(fileName: fileName, sessions: selected) { record in
+                    guard !record.hasLoadedMessages else { return record }
+                    var session = try read(record.id)
+                    session.applyMetadata(from: record)
+                    return session
+                }
+            }
+        }.value
+    }
+
+    func exportAllSessionsMarkdownURL() async throws -> URL {
+        guard historyLoaded else { throw HistoryUnavailable() }
+        let snapshot = persistenceSnapshot(sessions).sessions
+        guard !snapshot.isEmpty else { throw HistoryUnavailable() }
+        let url = Self.storageURL
+        let fileName = DeepSeekZipExporter.markdownFileName(singleTitle: nil)
+        return try await Task.detached(priority: .userInitiated) {
+            try ChatHistoryPersistence.withSessionLoader(legacyURL: url, consistentSnapshot: true) { read in
+                try DeepSeekZipExporter.writeTemporaryMarkdownFile(fileName: fileName, sessions: snapshot) { record in
+                    guard !record.hasLoadedMessages else { return record }
+                    var session = try read(record.id)
+                    session.applyMetadata(from: record)
+                    return session
+                }
+            }
+        }.value
+    }
+
+    private func scheduleAsyncTitleGeneration(
+        sessionId: UUID,
+        provisionalTitle: String,
+        settings: SettingsStore,
+        useAccount: Bool,
+        apiProtocol: ApiProtocol,
+        baseUrl: String,
+        secret: String,
+        model: String,
+        question: String,
+        answer: String
+    ) {
+        guard !manuallyRenamedSessions.contains(sessionId), !secret.isEmpty else { return }
+        titleTasks.removeValue(forKey: sessionId)?.cancel()
+        let locale = settings.locale
+        let task = Task { @MainActor [weak self] in
+            let generated = await ChatTitleGenerator.generate(
+                useAccount: useAccount,
+                apiProtocol: apiProtocol,
+                baseUrl: baseUrl,
+                secret: secret,
+                model: model,
+                locale: locale,
+                question: question,
+                answer: answer
+            )
+            guard let self else { return }
+            self.titleTasks.removeValue(forKey: sessionId)
+            guard let generated, !generated.isEmpty,
+                  !Task.isCancelled,
+                  !self.manuallyRenamedSessions.contains(sessionId),
+                  let idx = self.sessionIndex(for: sessionId) else { return }
+            let currentTitle = self.sessions[idx].title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard currentTitle.isEmpty || currentTitle == provisionalTitle else { return }
+            guard generated != self.sessions[idx].title else { return }
+            self.sessions[idx].title = generated
+            self.listStore.sync(from: self.sessions)
+            self.searchIndex.indexSessionTitleOnlyAsync(
+                sessionId: sessionId,
+                title: generated,
+                updatedAt: self.sessions[idx].updatedAt.timeIntervalSince1970
+            )
+            self.scheduleSave()
+        }
+        titleTasks[sessionId] = task
     }
 
     private nonisolated static func exportSnapshot(_ snapshot: [ChatSession], legacyURL: URL) throws -> Data {
@@ -5167,6 +5288,7 @@ final class ChatStore: ObservableObject {
             liveReply.message = nil
             commitReply(failed, sessionId: sessionId)
         }
+        let requestAiTitle = wantsTitle && settings.effectiveAutoGenerateTitle
         let pass1Params = AIClient.StreamParams(
             history: currentHistory,
             compactions: sessionCompactions,
@@ -5180,7 +5302,7 @@ final class ChatStore: ObservableObject {
             customSystemPrompt: directorSysPrompt,
             thinkingEnabled: thinkingEnabled,
             searchEnabled: searchEnabled,
-            wantsTitle: wantsTitle,
+            wantsTitle: requestAiTitle,
             latestReminder: latestReminder,
             omitExtendedFor1M: omitExtendedFor1M,
             rejectedFileIds: [],
@@ -5261,10 +5383,25 @@ final class ChatStore: ObservableObject {
         if parsedCalls.isEmpty {
             let cleanDirect = preNarrative
             let fallbackTitle = rawQuestionText.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
-            let finalTitle = pendingTitle ?? (wantsTitle ? (fallbackTitle.isEmpty ? group.name : String(fallbackTitle.prefix(24))) : nil)
+            let provisionalTitle = fallbackTitle.isEmpty ? group.name : String(fallbackTitle.prefix(24))
+            let finalTitle = pendingTitle ?? (wantsTitle ? provisionalTitle : nil)
             let doneDraft = makeLiveSnapshot(visibleText: cleanDirect, status: .done)
             liveReply.message = nil
             commitReply(doneDraft, sessionId: sessionId, title: finalTitle)
+            if requestAiTitle && pendingTitle == nil && lastStopReason != "refusal" && !cleanDirect.isEmpty {
+                scheduleAsyncTitleGeneration(
+                    sessionId: sessionId,
+                    provisionalTitle: provisionalTitle,
+                    settings: settings,
+                    useAccount: useAccount,
+                    apiProtocol: apiProtocol,
+                    baseUrl: baseUrl,
+                    secret: secret,
+                    model: settings.effectiveModel(thinkingEnabled: false),
+                    question: rawQuestionText,
+                    answer: cleanDirect
+                )
+            }
             if !settings.ttsMuted && activeSessionId == sessionId && lastStopReason != "refusal" && !cleanDirect.isEmpty
                 && UIApplication.shared.applicationState == .active {
                 onAutoReadAloudReply?(doneDraft.id, cleanDirect)
@@ -5454,10 +5591,25 @@ final class ChatStore: ObservableObject {
 
         guard validDirector(), !Task.isCancelled else { return }
         let fallbackTitle = rawQuestionText.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalTitle = pendingTitle ?? (wantsTitle ? (fallbackTitle.isEmpty ? group.name : String(fallbackTitle.prefix(24))) : nil)
+        let provisionalTitle = fallbackTitle.isEmpty ? group.name : String(fallbackTitle.prefix(24))
+        let finalTitle = pendingTitle ?? (wantsTitle ? provisionalTitle : nil)
         let doneDraft = makeLiveSnapshot(visibleText: finalAnswer, status: .done)
         liveReply.message = nil
         commitReply(doneDraft, sessionId: sessionId, title: finalTitle)
+        if requestAiTitle && pendingTitle == nil && lastStopReason != "refusal" && !finalAnswer.isEmpty {
+            scheduleAsyncTitleGeneration(
+                sessionId: sessionId,
+                provisionalTitle: provisionalTitle,
+                settings: settings,
+                useAccount: useAccount,
+                apiProtocol: apiProtocol,
+                baseUrl: baseUrl,
+                secret: secret,
+                model: settings.effectiveModel(thinkingEnabled: false),
+                question: rawQuestionText,
+                answer: finalAnswer
+            )
+        }
         if !settings.ttsMuted && activeSessionId == sessionId && lastStopReason != "refusal" && !finalAnswer.isEmpty
             && UIApplication.shared.applicationState == .active {
             onAutoReadAloudReply?(doneDraft.id, finalAnswer)

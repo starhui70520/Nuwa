@@ -1,0 +1,153 @@
+package com.rankchord.nuwa.nativeapp.service
+
+import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.AppSettings
+import com.rankchord.nuwa.nativeapp.model.AuthMode
+import com.rankchord.nuwa.nativeapp.model.ChatMessage
+import com.rankchord.nuwa.nativeapp.model.ChatSession
+import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.model.ReplyBlock
+import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import com.rankchord.nuwa.nativeapp.network.AiStreamClient
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+
+/**
+ * 自动生成对话标题（[ChatTitleGenerator]）与整篇/批量 Markdown 导出（[DeepSeekArchiveCodec.writeSessionsToMarkdown]）单元测试。
+ */
+class ChatTitleAndMarkdownExportTest {
+
+    @Test
+    fun effectiveAutoGenerateTitleDefaultsToTrueOnlyForZeroCostDeepSeekAccount() {
+        assertTrue(ChatTitleGenerator.effectiveAutoGenerateTitle(null, isUsingDeepSeekAccount = true))
+        assertFalse(ChatTitleGenerator.effectiveAutoGenerateTitle(null, isUsingDeepSeekAccount = false))
+        assertTrue(ChatTitleGenerator.effectiveAutoGenerateTitle(true, isUsingDeepSeekAccount = false))
+        assertFalse(ChatTitleGenerator.effectiveAutoGenerateTitle(false, isUsingDeepSeekAccount = true))
+    }
+
+    @Test
+    fun sanitizeTitleStripsThinkingQuotesMarkdownAndTrailingPunctuation() {
+        assertEquals(
+            "古风长文润色指南",
+            ChatTitleGenerator.sanitize("<think>先分析一下主题</think>\n标题：《古风长文润色指南》！\n第二行说明"),
+        )
+        assertEquals(
+            "Kotlin Coroutines Guide",
+            ChatTitleGenerator.sanitize("### \"Kotlin Coroutines Guide\"."),
+        )
+        assertEquals(
+            "周报总结",
+            ChatTitleGenerator.sanitize("**「周报总结」**："),
+        )
+        assertNull(ChatTitleGenerator.sanitize("<think>只有思考没有正文</think>   "))
+        val clamped = ChatTitleGenerator.sanitize("这是一个非常非常长超过三十二个字符上限的自动生成测试对话标题示例文本")!!
+        assertEquals(32, clamped.length)
+    }
+
+    @Test
+    fun generateTitleCallsOpenAiWithNonThinkingNonSearchPayloadAndCleansOutput() = runBlocking {
+        var capturedBody = ""
+        val client = AiStreamClient(null) {
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val buf = Buffer()
+                    req.body?.writeTo(buf)
+                    capturedBody = buf.readUtf8()
+                    val sse = "data: {\"choices\":[{\"delta\":{\"content\":\"《OpenAI 标题测试》。\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", "text/event-stream")
+                        .body(sse.toResponseBody("text/event-stream".toMediaType()))
+                        .build()
+                }
+                .build()
+        }
+        val settings = AppSettings(
+            authMode = AuthMode.API_KEY,
+            apiProtocol = ApiProtocol.OPENAI,
+            apiBaseUrl = "https://api.example.com/v1",
+            apiModel = "gpt-4o-mini",
+            apiKey = "sk-test-title",
+            thinkingEnabled = true,
+            searchEnabled = true,
+            autoGenerateTitle = true,
+            locale = AppLocale.ZH_CN,
+        )
+        val generated = ChatTitleGenerator.generate(
+            aiClient = client,
+            settings = settings,
+            question = "帮我总结一下如何在 Android 上优雅导出 Markdown 对话记录",
+            answer = "可以通过流式 BufferedWriter 写出 UTF-8 Markdown，并保留思考折叠块与附件名称。",
+        )
+        assertEquals("OpenAI 标题测试", generated)
+        assertFalse("Title request must not enable web search tools", capturedBody.contains("web_search"))
+        assertTrue("Title request must force thinking disabled", capturedBody.contains("\"disabled\"") || !capturedBody.contains("\"enabled\""))
+    }
+
+    @Test
+    fun writeSessionsToMarkdownFormatsSingleAndMultiSessionsCleanly() {
+        val u1 = ChatMessage(
+            id = "u1",
+            role = "user",
+            content = "请帮我写一段开场白",
+            files = listOf(FileAttachment(id = "f1", name = "设定集.txt", size = 120, isImage = false, mimeType = "text/plain")),
+            selectedChildId = "a1",
+        )
+        val a1 = ChatMessage(
+            id = "a1",
+            parentId = "u1",
+            role = "assistant",
+            content = "雨落青瓦，长街灯火初明。",
+            blocks = listOf(
+                ReplyBlock.Thinking(text = "构思氛围与意象"),
+                ReplyBlock.Text(text = "雨落青瓦，长街灯火初明。"),
+            ),
+            status = ReplyStatus.DONE,
+        )
+        val s1 = ChatSession(
+            id = "s1",
+            title = "江南夜雨",
+            rootMessageId = "u1",
+            messages = listOf(u1, a1),
+            hasLoadedMessages = true,
+        )
+        val u2 = ChatMessage(id = "u2", role = "user", content = "第二段会话问题", selectedChildId = "a2")
+        val a2 = ChatMessage(id = "a2", parentId = "u2", role = "assistant", content = "第二段会话回答", status = ReplyStatus.DONE)
+        val s2 = ChatSession(
+            id = "s2",
+            title = "二号会话",
+            rootMessageId = "u2",
+            messages = listOf(u2, a2),
+            hasLoadedMessages = true,
+        )
+
+        val out = ByteArrayOutputStream()
+        val count = DeepSeekArchiveCodec.writeSessionsToMarkdown(out, listOf(s1, s2))
+        val md = out.toString(Charsets.UTF_8.name())
+
+        assertEquals(2, count)
+        assertTrue(md.contains("# 江南夜雨"))
+        assertTrue(md.contains("> 附件：设定集.txt"))
+        assertTrue(md.contains("<details><summary>深度思考</summary>"))
+        assertTrue(md.contains("雨落青瓦，长街灯火初明。"))
+        assertTrue(md.contains("# 二号会话"))
+        assertTrue(DeepSeekArchiveCodec.markdownExportFileName("江南/夜雨:草稿").endsWith(".md"))
+        assertTrue(DeepSeekArchiveCodec.markdownExportFileName(null).startsWith("nuwa-conversations-"))
+    }
+}

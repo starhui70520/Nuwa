@@ -14,7 +14,8 @@ import { util } from '@kit.ArkTS';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { harmonyShare, systemShare } from '@kit.ShareKit';
-import { NativeChatBackup, NATIVE_BACKUP_UNREADABLE_CONVERSATION } from './NativeChatBackup';
+import { NativeChatBackup, NATIVE_BACKUP_EXPORT_CHANGED, NATIVE_BACKUP_UNREADABLE_CONVERSATION } from './NativeChatBackup';
+import { formatNativeSessionAsMarkdown } from './NativeContextCompaction';
 import { NativeConversation, visibleMessages } from './NativeConversation';
 import { ensureNativeDirectory } from './NativeFileSystem';
 import { triggerNativeHaptic } from './NativeImmersiveUI';
@@ -353,6 +354,94 @@ export async function exportMarkdownDocument(
   try {
     await writeFullBuffer(destFile.fd, fullBuf);
     await fileIo.fsync(destFile.fd);
+  } finally {
+    await fileIo.close(destFile);
+  }
+  return true;
+}
+
+/**
+ * 流式将一条或多条会话导出为 `.md` 文档（逐条按需加载 `unloaded` 会话体并分块写入，避免全量历史在内存中拼接巨型字符串）：
+ * 支持通过系统分享面板发送（`viaShare === true`）或通过系统文件选择器保存到本地文件目录。
+ */
+export async function exportSessionsAsMarkdown(
+  context: common.UIAbilityContext,
+  sessions: NativeConversation[],
+  viaShare: boolean,
+  locale: NativeLocale,
+  loadBody?: (id: string) => Promise<NativeConversation>,
+  checkCurrent?: () => boolean
+): Promise<boolean> {
+  if (sessions.length === 0) return false;
+  const isEn = locale === 'en-US';
+  const baseTitle = sessions.length === 1
+    ? (sessions[0].title.trim() || (isEn ? 'Nuwa-Chat' : 'Nuwa-对话'))
+    : (isEn ? `Nuwa-Chats-${sessions.length}` : `Nuwa-对话合集-${sessions.length}`);
+  const safeTitle = sanitizeShareFileName(baseTitle);
+  const fileName = safeTitle + '.md';
+  const encoder = new util.TextEncoder();
+
+  const streamToFd = async (fd: number): Promise<void> => {
+    let writtenCount = 0;
+    for (let i = 0; i < sessions.length; i++) {
+      if (checkCurrent && !checkCurrent()) {
+        throw new Error(NATIVE_BACKUP_EXPORT_CHANGED);
+      }
+      const row = sessions[i];
+      const loaded = row.unloaded && loadBody ? await loadBody(row.id) : row;
+      if (loaded.id !== row.id || loaded.unreadable || loaded.unloaded) {
+        throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
+      }
+      const chunk = (writtenCount > 0 ? '\n---\n\n' : '') + formatNativeSessionAsMarkdown(loaded, locale);
+      const encoded = encoder.encodeInto(chunk);
+      const buf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
+      await writeFullBuffer(fd, buf);
+      writtenCount += 1;
+    }
+    await fileIo.fsync(fd);
+  };
+
+  if (viaShare) {
+    const baseDir = (context.cacheDir || context.filesDir) + '/' + SHARE_EXPORT_DIR;
+    await ensureNativeDirectory(baseDir);
+    void cleanupStaleShareExports(baseDir);
+    const tempPath = baseDir + '/Nuwa-' + util.generateRandomUUID(true).slice(0, 8) + '-' + fileName;
+    const tempFile = await fileIo.open(tempPath,
+      fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+    try {
+      await streamToFd(tempFile.fd);
+    } catch (err) {
+      await fileIo.close(tempFile).catch(() => {});
+      await fileIo.unlink(tempPath).catch(() => {});
+      throw err as Error;
+    }
+    await fileIo.close(tempFile);
+    const data = new systemShare.SharedData({
+      utd: uniformTypeDescriptor.UniformDataType.MARKDOWN,
+      uri: fileUri.getUriFromPath(tempPath),
+      title: safeTitle,
+      description: fileName,
+      label: 'FILE',
+    });
+    const controller = new systemShare.ShareController(data);
+    triggerNativeHaptic('light');
+    await controller.show(context, {
+      selectionMode: systemShare.SelectionMode.SINGLE,
+      previewMode: systemShare.SharePreviewMode.DETAIL,
+    });
+    return true;
+  }
+
+  const saveOpts = new picker.DocumentSaveOptions();
+  saveOpts.newFileNames = [fileName];
+  const selected = await new picker.DocumentViewPicker(context).save(saveOpts);
+  if (!selected[0]) {
+    return false;
+  }
+  const destFile = await fileIo.open(selected[0],
+    fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+  try {
+    await streamToFd(destFile.fd);
   } finally {
     await fileIo.close(destFile);
   }

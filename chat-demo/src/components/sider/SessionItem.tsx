@@ -26,6 +26,7 @@ import {
 import {
   exportAndSaveSession,
   type ExportDestination,
+  type ExportFormat,
 } from '../../services/chat/backup.js'
 import {
   branchSession,
@@ -91,7 +92,7 @@ export const SessionItem = memo(function SessionItem({
     })()
   }
 
-  const handleExport = (mode: ExportDestination) => {
+  const handleExport = (mode: ExportDestination, format: ExportFormat) => {
     if (exportingRef.current) {
       return
     }
@@ -99,7 +100,7 @@ export const SessionItem = memo(function SessionItem({
     setExportMode(mode)
     void (async () => {
       try {
-        const res = await exportAndSaveSession(session.id, mode)
+        const res = await exportAndSaveSession(session.id, mode, format)
         setExportModalOpen(false)
         if (res.savedPath) {
           showToast({ key: 'historyExportSaved', params: { path: res.savedPath } })

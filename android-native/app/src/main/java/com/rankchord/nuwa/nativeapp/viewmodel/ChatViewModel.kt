@@ -7,6 +7,7 @@ import android.os.CancellationSignal
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.rankchord.nuwa.nativeapp.service.CharacterCardImportOutcome
 import com.rankchord.nuwa.nativeapp.service.CharacterImportTask
+import com.rankchord.nuwa.nativeapp.service.ChatTitleGenerator
 import com.rankchord.nuwa.nativeapp.service.deliverPortrait
 import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
@@ -341,6 +342,7 @@ class ChatViewModel @JvmOverloads internal constructor(
     private val draftFilesBySession = HashMap<String, List<DraftAttachment>>()
     private val sessionsRequiring1M = HashSet<String>()
     private val manuallyRenamedSessions = HashSet<String>()
+    private val titleJobs = HashMap<String, Job>()
     private var draftCheck: Job? = null
     private val draftReads = DraftReads()
     private val compactionJobs = HashMap<String, Job>()
@@ -2019,6 +2021,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 } else qWithRecallBase
 
                 val requestSession = loadedSessionById(sessionId)
+                val requestAiTitle = wantsTitle && settings.effectiveAutoGenerateTitle && !isCharacterSession(sessionId)
                 val reply = LiveReply(localDraft, requestSession, prefixReply?.usage)
                 val params = StreamChatParams(
                     protocol = protocol,
@@ -2033,7 +2036,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                     prefixReply = prefixReply,
                     thinkingEnabled = settings.thinkingEnabled,
                     searchEnabled = settings.searchEnabled,
-                    wantsTitle = wantsTitle,
+                    wantsTitle = requestAiTitle,
                     latestReminder = latestReminder,
                     omitExtendedFor1M = route.omitExtended,
                 )
@@ -2064,12 +2067,22 @@ class ChatViewModel @JvmOverloads internal constructor(
                     }
 
                     if (activeStreamGeneration.get() != generation) return@launch
-                    val finalTitle = reply.title ?: if (wantsTitle) {
-                        currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { "新对话" }
-                    } else null
+                    val provisionalTitle = currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { "新对话" }
+                    val finalTitle = reply.title ?: if (wantsTitle) provisionalTitle else null
                     draft = reply.complete(localDraft, continuing = prefixReply != null)
                     _liveReply.value = null
                     if (!commitLiveReply(sessionId, draft, title = finalTitle)) return@launch
+                    if (requestAiTitle && reply.title.isNullOrBlank() &&
+                        draft.stopReason != "refusal" && draft.fullTextContent.isNotBlank()
+                    ) {
+                        scheduleAsyncTitleGeneration(
+                            sessionId = sessionId,
+                            provisionalTitle = provisionalTitle,
+                            settings = settings,
+                            question = currentQuestion.content,
+                            answer = draft.fullTextContent,
+                        )
+                    }
                     recordContext(requestSession, statsFor1M.estimatedProjectedTokens,
                         draft.usage, requestFiles, protocol, "reply")
 
@@ -3086,8 +3099,38 @@ class ChatViewModel @JvmOverloads internal constructor(
         val clean = newTitle.trim()
         if (clean.isEmpty()) return
         val target = loadedSessionById(id) ?: catalogById[id]?.toMetadataSession() ?: return
+        titleJobs.remove(id)?.cancel()
         manuallyRenamedSessions.add(id)
         commitSessionUpdate(target.copy(title = clean, updatedAt = System.currentTimeMillis()), metadataOnly = true)
+    }
+
+    /** 在首轮对话落盘后异步发起轻量标题总结；仅在会话仍存在且未被用户手动重命名时以元数据方式静默回填。 */
+    private fun scheduleAsyncTitleGeneration(
+        sessionId: String,
+        provisionalTitle: String,
+        settings: AppSettings,
+        question: String,
+        answer: String,
+    ) {
+        if (sessionId in manuallyRenamedSessions || !settings.hasActiveCredential) return
+        titleJobs.remove(sessionId)?.cancel()
+        lateinit var job: Job
+        job = viewModelScope.launch {
+            try {
+                val generated = withContext(Dispatchers.IO) {
+                    ChatTitleGenerator.generate(aiClient, settings, question, answer)
+                } ?: return@launch
+                if (sessionId in manuallyRenamedSessions || sessionId !in catalogById) return@launch
+                val target = loadedSessionById(sessionId) ?: catalogById[sessionId]?.toMetadataSession() ?: return@launch
+                if (target.title.isNotBlank() && target.title != provisionalTitle) return@launch
+                if (generated != target.title) {
+                    commitSessionUpdate(target.copy(title = generated), metadataOnly = true)
+                }
+            } finally {
+                if (titleJobs[sessionId] === job) titleJobs.remove(sessionId)
+            }
+        }
+        titleJobs[sessionId] = job
     }
 
     /** 将指定会话完整克隆为一个独立新分支会话（自动继承原创作项目绑定并生成不重名的分支标题；角色单聊不支持克隆分支）。 */
@@ -3261,6 +3304,8 @@ class ChatViewModel @JvmOverloads internal constructor(
                 // The catalog reflects the committed primary transaction, even when a
                 // secondary store still needs recovery. Never acknowledge a failed DELETE.
                 if (clearAll) {
+                    titleJobs.values.toList().forEach { it.cancel() }
+                    titleJobs.clear()
                     draftTextBySession.clear()
                     draftUploads.clear()
                 draftFilesBySession.clear()
@@ -3273,6 +3318,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                     manuallyRenamedSessions.clear()
                     prefs.saveRejectedHistoryImageIds(emptyList())
                 } else for (id in ids) {
+                    titleJobs.remove(id)?.cancel()
                     draftTextBySession.remove(id)
                     draftFilesBySession.remove(id)?.mapNotNullTo(discarded) { it.file.localFileName }
                     draftUploads.clear(id)
@@ -3729,6 +3775,47 @@ class ChatViewModel @JvmOverloads internal constructor(
         fileName to outFile
     }
 
+    /**
+     * 将选定（或全量）历史对话流式写出为 UTF-8 Markdown 文档（`.md`），供系统分享或保存到本机。
+     * 与 ZIP 导出共享相同的 `catalogChange` 一致性守卫及原子临时文件替换机制。
+     */
+    suspend fun exportSessionsToTempMarkdown(
+        sessionIds: Set<String>? = null,
+    ): Pair<String, File> = withContext(Dispatchers.IO) {
+        val exportContext = kotlin.coroutines.coroutineContext
+        val revision = persistence.runSerializedRead {
+            check(!persistence.hasPendingOrFailedWrites()) { "仍有未保存的对话，请先完成保存再导出" }
+            catalogChange
+        }
+        fun checkSource() {
+            exportContext.ensureActive()
+            check(catalogChange == revision && !persistence.hasPendingOrFailedWrites() &&
+                _uiState.value.importProgress?.stage != "saving") { "导出期间历史记录发生变化，请重试" }
+        }
+        val active = _uiState.value.activeSession
+        val selected = sessionIds?.let { sortSummaries(db.catalog.find(it)) }
+        val count = selected?.size ?: db.catalog.count()
+        if (count == 0) throw IllegalStateException("暂无可导出的对话")
+        val targets = (selected?.asSequence() ?: db.catalog.allById()).map { s ->
+            if (active != null && active.id == s.id && active.hasLoadedMessages) active else s.toMetadataSession()
+        }
+        val fileName = DeepSeekArchiveCodec.markdownExportFileName(
+            singleTitle = if (count == 1) targets.first().title else null,
+        )
+        val dir = File(appContext.cacheDir, "exports").apply { mkdirs() }
+        val outFile = File(dir, fileName)
+        var exportedCount = 0
+        writeFileAtomically(outFile) { fos ->
+            val source = db.exportSessions(targets, persistence::peekLatestSession).onEachIndexed { index, _ ->
+                if (index % 128 == 0) checkSource()
+            }
+            exportedCount = DeepSeekArchiveCodec.writeSessionsToMarkdown(fos, source.asIterable())
+            checkSource()
+        }
+        check(exportedCount > 0) { "暂无可导出的对话正文内容" }
+        fileName to outFile
+    }
+
     /** 将当前会话中用户勾选的若干对话轮次导出为临时 Markdown 文档或单会话 ZIP 归档。 */
     suspend fun exportSelectedRoundsToTempFile(
         session: ChatSession,
@@ -4128,6 +4215,8 @@ class ChatViewModel @JvmOverloads internal constructor(
         if (routeChanged || summaryChanged || extractionChanged) viewModelScope.launch {
             memoryApproval.reset()
             if (routeChanged) {
+                titleJobs.values.toList().forEach { it.cancel() }
+                titleJobs.clear()
                 speechService.cancelRecording()
                 speechService.stopSpeaking()
             }
@@ -5160,6 +5249,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val route = contextRoute(sessionId, currentHistory, qPass1, settings.searchEnabled)
         val statsDirector1M = route.stats
         val reply = DirectorReply(initialDraft, refreshedFor1M)
+        val requestAiTitle = wantsTitle && settings.effectiveAutoGenerateTitle
         val pass1Params = StreamChatParams(
             protocol = protocol,
             baseUrl = baseUrl,
@@ -5173,7 +5263,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             prefixReply = null,
             thinkingEnabled = settings.thinkingEnabled,
             searchEnabled = settings.searchEnabled,
-            wantsTitle = wantsTitle,
+            wantsTitle = requestAiTitle,
             latestReminder = latestReminder,
             omitExtendedFor1M = route.omitExtended,
         )
@@ -5221,12 +5311,22 @@ class ChatViewModel @JvmOverloads internal constructor(
 
         fun finish() {
             checkTurn()
-            val finalTitle = reply.title ?: if (wantsTitle) {
-                currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { group.name }
-            } else null
+            val provisionalTitle = currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { group.name }
+            val finalTitle = reply.title ?: if (wantsTitle) provisionalTitle else null
             val done = reply.snapshot(done = true)
             activeStreamGeneration.publish(generation) { _liveReply.value = null }
             if (!commitLiveReply(sessionId, done, title = finalTitle)) return
+            if (requestAiTitle && reply.title.isNullOrBlank() &&
+                done.stopReason != "refusal" && done.fullTextContent.isNotBlank()
+            ) {
+                scheduleAsyncTitleGeneration(
+                    sessionId = sessionId,
+                    provisionalTitle = provisionalTitle,
+                    settings = settings,
+                    question = currentQuestion.content,
+                    answer = done.fullTextContent,
+                )
+            }
             if (!_uiState.value.settings.ttsMuted && _uiState.value.activeSessionId == sessionId) {
                 speechService.toggleSpeak(done.id, done.content, _uiState.value.settings) { showToast(it) }
             }
@@ -5306,7 +5406,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             compactions = pass2Session?.compactions,
             question = currentQuestion.copy(content = synthesisPrompt),
             thinkingEnabled = false,
-            wantsTitle = wantsTitle && reply.title.isNullOrBlank(),
+            wantsTitle = requestAiTitle && reply.title.isNullOrBlank(),
         )
         runStage(pass2Params, pass2Session, "synthesis")
         finish()
@@ -5320,6 +5420,8 @@ class ChatViewModel @JvmOverloads internal constructor(
         searchBackfillJob?.cancel()
         flushPersistenceForBackground(blocking = true)
         activeStreamGeneration.advance()
+        titleJobs.values.toList().forEach { it.cancel() }
+        titleJobs.clear()
         super.onCleared()
         streamJob?.cancel()
         speechService.release()

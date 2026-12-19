@@ -676,13 +676,17 @@ class MainActivity : ComponentActivity() {
                 }
 
                 pendingExportSheet?.let { (ids, title) ->
-                    fun saveZip(privateBackup: Boolean) {
+                    fun saveExport(asMarkdown: Boolean, privateBackup: Boolean) {
                         exportBusyMode = if (privateBackup) "backup" else "save"
                         scope.launch {
                             var stagedFile: File? = null
                             var launched = false
                             try {
-                                val (name, file) = viewModel.exportSessionsToTempZip(ids, localBackup = privateBackup)
+                                val (name, file) = if (asMarkdown) {
+                                    viewModel.exportSessionsToTempMarkdown(ids)
+                                } else {
+                                    viewModel.exportSessionsToTempZip(ids, localBackup = privateBackup)
+                                }
                                 stagedFile = file
                                 pendingExportSheet = null
                                 pendingSaveName = file.name
@@ -702,30 +706,40 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                    fun shareExport(asMarkdown: Boolean) {
+                        exportBusyMode = "share"
+                        scope.launch {
+                            try {
+                                val (name, file) = if (asMarkdown) {
+                                    viewModel.exportSessionsToTempMarkdown(ids)
+                                } else {
+                                    viewModel.exportSessionsToTempZip(ids)
+                                }
+                                pendingExportSheet = null
+                                val mime = if (asMarkdown) "text/markdown" else "application/zip"
+                                val share = viewModel.buildShareIntentForFile(file, mime)
+                                startActivity(Intent.createChooser(share, "分享 $name"))
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                viewModel.showToast(e.message ?: "导出失败")
+                            } finally {
+                                exportBusyMode = null
+                            }
+                        }
+                    }
                     ExportActionSheet(
                         title = title,
                         subtitle = if (ids == null) "将所有历史对话导出为标准 DeepSeek/Nuwa v3 ZIP 备份包" else "将所选对话导出为标准 ZIP 备份包",
                         locale = state.settings.locale,
                         busyMode = exportBusyMode,
-                        onShare = {
-                            exportBusyMode = "share"
-                            scope.launch {
-                                try {
-                                    val (name, file) = viewModel.exportSessionsToTempZip(ids)
-                                    pendingExportSheet = null
-                                    val share = viewModel.buildShareIntentForFile(file, "application/zip")
-                                    startActivity(Intent.createChooser(share, "分享 $name"))
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    viewModel.showToast(e.message ?: "导出失败")
-                                } finally {
-                                    exportBusyMode = null
-                                }
-                            }
-                        },
-                        onSave = { saveZip(false) },
-                        onLocalBackup = { saveZip(true) },
+                        onShare = { shareExport(asMarkdown = false) },
+                        onSave = { saveExport(asMarkdown = false, privateBackup = false) },
+                        onLocalBackup = { saveExport(asMarkdown = false, privateBackup = true) },
+                        supportsMarkdown = true,
+                        markdownSubtitle = if (ids == null) "将所有历史对话导出为易阅读的 Markdown (.md) 文档" else "将所选对话导出为易阅读的 Markdown (.md) 文档",
+                        onShareMarkdown = { shareExport(asMarkdown = true) },
+                        onSaveMarkdown = { saveExport(asMarkdown = true, privateBackup = false) },
                         onDismiss = { pendingExportSheet = null },
                     )
                 }

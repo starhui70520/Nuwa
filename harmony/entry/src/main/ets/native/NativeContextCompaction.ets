@@ -2211,6 +2211,67 @@ export function exportSelectedNativeRoundsMarkdown(session: NativeConversation,
   return lines.join('\n');
 }
 
+/** 将整条会话的可见消息链格式化为可读 Markdown 文档（含标题、轮次、附件名称及折叠思考过程）。 */
+export function formatNativeSessionAsMarkdown(session: NativeConversation, locale: NativeLocale): string {
+  const isEn = locale === 'en-US';
+  const title = session.title.trim() ? session.title.trim() : (isEn ? 'Untitled Chat' : '未命名对话');
+  const path = visibleMessages(session);
+  const lines: string[] = [`# ${title}`, ''];
+  let roundNum = 0;
+  let openRound = false;
+  for (let i = 0; i < path.length; i++) {
+    const msg = path[i];
+    if (msg.role === 'user') {
+      roundNum += 1;
+      openRound = true;
+      lines.push(isEn ? `## Round ${roundNum}` : `## 第 ${roundNum} 轮`, '');
+      lines.push(isEn ? '**User:**' : '**用户：**', '');
+      const files = msg.files ?? [];
+      if (files.length > 0) {
+        const names: string[] = [];
+        for (let f = 0; f < files.length; f++) {
+          const name = files[f].name.trim();
+          if (name) names.push(name);
+        }
+        if (names.length > 0) {
+          lines.push(isEn ? `> Attachments: ${names.join(', ')}` : `> 附件：${names.join('、')}`, '');
+        }
+      }
+      const qText = msg.content.trim();
+      if (qText) {
+        lines.push(qText, '');
+      } else if (files.length === 0) {
+        lines.push(isEn ? '*(Empty)*' : '*（无文本）*', '');
+      }
+    } else if (msg.role === 'assistant') {
+      if (!openRound) {
+        roundNum += 1;
+        lines.push(isEn ? `## Round ${roundNum}` : `## 第 ${roundNum} 轮`, '');
+      }
+      openRound = false;
+      const reasoning = (msg.reasoning || '').trim();
+      if (reasoning) {
+        lines.push('<details>');
+        lines.push(isEn ? '<summary>Deep Thinking</summary>' : '<summary>深度思考</summary>');
+        lines.push('', reasoning, '', '</details>', '');
+      }
+      lines.push(isEn ? '**Assistant:**' : '**助手：**', '');
+      const body = assistantContextText(msg).trim() || msg.content.trim();
+      lines.push(body ? body : (isEn ? '*(No response)*' : '*（无正文内容）*'), '');
+    }
+  }
+  return lines.join('\n').trimEnd() + '\n';
+}
+
+/** 将多条会话合并格式化为单份 Markdown 文档（会话间以 `---` 分隔）。 */
+export function formatNativeSessionsAsMarkdown(sessions: NativeConversation[], locale: NativeLocale): string {
+  const parts: string[] = [];
+  for (let i = 0; i < sessions.length; i++) {
+    parts.push(formatNativeSessionAsMarkdown(sessions[i], locale).trimEnd());
+  }
+  return parts.length > 0 ? parts.join('\n\n---\n\n') + '\n' : '';
+}
+
 /** 根据勾选的轮次下标列表构造一条仅包含所选问答节点的独立派生 `NativeConversation`（用于选段备份导出）。 */
 export function buildFilteredConversationForRounds(session: NativeConversation,
   roundIndices: number[], locale: NativeLocale): NativeConversation | null {

@@ -103,6 +103,7 @@ final class SettingsStore: ObservableObject {
         static let hapticFeedbackEnabled = "nuwa.hapticFeedbackEnabled"
         static let alwaysExpandThinking = "nuwa.alwaysExpandThinking"
         static let pullUpNewChatEnabled = "nuwa.pullUpNewChatEnabled"
+        static let autoGenerateTitle = "nuwa.autoGenerateTitle"
         static let ttsVoice = "nuwa.ttsVoice"
         static let speechEngine = "nuwa.speechEngine"
         static let icloudAutoBackup = "nuwa.icloudAutoBackup"
@@ -199,6 +200,16 @@ final class SettingsStore: ObservableObject {
 
     @Published var pullUpNewChatEnabled: Bool {
         didSet { defaults.set(pullUpNewChatEnabled, forKey: Keys.pullUpNewChatEnabled) }
+    }
+
+    @Published var autoGenerateTitle: Bool? {
+        didSet {
+            if let value = autoGenerateTitle {
+                defaults.set(value, forKey: Keys.autoGenerateTitle)
+            } else {
+                defaults.removeObject(forKey: Keys.autoGenerateTitle)
+            }
+        }
     }
 
     @Published var ttsVoice: TtsVoiceOption {
@@ -396,6 +407,7 @@ final class SettingsStore: ObservableObject {
         hapticFeedbackEnabled = defaults.bool(forKey: Keys.hapticFeedbackEnabled)
         alwaysExpandThinking = defaults.bool(forKey: Keys.alwaysExpandThinking)
         pullUpNewChatEnabled = defaults.object(forKey: Keys.pullUpNewChatEnabled) as? Bool ?? true
+        autoGenerateTitle = defaults.object(forKey: Keys.autoGenerateTitle) as? Bool
         ttsVoice = TtsVoiceOption(rawValue: defaults.string(forKey: Keys.ttsVoice) ?? "") ?? .stella
         speechEngine = SpeechEngineOption(rawValue: defaults.string(forKey: Keys.speechEngine) ?? "") ?? .auto
         icloudAutoBackup = CloudBackupPolicy.configuredContainer != nil && defaults.bool(forKey: Keys.icloudAutoBackup)
@@ -503,6 +515,13 @@ final class SettingsStore: ObservableObject {
 
     var isUsingDeepSeekAccount: Bool {
         authMode == .deepseekAccount && !dshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var effectiveAutoGenerateTitle: Bool {
+        ChatTitleGenerator.effectiveAutoGenerateTitle(
+            preference: autoGenerateTitle,
+            isUsingDeepSeekAccount: isUsingDeepSeekAccount
+        )
     }
 
     var isUsingRankAIFree: Bool {

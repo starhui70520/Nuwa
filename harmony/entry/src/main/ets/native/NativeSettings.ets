@@ -23,6 +23,7 @@ import { HarmonySpeechEngine, HarmonySpeechVoice } from '../speech/HarmonySpeech
 export type NativeApiProtocol = 'openai' | 'anthropic' | 'gemini';
 export type NativeAuthMode = 'api-key' | 'deepseek-account' | 'rankai-free' | 'unselected';
 export type NativeTheme = 'system' | 'light' | 'dark';
+export type NativeAutoTitleMode = 'auto' | 'on' | 'off';
 export type NativeManualPreference = 'locale' | 'location';
 export const NATIVE_CHAT_FONT_SIZES: number[] = [12, 14, 16, 18, 20, 22];
 export const RANKAI_BASE_URL: string = 'https://api.rankai.rankchord.com/v1';
@@ -123,6 +124,7 @@ export interface NativeSettings {
   speechVoice: HarmonySpeechVoice;
   hapticFeedback: boolean;
   alwaysExpandThinking: boolean;
+  autoGenerateTitleMode?: NativeAutoTitleMode;
   pullUpNewChat: boolean;
   migrationPromptHandled: boolean;
   desktopSidebarCollapsed: boolean;
@@ -299,6 +301,10 @@ export class NativeSettingsController {
     const speechVoice = await store.get('speechVoice', 'stella') as string;
     const hapticFeedback = await store.get('hapticFeedback', true) as boolean;
     const alwaysExpandThinking = await store.get('alwaysExpandThinking', false) === true;
+    const autoGenerateTitleRaw = await store.get('autoGenerateTitleMode', 'auto') as string;
+    const autoGenerateTitleMode: NativeAutoTitleMode = autoGenerateTitleRaw === 'on'
+      ? 'on'
+      : (autoGenerateTitleRaw === 'off' ? 'off' : 'auto');
     const pullUpNewChat = await store.get('pullUpNewChat', true) !== false;
     const migrationPromptHandled = await store.get('migrationPromptHandled', false) as boolean;
     const desktopSidebarCollapsed = await store.get('desktopSidebarCollapsed', false) as boolean;
@@ -338,6 +344,7 @@ export class NativeSettingsController {
       speechVoice: speechVoice === 'tide' ? 'tide' : 'stella',
       hapticFeedback,
       alwaysExpandThinking,
+      autoGenerateTitleMode,
       pullUpNewChat,
       migrationPromptHandled,
       desktopSidebarCollapsed,
@@ -468,6 +475,7 @@ export class NativeSettingsController {
           store.put('speechVoice', settings.speechVoice),
           store.put('hapticFeedback', settings.hapticFeedback),
           store.put('alwaysExpandThinking', settings.alwaysExpandThinking),
+          store.put('autoGenerateTitleMode', settings.autoGenerateTitleMode ?? 'auto'),
           store.put('pullUpNewChat', settings.pullUpNewChat),
           store.put('migrationPromptHandled', settings.migrationPromptHandled),
           store.put('desktopSidebarCollapsed', settings.desktopSidebarCollapsed),

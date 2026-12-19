@@ -269,8 +269,12 @@ export const en = {
   sessionExported: 'Conversation exported',
   exportOptionShare: 'Send to Another App',
   exportOptionShareDesc: 'Open system share sheet to send via WeChat, AirDrop, etc.',
+  exportOptionShareMarkdownDesc: 'Export as readable Markdown (.md) and open share sheet',
   exportOptionSave: 'Save to Device',
   exportOptionSaveDesc: 'Save the ZIP archive directly to local downloads',
+  exportOptionSaveMarkdownDesc: 'Save readable Markdown (.md) directly to local downloads',
+  exportFormatZip: 'Nuwa Backup (.zip)',
+  exportFormatMarkdown: 'Markdown (.md)',
   exporting: 'Exporting…',
   exportAllLabel: 'Export all chats',
   historyExportDescription:
@@ -576,6 +580,9 @@ export const en = {
   platformCompactionAllowOnce: 'Allow this compaction only',
   platformCompactionOnce: 'Send relevant chat history, attachment details and document excerpts to RankAI for this compaction only? The platform pays for compaction. Your API key is never used for it.',
   settingsAutoCompactLabel: 'Auto Context Compaction',
+  settingsAutoGenerateTitleLabel: 'Auto-generate Chat Title',
+  settingsAutoGenerateTitleHint:
+    'Summarizes a concise title after the first reply; non-DeepSeek Account providers send a small extra request',
   settingsAutoCompactDescOn: 'Allowed per session (only runs when enabled on a chat)',
   settingsAutoCompactDescOff: 'Disabled globally across all chats',
   settingsAutoCompactOffToast: 'Auto compaction disabled for all chats',

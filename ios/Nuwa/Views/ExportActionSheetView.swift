@@ -22,11 +22,16 @@ struct ExportActionSheetView: View {
     let onSelect: (ExportDestination) -> Void
     let onCancel: () -> Void
     var onSavePrivateBackup: (() -> Void)? = nil
+    var supportsMarkdown: Bool = false
+    var markdownSubtitle: String? = nil
+    var onSelectMarkdown: ((ExportDestination) -> Void)? = nil
     @State private var savingPrivateBackup = false
+    @State private var exportFormat: String = "zip"
 
     @Environment(\.nuwaFontScale) private var fontScale
 
     private var isBusy: Bool { busyMode != nil }
+    private var isMarkdown: Bool { supportsMarkdown && exportFormat == "md" }
 
     var body: some View {
         VStack(spacing: 16) {
@@ -34,8 +39,13 @@ struct ExportActionSheetView: View {
                 Text(title)
                     .font(NuwaFont.navTitle(fontScale))
                     .foregroundStyle(Color.nuwaLabelPrimary)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
+                let shownSubtitle: String? = isMarkdown
+                    ? (markdownSubtitle ?? (locale == .enUS
+                        ? "Export conversation as a readable Markdown (.md) document."
+                        : "将对话导出为易阅读的 Markdown (.md) 文档。"))
+                    : subtitle
+                if let shownSubtitle, !shownSubtitle.isEmpty {
+                    Text(shownSubtitle)
                         .font(NuwaFont.caption(fontScale))
                         .foregroundStyle(Color.nuwaLabelSecondary)
                         .lineLimit(2)
@@ -44,20 +54,35 @@ struct ExportActionSheetView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 8)
 
+            if supportsMarkdown {
+                Picker("", selection: $exportFormat) {
+                    Text(locale == .enUS ? "Backup (.zip)" : "Nuwa 备份 (.zip)").tag("zip")
+                    Text(locale == .enUS ? "Markdown (.md)" : "Markdown 文档 (.md)").tag("md")
+                }
+                .pickerStyle(.segmented)
+                .disabled(isBusy)
+            }
+
             VStack(spacing: 10) {
                 optionRow(
                     mode: .share,
                     title: L10n.t("exportOptionShare", locale: locale),
-                    subtitle: L10n.t("exportOptionShareDesc", locale: locale),
-                    icon: "square.and.arrow.up"
+                    subtitle: isMarkdown
+                        ? (locale == .enUS ? "Share the .md document with another app" : "将 .md 文档发送给其他应用")
+                        : L10n.t("exportOptionShareDesc", locale: locale),
+                    icon: "square.and.arrow.up",
+                    action: isMarkdown ? { onSelectMarkdown?(.share) } : nil
                 )
                 optionRow(
                     mode: .save,
                     title: L10n.t("exportOptionSave", locale: locale),
-                    subtitle: L10n.t("exportOptionSaveDesc", locale: locale),
-                    icon: "folder.badge.plus"
+                    subtitle: isMarkdown
+                        ? (locale == .enUS ? "Save the .md document to Files" : "将 .md 文档保存到文件")
+                        : L10n.t("exportOptionSaveDesc", locale: locale),
+                    icon: "folder.badge.plus",
+                    action: isMarkdown ? { onSelectMarkdown?(.save) } : nil
                 )
-                if let onSavePrivateBackup {
+                if let onSavePrivateBackup, !isMarkdown {
                     optionRow(
                         mode: .save,
                         title: locale == .enUS ? "Save complete backup to Files" : "保存完整备份到文件",
@@ -65,7 +90,8 @@ struct ExportActionSheetView: View {
                             ? "Includes available original documents and memory summaries. Choose a private location."
                             : "包含可用文档原件和历史摘要，请选择私密位置保存。",
                         icon: "lock.doc",
-                        action: onSavePrivateBackup
+                        action: onSavePrivateBackup,
+                        isPrivateBackup: true
                     )
                 }
             }
@@ -84,7 +110,12 @@ struct ExportActionSheetView: View {
         .padding(.horizontal, 20)
         .padding(.top, 14)
         .padding(.bottom, 12)
-        .nuwaPresentationDetents(height: min(400, max(300, 224 + 78 * fontScale)) + (onSavePrivateBackup == nil ? 0 : 100), includeMedium: true)
+        .nuwaPresentationDetents(
+            height: min(440, max(300, 224 + 78 * fontScale))
+                + (onSavePrivateBackup == nil || isMarkdown ? 0 : 100)
+                + (supportsMarkdown ? 48 : 0),
+            includeMedium: true
+        )
         .nuwaPresentationDragIndicatorVisible()
     }
 
@@ -94,11 +125,12 @@ struct ExportActionSheetView: View {
         title: String,
         subtitle: String,
         icon: String,
-        action: (() -> Void)? = nil
+        action: (() -> Void)? = nil,
+        isPrivateBackup: Bool = false
     ) -> some View {
-        let isActive = busyMode == mode && savingPrivateBackup == (action != nil)
+        let isActive = busyMode == mode && savingPrivateBackup == isPrivateBackup
         Button {
-            savingPrivateBackup = action != nil
+            savingPrivateBackup = isPrivateBackup
             if let action { action() } else { onSelect(mode) }
         } label: {
             HStack(spacing: 12) {

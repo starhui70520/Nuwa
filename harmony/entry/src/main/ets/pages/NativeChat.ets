@@ -39,8 +39,8 @@ import {
   nativeSheetSpringCurve, nativeSideSheetTransition, nativeSpringCurve, setNativeHapticEnabled, triggerNativeHaptic,
 } from '../native/NativeImmersiveUI';
 import {
-  exportMarkdownDocument, NativeIncomingSharePayload, NativeProximityShareCoordinator, NUWA_INCOMING_SHARE_SEQ_KEY,
-  NativeCollaborationFile, nextIncomingShare, saveCollaborationBufferToUri,
+  exportMarkdownDocument, exportSessionsAsMarkdown, NativeIncomingSharePayload, NativeProximityShareCoordinator,
+  NUWA_INCOMING_SHARE_SEQ_KEY, NativeCollaborationFile, nextIncomingShare, saveCollaborationBufferToUri,
   shareSessionsWithSystemPanel, shareSessionWithSystemPanel,
 } from '../native/NativeHarmonyShare';
 import { incomingFileUri, pruneShareInboxes, releaseShareInbox } from '../native/NativeShareInbox';
@@ -198,9 +198,11 @@ import {
   currentRankChordSession, setRankChordQuotaMode,
 } from '../native/NativeRankChordAccount';
 import {
-  activeNativeModelRoute, canRequestNativeModel, nativeAutomaticCompactionEnabled, nativeAutomaticMemoryEnabled,
-  nativeLocationReminderEnabled,
-  nativeAuxiliaryRoute, nativeCompactionNeedsConsent, requiresNativeAuxiliaryConsent, savedNativeApiAvailable,
+  activeNativeModelRoute, buildNativeChatTitleUserPrompt, canRequestNativeModel,
+  NATIVE_CHAT_TITLE_SYSTEM_PROMPT, nativeAutoGenerateTitleEnabled, nativeAutomaticCompactionEnabled,
+  nativeAutomaticMemoryEnabled, nativeLocationReminderEnabled,
+  nativeAuxiliaryRoute, nativeCompactionNeedsConsent, requiresNativeAuxiliaryConsent,
+  sanitizeNativeGeneratedTitle, savedNativeApiAvailable,
 } from '../native/NativeModelRoute';
 import { readNativeRankChordAvatar } from '../native/NativeRankChordAvatar';
 import { NativeRankAIBalanceView } from '../native/NativeRankAIBalance';
@@ -393,7 +395,8 @@ struct NativeChat {
     theme: 'system', visualEffectMode: 'auto', chatFontSize: 16, followSystemFontSize: false, attachmentBinding: '',
     thinking: false, search: false, autoCompactEnabled: false, ttsMuted: true,
     automaticCompactionBinding: '', automaticMemoryBinding: '', locationReminderBinding: '',
-    speechEngine: 'auto', speechVoice: 'stella', hapticFeedback: true, alwaysExpandThinking: false, pullUpNewChat: true,
+    speechEngine: 'auto', speechVoice: 'stella', hapticFeedback: true, alwaysExpandThinking: false,
+    autoGenerateTitleMode: 'auto', pullUpNewChat: true,
     migrationPromptHandled: false,
     desktopSidebarCollapsed: false,
     locale: defaultNativeLocale(), location: null,
@@ -761,6 +764,7 @@ struct NativeChat {
   @State private expandedProjectIds: string[] = [];
   private studioActiveTurnPrefix: Map<string, string> = new Map();
   private readonly memoryExtractions = new Map<string, NativeMemoryExtraction>();
+  private readonly titleJobs = new Map<string, NativeChatClient>();
   private cardVision?: NativeChatClient;
   @State private liveInvocations: CharacterInvocationRecord[] = [];
   @State private visible: boolean = false;
@@ -1422,6 +1426,7 @@ struct NativeChat {
       speechEngine: this.settings.speechEngine, speechVoice: this.settings.speechVoice,
       hapticFeedback: this.settings.hapticFeedback,
       alwaysExpandThinking: this.settings.alwaysExpandThinking,
+      autoGenerateTitleMode: this.settings.autoGenerateTitleMode,
       pullUpNewChat: this.settings.pullUpNewChat,
       migrationPromptHandled: this.settings.migrationPromptHandled,
       desktopSidebarCollapsed: this.settings.desktopSidebarCollapsed,
@@ -3883,6 +3888,11 @@ struct NativeChat {
   private cancelReply(id: string): void {
     this.compactionRunners.get(id)?.abort();
     this.nextCompactionBatch.delete(id);
+    const titleJob = this.titleJobs.get(id);
+    if (titleJob) {
+      this.titleJobs.delete(id);
+      titleJob.cancel();
+    }
     this.memoryExtractions.forEach((job: NativeMemoryExtraction, characterId: string): void => {
       if (job.sessionId === id) {
         this.memoryExtractions.delete(characterId);
@@ -3905,6 +3915,8 @@ struct NativeChat {
   private cancelAllReplies(): void {
     this.cardVision?.cancel();
     this.cardVision = undefined;
+    this.titleJobs.forEach((job: NativeChatClient): void => job.cancel());
+    this.titleJobs.clear();
     this.memoryExtractions.forEach((job: NativeMemoryExtraction): void => job.client.cancel());
     this.memoryExtractions.clear();
     this.nextCompactionBatch.clear();
@@ -4842,6 +4854,60 @@ struct NativeChat {
       return saved ? mutations.length : 0;
     } finally {
       if (this.memoryExtractions.get(card.id) === job) this.memoryExtractions.delete(card.id);
+    }
+  }
+
+  /**
+   * 首轮普通对话结束后在后台异步向当前模型渠道请求精简对话标题（不阻塞下一轮输入与发送）：
+   * 仅当会话未删除、未手动重命名、仍无标题、渠道绑定未切换且自动生成标题仍处于开启状态时原子写回。
+   */
+  private async generateAsyncSessionTitle(
+    context: common.UIAbilityContext,
+    sessionId: string,
+    question: string,
+    answer: string,
+    binding: string
+  ): Promise<void> {
+    if (!nativeAutoGenerateTitleEnabled(this.settings) || this.deletingSessionIds.has(sessionId) ||
+      this.bindingForSession(sessionId)) {
+      return;
+    }
+    const existing = this.session(sessionId);
+    if (!existing || existing.title) return;
+    const config = nativeAuxiliaryRoute(this.requestConfig(), NATIVE_CHAT_TITLE_SYSTEM_PROMPT);
+    if (!canRequestNativeModel(config)) return;
+    const previous = this.titleJobs.get(sessionId);
+    const client = new NativeChatClient();
+    this.titleJobs.set(sessionId, client);
+    previous?.cancel();
+    let timerId: number = -1;
+    try {
+      timerId = setTimeout((): void => {
+        if (this.titleJobs.get(sessionId) === client) {
+          client.cancel();
+        }
+      }, 25000);
+      let rawOutput = '';
+      const prompt = buildNativeChatTitleUserPrompt(question, answer);
+      await client.send(config, [{ role: 'user', content: prompt }], (delta: string): void => {
+        rawOutput += delta;
+      });
+      if (this.titleJobs.get(sessionId) !== client) return;
+      if (binding !== this.settings.attachmentBinding || !nativeAutoGenerateTitleEnabled(this.settings) ||
+        this.deletingSessionIds.has(sessionId)) {
+        return;
+      }
+      const cleaned = sanitizeNativeGeneratedTitle(rawOutput);
+      if (!cleaned) return;
+      const latest = this.session(sessionId);
+      if (!latest || latest.title) return;
+      this.history = renameConversation(this.history, sessionId, cleaned);
+      void this.save(context, true);
+    } catch {
+      // Silent fallback: title generation never disrupts normal chat flow.
+    } finally {
+      if (timerId >= 0) clearTimeout(timerId);
+      if (this.titleJobs.get(sessionId) === client) this.titleJobs.delete(sessionId);
     }
   }
 
@@ -6232,7 +6298,8 @@ struct NativeChat {
     message.thinking = config.thinking;
     message.search = config.search;
     message.canPrefill = true;
-    config.requestTitle = !session.title;
+    config.requestTitle = !session.title && nativeAutoGenerateTitleEnabled(this.settings) &&
+      !this.bindingForSession?.(session.id);
     const next = appendBranch(session, parentId, prompt ? [prompt, message] : [message], Date.now(), false);
     for (const file of prompt?.files ?? []) {
       this.newDraftFiles.delete(file.id);
@@ -6423,7 +6490,8 @@ struct NativeChat {
       if (reply.stopped) return undefined;
       const outbound = director ? director.messages(messages) : messages;
       compatibility.prepare(outbound);
-      config.requestTitle = config.requestTitle === true && !this.session(session.id)?.title;
+      config.requestTitle = config.requestTitle === true && nativeAutoGenerateTitleEnabled(this.settings) &&
+        !this.session(session.id)?.title;
       const sources = new NativeChatSources(previousSources, previousCitations, previousTextLength);
       const timeline = new NativeToolTimeline();
       const readLinks = new NativeReadLinkCollector(isOfficialNativeReadLinkRoute(config.baseUrl, !!config.accountToken) ?
@@ -6832,6 +6900,36 @@ struct NativeChat {
         settledMessage.content.trim().length > 0 && reply.attachmentBinding === this.settings.attachmentBinding &&
         nativeAutomaticMemoryEnabled(this.settings)) {
         void this.extractCharacterMemoriesFromSession(boundCharacter, session.id);
+      }
+      if (!restoredRetry && !error && !reply.stopped && config.requestTitle === true &&
+        !this.bindingForSession(session.id) && settledMessage &&
+        settledMessage.stopReason !== 'refusal' && settledMessage.content.trim().length > 0 &&
+        reply.attachmentBinding === this.settings.attachmentBinding &&
+        nativeAutoGenerateTitleEnabled(this.settings)) {
+        const latestForTitle = this.session(session.id);
+        if (latestForTitle && !latestForTitle.title) {
+          const pathForTitle = visibleMessages(latestForTitle);
+          let questionText = '';
+          for (let i = 0; i < pathForTitle.length; i++) {
+            const candidate = pathForTitle[i];
+            if (candidate.role === 'user') {
+              const trimmedText = candidate.content.trim();
+              if (trimmedText) {
+                questionText = trimmedText;
+                break;
+              }
+              const files = candidate.files ?? [];
+              if (files.length > 0) {
+                questionText = files.map((f: NativeAttachment): string => f.name).join(', ');
+                break;
+              }
+            }
+          }
+          if (questionText) {
+            void this.generateAsyncSessionTitle(context, session.id, questionText,
+              settledMessage.content, reply.attachmentBinding);
+          }
+        }
       }
       if (!restoredRetry && !error && !reply.stopped && settledMessage && !this.settings.ttsMuted &&
         this.visible && this.history.activeId === session.id) {
@@ -7577,7 +7675,8 @@ struct NativeChat {
       config.thinking = false;
       if (config.model.trim().toLowerCase() === 'deepseek-reasoner') config.model = 'deepseek-chat';
     }
-    config.requestTitle = !session.title;
+    config.requestTitle = !session.title && nativeAutoGenerateTitleEnabled(this.settings) &&
+      !this.bindingForSession?.(session.id);
     config.prefill = {
       text: message.content, reasoning: message.reasoning, thinkingSignature: message.thinkingSignature ?? '',
       blocks: message.prefillBlocks ??
@@ -7654,7 +7753,8 @@ struct NativeChat {
     }
     config.thinking = failed.thinking ?? config.thinking;
     config.search = failed.search ?? config.search;
-    config.requestTitle = !session.title;
+    config.requestTitle = !session.title && nativeAutoGenerateTitleEnabled(this.settings) &&
+      !this.bindingForSession?.(session.id);
     this.resumeReplyInPlace(session, failed, config);
   }
 
@@ -10454,15 +10554,39 @@ struct NativeChat {
   /**
    * 将当前本地全部可读会话（含流式部分进度）通过系统文件保存器流式打包导出为无损 v3 ZIP 归档。
    */
+  /**
+   * 将当前本地全部可读会话（含流式部分进度）按用户所选格式导出为无损 v3 ZIP 归档或可读 Markdown 文档。
+   */
   private async exportChatHistory(): Promise<void> {
     if (!this.loaded || this.backupBusy) {
       return;
     }
+    const formatChoice = await this.getUIContext().getPromptAction().showDialog({
+      title: this.label('导出全部对话', 'Export All Chats'),
+      message: this.label(
+        '请选择导出格式：Nuwa 备份 (.zip) 保留附件与分支，Markdown 文档 (.md) 便于阅读与编辑。',
+        'Choose format: Nuwa Backup (.zip) preserves attachments & branches; Markdown (.md) is ready to read and edit.'
+      ),
+      buttons: [
+        { text: this.label('取消', 'Cancel'), color: '#61666B' },
+        { text: this.label('Nuwa 备份 (.zip)', 'Backup (.zip)'), color: '#2563EB' },
+        { text: this.label('Markdown (.md)', 'Markdown (.md)'), color: '#2563EB' },
+      ],
+    }).catch(() => undefined);
+    if (!formatChoice || (formatChoice.index !== 1 && formatChoice.index !== 2)) {
+      return;
+    }
+    const asMarkdown = formatChoice.index === 2;
     this.backupBusy = true;
     try {
       const context = this.host();
       const plan = prepareHistoryExport(context, this.storage, this.historyWithPartialReplies().sessions);
-      if (await this.backup.exportToPicker(context, plan.sessions, this.settings.locale, plan.loadBody, plan.checkCurrent)) {
+      if (asMarkdown) {
+        if (await exportSessionsAsMarkdown(context, plan.sessions, false, this.settings.locale,
+          plan.loadBody, plan.checkCurrent)) {
+          this.showHistoryExportCount(plan.sessions.length, plan.skipped);
+        }
+      } else if (await this.backup.exportToPicker(context, plan.sessions, this.settings.locale, plan.loadBody, plan.checkCurrent)) {
         this.showHistoryExportCount(plan.sessions.length, plan.skipped);
       }
     } catch (error) {
@@ -11065,10 +11189,24 @@ struct NativeChat {
   }
 
   /**
-   * 按需加载指定会话正文并拉起鸿蒙系统分享面板分享该会话归档。
+   * 按需加载指定会话正文，提供 ZIP 归档或 Markdown 文档选择并通过系统分享面板分享。
    */
   private async shareSessionById(id: string): Promise<void> {
     if (!this.loaded || this.backupBusy) return;
+    const formatChoice = await this.getUIContext().getPromptAction().showDialog({
+      title: this.label('分享对话', 'Share Chat'),
+      message: this.label(
+        '请选择分享格式：Nuwa 备份 (.zip) 保留完整附件与分支，Markdown (.md) 可直接阅读。',
+        'Choose format: Nuwa Backup (.zip) preserves attachments & branches; Markdown (.md) is ready to read.'
+      ),
+      buttons: [
+        { text: this.label('取消', 'Cancel'), color: '#61666B' },
+        { text: this.label('Nuwa 备份 (.zip)', 'Backup (.zip)'), color: '#2563EB' },
+        { text: this.label('Markdown (.md)', 'Markdown (.md)'), color: '#2563EB' },
+      ],
+    }).catch(() => undefined);
+    if (!formatChoice || (formatChoice.index !== 1 && formatChoice.index !== 2)) return;
+    const asMarkdown = formatChoice.index === 2;
     this.backupBusy = true;
     try {
       const target = await this.loadSessionForShare(id);
@@ -11076,7 +11214,35 @@ struct NativeChat {
         this.toast(this.label('该对话暂时没有可分享的内容', 'This chat has no shareable messages yet'));
         return;
       }
-      await shareSessionWithSystemPanel(this.host(), this.backup, target, this.settings.locale);
+      if (asMarkdown) {
+        await exportSessionsAsMarkdown(this.host(), [target], true, this.settings.locale);
+      } else {
+        await shareSessionWithSystemPanel(this.host(), this.backup, target, this.settings.locale);
+      }
+    } catch (error) {
+      this.toast(this.historyExportError(error as Error));
+    } finally {
+      this.backupBusy = false;
+      this.trimConversationCache();
+    }
+  }
+
+  /**
+   * 按需加载指定会话正文并直接导出为 Markdown (.md) 文件（支持保存到文件或系统分享）。
+   */
+  private async exportSessionMarkdownById(id: string, viaShare: boolean): Promise<void> {
+    if (!this.loaded || this.backupBusy) return;
+    this.backupBusy = true;
+    try {
+      const target = await this.loadSessionForShare(id);
+      if (!target) {
+        this.toast(this.label('该对话暂时没有可导出的内容', 'This chat has no exportable messages yet'));
+        return;
+      }
+      const saved = await exportSessionsAsMarkdown(this.host(), [target], viaShare, this.settings.locale);
+      if (saved && !viaShare) {
+        this.toast(this.label('已导出 Markdown 文件', 'Exported Markdown file'));
+      }
     } catch (error) {
       this.toast(this.historyExportError(error as Error));
     } finally {
@@ -11601,6 +11767,34 @@ struct NativeChat {
           })
       }
       .width('100%').constraintSize({ minHeight: 50 }).padding({ left: 16, right: 16, top: 4, bottom: 4 })
+      Divider().color($r('app.color.native_chat_stroke'))
+      Row({ space: 12 }) {
+        this.settingsIcon($r('app.media.native_edit'))
+        Column({ space: 2 }) {
+          Text(this.label('自动生成对话标题', 'Auto-generate chat title'))
+            .fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
+          Text(this.label(
+            '首轮回复后调用当前模型生成标题；非 DeepSeek 官方账号渠道可能产生少量额外 Token 消耗',
+            'Summarizes a title after the first reply; non-DeepSeek Account providers may use a small extra request.'
+          ))
+            .fontSize(this.appFontSize(12)).lineHeight(this.appFontSize(16))
+            .fontColor($r('app.color.native_chat_secondary'))
+        }
+        .layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: nativeAutoGenerateTitleEnabled(this.settings) })
+          .selectedColor($r('app.color.native_chat_blue'))
+          .accessibilityText(this.label('自动生成对话标题', 'Auto-generate chat title'))
+          .onChange((isOn: boolean) => {
+            if (nativeAutoGenerateTitleEnabled(this.settings) === isOn) return;
+            this.settings.autoGenerateTitleMode = isOn ? 'on' : 'off';
+            if (!isOn) {
+              this.titleJobs.forEach((job: NativeChatClient): void => job.cancel());
+              this.titleJobs.clear();
+            }
+            void this.saveSettings();
+          })
+      }
+      .width('100%').constraintSize({ minHeight: 56 }).padding({ left: 16, right: 16, top: 6, bottom: 6 })
       Divider().color($r('app.color.native_chat_stroke'))
       Row({ space: 12 }) {
         SymbolGlyph($r('sys.symbol.rectangle_portrait_wave_2'))
@@ -12396,6 +12590,11 @@ struct NativeChat {
       this.trimConversationCache();
       return;
     }
+    const activeTitleJob = this.titleJobs.get(id);
+    if (activeTitleJob) {
+      this.titleJobs.delete(id);
+      activeTitleJob.cancel();
+    }
     this.history = renameConversation(this.history, id, trimmed);
     void this.save();
   }
@@ -12517,6 +12716,8 @@ struct NativeChat {
         })
       MenuItem(this.sidebarMenuSymbolLabel($r('sys.symbol.share'), this.label('分享对话', 'Share')))
         .enabled(!this.backupBusy).onClick(() => { void this.shareSessionById(session.id); })
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_file'), this.label('导出 Markdown', 'Export Markdown')))
+        .enabled(!this.backupBusy).onClick(() => { void this.exportSessionMarkdownById(session.id, false); })
       MenuItem(this.sidebarMenuLabel($r('app.media.native_select'), this.label('多选', "Select")))
         .onClick(() => { this.beginSidebarSelection(session.id); })
       MenuItem(this.sidebarMenuLabel($r('app.media.native_edit'), this.label('重命名', "Rename")))
@@ -12651,14 +12852,34 @@ struct NativeChat {
   }
 
   /**
-   * 导出侧边栏多选模式勾选的多个会话（支持保存为本地 ZIP 归档文件或直接拉起系统分享面板）。
+   * 导出侧边栏多选模式勾选的多个会话（支持选择 Nuwa 备份 .zip 或 Markdown 文档 .md，保存至本地文件或系统分享）。
    */
   private async exportSidebarSelection(): Promise<void> {
     if (this.selectedIds.length === 0 || this.backupBusy) return;
     const ids = this.selectedIds.slice();
-    const res = await this.getUIContext().getPromptAction().showDialog({
+    const formatRes = await this.getUIContext().getPromptAction().showDialog({
       title: this.label(`导出已选 ${ids.length} 个对话`, `Export ${ids.length} Selected Chats`),
-      message: this.label('请选择调用系统分享面板或保存 ZIP 归档到文件目录。', 'Share via system sheet or save ZIP archive to Files.'),
+      message: this.label(
+        '请选择导出格式：Nuwa 备份 (.zip) 保留附件与分支，Markdown 文档 (.md) 便于阅读与编辑。',
+        'Choose format: Nuwa Backup (.zip) preserves attachments & branches; Markdown (.md) is ready to read and edit.'
+      ),
+      buttons: [
+        { text: this.label('取消', 'Cancel'), color: '#61666B' },
+        { text: this.label('Nuwa 备份 (.zip)', 'Backup (.zip)'), color: '#2563EB' },
+        { text: this.label('Markdown (.md)', 'Markdown (.md)'), color: '#2563EB' },
+      ],
+    }).catch(() => undefined);
+    if (!formatRes || (formatRes.index !== 1 && formatRes.index !== 2)) return;
+    const asMarkdown = formatRes.index === 2;
+    const res = await this.getUIContext().getPromptAction().showDialog({
+      title: this.label(
+        asMarkdown ? `导出 ${ids.length} 个对话为 Markdown` : `导出 ${ids.length} 个对话为 ZIP`,
+        asMarkdown ? `Export ${ids.length} Chats as Markdown` : `Export ${ids.length} Chats as ZIP`
+      ),
+      message: this.label(
+        asMarkdown ? '请选择调用系统分享面板或保存 Markdown 文档到文件目录。' : '请选择调用系统分享面板或保存 ZIP 归档到文件目录。',
+        asMarkdown ? 'Share via system sheet or save Markdown document to Files.' : 'Share via system sheet or save ZIP archive to Files.'
+      ),
       buttons: [
         { text: this.label('取消', 'Cancel'), color: '#61666B' },
         { text: this.label('保存到文件', 'Save to Files'), color: '#2563EB' },
@@ -12671,7 +12892,14 @@ struct NativeChat {
       const context = this.host();
       const plan = prepareHistoryExport(context, this.storage, this.historyWithPartialReplies().sessions,
         ids, res.index === 2);
-      if (res.index === 2) {
+      if (asMarkdown) {
+        const exported = await exportSessionsAsMarkdown(context, plan.sessions, res.index === 2, this.settings.locale,
+          plan.loadBody, plan.checkCurrent);
+        if (!exported) return;
+        if (res.index !== 2) {
+          this.showHistoryExportCount(plan.sessions.length, plan.skipped);
+        }
+      } else if (res.index === 2) {
         await shareSessionsWithSystemPanel(context, this.backup, plan.sessions, this.settings.locale,
           plan.loadBody, plan.checkCurrent);
       } else {

@@ -109,6 +109,9 @@ export const exportSession = (sessionId: string): Promise<{ name: string; blob: 
 /** 导出文件的投递目标模式：`share` 调起系统分享面板，`save` 直接保存至本机下载/文档目录。 */
 export type ExportDestination = 'share' | 'save'
 
+/** 导出文件格式：`zip` 为可再导入的无损 Nuwa/DeepSeek 归档，`md` 为可直接阅读与编辑的 Markdown 文档。 */
+export type ExportFormat = 'zip' | 'md'
+
 /** 跨端保存或分享导出的文件（Android 支持系统分享 / 写入 Download/Nuwa，iOS 支持系统分享 / 文件保存，Web 支持分享或下载）。 */
 export const saveExportArchive = async (
   name: string,
@@ -171,40 +174,76 @@ const writeSessionList = async (
   return saveExportArchive(fileName, blob, mode)
 }
 
-/** 导出全部历史对话（Android 走原生流式落盘彻底规避 OOM 闪退；iOS/Web 沿用 Blob 保存/分享） */
-export const exportAndSaveHistory = (
-  mode: ExportDestination = 'save'
+const writeMarkdownList = async (
+  snapshot: Pick<ReturnType<typeof captureExport>, 'readSessions'> | undefined,
+  fileName: string,
+  mode: ExportDestination
 ): Promise<{ savedPath?: string }> => {
-  const fileName = backupFileName(new Date())
+  const source = snapshot ?? (await captureCompleteHistory())
+  const parts: string[] = []
+  for await (const session of source.readSessions()) {
+    if (parts.length > 0) {
+      parts.push('\n\n---\n\n')
+    }
+    parts.push(formatSessionAsMarkdown(session).trimEnd())
+  }
+  if (parts.length > 0) {
+    parts.push('\n')
+  }
+  const blob = new Blob(parts, { type: 'text/markdown;charset=utf-8' })
+  return saveExportArchive(fileName, blob, mode)
+}
+
+/** 导出全部历史对话（支持 ZIP 无损归档与 Markdown 可读文档；Android ZIP 走原生流式落盘彻底规避 OOM） */
+export const exportAndSaveHistory = (
+  mode: ExportDestination = 'save',
+  format: ExportFormat = 'zip'
+): Promise<{ savedPath?: string }> => {
+  const now = new Date()
+  if (format === 'md') {
+    const fileName = `nuwa-history-${formatDate(now)}.md`
+    return historyOperations.run(() => writeMarkdownList(undefined, fileName, mode))
+  }
+  const fileName = backupFileName(now)
   return historyOperations.run(() => writeSessionList(undefined, fileName, mode))
 }
 
-/** 导出单个会话（Android 走原生流式落盘零 OOM） */
+/** 导出单个会话（支持 ZIP 无损归档与 Markdown 文档） */
 export const exportAndSaveSession = (
   sessionId: string,
-  mode: ExportDestination = 'save'
+  mode: ExportDestination = 'save',
+  format: ExportFormat = 'zip'
 ): Promise<{ savedPath?: string }> => {
   return historyOperations.run(async () => {
     const source = captureExport(new Set([sessionId]))
     const summary = source.summaries[0]
     const safeTitle = sanitizeExportTitle(summary?.title ?? '')
-    const fileName = `nuwa-${safeTitle}-${formatDate(new Date())}.zip`
+    const stamp = formatDate(new Date())
+    if (format === 'md') {
+      return writeMarkdownList(source, `nuwa-${safeTitle}-${stamp}.md`, mode)
+    }
+    const fileName = `nuwa-${safeTitle}-${stamp}.zip`
     return writeSessionList(source, fileName, mode)
   })
 }
 
-/** 批量导出多选的若干会话为一个标准 ZIP 归档 */
+/** 批量导出多选的若干会话为一个标准 ZIP 归档或合并 Markdown 文档 */
 export const exportAndSaveSessions = (
   sessionIds: string[],
-  mode: ExportDestination = 'save'
+  mode: ExportDestination = 'save',
+  format: ExportFormat = 'zip'
 ): Promise<{ savedPath?: string }> => {
   if (sessionIds.length === 1) {
-    return exportAndSaveSession(sessionIds[0], mode)
+    return exportAndSaveSession(sessionIds[0], mode, format)
   }
   const selected = new Set(sessionIds)
   return historyOperations.run(async () => {
     const source = captureExport(selected)
-    const fileName = `nuwa-selected-${source.summaries.length}-${formatDate(new Date())}.zip`
+    const stamp = formatDate(new Date())
+    if (format === 'md') {
+      return writeMarkdownList(source, `nuwa-selected-${source.summaries.length}-${stamp}.md`, mode)
+    }
+    const fileName = `nuwa-selected-${source.summaries.length}-${stamp}.zip`
     return writeSessionList(source, fileName, mode)
   })
 }
@@ -266,6 +305,13 @@ export const formatSessionAsMarkdown = (session: Session): string => {
       lines.push(user.content.trim(), '')
     }
     lines.push('**助手：**', '')
+    const thinkingParts = reply.blocks
+      .filter((block): block is Extract<typeof block, { type: 'thinking' }> => block.type === 'thinking')
+      .map((block) => block.thinking.trim())
+      .filter(Boolean)
+    if (thinkingParts.length > 0) {
+      lines.push('<details>', '<summary>深度思考</summary>', '', thinkingParts.join('\n\n'), '', '</details>', '')
+    }
     const replyText = getReplyText(reply).trim()
     if (replyText) {
       lines.push(replyText, '')
@@ -274,6 +320,12 @@ export const formatSessionAsMarkdown = (session: Session): string => {
   }
   return lines.join('\n')
 }
+
+/** 将多条会话合并格式化为单份可读 Markdown 文档（会话间以 `---` 分隔）。 */
+export const formatSessionsAsMarkdown = (sessions: readonly Session[]): string =>
+  sessions.length === 0
+    ? ''
+    : `${sessions.map((session) => formatSessionAsMarkdown(session).trimEnd()).join('\n\n---\n\n')}\n`
 
 /** 导出当前会话中用户自选的若干轮对话（支持 Markdown 文本或可重新导入的标准 ZIP 归档） */
 export const exportAndSaveSelectedRounds = async (

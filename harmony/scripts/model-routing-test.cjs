@@ -519,3 +519,139 @@ test('SYS-01 late, cancelled, rejected and incomplete vision replies cannot fill
     assert.equal(state.page.cardVision, undefined)
   }
 })
+
+test('NW-B8DTRZ auto-title default policy, sanitization, and non-DeepSeek async generation', async () => {
+  const { api } = sandbox()
+  // Billing-safe defaults when unset / 'auto'
+  assert.equal(api.nativeAutoGenerateTitleEnabled({ ...account, autoGenerateTitleMode: 'auto' }), true)
+  assert.equal(api.nativeAutoGenerateTitleEnabled({ ...remote, autoGenerateTitleMode: 'auto' }), false)
+  assert.equal(api.nativeAutoGenerateTitleEnabled({ ...managed, autoGenerateTitleMode: 'auto' }), false)
+  assert.equal(api.nativeAutoGenerateTitleEnabled({ ...remote, autoGenerateTitleMode: 'on' }), true)
+  assert.equal(api.nativeAutoGenerateTitleEnabled({ ...account, autoGenerateTitleMode: 'off' }), false)
+
+  // Sanitization strips <think>, prefixes, markdown headings, quotes, trailing punctuation, clamps to 32 chars
+  assert.equal(
+    api.sanitizeNativeGeneratedTitle('<think>先思考</think>\n### 标题：《Markdown 导出方案》。'),
+    'Markdown 导出方案'
+  )
+  assert.equal(api.sanitizeNativeGeneratedTitle('  "Hello World!"  '), 'Hello World')
+  assert.equal(Array.from(api.sanitizeNativeGeneratedTitle('一'.repeat(45))).length, 32)
+  assert.ok(api.buildNativeChatTitleUserPrompt('a'.repeat(500), 'b'.repeat(700)).includes('Title:'))
+
+  // Async background title generation applies title on OpenAI when enabled, respects rename & binding switch
+  const sentConfigs = []
+  let replyPayload = '<think>hmm</think>\n「如何排查内存泄漏」'
+  const page = pageMethods({
+    ...api,
+    RANKAI_BASE_URL: 'https://managed.invalid',
+    RANKAI_MODEL: 'free',
+    NativeChatClient: class {
+      cancel() {}
+      async send(config, _messages, onDelta) {
+        sentConfigs.push(config)
+        onDelta(replyPayload)
+        return { stopReason: 'end_turn' }
+      }
+    },
+  }, ['requestConfig', 'generateAsyncSessionTitle'])
+  const chat = { id: 's1', title: '', messages: [], rootMessageId: null, updatedAt: 100 }
+  let savedCount = 0
+  Object.assign(page, {
+    settings: { ...remote, autoGenerateTitleMode: 'on' },
+    history: { sessions: [chat], activeId: 's1' },
+    deletingSessionIds: new Set(),
+    titleJobs: new Map(),
+    bindingForSession: () => undefined,
+    session: (id) => page.history.sessions.find(s => s.id === id),
+    isUsingRankAIFree: () => false,
+    accountToken: () => '',
+    activeRankAISecret: () => '',
+    save: async () => { savedCount += 1 },
+  })
+  await page.generateAsyncSessionTitle(context(), 's1', '怎么查 OOM？', '可以用 Profiler 看堆栈', 'first')
+  assert.equal(sentConfigs.length, 1)
+  assert.equal(sentConfigs[0].thinking, false)
+  assert.equal(sentConfigs[0].search, false)
+  assert.equal(sentConfigs[0].omitExtended, true)
+  assert.equal(page.session('s1').title, '如何排查内存泄漏')
+  assert.equal(savedCount, 1)
+
+  // Already-titled session must NOT trigger another title request
+  await page.generateAsyncSessionTitle(context(), 's1', 'q2', 'a2', 'first')
+  assert.equal(sentConfigs.length, 1)
+
+  // Channel binding rotation discards late title result
+  const chat2 = { id: 's2', title: '', messages: [], rootMessageId: null, updatedAt: 200 }
+  page.history = { sessions: [chat2], activeId: 's2' }
+  const pageSwitched = pageMethods({
+    ...api,
+    RANKAI_BASE_URL: 'https://managed.invalid',
+    RANKAI_MODEL: 'free',
+    NativeChatClient: class {
+      cancel() {}
+      async send(_config, _messages, onDelta) {
+        pageSwitched.settings.attachmentBinding = 'rotated'
+        onDelta('不应写入的旧标题')
+        return { stopReason: 'end_turn' }
+      }
+    },
+  }, ['requestConfig', 'generateAsyncSessionTitle'])
+  Object.assign(pageSwitched, {
+    settings: { ...remote, autoGenerateTitleMode: 'on', attachmentBinding: 'orig' },
+    history: { sessions: [chat2], activeId: 's2' },
+    deletingSessionIds: new Set(),
+    titleJobs: new Map(),
+    bindingForSession: () => undefined,
+    session: (id) => pageSwitched.history.sessions.find(s => s.id === id),
+    isUsingRankAIFree: () => false,
+    accountToken: () => '',
+    activeRankAISecret: () => '',
+    save: async () => {},
+  })
+  await pageSwitched.generateAsyncSessionTitle(context(), 's2', 'q', 'a', 'orig')
+  assert.equal(pageSwitched.session('s2').title, '')
+})
+
+test('NW-SWLCNR formatNativeSessionAsMarkdown & multi-session export formatting', () => {
+  const { api } = sandbox()
+  const s1 = {
+    id: 'm1',
+    title: '架构评审',
+    updatedAt: 1000,
+    rootMessageId: 'u1',
+    messages: [
+      {
+        id: 'u1', role: 'user', content: '请检查导出方案', reasoning: '', createdAt: 100,
+        parentId: null, selectedChildId: 'a1',
+        files: [{ id: 'f1', name: 'spec.pdf', size: 120, isImage: false }],
+      },
+      {
+        id: 'a1', role: 'assistant', content: '建议流式写出 Markdown。', reasoning: '先分析内存开销',
+        createdAt: 200, parentId: 'u1', status: 'done', stopReason: 'end_turn',
+      },
+    ],
+  }
+  const s2 = {
+    id: 'm2',
+    title: '',
+    updatedAt: 2000,
+    rootMessageId: 'u2',
+    messages: [
+      { id: 'u2', role: 'user', content: 'Second chat', reasoning: '', createdAt: 300, parentId: null, selectedChildId: 'a2' },
+      { id: 'a2', role: 'assistant', content: 'Reply 2', reasoning: '', createdAt: 400, parentId: 'u2', status: 'done', stopReason: 'end_turn' },
+    ],
+  }
+  const mdZh = api.formatNativeSessionAsMarkdown(s1, 'zh-CN')
+  assert.ok(mdZh.includes('# 架构评审'))
+  assert.ok(mdZh.includes('## 第 1 轮'))
+  assert.ok(mdZh.includes('> 附件：spec.pdf'))
+  assert.ok(mdZh.includes('<summary>深度思考</summary>'))
+  assert.ok(mdZh.includes('先分析内存开销'))
+  assert.ok(mdZh.includes('建议流式写出 Markdown。'))
+
+  const multiEn = api.formatNativeSessionsAsMarkdown([s1, s2], 'en-US')
+  assert.ok(multiEn.includes('# 架构评审'))
+  assert.ok(multiEn.includes('\n\n---\n\n'))
+  assert.ok(multiEn.includes('# Untitled Chat'))
+  assert.ok(multiEn.includes('## Round 1'))
+})

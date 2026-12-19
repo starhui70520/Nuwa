@@ -90,3 +90,52 @@ export function nativeLocationReminderEnabled(settings: NativeSettings): boolean
   return settings.authMode === 'deepseek-account' || (settings.authMode === 'api-key' &&
     settings.protocol === 'anthropic' && /^https:\/\/api\.deepseek\.com(?::443)?(?:\/|$)/i.test(settings.baseUrl.trim()));
 }
+
+/**
+ * 判断当前设置下是否开启首轮自动生成对话标题：
+ * - `'on'` / `'off'` 遵循用户显式选择；
+ * - 未显式设置（`'auto'` 或缺省）时，仅对零额外费用的 DeepSeek 官方账号默认开启，其余需要额外发起一次请求的渠道默认关闭，防止产生计划外计费。
+ */
+export function nativeAutoGenerateTitleEnabled(settings?: NativeSettings): boolean {
+  if (!settings) return false;
+  if (settings.autoGenerateTitleMode === 'on') return true;
+  if (settings.autoGenerateTitleMode === 'off') return false;
+  return settings.authMode === 'deepseek-account';
+}
+
+export const NATIVE_CHAT_TITLE_SYSTEM_PROMPT: string =
+  'Generate a concise chat title (4-14 Chinese characters or 2-6 English words) matching the conversation language. Output ONLY the plain title text without quotes, markdown, or trailing punctuation.';
+
+/** 构造首轮异步生成对话标题的轻量用户提示词（截断问题前 400 字与回复前 600 字以控本）。 */
+export function buildNativeChatTitleUserPrompt(question: string, answer: string): string {
+  const q = question.trim().slice(0, 400);
+  const a = answer.trim().slice(0, 600);
+  return `User:\n${q}\n\nAssistant:\n${a}\n\nTitle:`;
+}
+
+/** 清理模型返回的对话标题文本：剥离思考标签、Markdown 标题符、包裹引号、常见前缀及尾部标点，并限制最长 32 字符。 */
+export function sanitizeNativeGeneratedTitle(raw: string): string {
+  let cleaned = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<think>[\s\S]*$/gi, ' ')
+    .trim();
+  const lines = cleaned.split(/\r?\n/);
+  cleaned = '';
+  for (let i = 0; i < lines.length; i++) {
+    const candidate = lines[i].trim();
+    if (candidate.length > 0) {
+      cleaned = candidate;
+      break;
+    }
+  }
+  cleaned = cleaned
+    .replace(/^#+\s*/, '')
+    .replace(/^(?:标题|对话标题|title)\s*[:：]\s*/i, '')
+    .replace(/^["'“”‘’「」『』《》【】`*\s]+/, '')
+    .replace(/["'“”‘’「」『』《》【】`*。！？.!?：:；;，,\s]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const chars = Array.from(cleaned);
+  return chars.length > 32 ? chars.slice(0, 32).join('').trim() : cleaned;
+}

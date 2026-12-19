@@ -780,6 +780,16 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsSwitchRow(
+                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
+                                title = if (locale == AppLocale.EN_US) "Auto-generate chat title" else "自动生成对话标题",
+                                subtitle = if (locale == AppLocale.EN_US)
+                                    "Summarize a short title after the first reply (custom API channels send one tiny extra request)"
+                                else "首轮对话完成后自动总结简短标题（自定义 API 渠道将额外发起一次轻量请求）",
+                                checked = s.effectiveAutoGenerateTitle,
+                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(autoGenerateTitle = next) } },
+                            )
+                            SettingsRowDivider()
+                            SettingsSwitchRow(
                                 icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.Vibration,
                                 title = if (locale == AppLocale.EN_US) "Haptic feedback" else "触感反馈",
                                 checked = s.hapticFeedbackEnabled,

@@ -598,6 +598,27 @@ struct ChatView: View {
                         if sessionExportBusyMode == nil {
                             exportingBatchIds = nil
                         }
+                    },
+                    supportsMarkdown: true,
+                    onSelectMarkdown: { destination in
+                        guard sessionExportBusyMode == nil, !ids.isEmpty else { return }
+                        sessionExportBusyMode = destination
+                        Task {
+                            do {
+                                let fileURL = try await chatStore.exportSelectedSessionsMarkdownURL(ids)
+                                sessionExportBusyMode = nil
+                                exportingBatchIds = nil
+                                ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
+                                    if completed {
+                                        chatStore.showToast(L10n.t("sessionExported", locale: settings.locale))
+                                    }
+                                }
+                            } catch {
+                                sessionExportBusyMode = nil
+                                exportingBatchIds = nil
+                                chatStore.showToast("导出失败：\(error.localizedDescription)")
+                            }
+                        }
                     }
                 )
                 .environment(\.nuwaFontScale, fontScale)
@@ -632,6 +653,27 @@ struct ChatView: View {
                     onCancel: {
                         if sessionExportBusyMode == nil {
                             exportingSessionTarget = nil
+                        }
+                    },
+                    supportsMarkdown: true,
+                    onSelectMarkdown: { destination in
+                        guard sessionExportBusyMode == nil else { return }
+                        sessionExportBusyMode = destination
+                        Task {
+                            do {
+                                let fileURL = try await chatStore.exportSingleSessionMarkdownURL(target.id)
+                                sessionExportBusyMode = nil
+                                exportingSessionTarget = nil
+                                ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
+                                    if completed {
+                                        chatStore.showToast(L10n.t("sessionExported", locale: settings.locale))
+                                    }
+                                }
+                            } catch {
+                                sessionExportBusyMode = nil
+                                exportingSessionTarget = nil
+                                chatStore.showToast("导出失败：\(error.localizedDescription)")
+                            }
                         }
                     }
                 )

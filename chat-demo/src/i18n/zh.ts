@@ -259,8 +259,12 @@ export const zh = {
   sessionExported: '已导出对话',
   exportOptionShare: '发送其他软件',
   exportOptionShareDesc: '调用系统分享，发给微信、QQ 或其他应用',
+  exportOptionShareMarkdownDesc: '导出可读 Markdown (.md) 并调用系统分享',
   exportOptionSave: '保存到本机',
   exportOptionSaveDesc: '将 ZIP 备份文件直接保存到本机下载目录',
+  exportOptionSaveMarkdownDesc: '将可读 Markdown (.md) 文档保存到本机下载目录',
+  exportFormatZip: 'Nuwa 备份 (.zip)',
+  exportFormatMarkdown: 'Markdown 文档 (.md)',
   exporting: '正在导出…',
   exportAllLabel: '导出所有历史对话',
   historyExportDescription:
@@ -554,6 +558,9 @@ export const zh = {
   platformCompactionAllowOnce: '仅允许本次压缩',
   platformCompactionOnce: '本次压缩会将需要整理的对话、附件信息及文档摘录发送到 RankAI。平台承担压缩费用，不使用你的 API Key。仅允许本次发送？',
   settingsAutoCompactLabel: '自动上下文压缩',
+  settingsAutoGenerateTitleLabel: '自动生成对话标题',
+  settingsAutoGenerateTitleHint:
+    '首轮回复后自动总结对话标题；非 DeepSeek 官方账号渠道会额外发起一次轻量请求',
   settingsAutoCompactDescOn: '已允许按会话自动压缩（仅开启开关的对话会触发）',
   settingsAutoCompactDescOff: '已全局关闭，所有对话均不会自动压缩记忆',
   settingsAutoCompactOffToast: '已全局关闭所有对话的自动压缩',

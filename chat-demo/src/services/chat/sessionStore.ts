@@ -33,6 +33,7 @@ import { clearAllDrafts, clearDraft } from './drafts.js'
 import { historyOperations } from './history/operations.js'
 import { settleReply } from './reply.js'
 import { SessionWrites } from './sessionWrites.js'
+import { cancelAllAutoTitleJobs, cancelAutoTitleJob } from './autoTitle.js'
 import {
   sameSummary,
   toSessionSummary,
@@ -685,11 +686,15 @@ export const branchSession = (id: string): Promise<Session | null> => {
   })
 }
 
+/** 查询指定会话当前是否正处于删除流程中。 */
+export const isSessionDeleting = (id: string): boolean => deletingSessions.has(id)
+
 /** 重命名会话标题；若该会话正在流式生成首轮回答，同时取消服务端自动标题覆盖。 */
 export const renameSession = (id: string, title: string) => {
   if (get().importingHistory || deletingSessions.has(id)) {
     return
   }
+  cancelAutoTitleJob(id)
   const controller = getStreamController(id)
   if (controller) {
     titleRequests.delete(controller)
@@ -881,6 +886,7 @@ const removeSessionData = async (id: string): Promise<boolean> => {
   const epoch = historyEpoch
   deletingSessions.add(id)
   try {
+    cancelAutoTitleJob(id)
     getStreamController(id)?.abort()
     compactionControllers.get(id)?.abort()
     // 等本会话的流收尾，避免删除之后又被收尾保存写回来。
@@ -933,6 +939,7 @@ export const applySessionMaintenance = (update: (session: Session) => Session | 
   historyOperations.run(async () => {
     replacingHistory = true
     try {
+      cancelAllAutoTitleJobs()
       historyEpoch += 1
       sessionLoads.clear()
       await sessionWrites.waitForWrites()
