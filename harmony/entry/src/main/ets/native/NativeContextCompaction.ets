@@ -17,6 +17,7 @@ import { NativeChatClient, NativeModelError } from './NativeChatClient';
 import type { NativeChatConfig, NativeChatMessage } from './NativeChatClient';
 import {
   copyCompactionSpan,
+  copyMessage,
   NativeCompactionSpan,
   NativeConversation,
   NativeConversationMessage,
@@ -432,10 +433,11 @@ export function extractNativeContextRounds(session: NativeConversation | undefin
     const q = path[i];
     const r = path[i + 1];
     if (q.role === 'user' && usableNativeContextReply(session, r)) {
-      const question: NativeConversationMessage = rounds.length === 0 && opening ? {
-        ...q,
-        content: NATIVE_OPENING_GREETING_PREFIX + opening.content + NATIVE_OPENING_GREETING_SUFFIX + q.content,
-      } : q;
+      let question: NativeConversationMessage = q;
+      if (rounds.length === 0 && opening) {
+        question = copyMessage(q);
+        question.content = NATIVE_OPENING_GREETING_PREFIX + opening.content + NATIVE_OPENING_GREETING_SUFFIX + q.content;
+      }
       rounds.push({
         roundNumber: rounds.length + 1,
         question: question,

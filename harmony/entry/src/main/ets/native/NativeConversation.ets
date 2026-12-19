@@ -224,7 +224,7 @@ function copyConversation(session: NativeConversation): NativeConversation {
   };
 }
 
-function copyMessage(message: NativeConversationMessage): NativeConversationMessage {
+export function copyMessage(message: NativeConversationMessage): NativeConversationMessage {
   return {
     id: message.id,
     role: message.role,

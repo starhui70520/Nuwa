@@ -52,11 +52,11 @@ interface ShareFragment {
   elapsed_secs?: number | null;
   files?: ShareFileEntry[];
   status?: string;
-  queries?: unknown;
-  results?: unknown;
+  queries?: Object | null;
+  results?: Object | null;
   url?: string | null;
   title?: string | null;
-  pattern?: unknown;
+  pattern?: Object | null;
 }
 
 interface ShareRow {
@@ -230,14 +230,28 @@ function numberId(value: number | undefined): boolean {
   return Number.isSafeInteger(value) && (value ?? -1) >= 0;
 }
 
-const SHARE_MIME_BY_EXT: Record<string, string> = {
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
-  bmp: 'image/bmp', svg: 'image/svg+xml', heic: 'image/heic', heif: 'image/heif', avif: 'image/avif',
-  pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', json: 'application/json',
-  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-};
+function shareMimeByExt(ext: string): string {
+  switch (ext) {
+    case 'png': return 'image/png';
+    case 'jpg':
+    case 'jpeg': return 'image/jpeg';
+    case 'gif': return 'image/gif';
+    case 'webp': return 'image/webp';
+    case 'bmp': return 'image/bmp';
+    case 'svg': return 'image/svg+xml';
+    case 'heic': return 'image/heic';
+    case 'heif': return 'image/heif';
+    case 'avif': return 'image/avif';
+    case 'pdf': return 'application/pdf';
+    case 'txt': return 'text/plain';
+    case 'md': return 'text/markdown';
+    case 'json': return 'application/json';
+    case 'docx': return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    case 'xlsx': return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    case 'pptx': return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    default: return 'application/octet-stream';
+  }
+}
 
 function shareFileExt(name: string): string {
   const dot = name.lastIndexOf('.');
@@ -260,7 +274,7 @@ function sharedAttachmentPlaceholder(entry: ShareFileEntry, time: number): Nativ
     size: Number.isFinite(rawSize) && rawSize > 0 ? Math.trunc(rawSize) : 0,
     isImage: isImage,
     mimeType: typeof entry.mime_type === 'string' && entry.mime_type.trim().length > 0
-      ? entry.mime_type.trim() : (SHARE_MIME_BY_EXT[ext] ?? 'application/octet-stream'),
+      ? entry.mime_type.trim() : shareMimeByExt(ext),
     purpose: 'user_data',
     createdAt: time,
     serverId: null,
@@ -289,18 +303,21 @@ function sharedToolTimelineFragment(fragment: ShareFragment): NativeArchiveTimel
   }
   const rawStatus = typeof fragment.status === 'string' ? fragment.status.trim().toUpperCase() : '';
   const status = rawStatus === 'FAILED' || rawStatus === 'ERROR' ? 'FAILED' : 'FINISHED';
-  const rawResults = Array.isArray(fragment.results) ? fragment.results : [];
+  const rawResults: Object[] = Array.isArray(fragment.results) ? (fragment.results as Object[]) : [];
   const results: NativeArchiveTimelineResult[] = [];
   for (let i = 0; i < rawResults.length && i < 64; i++) {
-    const row = rawResults[i];
-    if (row && typeof row === 'object') results.push(sharedTimelineResult(row as Object));
+    const row: Object = rawResults[i];
+    if (row && typeof row === 'object') results.push(sharedTimelineResult(row));
   }
   if (type === 'TOOL_SEARCH') {
-    const rawQueries = Array.isArray(fragment.queries) ? fragment.queries : [];
+    const rawQueries: Object[] = Array.isArray(fragment.queries) ? (fragment.queries as Object[]) : [];
     const queries: string[] = [];
     for (let i = 0; i < rawQueries.length && i < 64; i++) {
-      const query = rawQueries[i];
-      if (typeof query === 'string' && query.trim().length > 0) queries.push(query.trim().slice(0, 1_600));
+      const query: Object = rawQueries[i];
+      if (typeof query === 'string') {
+        const trimmed = (query as string).trim();
+        if (trimmed.length > 0) queries.push(trimmed.slice(0, 1_600));
+      }
     }
     return { type: 'TOOL_SEARCH', status: status, queries: queries, results: results };
   }
@@ -313,7 +330,7 @@ function sharedToolTimelineFragment(fragment: ShareFragment): NativeArchiveTimel
   if (type === 'TOOL_FIND') {
     return {
       type: 'TOOL_FIND', status: status,
-      pattern: typeof fragment.pattern === 'string' ? fragment.pattern.slice(0, 1_600) : '',
+      pattern: typeof fragment.pattern === 'string' ? (fragment.pattern as string).slice(0, 1_600) : '',
     };
   }
   return { type: 'READ_LINK', status: status, results: results };
