@@ -215,11 +215,14 @@ final class CompactionGovernanceTests: XCTestCase {
         let u4 = ChatMessage(parentId: a3.id, role: .user, content: "尾部重申新版", files: [tailDocx])
         let a4 = ChatMessage(parentId: u4.id, role: .assistant, content: "继续遵循")
         let history = [u1, a1, u2, a2, u3, a3, u4, a4]
+        let now = Date()
         let span = CompactionSpan(
+            id: UUID(),
             startMessageId: u1.id, endMessageId: a3.id,
             title: "前三轮记忆", summary: "摘要内容",
             source: .manual, coveredRounds: 3,
             originalTokensEstimate: 900, summaryTokensEstimate: 60,
+            model: "fixture", createdAt: now, updatedAt: now,
             docTypes: ["old-1": "rule_or_persona", "old-2": "rule_or_persona", "new-1": "rule_replace:old-1"]
         )
         let readRule: (FileAttachment) -> String? = { file in
