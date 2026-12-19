@@ -1,0 +1,5 @@
+# 模块职责：chat-demo 独立包工作区依赖构建白名单配置，声明允许执行原生构建脚本（postinstall / binary build）的依赖包。
+# 调用链与依赖：由 pnpm install 在本地开发及 HarmonyOS / GitHub Pages CI 阶段读取，配合 package.json 与 pnpm-lock.yaml 锁定依赖安装行为。
+# 核心约束：默认拒绝任意第三方包自动执行生命周期脚本以防范供应链投毒，仅显式放行 tsx 运行时所需的 esbuild。
+onlyBuiltDependencies:
+  - esbuild

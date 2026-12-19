@@ -1445,8 +1445,7 @@ final class ChatStore: ObservableObject {
                 characterRetryOriginals.removeValue(forKey: original.id)
                 return
             }
-            var draft = assistantMsg
-            draft.id = original.id
+            var draft = assistantMsg.reidentified(as: original.id)
             draft.parentId = original.parentId
             draft.selectedChildId = original.selectedChildId
             sessions[sIdx].messages[mIdx] = draft
