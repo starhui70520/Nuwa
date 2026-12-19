@@ -175,7 +175,7 @@ internal object ArchiveTreeMerge {
             }
             var parentSig = cur?.let { memo[it.id] } ?: "ROOT"
             for (node in chain.asReversed()) {
-                val sig = hashStep(parentSig, messageSignature(node))
+                val sig = hashMessageStep(parentSig, node)
                 memo[node.id] = sig
                 parentSig = sig
             }
@@ -188,34 +188,187 @@ internal object ArchiveTreeMerge {
      * 双路 32-bit FNV-1a 变体组合哈希步进函数（输出 16 位小写十六进制串），跨平台位级一致且零 `Formatter` 临时对象分配。
      */
     internal fun hashStep(seed: String, text: String): String {
-        var h1 = 0x811c9dc5u
-        var h2 = 0x01000193u
-        for (ch in seed) {
-            val c = ch.code.toUInt()
-            h1 = (h1 xor c) * 0x01000193u
-            h2 = (h2 xor (c + 17u)) * 0x85ebca6bu
+        val state = HashAccumulator(seed)
+        state.feed(text)
+        return state.finish()
+    }
+
+    /**
+     * 流式计算单条消息的路径指纹，位级等价于 `hashStep(seed, messageSignature(msg))`，
+     * 但对超大单条正文（如 10MB+ 导入消息）零中间大字符串拼接分配，避免低内存设备（API 29）OOM。
+     */
+    private fun hashMessageStep(seed: String, msg: ChatMessage): String {
+        val state = HashAccumulator(seed)
+        if (msg.role == "user") {
+            state.feed("U:")
+            state.feed(msg.content.length.toString())
+            state.feedChar(':')
+            state.feed(msg.content)
+            state.feedChar('|')
+            msg.files.forEachIndexed { idx, file ->
+                if (idx > 0) state.feedChar(',')
+                state.feed(file.name.length.toString())
+                state.feedChar(':')
+                state.feed(file.name)
+                state.feedChar(':')
+                state.feed(file.size.toString())
+            }
+        } else {
+            state.feed(msg.role)
+            state.feedChar(':')
+            var hasNonEmptyJoined = false
+            var textBlockCount = 0
+            for (block in msg.blocks) {
+                if (block is ReplyBlock.Text) {
+                    if (textBlockCount > 0 || block.text.isNotEmpty()) {
+                        hasNonEmptyJoined = true
+                    }
+                    textBlockCount++
+                }
+            }
+            if (hasNonEmptyJoined) {
+                var emitted = 0
+                for (block in msg.blocks) {
+                    if (block is ReplyBlock.Text) {
+                        if (emitted > 0) state.feedChar('\n')
+                        state.feed(block.text)
+                        emitted++
+                    }
+                }
+            } else {
+                state.feed(msg.content)
+            }
         }
-        h1 = (h1 xor 0x3eu) * 0x01000193u
-        h2 = (h2 xor 0x3eu) * 0x85ebca6bu
-        for (ch in text) {
+        return state.finish()
+    }
+
+    /**
+     * 零大字符串分配地比较两条消息的内容指纹是否完全等价（与旧版 `messageSignature(a) == messageSignature(b)` 语义严格一致）。
+     */
+    private fun sameMessageSignature(a: ChatMessage, b: ChatMessage): Boolean {
+        if (a.role != b.role) return false
+        if (a.role == "user") {
+            if (a.content != b.content || a.files.size != b.files.size) return false
+            for (i in a.files.indices) {
+                if (a.files[i].name != b.files[i].name || a.files[i].size != b.files[i].size) return false
+            }
+            return true
+        }
+        val segsA = nonUserSignatureSegments(a)
+        val segsB = nonUserSignatureSegments(b)
+        val lenA = signatureSegmentsLength(segsA)
+        val lenB = signatureSegmentsLength(segsB)
+        if (lenA != lenB) return false
+        var ia = 0
+        var ca = 0
+        var sepA = false
+        var ib = 0
+        var cb = 0
+        var sepB = false
+        var remaining = lenA
+        while (remaining > 0) {
+            val chA: Char
+            if (sepA) {
+                chA = '\n'
+                sepA = false
+            } else {
+                while (ca >= segsA[ia].length) {
+                    ia++
+                    ca = 0
+                    if (ia < segsA.size) {
+                        sepA = true
+                        break
+                    }
+                }
+                if (sepA) {
+                    chA = '\n'
+                    sepA = false
+                } else {
+                    chA = segsA[ia][ca++]
+                }
+            }
+            val chB: Char
+            if (sepB) {
+                chB = '\n'
+                sepB = false
+            } else {
+                while (cb >= segsB[ib].length) {
+                    ib++
+                    cb = 0
+                    if (ib < segsB.size) {
+                        sepB = true
+                        break
+                    }
+                }
+                if (sepB) {
+                    chB = '\n'
+                    sepB = false
+                } else {
+                    chB = segsB[ib][cb++]
+                }
+            }
+            if (chA != chB) return false
+            remaining--
+        }
+        return true
+    }
+
+    private fun nonUserSignatureSegments(msg: ChatMessage): List<String> {
+        var count = 0
+        var hasContent = false
+        for (block in msg.blocks) {
+            if (block is ReplyBlock.Text) {
+                if (count > 0 || block.text.isNotEmpty()) hasContent = true
+                count++
+            }
+        }
+        if (!hasContent) return listOf(msg.content)
+        val out = ArrayList<String>(count)
+        for (block in msg.blocks) {
+            if (block is ReplyBlock.Text) out.add(block.text)
+        }
+        return out
+    }
+
+    private fun signatureSegmentsLength(segs: List<String>): Int {
+        if (segs.isEmpty()) return 0
+        var total = segs.size - 1
+        for (s in segs) total += s.length
+        return total
+    }
+
+    private class HashAccumulator(seed: String) {
+        private var h1 = 0x811c9dc5u
+        private var h2 = 0x01000193u
+
+        init {
+            for (i in 0 until seed.length) {
+                val c = seed[i].code.toUInt()
+                h1 = (h1 xor c) * 0x01000193u
+                h2 = (h2 xor (c + 17u)) * 0x85ebca6bu
+            }
+            h1 = (h1 xor 0x3eu) * 0x01000193u
+            h2 = (h2 xor 0x3eu) * 0x85ebca6bu
+        }
+
+        fun feedChar(ch: Char) {
             val c = ch.code.toUInt()
             h1 = (h1 xor c) * 0x01000193u
             h2 = (h2 xor (c + 31u)) * 0x85ebca6bu
         }
-        // Avoid Formatter and its temporary objects on every node of a large re-import.
-        return buildString(16) {
+
+        fun feed(text: String) {
+            for (i in 0 until text.length) {
+                val c = text[i].code.toUInt()
+                h1 = (h1 xor c) * 0x01000193u
+                h2 = (h2 xor (c + 31u)) * 0x85ebca6bu
+            }
+        }
+
+        fun finish(): String = buildString(16) {
             for (shift in 28 downTo 0 step 4) append("0123456789abcdef"[h1.toInt() ushr shift and 15])
             for (shift in 28 downTo 0 step 4) append("0123456789abcdef"[h2.toInt() ushr shift and 15])
         }
-    }
-
-    /** 生成单条消息的内容指纹（区分 user 文本+附件三元组与 assistant 文本块拼接）。 */
-    private fun messageSignature(msg: ChatMessage): String = if (msg.role == "user") {
-        val files = msg.files.joinToString(",") { "${it.name.length}:${it.name}:${it.size}" }
-        "U:${msg.content.length}:${msg.content}|$files"
-    } else {
-        val joined = msg.blocks.filterIsInstance<ReplyBlock.Text>().joinToString("\n") { it.text }.ifEmpty { msg.content }
-        "${msg.role}:$joined"
     }
 
     /** 为分叉会话标题规范化添加 `N分支·` 或 `D分支·` 前缀（自动剥离旧前缀以防叠加）。 */
@@ -243,7 +396,7 @@ internal object ArchiveTreeMerge {
         for (old in local.messages) {
             val matches = candidates[localKeys.getValue(old.id)] ?: return null
             val match = matches.singleOrNull() ?: matches.singleOrNull { it.id == old.id } ?: return null
-            if (messageSignature(match) != messageSignature(old) || retained.put(match.id, old) != null) return null
+            if (!sameMessageSignature(match, old) || retained.put(match.id, old) != null) return null
         }
         val reserved = localKeys.keys.toMutableSet()
         val remap = incoming.messages.associate { node ->
