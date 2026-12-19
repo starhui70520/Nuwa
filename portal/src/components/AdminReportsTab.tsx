@@ -1,7 +1,18 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { IssueReportDetail, IssueReportSummary, ReportStatus } from '../types';
+/**
+ * 模块职责：管理后台“问题日志”标签页，提供用户上报问题的关键词/记录码搜索、状态筛选（待处理/已修复）、完整设备环境与运行日志明细抽屉查看、排查备注保存、一键复制原始 JSON 及记录删除/延迟清理重试。
+ * 调用链与依赖：依赖 `useReportList.ts`、`useAdminActions.ts`、`src/adminApi.ts` 与 `src/utils.ts`；由 `AdminConsole.tsx` 在切换到 `reports` 标签页时按需挂载。
+ * 核心约束：
+ *   1. 超出 1,000 条列表窗口的直达检索：在搜索框输入形如 `NW-XXXXXX` 的完整记录码并按回车时，直接调用 `openDetail(trimmed)` 请求 `/api/admin/reports/:code`，支持精准调阅早于最新 1,000 条索引窗口的历史归档详情。
+ *   2. 详情读取与更新竞态隔离：`detailRead` 引用独立跟踪当前正在打开的详情请求；`handlePatch` 与 `handleDelete` 通过比对 `active === detailRead.current` 确保旧详情的异步回调不会篡改管理员已切换查看的另一条记录。
+ */
+import { useEffect, useRef, useState } from 'react';
+import { adminRequest, reportAdminFailure } from '../adminApi';
+import { useAdminActions } from './useAdminActions';
+import { useReportList } from './useReportList';
+import type { IssueReportDetail, ReportStatus } from '../types';
 import { formatDate } from '../utils';
 
+/** 问题日志管理标签页组件属性 */
 interface AdminReportsTabProps {
   token: string;
   onUnauthorized: () => void;
@@ -9,123 +20,121 @@ interface AdminReportsTabProps {
   onCountChange?: (count: number) => void;
 }
 
+/** 计算 PATCH 成功后应保留的排查备注框文本：若仅切换状态且管理员存在未保存草稿（`currentDraft !== savedBeforePatch`），绝不覆盖本地草稿 */
+export function resolvePatchedAdminNote(
+  currentDraft: string,
+  savedBeforePatch: string,
+  patchedNote: string | undefined,
+  serverNote: string | undefined
+): string {
+  if (patchedNote !== undefined || currentDraft === savedBeforePatch) {
+    return serverNote || '';
+  }
+  return currentDraft;
+}
+
+/** 客户端问题反馈列表检索、诊断日志阅读器与状态分诊面板组件 */
 export function AdminReportsTab({
   token,
   onUnauthorized,
   onNotify,
   onCountChange
 }: AdminReportsTabProps) {
-  const [reports, setReports] = useState<IssueReportSummary[]>([]);
-  const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | ReportStatus>('all');
 
   const [selected, setSelected] = useState<IssueReportDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [adminNote, setAdminNote] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [localPendingCleanup, setLocalPendingCleanup] = useState<string[]>([]);
 
-  const loadReports = useCallback(
-    async (q = query, status = statusFilter) => {
-      if (!token) return;
-      setLoading(true);
-      try {
-        const params = new URLSearchParams();
-        if (q.trim()) params.set('q', q.trim());
-        if (status !== 'all') params.set('status', status);
-        const url = `/api/admin/reports${params.toString() ? `?${params.toString()}` : ''}`;
-        const res = await fetch(url, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        if (res.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        const json = (await res.json()) as { reports?: IssueReportSummary[] };
-        const list = json.reports || [];
-        setReports(list);
-        if (!q.trim() && status === 'all') {
-          onCountChange?.(list.length);
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [onCountChange, onUnauthorized, query, statusFilter, token]
+  const { reports, pendingCleanup: serverPendingCleanup, loading, refresh } = useReportList(
+    token, query, statusFilter, onUnauthorized, onNotify, onCountChange
   );
-
   useEffect(() => {
-    void loadReports();
-  }, [loadReports]);
+    setLocalPendingCleanup(serverPendingCleanup);
+  }, [serverPendingCleanup]);
+  const pendingCleanup = Array.from(new Set([...serverPendingCleanup, ...localPendingCleanup]));
 
+  const { run, busy } = useAdminActions({ token, onUnauthorized, onNotify, onRefresh: refresh });
+  const saving = Boolean(selected && busy.has(selected.code));
+  const detailRead = useRef<AbortController | null>(null);
+  useEffect(() => () => detailRead.current?.abort(), [token]);
+  const closeDetail = () => {
+    detailRead.current?.abort();
+    detailRead.current = null;
+    setSelected(null);
+    setLoadingDetail(false);
+  };
+
+  /** 按问题记录码异步拉取完整设备环境、客户端 IP 与脱敏运行日志明细，自动中止前序未完成的详情读取 */
   const openDetail = async (code: string) => {
+    detailRead.current?.abort();
+    const controller = new AbortController();
+    detailRead.current = controller;
+    const { signal } = controller;
     setLoadingDetail(true);
     try {
-      const res = await fetch(`/api/admin/reports/${encodeURIComponent(code)}`, {
-        headers: { Authorization: `Bearer ${token}` }
+      const json = await adminRequest<{ report: IssueReportDetail }>('reports/' + encodeURIComponent(code), token, {
+        signal, field: 'report'
       });
-      if (res.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      if (!res.ok) {
-        onNotify(`未找到记录码 ${code}`);
-        return;
-      }
-      const json = (await res.json()) as { report: IssueReportDetail };
+      if (signal.aborted) return;
       setSelected(json.report);
       setAdminNote(json.report.adminNote || '');
+    } catch (error) {
+      if (!signal.aborted) reportAdminFailure(error, onUnauthorized, onNotify);
     } finally {
-      setLoadingDetail(false);
+      if (!signal.aborted) setLoadingDetail(false);
     }
   };
 
-  const handlePatch = async (code: string, patch: { status?: ReportStatus; adminNote?: string }) => {
-    setSaving(true);
-    try {
-      const res = await fetch(`/api/admin/reports/${encodeURIComponent(code)}`, {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(patch)
-      });
-      if (res.status === 401) {
-        onUnauthorized();
-        return;
+  /** 更新单条问题记录的处理状态或排查备注，并在详情面板仍指向同一会话时原地同步最新详情（保留未保存备注草稿） */
+  const handlePatch = (code: string, patch: { status?: ReportStatus; adminNote?: string }) => {
+    const active = detailRead.current;
+    const savedBeforePatch = selected?.code === code ? (selected.adminNote || '') : '';
+    return run(code, {
+      request: (signal) => adminRequest<{ report: IssueReportDetail }>('reports/' + encodeURIComponent(code), token, {
+        method: 'PATCH', body: patch, signal, field: 'report'
+      }),
+      success: ({ report }) => {
+        if (active === detailRead.current) {
+          setSelected(report);
+          setAdminNote((current) =>
+            resolvePatchedAdminNote(current, savedBeforePatch, patch.adminNote, report.adminNote)
+          );
+        }
+        return '已更新记录 ' + code + '。';
       }
-      const json = (await res.json()) as { report?: IssueReportDetail; error?: string };
-      if (!res.ok || !json.report) {
-        onNotify(json.error || '更新失败');
-        return;
-      }
-      setSelected(json.report);
-      setAdminNote(json.report.adminNote || '');
-      onNotify(`已更新记录 ${code}`);
-      await loadReports();
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleDelete = async (code: string) => {
-    if (!window.confirm(`确认删除日志记录 ${code}？此操作不可恢复。`)) return;
-    const res = await fetch(`/api/admin/reports/${encodeURIComponent(code)}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` }
     });
-    if (res.status === 401) {
-      onUnauthorized();
-      return;
-    }
-    if (res.ok) {
-      if (selected?.code === code) {
-        setSelected(null);
+  };
+
+  /** 执行问题记录删除或针对残留墓碑幂等重试物理清理 */
+  const executeDelete = (code: string, isRetry = false) => {
+    const active = detailRead.current;
+    const closeRemoved = () => {
+      if (active === detailRead.current && selected?.code === code) closeDetail();
+    };
+    void run(code, {
+      request: (signal) => adminRequest('reports/' + encodeURIComponent(code), token, {
+        method: 'DELETE', signal, field: 'ok'
+      }),
+      success: () => {
+        closeRemoved();
+        setLocalPendingCleanup((items) => items.filter((item) => item !== code));
+        return isRetry ? '已完成记录 ' + code + ' 的存储清理。' : '已删除记录 ' + code + '。';
+      },
+      pendingCleanup: () => {
+        closeRemoved();
+        setLocalPendingCleanup((items) => Array.from(new Set([...items, code])));
+        return '记录 ' + code + ' 已移出列表，存储清理尚未完成。';
       }
-      onNotify(`已删除记录 ${code}`);
-      await loadReports();
-    }
+    });
+  };
+
+  /** 二次确认后删除指定问题记录；若后端返回 `cleanupPending` 则关闭详情并登记至待重试清理队列 */
+  const handleDelete = (code: string) => {
+    if (!window.confirm('确认删除日志记录 ' + code + '？此操作不可恢复。')) return;
+    executeDelete(code, false);
   };
 
   const handleCopyJson = async () => {
@@ -140,6 +149,12 @@ export function AdminReportsTab({
 
   return (
     <div className="space-y-6">
+      {pendingCleanup.map((code) => (
+        <button key={code} type="button" disabled={busy.has(code)}
+          className="rc-text-link" onClick={() => executeDelete(code, true)}>
+          重试清理 {code}
+        </button>
+      ))}
       {/* Search & Filter Bar */}
       <div className="rounded-[18px] border border-[#e8e8e8] bg-white p-[24px]">
         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -159,7 +174,7 @@ export function AdminReportsTab({
                   if (/^NW-[A-Z0-9]{4,}$/.test(trimmed)) {
                     void openDetail(trimmed);
                   } else {
-                    void loadReports(query, statusFilter);
+                    refresh();
                   }
                 }
               }}
@@ -177,7 +192,7 @@ export function AdminReportsTab({
             </select>
             <button
               type="button"
-              onClick={() => void loadReports(query, statusFilter)}
+              onClick={() => refresh()}
               className="rc-pill-soft !min-h-[38px] !px-4 !text-[13px]"
             >
               {loading ? '查询中…' : '查询'}
@@ -243,7 +258,8 @@ export function AdminReportsTab({
                         </button>
                         <button
                           type="button"
-                          onClick={() => void handleDelete(item.code)}
+                          disabled={busy.has(item.code)}
+                          onClick={() => handleDelete(item.code)}
                           className="text-[#d83a36] hover:opacity-65 cursor-pointer"
                         >
                           删除
@@ -307,7 +323,7 @@ export function AdminReportsTab({
               </button>
               <button
                 type="button"
-                onClick={() => setSelected(null)}
+                onClick={closeDetail}
                 className="rc-pill-soft !min-h-[36px] !px-4 !text-[13px]"
               >
                 关闭

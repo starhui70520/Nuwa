@@ -1,5 +1,12 @@
 import SwiftUI
 
+/// 模块职责：提供原生应用内 RankAI 额度与计费中心视图（余额概览、每日签到、赠金批次、PDF 用量明细单导出、激活码兑换与订阅管理、账单流水、调用历史分页及专属模型价目表）。
+/// 调用链与依赖：作为子页面嵌入 `SettingsView`（`.balance`）；下游调用 `RankAIBalanceService`、`RankChordAccountService`、`SettingsStore` 及 `ExportPresenter`。
+/// 核心约束：
+/// 1. 账号代际安全：所有异步网络请求与写操作前后均通过 `canUseAccount` 校验 `settings.rankChordGeneration == accountGeneration` 且未登出，防止账号切换或视图销毁后产生跨账号状态污染。
+/// 2. 按需懒加载：首屏仅请求钱包概览（`loadWallet`），其余四个标签页在首次切入且数据为空时才触发拉取；PDF 导出完成后通过后台任务清理临时文件。
+
+/// RankAI 额度中心顶部五大功能标签枚举。
 private enum RankAIBalanceTab: String, CaseIterable, Identifiable {
     case overview
     case subscriptions
@@ -10,6 +17,7 @@ private enum RankAIBalanceTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// PDF 用量明细单统计时间跨度选项（近 7 天、近 30 天、北京时间自然月）。
 private enum RankAIPdfRange: String, CaseIterable, Identifiable {
     case days7 = "7d"
     case days30 = "30d"
@@ -18,9 +26,10 @@ private enum RankAIPdfRange: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Native in-app RankAI balance, subscriptions, journal, invocations, model pricing & PDF statement center (iOS 15.0+).
+/// 原生 RankAI 钱包余额、套餐订阅、账单流水、模型调用明细、模型定价与 PDF 报表导出主视图。
 struct RankAIBalanceView: View {
     @ObservedObject var settings: SettingsStore
+    let accountGeneration: UUID
     let cardBg: Color
     var onToast: (String) -> Void = { _ in }
 
@@ -439,6 +448,7 @@ struct RankAIBalanceView: View {
         }
     }
 
+    /// 渲染单个订阅套餐卡片，支持百分比或精确额度进度条、折扣率及重置/到期时间展示。
     private func subscriptionCard(_ sub: RankAISubscription) -> some View {
         let total = Double(sub.monthlyCredits) ?? 0
         let rem = Double(sub.remainingCredits) ?? 0
@@ -663,6 +673,7 @@ struct RankAIBalanceView: View {
 
     // MARK: - Model Prices Tab
 
+    /// 按搜索关键词对模型公开名、slug 与所属套餐名进行大小写不敏感本地过滤。
     private var filteredPrices: [RankAIModelPrice] {
         guard let list = prices else { return [] }
         let q = priceSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -705,6 +716,7 @@ struct RankAIBalanceView: View {
         }
     }
 
+    /// 渲染单个授权模型的输入/输出/缓存/思考单价、阶梯上下文定价及分时段折扣规则卡片。
     private func modelPriceCard(_ model: RankAIModelPrice) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -937,6 +949,7 @@ struct RankAIBalanceView: View {
 
     // MARK: - Async Loaders
 
+    /// 将万分比倍率（如 `5000` -> `"0.5"`）格式化为去尾零的简洁倍率字符串。
     private static func formatMultiplierBps(_ bps: Int) -> String {
         var s = String(format: "%.2f", Double(bps) / 10000.0)
         while s.hasSuffix("0") {
@@ -948,24 +961,35 @@ struct RankAIBalanceView: View {
         return s
     }
 
+    /// 校验异步任务未取消且当前登录的 RankChord 账号代际仍与视图挂载时一致。
+    private var canUseAccount: Bool {
+        !Task.isCancelled && settings.isRankChordSignedIn && settings.rankChordGeneration == accountGeneration
+    }
+
+    /// 拉取 RankAI 钱包总览并在当前处于 RankAI 渠道时联动刷新顶栏可见余额快照。
     private func loadWallet() async {
+        guard canUseAccount else { return }
         walletLoading = true
         walletError = nil
         do {
             let loaded = try await RankAIBalanceService.fetchWallet(settings: settings)
+            guard canUseAccount else { return }
             wallet = loaded
-            Task { await settings.refreshBalance(force: false) }
+            if settings.isUsingRankAIFree { await settings.refreshBalance(force: false) }
         } catch {
             walletError = error.localizedDescription
         }
         walletLoading = false
     }
 
+    /// 触发每日签到领赠金流程并刷新钱包额度快照。
     private func triggerCheckin() async {
+        guard canUseAccount else { return }
         guard !checkingIn else { return }
         checkingIn = true
         let toast = await RankChordAccountService.runDailyCheckin(settings: settings, force: true)
         checkingIn = false
+        guard canUseAccount else { return }
         checkedInToday = true
         if let toast {
             onToast(toast)
@@ -975,7 +999,9 @@ struct RankAIBalanceView: View {
         }
     }
 
+    /// 按选定时间窗口下载官方 PDF 用量明细单并通过 `ExportPresenter` 拉起保存或系统分享面板。
     private func exportPdf(destination: ExportDestination) async {
+        guard canUseAccount else { return }
         guard !pdfBusy else { return }
         pdfBusy = true
         defer { pdfBusy = false }
@@ -1003,6 +1029,10 @@ struct RankAIBalanceView: View {
                 fileName: fileName,
                 settings: settings
             )
+            guard canUseAccount else {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
             ExportPresenter.present(fileURL: url, destination: destination) { completed in
                 Task.detached(priority: .utility) {
                     try? FileManager.default.removeItem(at: url)
@@ -1012,11 +1042,14 @@ struct RankAIBalanceView: View {
                 }
             }
         } catch {
+            guard canUseAccount else { return }
             onToast(isEn ? "Export failed: \(error.localizedDescription)" : "导出失败：\(error.localizedDescription)")
         }
     }
 
+    /// 拉取当前账号的套餐订阅列表。
     private func loadSubscriptions() async {
+        guard canUseAccount else { return }
         subsLoading = true
         subsError = nil
         do {
@@ -1027,12 +1060,15 @@ struct RankAIBalanceView: View {
         subsLoading = false
     }
 
+    /// 提交激活码兑换订阅套餐（兼容幂等重放提示）并刷新订阅与钱包状态。
     private func redeemCodeAction() async {
+        guard canUseAccount else { return }
         let code = redeemCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty, !redeeming else { return }
         redeeming = true
         do {
             let res = try await RankAIBalanceService.redeemSubscription(code: code, settings: settings)
+            guard canUseAccount else { return }
             redeemCode = ""
             onToast(res.replayed
                 ? (isEn ? "This code was already activated" : "该激活码此前已在当前账号生效")
@@ -1040,12 +1076,15 @@ struct RankAIBalanceView: View {
             await loadSubscriptions()
             await loadWallet()
         } catch {
+            guard canUseAccount else { return }
             onToast(error.localizedDescription)
         }
         redeeming = false
     }
 
+    /// 切换月度套餐额度耗尽后是否自动顺延扣减钱包余额的服务端配置。
     private func toggleOverage(_ next: Bool) async {
+        guard canUseAccount else { return }
         guard !togglingOverage else { return }
         togglingOverage = true
         do {
@@ -1053,15 +1092,19 @@ struct RankAIBalanceView: View {
                 planAllowOverage: next,
                 settings: settings
             )
+            guard canUseAccount else { return }
             wallet?.planAllowOverage = confirmed
             onToast(isEn ? "Overage setting updated" : "超额顺延设置已更新")
         } catch {
+            guard canUseAccount else { return }
             onToast(error.localizedDescription)
         }
         togglingOverage = false
     }
 
+    /// 拉取钱包账单收支流水列表。
     private func loadJournal() async {
+        guard canUseAccount else { return }
         journalLoading = true
         journalError = nil
         do {
@@ -1072,7 +1115,9 @@ struct RankAIBalanceView: View {
         journalLoading = false
     }
 
+    /// 拉取首屏模型调用汇总与最近 30 条调用记录及分页游标。
     private func loadInvocations() async {
+        guard canUseAccount else { return }
         invLoading = true
         invError = nil
         do {
@@ -1086,7 +1131,9 @@ struct RankAIBalanceView: View {
         invLoading = false
     }
 
+    /// 基于 `invNextCursor` 游标增量加载下一页模型调用记录。
     private func loadMoreInvocations() async {
+        guard canUseAccount else { return }
         guard let cursor = invNextCursor, !invLoadingMore else { return }
         invLoadingMore = true
         do {
@@ -1094,12 +1141,15 @@ struct RankAIBalanceView: View {
             invItems = (invItems ?? []) + page.items
             invNextCursor = page.nextCursor
         } catch {
+            guard canUseAccount else { return }
             onToast(error.localizedDescription)
         }
         invLoadingMore = false
     }
 
+    /// 拉取当前账号已授权的模型专属定价列表。
     private func loadPrices() async {
+        guard canUseAccount else { return }
         pricesLoading = true
         pricesError = nil
         do {

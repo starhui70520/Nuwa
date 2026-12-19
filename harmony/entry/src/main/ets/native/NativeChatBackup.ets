@@ -1,12 +1,25 @@
+/**
+ * 模块职责：DeepSeek 官方导出格式 v3 与 Nuwa 扩展元数据无损兼容的历史对话备份导入、语义路径分支合并与流式 ZIP 导出引擎（`NativeChatBackup`）。
+ * 调用链与依赖：
+ * - 上游：由 `pages/NativeChat.ets`（备份导入/导出、历史归档图片预览/按需水合）与 `pages/HistoryMigration.ets`（官方导出包自动合并）调用；
+ * - 下游：协同 `./NativeBackupZip`、`./NativeBackupFiles`、`./NativeBackupIndex`、`./NativeBackupOutput`、`./NativeArchiveMemory`、`./NativeChatAttachments`、`./NativeAvifPreview`、`./NativeChatSources`、`./NativeToolTimeline`、`./NativeReadLinks` 与 `./NativeDevicePerf`。
+ * 核心约束：
+ * 1. 无损往返（Round-trip Fidelity）：导入的会话在 `archiveJson` 中保留原始 `ArchiveOrigin`（超 `16 MiB` 或低配设备超 `2 MiB` 的巨型原件自动卸载至 `nuwa-history-images` 独立 blob 并以 SHA-256 摘要校验引用），再次导出时原样保留未知私有字段、片段位置与时间戳格式；
+ * 2. 语义路径哈希去重与双分支保护：`mergeChatBackup` 对每条消息沿父链计算双 32 位混合哈希（`pathHash`）：若入站树是本地树的超集则原地升级并迁移本地编辑/压缩记忆（`carryOverLocalMetadata`）；若入站与本地各自拥有对方没有的新分支，则将本地标为 `N分支·`、入站新建 UUID 标为 `D分支·` 并存，绝不静默丢弃任一侧对话；
+ * 3. 两阶段导入与空库直灌：内存合并受设备档位阈值（标准设备 16384 会话 / 64MiB 正文 / 8192 图片；低配设备 4096 会话 / 16MiB 正文 / 4096 图片）保护，超阈值大包在空库上通过 `restoreLargeToEmpty` 单遍流式直灌落盘，非空库抛出 `NATIVE_BACKUP_MERGE_TOO_LARGE`；
+ * 4. 事务提交与孤儿防泄漏：`commitChatBackup` 在索引落盘失败时仅清理本次新增暂存 `blobId`；若遇到 `NativeHistoryPublishedError`（索引已可见但目录同步待定）则保留全部新老文件并标记 `pendingSync = true`。
+ */
 import { common } from '@kit.AbilityKit';
 import { url, util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { remapArchiveMemory, validArchiveMemory, validArchiveMillis } from './NativeArchiveMemory';
 import { existingNativeAvifPreview, writeNativeAvifPreview } from './NativeAvifPreview';
 import {
   attachmentMime, attachmentPurpose, attachmentRasterMime, attachmentUploadImageMime, fileAttachmentRasterMime,
-  isArchiveRasterPreviewMime, NativeAttachment, NativeChatAttachments,
+  isArchiveRasterPreviewMime, NativeAttachment, NativeChatAttachments, NativeDocumentTextReadResult,
+  readNativeDocumentText, readNativeDocumentTextResult,
 } from './NativeChatAttachments';
 import { NativeChatCitation, NativeChatSource, nativeSearchResults, safeNativeSourceUrl } from './NativeChatSources';
 import {
@@ -15,6 +28,7 @@ import {
   NativeConversation,
   NativeConversationMessage,
   NativeConversationState,
+  usableNativeReplyText,
   visibleMessages,
 } from './NativeConversation';
 import { NativeLocale } from './NativeLocation';
@@ -26,14 +40,17 @@ import {
 import { NativeReadLink, validNativeReadLinks } from './NativeReadLinks';
 import { NativePrefillBlock } from './NativeReplyPrefill';
 import {
-  backupPath, backupText, backupUtf8, backupZipChecksum, MAX_BACKUP_BYTES, MAX_BACKUP_ENTRY_BYTES, memoryBackupInput,
+  backupPath, backupUtf8, backupZipChecksum, MAX_BACKUP_BYTES, MAX_BACKUP_ENTRY_BYTES, memoryBackupInput,
   NativeBackupZipEntry, NativeBackupZipInput, NativeBackupZipStreamEntry, NativeBackupZipWriter, probeBackupHeader,
-  readBackupZipEntries, readBackupText, readBackupZipEntry, readBackupZipText, writeBackupJson, writeBackupZip,
+  NativeBackupZipReader, openBackupZip, readBackupText, readBackupZipEntry, readBackupZipText, writeBackupJson, writeBackupZip,
 } from './NativeBackupZip';
 import {
   backupAvifPreviewPath, backupImageIds, backupImagePath, copyBackupFile, removeBackupImage, stageBackupBlob,
-  stageBackupImageWithHeader, withBackupInput, writeBackupFile,
+  stageBackupImageWithHeader, withBackupInput,
 } from './NativeBackupFiles';
+import { NativeHistoryPublishedError } from './NativeFileSystem';
+import { readBackupIndex } from './NativeBackupIndex';
+import { writeBackupOutput } from './NativeBackupOutput';
 import { isHarmonyLowPerfDevice, yieldNativeTurn } from './NativeDevicePerf';
 
 const MANIFEST = 'manifest.json';
@@ -41,7 +58,16 @@ const SESSION_INDEX = 'chat_session_index.json';
 const USER = 'user.json';
 const VERSION = 3;
 const BACKUP_ORIGINAL_NOT_FOUND = 13900002;
+/** 导出时会话处于未加载或损坏不可读状态的错误标识码。 */
 export const NATIVE_BACKUP_UNREADABLE_CONVERSATION = 'NATIVE_BACKUP_UNREADABLE_CONVERSATION';
+/** 备份包规模超过当前设备非空库内存合并上限的错误标识码。 */
+export const NATIVE_BACKUP_MERGE_TOO_LARGE = 'NATIVE_BACKUP_MERGE_TOO_LARGE';
+/** 流式导出期间活跃会话集发生并发变更或取消的中止标识码。 */
+export const NATIVE_BACKUP_EXPORT_CHANGED = 'NATIVE_BACKUP_EXPORT_CHANGED';
+/** 空库超大备份流式恢复的数据源回调签名。 */
+export type NativeBackupFeed = (append: (session: NativeConversation) => Promise<void>,
+  allocateBlobId?: () => string) => Promise<number>;
+type LoadBackupSession = (id: string) => Promise<NativeConversation>;
 const MAX_INLINE_IMAGE_BYTES = 16 * 1024 * 1024;
 const MAX_PREVIEW_BYTES = 1024 * 1024;
 const MAX_EMBEDDED_ARCHIVE_BYTES = 16 * 1024 * 1024;
@@ -50,7 +76,7 @@ const ARCHIVE_TEXT_READ_CHUNK = 256 * 1024;
 const MAX_PORTABLE_SOURCES = 256;
 const MAX_PORTABLE_CITATIONS = 4_096;
 const SESSION_PATH_PATTERN = /^chat_sessions\/[^/]+\.json$/;
-const IMAGE_OWNER_PATTERN = /^chat_sessions\/([^/]+)_files\/[^/]/;
+const ORIGINAL_OWNER_PATTERN = /^chat_sessions\/([^/]+)_files\/[^/]/;
 const DAYS_IN_MONTH: number[] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const base64 = new util.Base64Helper();
 
@@ -66,6 +92,8 @@ interface ArchiveFile {
   inserted_at: string;
   export_path: string | null;
   is_image: boolean;
+  nuwa_exclude_from_memory?: boolean;
+  exclude_from_memory?: boolean;
   width?: number | null;
   height?: number | null;
 }
@@ -138,7 +166,7 @@ interface ArchiveIndexEntry extends ArchiveSummary {
   message_count: number;
 }
 
-interface ArchiveImage {
+interface ArchiveOriginal {
   path: string;
   bytes?: string;
   blobId?: string;
@@ -153,14 +181,15 @@ interface ArchivePreviewInfo {
   softwareAvifPreview?: boolean;
 }
 
-interface BackupImageSource {
-  retained?: ArchiveImage;
+interface BackupOriginalSource {
+  retained?: ArchiveOriginal;
   live?: NativeAttachment;
 }
 
 interface ArchiveOrigin {
   session: ArchiveSession;
-  images: ArchiveImage[];
+  // Historical storage field. Includes image and document originals, indexed by their full archive path.
+  images: ArchiveOriginal[];
   source?: ArchiveSourceReference;
 }
 
@@ -173,15 +202,17 @@ interface ArchiveSourceReference {
 interface PreparedSession {
   session: NativeConversation;
   origin?: ArchiveOrigin;
-  imagePaths: Map<string, string>;
-  hasImageFiles: boolean;
+  originalPaths: Map<string, string>;
+  hasFiles: boolean;
   fragmentsModified: boolean;
   archiveSize: number;
 }
 
+/** 备份合并完成后的最新会话状态、新增/更新计数及目录待同步标记。 */
 export interface NativeBackupMergeResult {
   history: NativeConversationState;
   importedCount: number;
+  pendingSync?: boolean;
 }
 
 function invalidArchive(): never {
@@ -192,8 +223,8 @@ function invalidTree(): never {
   throw new Error('历史备份中的对话分支无效。');
 }
 
-function invalidImages(): never {
-  throw new Error('历史备份中的图片原件没有匹配的附件记录。');
+function invalidOriginals(): never {
+  throw new Error('历史备份中的附件原件缺失或与记录不符。');
 }
 
 function filesPrefix(id: string): string {
@@ -225,6 +256,7 @@ function digit4(value: string, offset: number): number {
   return hi < 0 || lo < 0 ? -1 : hi * 100 + lo;
 }
 
+/** 严格解析 ISO-8601 时间戳字符串（校验闰年每个月天数与时区偏移，返回安全毫秒整数）。 */
 function parseArchiveTime(value: string): number | undefined {
   if (typeof value !== 'string') return undefined;
   const len = value.length;
@@ -368,35 +400,42 @@ function readableArchiveFragment(fragment: ArchiveFragment): boolean {
   }
 }
 
-function forEachArchiveImageFile(message: ArchiveMessage, visit: (file: ArchiveFile) => void): void {
+function forEachArchiveFile(message: ArchiveMessage, visit: (file: ArchiveFile) => void): void {
   for (const fragment of message.fragments) {
     if (fragment.type !== 'FILE') continue;
     for (const file of fragment.files ?? []) {
-      if (file.is_image) visit(file);
+      visit(file);
     }
   }
 }
 
-function registerArchiveImages(message: ArchiveMessage, sessionId: string, imagePaths: Map<string, string>): void {
-  forEachArchiveImageFile(message, (file: ArchiveFile): void => {
+function originalKey(file: ArchiveFile): string {
+  return JSON.stringify([file.id, file.file_name, file.file_size.toString(), file.is_image ? 'image' : 'document']);
+}
+
+function registerArchiveFiles(message: ArchiveMessage, sessionId: string, originalPaths: Map<string, string>): void {
+  forEachArchiveFile(message, (file: ArchiveFile): void => {
     if (file.export_path === null) return;
     const path = backupPath(file.export_path);
-    if (!path.startsWith(filesPrefix(sessionId)) || path.endsWith('/') ||
-      (imagePaths.has(path) && imagePaths.get(path) !== file.id)) {
-      invalidImages();
+    const key = originalKey(file);
+    const prefix = filesPrefix(sessionId);
+    if (!path.startsWith(prefix) || path.length === prefix.length || path.slice(prefix.length).includes('/') ||
+      (originalPaths.has(path) && originalPaths.get(path) !== key)) {
+      invalidOriginals();
     }
-    imagePaths.set(path, file.id);
+    file.export_path = path;
+    originalPaths.set(path, key);
   });
 }
 
-function archiveImagePaths(session: ArchiveSession): Map<string, string> {
+function archiveOriginalPaths(session: ArchiveSession): Map<string, string> {
   const paths = new Map<string, string>();
-  for (const message of session.messages) registerArchiveImages(message, session.id, paths);
+  for (const message of session.messages) registerArchiveFiles(message, session.id, paths);
   return paths;
 }
 
-function archiveImagesById(origin: ArchiveOrigin, paths: Map<string, string>): Map<string, ArchiveImage> {
-  const images = new Map<string, ArchiveImage>();
+function archiveOriginalsById(origin: ArchiveOrigin, paths: Map<string, string>): Map<string, ArchiveOriginal> {
+  const images = new Map<string, ArchiveOriginal>();
   for (const image of origin.images) {
     const id = paths.get(image.path);
     if (id && !images.has(id)) images.set(id, image);
@@ -413,6 +452,7 @@ function textFragments(message: ArchiveMessage, type: string): string {
     .join(type === 'RESPONSE' || type === 'TEMPLATE_RESPONSE' ? '' : '\n');
 }
 
+/** 读取归档会话中指定消息附带的 `TEMPLATE_RESPONSE` 模板提示文本（带单会话最近解析缓存）。 */
 export function nativeArchivedReplyTemplate(session: NativeConversation, messageId: string): string | undefined {
   if (!session.archiveJson) return undefined;
   if (recentTemplateArchive !== session.archiveJson) {
@@ -718,7 +758,12 @@ function exportReadLinks(message: ArchiveMessage, item: NativeConversationMessag
 function original(session: NativeConversation): ArchiveOrigin | undefined {
   if (!session.archiveJson) return undefined;
   try {
-    return JSON.parse(session.archiveJson) as ArchiveOrigin;
+    const candidate = JSON.parse(session.archiveJson) as ArchiveOrigin;
+    // A legacy blob reference list can still protect local files from cleanup.
+    // It cannot identify an archive, supply a message tree or authorize replacement.
+    if (!candidate?.session || !validId(candidate.session.id) ||
+      !Array.isArray(candidate.session.messages) || !Array.isArray(candidate.images)) return undefined;
+    return candidate;
   } catch {
     return undefined;
   }
@@ -744,8 +789,9 @@ function retainedArchiveFragments(fragments: ArchiveFragment[]): ArchiveFragment
   return retained;
 }
 
+/** 将超过内联阈值的巨型原始 `ArchiveSession` 流式落盘为 SHA-256 校验的独立文件，并在 `archiveJson` 中仅保留文件/模板骨架索引。 */
 async function retainArchiveOrigin(origin: ArchiveOrigin, archiveSize: number, context: common.UIAbilityContext,
-  staged: string[]): Promise<string> {
+  staged: string[], allocateBlobId?: () => string): Promise<string> {
   const digest = cryptoFramework.createMd('SHA256');
   let size = 0;
   const blobId = await stageBackupBlob(context, archiveSize,
@@ -754,7 +800,7 @@ async function retainArchiveOrigin(origin: ArchiveOrigin, archiveSize: number, c
         digest.updateSync({ data: chunk });
         size += chunk.byteLength;
         await write(chunk);
-      }));
+      }), allocateBlobId);
   staged.push(blobId);
   // Keep only the fragments needed for inline previews and merge when the full source is on disk.
   const metadata: ArchiveSession = {
@@ -775,44 +821,41 @@ async function retainArchiveOrigin(origin: ArchiveOrigin, archiveSize: number, c
   return JSON.stringify(record);
 }
 
+/** 加载会话对应的完整 `ArchiveOrigin`（若正文已卸载至独立 blob 文件则流式回读并校验文件长度与 SHA-256 摘要）。 */
 async function loadArchiveOrigin(context: common.UIAbilityContext, session: NativeConversation): Promise<ArchiveOrigin | undefined> {
   const metadata = original(session);
   const source = metadata?.source;
+  if (session.archiveJson && !metadata) return invalidArchive();
   if (!metadata || !source) return metadata;
-  try {
-    const path = backupImagePath(context, source.blobId);
-    const digest = cryptoFramework.createMd('SHA256');
-    return await withBackupInput<ArchiveOrigin>(path, async (input: NativeBackupZipInput): Promise<ArchiveOrigin> => {
-      if (input.size !== source.size) return invalidArchive();
-      const text = await readBackupText(input.size, async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
-        for (let offset = 0; offset < input.size; offset += ARCHIVE_TEXT_READ_CHUNK) {
-          const bytes = await input.read(offset, Math.min(input.size - offset, ARCHIVE_TEXT_READ_CHUNK));
-          digest.updateSync({ data: bytes });
-          await write(bytes);
-        }
-      });
-      if (base64.encodeToStringSync(digest.digestSync().data) !== source.digest) return invalidArchive();
-      const archived = JSON.parse(text) as ArchiveSession;
-      if (archived?.id !== metadata.session.id) return invalidArchive();
-      const images = archiveImagesById(metadata, archiveImagePaths(metadata.session));
-      // Image aliases repaired by a later import live in the current metadata.
-      if (images.size) {
-        for (const message of archived.messages) {
-          forEachArchiveImageFile(message, (file: ArchiveFile): void => {
-            if (!file.export_path) file.export_path = images.get(file.id)?.path ?? null;
-          });
-        }
+  const path = backupImagePath(context, source.blobId);
+  const digest = cryptoFramework.createMd('SHA256');
+  return await withBackupInput<ArchiveOrigin>(path, async (input: NativeBackupZipInput): Promise<ArchiveOrigin> => {
+    if (input.size !== source.size) return invalidArchive();
+    const text = await readBackupText(input.size, async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
+      for (let offset = 0; offset < input.size; offset += ARCHIVE_TEXT_READ_CHUNK) {
+        const bytes = await input.read(offset, Math.min(input.size - offset, ARCHIVE_TEXT_READ_CHUNK));
+        digest.updateSync({ data: bytes });
+        await write(bytes);
       }
-      return { session: archived, images: metadata.images };
     });
-  } catch {
-    // Fall back to exporting directly from session.messages if offloaded archive blob is missing/corrupt.
-    return undefined;
-  }
+    if (base64.encodeToStringSync(digest.digestSync().data) !== source.digest) return invalidArchive();
+    const archived = JSON.parse(text) as ArchiveSession;
+    if (archived?.id !== metadata.session.id) return invalidArchive();
+    const images = archiveOriginalsById(metadata, archiveOriginalPaths(metadata.session));
+    // Image aliases repaired by a later import live in the current metadata.
+    if (images.size) {
+      for (const message of archived.messages) {
+        forEachArchiveFile(message, (file: ArchiveFile): void => {
+          if (!file.export_path) file.export_path = images.get(originalKey(file))?.path ?? null;
+        });
+      }
+    }
+    return { session: archived, images: metadata.images };
+  });
 }
 
-function retainedImage(session: NativeConversation, item: NativeAttachment): ArchiveImage | undefined {
-  if (!item.isImage || !session.archiveJson) {
+function retainedOriginal(session: NativeConversation, item: NativeAttachment): ArchiveOriginal | undefined {
+  if (!session.archiveJson) {
     return undefined;
   }
   try {
@@ -826,12 +869,12 @@ function retainedImage(session: NativeConversation, item: NativeAttachment): Arc
           continue;
         }
         for (const file of fragment.files ?? []) {
-          if (!file.is_image || file.id !== (item.archiveId ?? item.id) ||
-            file.file_name !== item.name || !file.export_path) {
+          if (file.is_image !== item.isImage || file.id !== (item.archiveId ?? item.id) ||
+            file.file_name !== item.name || (file.file_size > 0 && file.file_size !== item.size) || !file.export_path) {
             continue;
           }
           const path = backupPath(file.export_path);
-          const found = archive.images.find((image: ArchiveImage): boolean => image.path === path);
+          const found = archive.images.find((image: ArchiveOriginal): boolean => image.path === path);
           if (found) {
             return found;
           }
@@ -844,9 +887,11 @@ function retainedImage(session: NativeConversation, item: NativeAttachment): Arc
   return undefined;
 }
 
+/** 同步获取已导入历史图片附件的本地文件 `file://` URI、现成 AVIF PNG 预览 URI 或 `<= 1 MiB` 安全内联 DataURL。 */
 export function importedAttachmentPreview(session: NativeConversation, item: NativeAttachment,
   context?: common.UIAbilityContext): string {
-  const image = retainedImage(session, item);
+  if (!item.isImage) return '';
+  const image = retainedOriginal(session, item);
   if (!image) {
     return '';
   }
@@ -872,9 +917,10 @@ export function importedAttachmentPreview(session: NativeConversation, item: Nat
   return '';
 }
 
+/** 获取已导入附件在 `nuwa-history-images` 中保留的本地物理原件路径（不存在时返回 `''`）。 */
 export function importedAttachmentOriginalPath(context: common.UIAbilityContext, session: NativeConversation,
   item: NativeAttachment): string {
-  const image = retainedImage(session, item);
+  const image = retainedOriginal(session, item);
   try {
     return image?.blobId ? backupImagePath(context, image.blobId) : '';
   } catch {
@@ -882,6 +928,7 @@ export function importedAttachmentOriginalPath(context: common.UIAbilityContext,
   }
 }
 
+/** 获取已导入附件保留原件的 `file://` URI（供原图查看或分享使用）。 */
 export function importedAttachmentOriginalUri(context: common.UIAbilityContext, session: NativeConversation,
   item: NativeAttachment): string {
   try {
@@ -901,9 +948,11 @@ async function fileBackedPreviewInfo(path: string): Promise<ArchivePreviewInfo> 
   });
 }
 
+/** 异步解析已导入图片附件的可渲染预览 URI（当设备无硬件 AVIF 解码器时按需调用软件解码生成 `.avif-preview.png`）。 */
 export async function resolveImportedAttachmentPreview(context: common.UIAbilityContext, session: NativeConversation,
   item: NativeAttachment): Promise<string> {
-  const retained = retainedImage(session, item);
+  if (!item.isImage) return '';
+  const retained = retainedOriginal(session, item);
   if (!retained?.blobId || !retained.size) return '';
   try {
     const path = backupImagePath(context, retained.blobId);
@@ -917,18 +966,20 @@ export async function resolveImportedAttachmentPreview(context: common.UIAbility
   }
 }
 
+/** 将仅存在于备份归档（`local === false`）的历史附件按需校验 CRC32 并水合转存至活跃聊天附件目录（供追问重发或重上传）。 */
 export async function hydrateImportedAttachment(context: common.UIAbilityContext, session: NativeConversation,
   item: NativeAttachment): Promise<NativeAttachment | null> {
   if (item.local) return null;
-  const image = retainedImage(session, item);
+  const image = retainedOriginal(session, item);
   if (!image) return null;
   const store = async (input: NativeBackupZipInput, checksum?: number): Promise<NativeAttachment | null> => {
     if (image.size !== undefined && input.size !== image.size) {
-      throw new Error('图片原件大小无效。');
+      throw new Error('附件原件大小无效。');
     }
     if (input.size === 0) return null;
     // Upload detection is independent of the inline preview's stricter format and dimension checks.
-    const mime = attachmentUploadImageMime(await input.read(0, Math.min(input.size, 16)));
+    const mime = item.isImage ? attachmentUploadImageMime(await input.read(0, Math.min(input.size, 16))) :
+      attachmentMime(item.name);
     return new NativeChatAttachments().storeOriginal(context, item, input, mime, checksum);
   };
   if (image.blobId) {
@@ -938,9 +989,86 @@ export async function hydrateImportedAttachment(context: common.UIAbilityContext
   if (!image.bytes || image.bytes.length > Math.ceil(MAX_INLINE_IMAGE_BYTES / 3) * 4) return null;
   const bytes = base64.decodeSync(image.bytes);
   if (image.crc !== undefined && backupZipChecksum(bytes) !== image.crc) {
-    throw new Error('图片原件校验失败。');
+    throw new Error('附件原件校验失败。');
   }
   return store(memoryBackupInput(bytes));
+}
+
+/**
+ * 计算历史归档保留文档原件的同步内容版本标识（基于 `blobId`/`crc`/内联字节 SHA-256 摘要），
+ * 供进程级规则原文缓存区分同 ID 的不同会话或不同内容归档原件；无法确认可靠版本时返回空串。
+ */
+export function importedAttachmentContentVersion(session: NativeConversation, item: NativeAttachment): string {
+  if (item.local) return '';
+  const source = retainedOriginal(session, item);
+  if (!source) return '';
+  if (source.blobId) {
+    return `blob:${source.blobId}:${source.size ?? item.size}:${source.crc ?? ''}:${source.path}`;
+  }
+  if (source.bytes !== undefined) {
+    try {
+      const md = cryptoFramework.createMd('SHA256');
+      md.updateSync({ data: backupUtf8(source.bytes) });
+      const digest = base64.encodeToStringSync(md.digestSync().data);
+      return `inline:${source.path}:${source.size ?? item.size}:${source.crc ?? ''}:${digest}`;
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+/** 结合磁盘 `stat` 校验归档原件的实时版本标识（文件被移除或修改时自动失效缓存）。 */
+export async function importedAttachmentLiveVersion(context: common.UIAbilityContext, session: NativeConversation,
+  item: NativeAttachment): Promise<string> {
+  const base = importedAttachmentContentVersion(session, item);
+  if (!base) return '';
+  const source = retainedOriginal(session, item);
+  if (!source?.blobId) return base;
+  try {
+    const stat = await fileIo.stat(backupImagePath(context, source.blobId));
+    if (typeof stat.mtime === 'number' && Number.isFinite(stat.mtime)) {
+      return `${base}:${stat.size}:${stat.mtime}`;
+    }
+    return base;
+  } catch {
+    return '';
+  }
+}
+
+/** 从历史归档保留的文档原件中提取供上下文记忆压缩使用的纯文本并返回完整性标记。 */
+export async function readImportedCompactionDocumentResult(context: common.UIAbilityContext, session: NativeConversation,
+  item: NativeAttachment, maxChars: number = 6_000): Promise<NativeDocumentTextReadResult> {
+  const empty: NativeDocumentTextReadResult = { text: null, complete: false };
+  if (item.local || item.excludeFromMemory || item.isImage) return empty;
+  const source = retainedOriginal(session, item);
+  if (!source) return empty;
+  const version = importedAttachmentContentVersion(session, item);
+  try {
+    if (source.blobId) {
+      const result = await withBackupInput<NativeDocumentTextReadResult>(backupImagePath(context, source.blobId),
+        async (input: NativeBackupZipInput): Promise<NativeDocumentTextReadResult> => {
+          if (input.size !== source.size) return empty;
+          return readNativeDocumentTextResult(input, item, maxChars);
+        });
+      if (version && result.text !== null) result.contentVersion = version;
+      return result;
+    }
+    if (!source.bytes || source.bytes.length > Math.ceil(MAX_INLINE_IMAGE_BYTES / 3) * 4) return empty;
+    const bytes = base64.decodeSync(source.bytes);
+    if (source.crc !== undefined && backupZipChecksum(bytes) !== source.crc) return empty;
+    const result = await readNativeDocumentTextResult(memoryBackupInput(bytes), item, maxChars);
+    if (version && result.text !== null) result.contentVersion = version;
+    return result;
+  } catch {
+    return empty;
+  }
+}
+
+/** 从历史归档保留的文档原件中提取供上下文记忆压缩使用的纯文本摘要（返回字符串的兼容入口）。 */
+export async function readImportedCompactionDocument(context: common.UIAbilityContext, session: NativeConversation,
+  item: NativeAttachment, maxChars: number = 6_000): Promise<string | null> {
+  return (await readImportedCompactionDocumentResult(context, session, item, maxChars)).text;
 }
 
 function nativeFiles(message: ArchiveMessage): NativeAttachment[] | undefined {
@@ -955,6 +1083,7 @@ function nativeFiles(message: ArchiveMessage): NativeAttachment[] | undefined {
         name: file.file_name,
         size: file.file_size,
         isImage: file.is_image,
+        excludeFromMemory: file.nuwa_exclude_from_memory === true || file.exclude_from_memory === true,
         mimeType: attachmentMime(file.file_name),
         purpose: attachmentPurpose(file.file_name, file.is_image),
         createdAt: timestamp(file.inserted_at),
@@ -966,6 +1095,17 @@ function nativeFiles(message: ArchiveMessage): NativeAttachment[] | undefined {
   return result.length > 0 ? result : undefined;
 }
 
+function archiveTemplateIds(messages: ArchiveMessage[]): Set<string> {
+  const ids = new Set<string>();
+  for (const item of messages) {
+    if (item.fragments.some((part: ArchiveFragment): boolean => part.type === 'TEMPLATE_RESPONSE')) {
+      ids.add(item.id.toString());
+    }
+  }
+  return ids;
+}
+
+/** 将单条 v3 `ArchiveSession` 校验并转换为客户端运行时 `NativeConversation`（校验消息父子角色交替树拓扑、还原引用源/工具时间轴/网页阅读记录与压缩记忆）。 */
 function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSession {
   validateSummary(source);
   if (!Array.isArray(source.messages)) {
@@ -976,8 +1116,8 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
       ? source.messages[source.messages.length - 1].id : 0;
   }
   const byId = new Map<string, NativeConversationMessage>();
-  const imagePaths = new Map<string, string>();
-  let hasImageFiles = false;
+  const originalPaths = new Map<string, string>();
+  let hasFiles = false;
   let fragmentsModified = false;
   let alreadySorted = true;
   for (let i = 0; i < source.messages.length; i++) {
@@ -997,13 +1137,13 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
       raw.fragments = filteredFrags;
       fragmentsModified = true;
     }
-    forEachArchiveImageFile(raw, (): void => { hasImageFiles = true; });
-    registerArchiveImages(raw, source.id, imagePaths);
+    forEachArchiveFile(raw, (): void => { hasFiles = true; });
+    registerArchiveFiles(raw, source.id, originalPaths);
     const id = raw.id.toString();
     const parentId = raw.parent_id === null ? null : raw.parent_id.toString();
     const parent = parentId === null ? undefined : byId.get(parentId);
     const role = raw.role === 'USER' ? 'user' : 'assistant';
-    if (byId.has(id) || (parentId === null ? role !== 'user' : !parent || parent.role === role)) {
+    if (byId.has(id) || (parentId !== null && (!parent || parent.role === role))) {
       return invalidTree();
     }
     const refused = role === 'assistant' && raw.status === 'CONTENT_FILTER';
@@ -1027,6 +1167,10 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
       prefillBlocks: role === 'assistant' ? importedPrefillBlocks(raw, refused) : undefined,
       files: nativeFiles(raw),
     };
+    // Character sessions begin with a standalone assistant greeting.
+    if (!parent && role === 'assistant' && (messages.length > 0 || !usableNativeReplyText(message))) {
+      return invalidTree();
+    }
     if (parent) {
       parent.selectedChildId = id;
     }
@@ -1050,41 +1194,8 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
     }
     root = current.id;
   }
-  let importedCompactions: NativeCompactionSpan[] | undefined = undefined;
-  if (Array.isArray(source.nuwa_compactions)) {
-    const validSpans: NativeCompactionSpan[] = [];
-    for (const rawSpan of source.nuwa_compactions) {
-      if (rawSpan && typeof rawSpan.id === 'string' && rawSpan.id &&
-        typeof rawSpan.startMessageId === 'string' && byId.has(rawSpan.startMessageId) &&
-        typeof rawSpan.endMessageId === 'string' && byId.has(rawSpan.endMessageId) &&
-        typeof rawSpan.title === 'string' && typeof rawSpan.summary === 'string' &&
-        Number.isSafeInteger(rawSpan.coveredRounds) && rawSpan.coveredRounds > 0) {
-        validSpans.push({
-          id: rawSpan.id,
-          startMessageId: rawSpan.startMessageId,
-          endMessageId: rawSpan.endMessageId,
-          coveredRounds: rawSpan.coveredRounds,
-          originalTokensEstimate: Number.isSafeInteger(rawSpan.originalTokensEstimate) && rawSpan.originalTokensEstimate >= 0
-            ? rawSpan.originalTokensEstimate : 0,
-          summaryTokensEstimate: Number.isSafeInteger(rawSpan.summaryTokensEstimate) && rawSpan.summaryTokensEstimate >= 0
-            ? rawSpan.summaryTokensEstimate : 0,
-          title: rawSpan.title,
-          summary: rawSpan.summary,
-          keywords: Array.isArray(rawSpan.keywords)
-            ? rawSpan.keywords.filter((kw: string): boolean => typeof kw === 'string') : undefined,
-          createdAt: Number.isFinite(rawSpan.createdAt) && rawSpan.createdAt >= 0 && rawSpan.createdAt <= 8_640_000_000_000_000
-            ? rawSpan.createdAt : Date.now(),
-          updatedAt: Number.isFinite(rawSpan.updatedAt) && rawSpan.updatedAt >= 0 && rawSpan.updatedAt <= 8_640_000_000_000_000
-            ? rawSpan.updatedAt : Date.now(),
-          source: rawSpan.source === 'auto' ? 'auto' : 'manual',
-          disabled: rawSpan.disabled === true ? true : undefined,
-        });
-      }
-    }
-    if (validSpans.length > 0) {
-      importedCompactions = validSpans;
-    }
-  }
+  const importedCompactions = source.nuwa_compactions?.length ?
+    validArchiveMemory(source.nuwa_compactions, messages, archiveTemplateIds(ordered)) : undefined;
   const createdAt = timestamp(source.inserted_at);
   const updatedAt = timestamp(source.updated_at);
   const parsedPinnedAt = typeof source.pinned_at === 'string' ? parseArchiveTime(source.pinned_at) : undefined;
@@ -1098,54 +1209,90 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
     rootMessageId: root,
     messages: messages,
     compactions: importedCompactions,
-    compactionsUpdatedAt: typeof source.nuwa_compactions_updated_at === 'number' &&
-      Number.isFinite(source.nuwa_compactions_updated_at) && source.nuwa_compactions_updated_at >= 0 &&
-      source.nuwa_compactions_updated_at <= 8_640_000_000_000_000 ? source.nuwa_compactions_updated_at : undefined,
-    autoCompact: source.nuwa_auto_compact === true ? true : undefined,
+    compactionsUpdatedAt: importedCompactions && validArchiveMillis(source.nuwa_compactions_updated_at) ?
+      source.nuwa_compactions_updated_at : undefined,
+    autoCompact: typeof source.nuwa_auto_compact === 'boolean' ? source.nuwa_auto_compact : undefined,
   };
   return {
-    session: session, origin: { session: source, images: [] }, imagePaths: imagePaths,
-    hasImageFiles: hasImageFiles, fragmentsModified: fragmentsModified, archiveSize: archiveSize,
+    session: session, origin: { session: source, images: [] }, originalPaths: originalPaths,
+    hasFiles: hasFiles, fragmentsModified: fragmentsModified, archiveSize: archiveSize,
   };
 }
 
-function addImageAlias(origin: ArchiveOrigin, image: ArchiveImage, path: string): void {
+// ZIP verification has established the byte count. Update both representations
+// together so re-export can still match the retained original by its full key.
+function restoreDocumentSizes(origin: ArchiveOrigin, session: NativeConversation): void {
+  const sizes = new Map<string, number>();
+  for (const entry of origin.images) {
+    if (entry.size && entry.size > 0) sizes.set(entry.path, entry.size);
+  }
+  const recovered = new Map<string, number>();
+  for (const message of origin.session.messages) {
+    forEachArchiveFile(message, (file: ArchiveFile): void => {
+      if (file.is_image || file.file_size !== 0 || !file.export_path) return;
+      const size = sizes.get(file.export_path);
+      if (!size) return;
+      recovered.set(originalKey(file), size);
+      file.file_size = size;
+    });
+  }
+  if (!recovered.size) return;
+  for (const message of session.messages) {
+    for (const item of message.files ?? []) {
+      if (!item.isImage && !item.size) item.size = recovered.get(localOriginalKey(item)) ?? 0;
+    }
+  }
+}
+
+function addOriginalAlias(origin: ArchiveOrigin, image: ArchiveOriginal, path: string): void {
   origin.images.push({ path: path, blobId: image.blobId, bytes: image.bytes, size: image.size,
     crc: image.crc, mimeType: image.mimeType, softwareAvifPreview: image.softwareAvifPreview });
 }
 
-function restoreArchiveImages(origin: ArchiveOrigin, imagePaths: Map<string, string>, images: Map<string, ArchiveImage>): boolean {
-  const localImages = archiveImagesById(origin, imagePaths);
-  const retainedPaths = new Set(origin.images.map((image: ArchiveImage): string => image.path));
+function restoreArchiveOriginals(origin: ArchiveOrigin, originalPaths: Map<string, string>, images: Map<string, ArchiveOriginal>): boolean {
+  const localImages = archiveOriginalsById(origin, originalPaths);
+  const retainedPaths = new Set(origin.images.map((image: ArchiveOriginal): string => image.path));
   const availablePaths = new Map<string, string>();
+  const declared = new Map<string, string>();
+  const actualSize = new Map<string, number>();
+  for (const entry of origin.images) {
+    if (entry.size !== undefined) actualSize.set(entry.path, entry.size);
+  }
   let restored = false;
-  imagePaths.forEach((id: string, path: string): void => {
+  originalPaths.forEach((id: string, path: string): void => {
     if (retainedPaths.has(path)) {
       availablePaths.set(id, path);
       return;
     }
     const image = localImages.get(id) ?? images.get(id);
     if (!image) return;
-    addImageAlias(origin, image, path);
+    addOriginalAlias(origin, image, path);
     availablePaths.set(id, path);
     restored = true;
   });
   for (const message of origin.session.messages) {
-    forEachArchiveImageFile(message, (file: ArchiveFile): void => {
-      if (file.export_path) return;
-      let path = availablePaths.get(file.id);
+    forEachArchiveFile(message, (file: ArchiveFile): void => {
+      const key = originalKey(file);
+      if (file.export_path) {
+        const size = actualSize.get(file.export_path);
+        if ((size !== undefined && (!size || (file.file_size > 0 && file.file_size !== size))) ||
+          (declared.has(key) && declared.get(key) !== file.export_path)) return invalidOriginals();
+        declared.set(key, file.export_path);
+        return;
+      }
+      let path = availablePaths.get(key);
       if (!path) {
-        const image = images.get(file.id);
+        const image = images.get(key);
         if (!image) return;
         const base = filesPrefix(origin.session.id) + safeFileName(file.id) + '_' + safeFileName(file.file_name);
         path = backupPath(base);
         let suffix = 1;
-        while (imagePaths.has(path)) {
+        while (originalPaths.has(path)) {
           path = backupPath(base + '_' + suffix++);
         }
-        imagePaths.set(path, file.id);
-        availablePaths.set(file.id, path);
-        addImageAlias(origin, image, path);
+        originalPaths.set(path, key);
+        availablePaths.set(key, path);
+        addOriginalAlias(origin, image, path);
       }
       file.export_path = path;
       restored = true;
@@ -1154,10 +1301,12 @@ function restoreArchiveImages(origin: ArchiveOrigin, imagePaths: Map<string, str
   return restored;
 }
 
+/** 从内存 `Uint8Array`（上限 64MiB）解码历史备份包为会话数组。 */
 export async function decodeChatBackup(bytes: Uint8Array): Promise<NativeConversation[]> {
   return readChatBackup(memoryBackupInput(bytes), undefined, MAX_BACKUP_BYTES);
 }
 
+/** 归一化 ZIP 条目路径：过滤 macOS `__MACOSX`/`.DS_Store`/`._*` 杂质并剥离用户二次打包产生的单层外包目录。 */
 function normalizeArchiveEntryPath(rawPath: string): string | null {
   if (!rawPath || rawPath.endsWith('/')) return null;
   if (rawPath.startsWith('__MACOSX/') || rawPath === '.DS_Store' || rawPath.endsWith('/.DS_Store')) {
@@ -1184,7 +1333,7 @@ function normalizeArchiveEntryPath(rawPath: string): string | null {
   return rawPath;
 }
 
-interface DirectJsonSessionsWrapper {
+interface DirectJsonSessionsWrapper extends ArchiveSession {
   sessions?: ArchiveSession[];
 }
 
@@ -1199,27 +1348,23 @@ async function readAllBackupUtf8(input: NativeBackupZipInput): Promise<string> {
   if (input.size > MAX_BACKUP_ENTRY_BYTES) {
     throw new Error('备份 JSON 文件体积超过 64 MB 的读取上限，请改用标准 ZIP 导出包。');
   }
-  const chunks: Uint8Array[] = [];
-  let offset = 0;
-  while (offset < input.size) {
-    const len = Math.min(ARCHIVE_TEXT_READ_CHUNK, input.size - offset);
-    const part = await input.read(offset, len);
-    if (part.length <= 0) break;
-    chunks.push(part);
-    offset += part.length;
-  }
-  const merged = new Uint8Array(offset);
-  let cursor = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    merged.set(chunks[i], cursor);
-    cursor += chunks[i].length;
-  }
-  return stripUtf8Bom(backupText(merged));
+  const text = await readBackupText(input.size, async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
+    for (let offset = 0; offset < input.size; offset += ARCHIVE_TEXT_READ_CHUNK) {
+      const len = Math.min(ARCHIVE_TEXT_READ_CHUNK, input.size - offset);
+      const chunk = await input.read(offset, len);
+      if (chunk.length !== len) return invalidArchive();
+      await write(chunk);
+    }
+  });
+  return stripUtf8Bom(text);
 }
 
 async function readDirectJsonChatBackup(input: NativeBackupZipInput,
   onVerified?: () => Promise<void>,
   onProgress?: (sessions: number, images: number) => void): Promise<NativeConversation[]> {
+  if (isHarmonyLowPerfDevice() && input.size > backupMergeByteLimit()) {
+    throw new Error('本机单次 JSON 导入上限为 16 MB，请改用标准 ZIP 备份。');
+  }
   const rawText = (await readAllBackupUtf8(input)).trim();
   if (!rawText) {
     throw new Error('未在该 JSON / .nuwa 文件中找到可识别的对话记录。');
@@ -1245,7 +1390,7 @@ async function readDirectJsonChatBackup(input: NativeBackupZipInput,
           }
         }
       } else {
-        const single = JSON.parse(rawText) as ArchiveSession;
+        const single = obj;
         if (single && validId(single.id) && Array.isArray(single.messages)) {
           parsedList.push(single);
         }
@@ -1257,20 +1402,25 @@ async function readDirectJsonChatBackup(input: NativeBackupZipInput,
   if (parsedList.length === 0) {
     throw new Error('未在该 JSON / .nuwa 文件中找到可识别的 DeepSeek 或 Nuwa 对话记录（若为接口报错 JSON，请重新导出或使用「一键迁移」）。');
   }
+  if (parsedList.length > backupMergeSessionLimit()) {
+    throw new Error('单个 JSON 中的对话过多，请改用标准 ZIP 备份。');
+  }
   await onVerified?.();
   const out: NativeConversation[] = [];
   const seen = new Set<string>();
   for (let i = 0; i < parsedList.length; i++) {
     const item = parsedList[i];
     if (seen.has(item.id)) continue;
+    let prepared: PreparedSession;
     try {
-      const prepared = nativeSession(item, rawText.length);
-      seen.add(item.id);
-      out.push(prepared.session);
-      onProgress?.(out.length, 0);
+      prepared = nativeSession(item, rawText.length);
     } catch {
-      // Skip malformed session without blocking remaining valid sessions.
+      // Skip malformed session without swallowing cancellation or a failed callback.
+      continue;
     }
+    seen.add(item.id);
+    out.push(prepared.session);
+    onProgress?.(out.length, 0);
   }
   if (out.length === 0) {
     throw new Error('未在该 JSON / .nuwa 文件中找到可识别的 DeepSeek 或 Nuwa 对话记录。');
@@ -1278,23 +1428,171 @@ async function readDirectJsonChatBackup(input: NativeBackupZipInput,
   return out;
 }
 
+/** 返回当前设备档位允许单次内存合并的最大会话数（低配设备 4096，标准设备 16384）。 */
+export function backupMergeSessionLimit(): number {
+  return isHarmonyLowPerfDevice() ? 4096 : 16_384;
+}
+
+/** 返回当前设备档位允许单次内存合并的最大会话 JSON 累计字节数（低配设备 16MiB，标准设备 64MiB）。 */
+export function backupMergeByteLimit(): number {
+  return isHarmonyLowPerfDevice() ? MAX_BACKUP_BYTES / 4 : MAX_BACKUP_BYTES;
+}
+
+/**
+ * 备份 ZIP 目录预扫描规划器：校验单一根目录前缀、统计会话与附件规模是否超出内存合并阈值，并将 `manifest.json`、索引及附件原件调度在会话正文之前优先处理。
+ */
+class BackupPlan {
+  sessions: number = 0;
+  images: number = 0;
+  private bodyBytes: number = 0;
+  private metadataChars: number = 0;
+  private root?: string;
+  private readonly low: boolean = isHarmonyLowPerfDevice();
+
+  inspect(name: string, size: number): boolean {
+    const path = normalizeArchiveEntryPath(name);
+    if (!path) return false;
+    const session = SESSION_PATH_PATTERN.test(path);
+    const image = ORIGINAL_OWNER_PATTERN.test(path);
+    if (!session && !image && path !== MANIFEST && path !== SESSION_INDEX) return false;
+    const root = name.slice(0, name.length - path.length);
+    if (this.root !== undefined && this.root !== root) return invalidArchive();
+    this.root = root;
+    if ((session || image) && size > MAX_BACKUP_ENTRY_BYTES) {
+      throw new Error('单个备份条目超过 64 MB 的内存读取上限。');
+    }
+    if (session) {
+      if (this.low && size > backupMergeByteLimit()) {
+        throw new Error('本机无法一次处理超过 16 MB 的单个会话。请在内存更大的设备上导入。');
+      }
+      this.sessions++;
+      this.bodyBytes += size;
+    } else if (image) {
+      this.images++;
+      if (this.images > (this.low ? 16_384 : 65_536)) throw new Error('备份中的附件数量超过本机的单次导入上限。');
+    }
+    // Stage originals and validate metadata before the first body, even when
+    // the producer put chat_session_index.json and the images last.
+    return !session;
+  }
+
+  accountMetadata(session: NativeConversation): void {
+    // The storage index owns a summary for every row even when its body is
+    // offloaded. Keep pathological titles from consuming the entire heap.
+    this.metadataChars += session.id.length + session.title.length;
+    if (this.metadataChars > (this.low ? MAX_BACKUP_BYTES / 2 : MAX_BACKUP_BYTES)) {
+      throw new Error('会话标题和标识总量超过本机目录容量，请分批导入。');
+    }
+  }
+
+  large(): boolean {
+    return this.sessions > backupMergeSessionLimit() ||
+      this.bodyBytes > backupMergeByteLimit() ||
+      this.images > (this.low ? 4096 : 8192);
+  }
+}
+
+async function readStagedOriginal(context: common.UIAbilityContext, entry: NativeBackupZipStreamEntry,
+  path: string, staged: string[], allocateBlobId?: () => string): Promise<ArchiveOriginal> {
+  const image = await stageBackupImageWithHeader(context, entry, 64 * 1024, allocateBlobId);
+  staged.push(image.id);
+  const imgPath = backupImagePath(context, image.id);
+  const mimeType = await fileAttachmentRasterMime(imgPath, image.header);
+  const softwareAvifPreview = !mimeType && attachmentUploadImageMime(image.header) === 'image/avif';
+  return { path: path, blobId: image.id, size: entry.size, crc: entry.crc,
+    mimeType: mimeType, softwareAvifPreview: softwareAvifPreview || undefined };
+}
+
+/** 空库大备份单遍流式恢复器：边解压暂存原件与校验会话索引计数，边逐条转换会话回调 `append` 落盘，不在内存中积压历史会话数组。 */
+async function streamChatBackup(context: common.UIAbilityContext, reader: NativeBackupZipReader, plan: BackupPlan,
+  staged: string[], append: (session: NativeConversation) => Promise<void>, allocateBlobId?: () => string,
+  onProgress?: (sessions: number, images: number) => void): Promise<number> {
+  const originals = new Map<string, ArchiveOriginal>();
+  const embeddedLimit = isHarmonyLowPerfDevice() ? MAX_EMBEDDED_ARCHIVE_BYTES_LOW_PERF : MAX_EMBEDDED_ARCHIVE_BYTES;
+  let counts: Map<string, number> | undefined;
+  let total = 0;
+  let images = 0;
+  let lastProgress = 0;
+  const report = (): void => {
+    if (onProgress && Date.now() - lastProgress >= 100) {
+      lastProgress = Date.now();
+      onProgress(total, images);
+    }
+  };
+  await reader.read(async (entry: NativeBackupZipStreamEntry): Promise<void> => {
+    const path = normalizeArchiveEntryPath(entry.name);
+    if (!path) return;
+    if (path === MANIFEST) {
+      const header = JSON.parse(await readBackupZipText(entry, 256 * 1024)) as ArchiveManifest;
+      if (header?.export_format_version !== VERSION) {
+        throw new Error('暂不支持此备份版本，请选择第 3 版历史备份。');
+      }
+    } else if (path === SESSION_INDEX) {
+      counts = await readBackupIndex(entry, plan.sessions);
+    } else if (ORIGINAL_OWNER_PATTERN.test(path)) {
+      originals.set(path, await readStagedOriginal(context, entry, path, staged, allocateBlobId));
+      images++;
+      report();
+    } else if (SESSION_PATH_PATTERN.test(path)) {
+      const raw = await readBackupZipText(entry);
+      const source = JSON.parse(raw) as ArchiveSession;
+      if (!source || !validId(source.id) || sessionPath(source.id) !== path ||
+        !Array.isArray(source.messages) || (counts && counts.get(source.id) !== source.messages.length)) {
+        return invalidArchive();
+      }
+      counts?.delete(source.id);
+      const prepared = nativeSession(source, entry.size);
+      plan.accountMetadata(prepared.session);
+      const origin = prepared.origin;
+      if (!origin || prepared.fragmentsModified) return invalidArchive();
+      if (prepared.hasFiles) {
+        const imagesById = new Map<string, ArchiveOriginal>();
+        prepared.originalPaths.forEach((id: string, path: string): void => {
+          const image = originals.get(path);
+          if (!image) return invalidOriginals();
+          origin.images.push(image);
+          imagesById.set(id, image);
+          originals.delete(path);
+        });
+        restoreArchiveOriginals(origin, prepared.originalPaths, imagesById);
+        restoreDocumentSizes(origin, prepared.session);
+      }
+      prepared.session.archiveJson = entry.size > embeddedLimit ?
+        await retainArchiveOrigin(origin, entry.size, context, staged, allocateBlobId) :
+        (prepared.hasFiles ? JSON.stringify(origin) : '{"session":' + raw + ',"images":[]}');
+      await append(prepared.session);
+      total++;
+      report();
+    }
+  });
+  if (!total || total !== plan.sessions || counts?.size) return invalidArchive();
+  if (images !== plan.images || originals.size) return invalidOriginals();
+  onProgress?.(total, images);
+  return total;
+}
+
+/** 读取并校验中小型 ZIP 或裸 JSON/`.nuwa` 备份源为内存 `NativeConversation[]` 列表。 */
 async function readChatBackup(input: NativeBackupZipInput, context?: common.UIAbilityContext,
   limit?: number, onVerified?: () => Promise<void>,
-  onProgress?: (sessions: number, images: number) => void): Promise<NativeConversation[]> {
+  onProgress?: (sessions: number, images: number) => void, staged: string[] = []): Promise<NativeConversation[]> {
   const headerProbe = await probeBackupHeader(input);
   if (headerProbe.kind === 'json') {
     return readDirectJsonChatBackup(input, onVerified, onProgress);
   }
+  const plan = new BackupPlan();
+  const reader = await openBackupZip(input, limit,
+    (name: string, size: number): boolean => plan.inspect(name, size), headerProbe);
+  if (plan.large()) throw new Error(NATIVE_BACKUP_MERGE_TOO_LARGE);
   const sessions: PreparedSession[] = [];
   const ids = new Set<string>();
-  const loadedImagesByPath = new Map<string, ArchiveImage>();
-  const staged: string[] = [];
+  const loadedImagesByPath = new Map<string, ArchiveOriginal>();
   const embeddedArchiveLimit = isHarmonyLowPerfDevice() ?
     MAX_EMBEDDED_ARCHIVE_BYTES_LOW_PERF : MAX_EMBEDDED_ARCHIVE_BYTES;
   let inlineBytes = 0;
   let manifest = false;
   let verifiedFired = false;
   let sessionEntryAttempts = 0;
+  let recoveredCounts: Map<string, number> | undefined;
   let lastProgressAt = 0;
   const emitProgress = (force: boolean = false): void => {
     if (!onProgress) return;
@@ -1304,134 +1602,124 @@ async function readChatBackup(input: NativeBackupZipInput, context?: common.UIAb
       onProgress(sessions.length, loadedImagesByPath.size);
     }
   };
-  try {
-    await readBackupZipEntries(input, async (entry: NativeBackupZipStreamEntry): Promise<void> => {
-      const path = normalizeArchiveEntryPath(entry.name);
-      if (path === null) {
-        return;
+  await reader.read(async (entry: NativeBackupZipStreamEntry): Promise<void> => {
+    const path = normalizeArchiveEntryPath(entry.name);
+    if (path === null) {
+      return;
+    }
+    if (path === MANIFEST) {
+      const header = JSON.parse(await readBackupZipText(entry, 256 * 1024)) as ArchiveManifest;
+      if (header?.export_format_version !== VERSION) {
+        throw new Error('暂不支持此备份版本，请选择第 3 版历史备份。');
       }
-      if (path === MANIFEST) {
-        const header = JSON.parse(await readBackupZipText(entry, 256 * 1024)) as ArchiveManifest;
-        if (header?.export_format_version !== VERSION) {
-          throw new Error('暂不支持此备份版本，请选择第 3 版历史备份。');
-        }
-        manifest = true;
-        if (!verifiedFired) {
-          verifiedFired = true;
-          await onVerified?.();
-        }
-        return;
+      manifest = true;
+      if (!verifiedFired) {
+        verifiedFired = true;
+        await onVerified?.();
       }
-      if (path === USER || path === 'yejian_meta.json' || path.startsWith('yejian/') || path === SESSION_INDEX) {
-        return;
-      }
-      if (SESSION_PATH_PATTERN.test(path)) {
-        sessionEntryAttempts++;
-        try {
-          const rawText = await readBackupZipText(entry);
-          const parsedSession = JSON.parse(rawText) as ArchiveSession;
-          if (!parsedSession || !validId(parsedSession.id) || sessionPath(parsedSession.id) !== path ||
-            ids.has(parsedSession.id)) {
-            return;
-          }
-          const prepared = nativeSession(parsedSession, entry.size);
-          if (!prepared.hasImageFiles && prepared.origin) {
-            prepared.session.archiveJson = context && prepared.archiveSize > embeddedArchiveLimit ?
-              await retainArchiveOrigin(prepared.origin, prepared.archiveSize, context, staged) :
-              (!prepared.fragmentsModified ? '{"session":' + rawText + ',"images":[]}' : JSON.stringify(prepared.origin));
-            prepared.origin = undefined;
-          }
-          sessions.push(prepared);
-          ids.add(parsedSession.id);
-          emitProgress();
-        } catch (err) {
-          const msg = (err as Error)?.message ?? '';
-          if (msg.includes('64 MB') || msg.includes('存储空间不足')) {
-            throw err as Error;
-          }
-          // Skip individual corrupted/malformed session JSON so remaining healthy sessions still import.
-        }
-        return;
-      }
-      const imageOwner = IMAGE_OWNER_PATTERN.exec(path)?.[1];
-      if (!imageOwner) {
-        // Ignore unrecognized benign extra files in re-zipped archives.
-        return;
-      }
-      if (loadedImagesByPath.has(path)) {
-        return;
-      }
+      return;
+    }
+    if (path === SESSION_INDEX && !reader.complete) {
+      recoveredCounts = await readBackupIndex(entry, plan.sessions);
+      return;
+    }
+    if (path === USER || path === 'yejian_meta.json' || path.startsWith('yejian/') || path === SESSION_INDEX) {
+      return;
+    }
+    if (SESSION_PATH_PATTERN.test(path)) {
+      sessionEntryAttempts++;
+      const rawText = await readBackupZipText(entry);
+      let prepared: PreparedSession;
       try {
-        if (context) {
-          const stagedImg = await stageBackupImageWithHeader(context, entry, 64 * 1024);
-          staged.push(stagedImg.id);
-          const imgPath = backupImagePath(context, stagedImg.id);
-          const mimeType = await fileAttachmentRasterMime(imgPath, stagedImg.header);
-          const softwareAvifPreview = !mimeType && attachmentUploadImageMime(stagedImg.header) === 'image/avif';
-          loadedImagesByPath.set(path, { path: path, blobId: stagedImg.id, size: entry.size, crc: entry.crc,
-            mimeType: mimeType, softwareAvifPreview: softwareAvifPreview || undefined });
-        } else {
-          inlineBytes += entry.size;
-          if (inlineBytes > MAX_INLINE_IMAGE_BYTES) {
-            throw new Error('图片原件超过 16 MB，请使用应用中的文件导入。');
-          }
-          const bytes = await readBackupZipEntry(entry);
-          loadedImagesByPath.set(path, { path: path, bytes: base64.encodeToStringSync(bytes), size: entry.size, crc: entry.crc });
-        }
-        emitProgress();
-      } catch (err) {
-        const msg = (err as Error)?.message ?? '';
-        if (msg.includes('64 MB') || msg.includes('16 MB') || msg.includes('存储空间不足')) {
-          throw err as Error;
-        }
-        // Skip individually corrupted image entry without aborting healthy conversations.
+        const source = JSON.parse(rawText) as ArchiveSession;
+        if (!source || !validId(source.id) || sessionPath(source.id) !== path || ids.has(source.id)) return;
+        prepared = nativeSession(source, entry.size);
+      } catch {
+        // Legacy small imports allow isolated malformed JSON. Never catch
+        // stream verification, staging I/O or callback failures here.
+        return;
       }
-    }, limit);
-    emitProgress(true);
-    if (!manifest && sessions.length === 0) {
-      throw new Error('无法识别历史备份。请选择 DeepSeek 或 Nuwa 的 ZIP 备份。');
-    }
-    if (sessionEntryAttempts > 0 && sessions.length === 0) {
-      return invalidArchive();
-    }
-    if (!verifiedFired) {
-      verifiedFired = true;
-      await onVerified?.();
-    }
-    const imported: NativeConversation[] = [];
-    let lastYieldAt = Date.now();
-    for (let i = 0; i < sessions.length; i++) {
-      const prepared = sessions[i];
-      if (prepared.origin) {
-        // Build strictly session-scoped image map keyed by file.id from exact export_path to avoid cross-session collisions.
-        const sessionImages = new Map<string, ArchiveImage>();
-        prepared.imagePaths.forEach((fileId: string, imgPath: string): void => {
-          const found = loadedImagesByPath.get(imgPath);
-          if (found && !sessionImages.has(fileId)) {
-            sessionImages.set(fileId, found);
-          }
-        });
-        restoreArchiveImages(prepared.origin, prepared.imagePaths, sessionImages);
+      if (!prepared.hasFiles && prepared.origin) {
         prepared.session.archiveJson = context && prepared.archiveSize > embeddedArchiveLimit ?
           await retainArchiveOrigin(prepared.origin, prepared.archiveSize, context, staged) :
-          JSON.stringify(prepared.origin);
+          (!prepared.fragmentsModified ? '{"session":' + rawText + ',"images":[]}' : JSON.stringify(prepared.origin));
         prepared.origin = undefined;
       }
-      imported.push(prepared.session);
-      if ((i & 0x0f) === 0x0f && Date.now() - lastYieldAt >= 20) {
-        await yieldNativeTurn();
-        lastYieldAt = Date.now();
-      }
+      sessions.push(prepared);
+      ids.add(prepared.session.id);
+      emitProgress();
+      return;
     }
-    return imported;
-  } catch (error) {
+    const imageOwner = ORIGINAL_OWNER_PATTERN.exec(path)?.[1];
+    if (!imageOwner) {
+      // Ignore unrecognized benign extra files in re-zipped archives.
+      return;
+    }
+    if (loadedImagesByPath.has(path)) {
+      return;
+    }
     if (context) {
-      for (const id of staged) {
-        await removeBackupImage(context, id);
+      loadedImagesByPath.set(path, await readStagedOriginal(context, entry, path, staged));
+    } else {
+      inlineBytes += entry.size;
+      if (inlineBytes > MAX_INLINE_IMAGE_BYTES) {
+        throw new Error('附件原件超过 16 MB，请使用应用中的文件导入。');
+      }
+      const bytes = await readBackupZipEntry(entry);
+      loadedImagesByPath.set(path, { path: path, bytes: base64.encodeToStringSync(bytes), size: entry.size, crc: entry.crc });
+    }
+    emitProgress();
+  });
+  emitProgress(true);
+  if (!manifest && sessions.length === 0) {
+    throw new Error('无法识别历史备份。请选择 DeepSeek 或 Nuwa 的 ZIP 备份。');
+  }
+  if (sessionEntryAttempts > 0 && sessions.length === 0) return invalidArchive();
+  if (!reader.complete) {
+    if (sessions.length !== plan.sessions) return invalidArchive();
+    for (const prepared of sessions) {
+      if (recoveredCounts && recoveredCounts.get(prepared.session.id) !== prepared.session.messages.length) {
+        return invalidArchive();
       }
     }
-    throw error as Error;
   }
+  if (!verifiedFired) {
+    verifiedFired = true;
+    await onVerified?.();
+  }
+  const imported: NativeConversation[] = [];
+  let lastYieldAt = Date.now();
+  for (let i = 0; i < sessions.length; i++) {
+    const prepared = sessions[i];
+    if (prepared.origin) {
+      const origin = prepared.origin;
+      const originals = new Map<string, ArchiveOriginal>();
+      prepared.originalPaths.forEach((key: string, path: string): void => {
+        const found = loadedImagesByPath.get(path);
+        if (!found) return invalidOriginals();
+        origin.images.push(found);
+        originals.set(key, found);
+        loadedImagesByPath.delete(path);
+      });
+      restoreArchiveOriginals(origin, prepared.originalPaths, originals);
+      restoreDocumentSizes(origin, prepared.session);
+      prepared.session.archiveJson = context && prepared.archiveSize > embeddedArchiveLimit ?
+        await retainArchiveOrigin(prepared.origin, prepared.archiveSize, context, staged) :
+        JSON.stringify(prepared.origin);
+      prepared.origin = undefined;
+    }
+    imported.push(prepared.session);
+    if ((i & 0x0f) === 0x0f && Date.now() - lastYieldAt >= 20) {
+      await yieldNativeTurn();
+      lastYieldAt = Date.now();
+    }
+  }
+  if (context) {
+    for (const image of loadedImagesByPath.values()) {
+      if (image.blobId) await removeBackupImage(context, image.blobId).catch(() => {});
+    }
+  }
+  return imported;
 }
 
 function updateText(message: ArchiveMessage, type: string, value: string): void {
@@ -1466,54 +1754,73 @@ function updateText(message: ArchiveMessage, type: string, value: string): void 
   }
 }
 
-function rewriteImagePath(path: string, source: string, target: string): string {
+function rewriteOriginalPath(path: string, source: string, target: string): string {
   const prefix = filesPrefix(source);
   const normalized = backupPath(path);
   if (!normalized.startsWith(prefix)) {
-    return invalidImages();
+    return invalidOriginals();
   }
   return filesPrefix(target) + normalized.slice(prefix.length);
 }
 
 function safeFileName(name: string): string {
-  const safe = name.replace(/[/\\\0]/g, '_');
-  return safe && safe !== '.' && safe !== '..' ? safe : 'unnamed';
+  const safe = name.normalize('NFC').replace(/[/\\:*?"<>|\x00-\x1f\x7f]/g, '_').replace(/[ .]+$/g, '');
+  return safe || 'unnamed';
+}
+
+function localOriginalKey(item: NativeAttachment): string {
+  return JSON.stringify([item.archiveId ?? item.id, item.name, item.size.toString(), item.isImage ? 'image' : 'document']);
 }
 
 function outgoingFile(item: NativeAttachment, sessionId: string, originalFiles: Map<string, ArchiveFile>,
-  sourceId: string, images: Map<string, BackupImageSource>): ArchiveFile {
-  const existing = originalFiles.get(item.archiveId ?? item.id);
-  if (existing) {
-    const retained = JSON.parse(JSON.stringify(existing)) as ArchiveFile;
-    if (retained.is_image && retained.export_path) {
-      retained.export_path = rewriteImagePath(retained.export_path, sourceId, sessionId);
-    }
-    return retained;
-  }
-  let path: string | null = null;
-  if (item.isImage && item.local) {
-    path = backupPath(filesPrefix(sessionId) + safeFileName(item.id) + '_' + safeFileName(item.name));
-    images.set(path, { live: item });
-  }
-  return {
-    id: item.id,
+  sourceId: string, images: Map<string, BackupOriginalSource>, includeDocuments: boolean): ArchiveFile {
+  const key = localOriginalKey(item);
+  const existing = originalFiles.get(key);
+  const file: ArchiveFile = existing ? JSON.parse(JSON.stringify(existing)) as ArchiveFile : {
+    id: item.archiveId ?? item.id,
     file_name: item.name,
     file_size: item.size,
     token_usage: null,
     inserted_at: archiveDate(item.createdAt),
-    export_path: path,
+    export_path: null,
     is_image: item.isImage,
     width: null,
     height: null,
   };
+  file.nuwa_exclude_from_memory = item.excludeFromMemory === true ? true : undefined;
+  file.exclude_from_memory = undefined;
+  if (!item.isImage && !includeDocuments) {
+    file.export_path = null;
+    return file;
+  }
+  if (file.export_path) {
+    const path = rewriteOriginalPath(file.export_path, sourceId, sessionId);
+    // Older versions retained document metadata but discarded its ZIP entry.
+    if (item.isImage || images.has(path)) {
+      file.export_path = path;
+      return file;
+    }
+    file.export_path = null;
+  }
+  if (item.local) {
+    const base = filesPrefix(sessionId) + safeFileName(item.id) + '_' + safeFileName(item.name);
+    let path = backupPath(base);
+    let suffix = 1;
+    while (images.has(path) && images.get(path)?.live?.id !== item.id) path = backupPath(base + '_' + suffix++);
+    images.set(path, { live: item });
+    file.export_path = path;
+  }
+  return file;
 }
 
-function archiveSession(session: NativeConversation, images: Map<string, BackupImageSource>,
-  locale: NativeLocale = 'zh-CN', previous: ArchiveOrigin | undefined = original(session)): ArchiveSession {
-  if (session.unreadable) {
+/** 将运行时 `NativeConversation` 逆向合成为 v3 `ArchiveSession`（无损合并 `previous` 原始片段、引用角标、工具时间轴、拒答/错误模板及重映射后的压缩记忆）。 */
+function archiveSession(session: NativeConversation, images: Map<string, BackupOriginalSource>,
+  locale: NativeLocale = 'zh-CN', previous: ArchiveOrigin | undefined = original(session),
+  includeDocuments: boolean = false): ArchiveSession {
+  if (session.unreadable || session.unloaded) {
     throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
   }
-  if (!validId(session.id) || previous?.source) {
+  if (!validId(session.id) || previous?.source || (session.archiveJson && !previous)) {
     return invalidArchive();
   }
   const sourceId = previous?.session.id ?? session.id;
@@ -1525,13 +1832,13 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupI
       for (const fragment of message.fragments) {
         if (fragment.type === 'FILE') {
           for (const file of fragment.files ?? []) {
-            originalFiles.set(file.id, JSON.parse(JSON.stringify(file)) as ArchiveFile);
+            originalFiles.set(originalKey(file), file);
           }
         }
       }
     }
     for (const image of previous.images) {
-      const path = rewriteImagePath(image.path, sourceId, session.id);
+      const path = rewriteOriginalPath(image.path, sourceId, session.id);
       images.set(path, { retained: image });
     }
   }
@@ -1573,18 +1880,6 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupI
         message.status = archiveStatus(item.status, item.stopReason);
       }
       message.inserted_at = archiveDate(item.createdAt, message.inserted_at);
-      if (sourceId !== session.id) {
-        for (const fragment of message.fragments) {
-          if (fragment.type !== 'FILE') {
-            continue;
-          }
-          for (const file of fragment.files ?? []) {
-            if (file.is_image && file.export_path) {
-              file.export_path = rewriteImagePath(file.export_path, sourceId, session.id);
-            }
-          }
-        }
-      }
     }
     if (role === 'ASSISTANT') {
       message.thinking_enabled = item.thinking ?? message.thinking_enabled;
@@ -1609,9 +1904,20 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupI
         }
       }
     }
-    if (!preexisting && item.files?.length) {
-      const files = item.files.map((file: NativeAttachment): ArchiveFile =>
-        outgoingFile(file, session.id, originalFiles, sourceId, images));
+    const files = (item.files ?? []).map((file: NativeAttachment): ArchiveFile =>
+      outgoingFile(file, session.id, originalFiles, sourceId, images, includeDocuments));
+    if (preexisting) {
+      // Preserve the producer's fragment positions and private fields, but only
+      // publish originals for the files still referenced by this live message.
+      let cursor = 0;
+      for (const fragment of message.fragments) {
+        if (fragment.type !== 'FILE') continue;
+        const end = cursor + (fragment.files?.length ?? 0);
+        fragment.files = files.slice(cursor, end);
+        cursor = end;
+      }
+      if (cursor < files.length) message.fragments.push({ type: 'FILE', files: files.slice(cursor) });
+    } else if (files.length) {
       message.fragments.push({ type: 'FILE', files: files });
     }
     ids.set(item.id, index + 1);
@@ -1631,36 +1937,22 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupI
   backup.inserted_at = archiveDate(session.createdAt, backup.inserted_at);
   backup.updated_at = archiveDate(session.updatedAt, backup.updated_at);
   backup.messages = messages;
-  if (session.compactions && session.compactions.length > 0) {
-    const exportedSpans: NativeCompactionSpan[] = [];
-    for (const span of session.compactions) {
-      const startNum = ids.get(span.startMessageId);
-      const endNum = ids.get(span.endMessageId);
-      if (startNum !== undefined && endNum !== undefined) {
-        exportedSpans.push({
-          id: span.id,
-          startMessageId: startNum.toString(),
-          endMessageId: endNum.toString(),
-          coveredRounds: span.coveredRounds,
-          originalTokensEstimate: span.originalTokensEstimate,
-          summaryTokensEstimate: span.summaryTokensEstimate,
-          title: span.title,
-          summary: span.summary,
-          keywords: span.keywords ? span.keywords.slice() : undefined,
-          createdAt: span.createdAt,
-          updatedAt: span.updatedAt,
-          source: span.source,
-          disabled: span.disabled,
-        });
-      }
-    }
-    backup.nuwa_compactions = exportedSpans.length > 0 ? exportedSpans : undefined;
-    backup.nuwa_compactions_updated_at = exportedSpans.length > 0 ? session.compactionsUpdatedAt : undefined;
+  if (session.compactions?.length) {
+    const mapping = new Map<string, string>();
+    ids.forEach((id: number, key: string): void => { mapping.set(key, id.toString()); });
+    const templates = archiveTemplateIds(messages);
+    const localTemplates = new Set<string>();
+    mapping.forEach((wire: string, local: string): void => {
+      if (templates.has(wire)) localTemplates.add(local);
+    });
+    backup.nuwa_compactions = remapArchiveMemory(
+      validArchiveMemory(session.compactions, session.messages, localTemplates), mapping);
   } else {
     backup.nuwa_compactions = undefined;
-    backup.nuwa_compactions_updated_at = undefined;
   }
-  backup.nuwa_auto_compact = session.autoCompact === true ? true : undefined;
+  backup.nuwa_compactions_updated_at = backup.nuwa_compactions && validArchiveMillis(session.compactionsUpdatedAt) ?
+    session.compactionsUpdatedAt : undefined;
+  backup.nuwa_auto_compact = session.autoCompact;
   return backup;
 }
 
@@ -1675,29 +1967,52 @@ function summaryEntry(file: ArchiveSession): ArchiveIndexEntry {
   };
 }
 
+function collectExportOriginals(file: ArchiveSession, candidates: Map<string, BackupOriginalSource>):
+  Map<string, BackupOriginalSource> {
+  const images = new Map<string, BackupOriginalSource>();
+  for (const message of file.messages) {
+    forEachArchiveFile(message, (attachment: ArchiveFile): void => {
+      const path = attachment.export_path;
+      // Metadata-only attachments already have a null export path. Once the
+      // archive promises an original, it must be present and readable.
+      if (!path) return;
+      const image = candidates.get(path);
+      if (!image) throw new Error('备份引用的附件原件未保存：' + attachment.file_name);
+      images.set(path, image);
+    });
+  }
+  return images;
+}
+
+/** 在内存中将一组会话及内联图片集合直接编码为小型 v3 备份 ZIP 字节数组（附件累计上限 16MiB）。 */
 export function encodeChatBackup(sessions: NativeConversation[],
   liveImages: Map<string, Uint8Array> = new Map<string, Uint8Array>()): Uint8Array {
   const manifest: ArchiveManifest = { export_format_version: VERSION };
   const entries = [jsonEntry(MANIFEST, manifest)];
-  const images = new Map<string, BackupImageSource>();
+  const images = new Map<string, BackupOriginalSource>();
   const index: ArchiveIndexEntry[] = [];
   for (const session of sessions) {
-    const file = archiveSession(session, images);
+    const candidates = new Map<string, BackupOriginalSource>();
+    const file = archiveSession(session, candidates, 'zh-CN', original(session), true);
+    collectExportOriginals(file, candidates).forEach((entry: BackupOriginalSource, name: string): void => {
+      if (images.has(name)) return invalidOriginals();
+      images.set(name, entry);
+    });
     entries.push(jsonEntry(sessionPath(file.id), file));
     index.push(summaryEntry(file));
   }
   entries.push(jsonEntry(SESSION_INDEX, index));
   let imageBytes = 0;
-  images.forEach((image: BackupImageSource, name: string): void => {
+  images.forEach((image: BackupOriginalSource, name: string): void => {
     const data = image.retained?.bytes !== undefined ? base64.decodeSync(image.retained.bytes) :
       liveImages.get(image.retained?.blobId ?? image.live?.id ?? '');
     if (!data || data.length !== (image.live?.size ?? image.retained?.size ?? data.length) ||
       (image.retained?.crc !== undefined && backupZipChecksum(data) !== image.retained.crc)) {
-      throw new Error('本地图片原件未能读取：' + (image.live?.name ?? name));
+      throw new Error('本地附件原件未能读取：' + (image.live?.name ?? name));
     }
     imageBytes += data.length;
     if (imageBytes > MAX_INLINE_IMAGE_BYTES) {
-      throw new Error('图片原件超过 16 MB，无法导出此历史备份。');
+      throw new Error('附件原件超过 16 MB，无法导出此历史备份。');
     }
     entries.push({ name: name, data: data });
   });
@@ -1757,8 +2072,7 @@ function assistantArchiveSignature(row: NativeConversationMessage, compact: bool
   return responses?.join('\n') ?? row.content;
 }
 
-function messagePaths(session: NativeConversation): Set<string> {
-  const source = original(session);
+function messagePaths(session: NativeConversation, source: ArchiveOrigin | undefined = original(session)): Set<string> {
   const archivedMessages = new Map<string, ArchiveMessage>();
   for (const message of source?.session.messages ?? []) {
     archivedMessages.set(message.id.toString(), message);
@@ -1826,7 +2140,11 @@ function messagePathDigestsById(session: NativeConversation): Map<string, string
   return parents;
 }
 
-function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeConversation): NativeConversation {
+// The second argument owns the visible transcript. For an identical import, retain
+// local IDs and user edits, filling only missing memory or stricter exclusions.
+function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeConversation,
+  fillOnly: boolean = false): NativeConversation {
+  let changed = false;
   const existingDigests = messagePathDigestsById(existing);
   const incomingDigests = messagePathDigestsById(incoming);
   const existingByDigest = new Map<string, NativeConversationMessage>();
@@ -1842,32 +2160,34 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
   const mergedMessages: NativeConversationMessage[] = incoming.messages.map((msg: NativeConversationMessage): NativeConversationMessage => {
     const d = incomingDigests.get(msg.id);
     const localMsg = d ? existingByDigest.get(d) : undefined;
-    if (!localMsg?.files?.length) {
-      return msg;
+    if (!localMsg) return msg;
+    const localById = new Map<string, NativeAttachment>();
+    for (const lf of localMsg.files ?? []) {
+      localById.set(lf.archiveId ?? lf.id, lf);
     }
-    const localBySig = new Map<string, NativeAttachment>();
-    for (const lf of localMsg.files) {
-      if (lf.local || lf.serverId) {
-        localBySig.set(`${lf.name}:${lf.size}`, lf);
-      }
-    }
-    if (localBySig.size === 0) return msg;
     const nextFiles: NativeAttachment[] = (msg.files ?? []).map((f: NativeAttachment): NativeAttachment => {
-      const matched = localBySig.get(`${f.name}:${f.size}`);
-      if (matched && !f.local) {
+      const candidate = localById.get(f.archiveId ?? f.id);
+      const matched = candidate && candidate.name === f.name && candidate.isImage === f.isImage &&
+        candidate.size === f.size ? candidate : undefined;
+      if (!matched) return f;
+      const addExclusion = !f.excludeFromMemory && matched.excludeFromMemory === true;
+      if (addExclusion) changed = true;
+      if (addExclusion || (!fillOnly && !f.local)) {
+        const kept = fillOnly || f.local ? f : matched;
         return {
-          id: matched.id,
-          name: matched.name,
-          size: matched.size,
-          isImage: matched.isImage,
-          mimeType: matched.mimeType,
-          purpose: matched.purpose,
-          createdAt: matched.createdAt,
-          serverId: matched.serverId,
-          serverBinding: matched.serverBinding,
-          archiveId: f.archiveId ?? matched.archiveId,
-          nativeAvifPreview: matched.nativeAvifPreview,
-          local: matched.local,
+          id: kept.id,
+          name: kept.name,
+          size: kept.size,
+          isImage: kept.isImage,
+          mimeType: kept.mimeType,
+          purpose: kept.purpose,
+          createdAt: kept.createdAt,
+          serverId: kept.serverId,
+          serverBinding: kept.serverBinding,
+          archiveId: f.archiveId ?? kept.archiveId,
+          excludeFromMemory: f.excludeFromMemory || matched.excludeFromMemory,
+          nativeAvifPreview: kept.nativeAvifPreview,
+          local: kept.local,
         };
       }
       return f;
@@ -1882,8 +2202,9 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
       selectedChildId: msg.selectedChildId,
       status: msg.status,
       failure: msg.failure,
-      model: msg.model,
-      billingSource: msg.billingSource,
+      model: msg.model ?? localMsg.model,
+      billingSource: msg.billingSource ?? localMsg.billingSource,
+      creationStage: msg.creationStage ?? localMsg.creationStage,
       stopReason: msg.stopReason,
       canPrefill: msg.canPrefill,
       prefillBlocks: msg.prefillBlocks,
@@ -1907,38 +2228,32 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
   let mergedCompactionsUpdatedAt = incoming.compactionsUpdatedAt;
   const localCompactions = existing.compactions;
   if (localCompactions && localCompactions.length > 0 &&
+    (!fillOnly || (!mergedCompactions?.length && incoming.compactionsUpdatedAt === undefined)) &&
     (!mergedCompactions || mergedCompactions.length === 0 ||
       (existing.compactionsUpdatedAt ?? 0) >= (incoming.compactionsUpdatedAt ?? 0))) {
-    const remapped: NativeCompactionSpan[] = [];
-    for (const span of localCompactions) {
-      const startDigest = existingDigests.get(span.startMessageId);
-      const endDigest = existingDigests.get(span.endMessageId);
-      const newStart = startDigest ? incomingIdByDigest.get(startDigest) : undefined;
-      const newEnd = endDigest ? incomingIdByDigest.get(endDigest) : undefined;
-      if (newStart && newEnd) {
-        remapped.push({
-          id: span.id,
-          startMessageId: newStart,
-          endMessageId: newEnd,
-          coveredRounds: span.coveredRounds,
-          originalTokensEstimate: span.originalTokensEstimate,
-          summaryTokensEstimate: span.summaryTokensEstimate,
-          title: span.title,
-          summary: span.summary,
-          keywords: span.keywords ? span.keywords.slice() : undefined,
-          createdAt: span.createdAt,
-          updatedAt: span.updatedAt,
-          source: span.source,
-          disabled: span.disabled,
-        });
-      }
-    }
-    if (remapped.length > 0) {
+    const mapping = new Map<string, string>();
+    existingDigests.forEach((digest: string, id: string): void => {
+      const next = incomingIdByDigest.get(digest);
+      if (next) mapping.set(id, next);
+    });
+    const remapped = remapArchiveMemory(localCompactions, mapping);
+    if (remapped?.length) {
+      changed = true;
       mergedCompactions = remapped;
       mergedCompactionsUpdatedAt = existing.compactionsUpdatedAt;
     }
   }
 
+  if (fillOnly) {
+    const optOut = incoming.autoCompact === undefined && existing.autoCompact === false;
+    if (!changed && !optOut) return incoming;
+    const enriched = copyMerged(incoming, incoming.id, incoming.title, incoming.pinnedAt);
+    enriched.messages = mergedMessages;
+    enriched.compactions = mergedCompactions;
+    enriched.compactionsUpdatedAt = mergedCompactionsUpdatedAt;
+    if (optOut) enriched.autoCompact = false;
+    return enriched;
+  }
   return {
     id: incoming.id,
     title: incoming.title.trim() ? incoming.title : existing.title,
@@ -1949,10 +2264,19 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     messages: mergedMessages,
     compactions: mergedCompactions,
     compactionsUpdatedAt: mergedCompactionsUpdatedAt,
-    autoCompact: incoming.autoCompact ?? existing.autoCompact,
+    autoCompact: existing.autoCompact ?? incoming.autoCompact,
     archiveJson: incoming.archiveJson,
+    archiveSessionId: incoming.archiveSessionId ?? existing.archiveSessionId,
     unreadable: incoming.unreadable,
   };
+}
+
+function fillMissingArchiveMemory(local: NativeConversation, incoming: NativeConversation): NativeConversation {
+  if ((!incoming.compactions?.length || local.compactions?.length || local.compactionsUpdatedAt !== undefined) &&
+    (local.autoCompact !== undefined || incoming.autoCompact !== false) &&
+    !incoming.messages.some((message: NativeConversationMessage): boolean =>
+      message.files?.some((file: NativeAttachment): boolean => file.excludeFromMemory === true) === true)) return local;
+  return carryOverLocalMetadata(incoming, local, true);
 }
 
 function sameSemanticPaths(a: Set<string>, b: Set<string>): boolean {
@@ -1976,6 +2300,7 @@ function copyMerged(session: NativeConversation, id: string, title: string, pinn
     compactionsUpdatedAt: session.compactionsUpdatedAt,
     autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
+    archiveSessionId: id !== session.id ? session.id : session.archiveSessionId,
     unreadable: session.unreadable,
   };
 }
@@ -1987,7 +2312,7 @@ function allocateConversationId(usedIds: Set<string>): string {
   return id;
 }
 
-function retainedImageKey(image: ArchiveImage): string {
+function retainedImageKey(image: ArchiveOriginal): string {
   if (image.size !== undefined && image.crc !== undefined) {
     return image.size.toString() + ':' + image.crc.toString();
   }
@@ -2006,8 +2331,8 @@ function sameArchiveSource(first: ArchiveOrigin, second: ArchiveOrigin): boolean
     JSON.stringify(first.session) === JSON.stringify(second.session);
   if (!samePayload) return false;
   const imageKeys = new Map<string, string>();
-  first.images.forEach((image: ArchiveImage): void => { imageKeys.set(image.path, retainedImageKey(image)); });
-  return second.images.every((image: ArchiveImage): boolean => imageKeys.get(image.path) === retainedImageKey(image));
+  first.images.forEach((image: ArchiveOriginal): void => { imageKeys.set(image.path, retainedImageKey(image)); });
+  return second.images.every((image: ArchiveOriginal): boolean => imageKeys.get(image.path) === retainedImageKey(image));
 }
 
 function extractArchiveSessionId(session: NativeConversation): string | undefined {
@@ -2031,19 +2356,9 @@ function extractArchiveSessionId(session: NativeConversation): string | undefine
   return original(session)?.session.id;
 }
 
-function sameArchiveConversation(stored: NativeConversation, incoming: NativeConversation,
-  incomingParsed?: ArchiveOrigin): boolean {
-  if (!stored.archiveJson || !incoming.archiveJson) return false;
-  // 字节完全一致的 archiveJson 必然拥有完全一致的 session/images/source，直接零解析短路。
-  if (stored.archiveJson === incoming.archiveJson) return true;
-  const first = original(stored);
-  const second = incomingParsed ?? original(incoming);
-  return !!(first && second && sameArchiveSource(first, second));
-}
-
-function restoreMergedArchiveImages(sessions: NativeConversation[], existing: NativeConversation[],
+function restoreMergedArchiveOriginals(sessions: NativeConversation[], existing: NativeConversation[],
   imported: NativeConversation[]): void {
-  const images = new Map<string, ArchiveImage>();
+  const bySession = new Map<string, Map<string, ArchiveOriginal>>();
   for (const source of [existing, imported]) {
     for (const session of source) {
       if (!session.archiveJson || (!session.archiveJson.includes('"blobId":') && !session.archiveJson.includes('"bytes":'))) {
@@ -2051,20 +2366,23 @@ function restoreMergedArchiveImages(sessions: NativeConversation[], existing: Na
       }
       const origin = original(session);
       if (!origin?.session || !Array.isArray(origin.session.messages) || !origin.images?.length) continue;
-      archiveImagesById(origin, archiveImagePaths(origin.session)).forEach((image: ArchiveImage, id: string): void => {
+      const images = bySession.get(session.id) ?? new Map<string, ArchiveOriginal>();
+      bySession.set(session.id, images);
+      archiveOriginalsById(origin, archiveOriginalPaths(origin.session)).forEach((image: ArchiveOriginal, id: string): void => {
         if (!images.has(id)) images.set(id, image);
       });
     }
   }
-  if (!images.size) return;
+  if (!bySession.size) return;
   for (let index = 0; index < sessions.length; index++) {
     const session = sessions[index];
-    if (!session.archiveJson || !session.archiveJson.includes('"is_image":true')) {
+    const images = bySession.get(session.id);
+    if (!session.archiveJson || !images) {
       continue;
     }
     const origin = original(session);
     if (origin?.session && Array.isArray(origin.session.messages) &&
-      restoreArchiveImages(origin, archiveImagePaths(origin.session), images)) {
+      restoreArchiveOriginals(origin, archiveOriginalPaths(origin.session), images)) {
       const restored = copyMerged(session, session.id, session.title, session.pinnedAt);
       restored.archiveJson = JSON.stringify(origin);
       sessions[index] = restored;
@@ -2072,6 +2390,10 @@ function restoreMergedArchiveImages(sessions: NativeConversation[], existing: Na
   }
 }
 
+/**
+ * 基于消息树路径语义摘要执行非破坏性历史合并：
+ * 自动识别相同归档源重复导入、单向续聊无损升级（保留本地附件水合态与较新的压缩记忆）以及双向分叉拆分为 `N分支·` / `D分支·`。
+ */
 export function mergeChatBackup(history: NativeConversationState, imported: NativeConversation[]): NativeBackupMergeResult {
   const sessions = history.sessions.slice();
   const indexById = new Map<string, number>();
@@ -2103,11 +2425,19 @@ export function mergeChatBackup(history: NativeConversationState, imported: Nati
           break;
         }
         if (!incomingParsed) incomingParsed = original(incoming);
-        if (sameArchiveConversation(stored, incoming, incomingParsed)) {
-          matched = true;
-          break;
-        }
-        if (!stored.unreadable && sameSemanticPaths(messagePaths(stored), messagePaths(incoming))) {
+        // The prefix scan is only an index hint. Compare paths only for complete origins.
+        const storedOrigin = original(stored);
+        if (!storedOrigin || !incomingParsed) continue;
+        if (sameArchiveSource(storedOrigin, incomingParsed) ||
+          (!stored.unreadable && sameSemanticPaths(messagePaths(stored, storedOrigin), messagePaths(incoming, incomingParsed)))) {
+          const position = indexById.get(stored.id);
+          if (!stored.unreadable && position !== undefined) {
+            const updated = fillMissingArchiveMemory(sessions[position], incoming);
+            if (updated !== sessions[position]) {
+              sessions[position] = updated;
+              total++;
+            }
+          }
           matched = true;
           break;
         }
@@ -2125,18 +2455,24 @@ export function mergeChatBackup(history: NativeConversationState, imported: Nati
       continue;
     }
     const existing = sessions[index];
-    if (existing.unreadable) {
-      // Keep the exact unreadable placeholder and its metadata. Never compare an empty
-      // fallback snapshot against the incoming paths; preserve the imported branch separately.
+    const localOrigin = existing.unreadable ? undefined : original(existing);
+    if (existing.unreadable || (existing.archiveJson && !localOrigin)) {
+      // Retain the exact local record and any file references if the archive is incomplete.
+      // A colliding inbound tree remains available in its own branch.
       total++;
       const newId = allocateConversationId(usedIds);
       indexById.set(newId, sessions.length);
       sessions.push(copyMerged(incoming, newId, withPrefix(incoming.title, 'D分支·')));
       continue;
     }
-    const localPaths = messagePaths(existing);
+    const localPaths = messagePaths(existing, localOrigin);
     const addedPaths = messagePaths(incoming);
     if (!hasNewPath(addedPaths, localPaths)) {
+      const updated = fillMissingArchiveMemory(existing, incoming);
+      if (updated !== existing) {
+        sessions[index] = updated;
+        total++;
+      }
       continue;
     }
     total++;
@@ -2149,22 +2485,31 @@ export function mergeChatBackup(history: NativeConversationState, imported: Nati
     indexById.set(branchId, sessions.length);
     sessions.push(copyMerged(incoming, branchId, withPrefix(incoming.title, 'D分支·')));
   }
-  restoreMergedArchiveImages(sessions, history.sessions, imported);
+  restoreMergedArchiveOriginals(sessions, history.sessions, imported);
   return { history: { sessions: sessions, activeId: history.activeId }, importedCount: total };
 }
 
+/**
+ * 执行备份合并并通过 `save` 事务落盘：处理失败时的暂存原件回滚、`NativeHistoryPublishedError` 已提交状态保护，以及提交成功后的未引用暂存图清理与 AVIF 预览异步补建。
+ */
 export async function commitChatBackup(context: common.UIAbilityContext, history: NativeConversationState,
   imported: NativeConversation[], save: (value: NativeConversationState) => Promise<void>): Promise<NativeBackupMergeResult> {
   const existingBlobs = new Set<string>();
   for (const session of history.sessions) {
     for (const id of backupImageIds(session.archiveJson)) existingBlobs.add(id);
   }
-  let merged: NativeBackupMergeResult;
+  let merged: NativeBackupMergeResult | undefined = undefined;
   try {
     merged = mergeChatBackup(history, imported);
     await save(merged.history);
   } catch (error) {
-    // Immediately unlink newly staged blobs from this failed import so ENOSPC retries are not locked out for 24h.
+    // The published index may reference any of these blobs. Keep both generations until
+    // the next full commit confirms the index and reconcile the caller's in-memory copy.
+    if (merged && error instanceof NativeHistoryPublishedError) {
+      merged.pendingSync = true;
+      return merged;
+    }
+    // The index has not been published. Reclaim staging space for an immediate retry.
     for (const session of imported) {
       for (const id of backupImageIds(session.archiveJson)) {
         if (!existingBlobs.has(id)) {
@@ -2174,7 +2519,7 @@ export async function commitChatBackup(context: common.UIAbilityContext, history
     }
     throw error as Error;
   }
-  // Every staged blob ID is unique to this import. Leave potentially committed files intact if the save throws.
+  // Optional cleanup and previews must never change a successful commit into a failed import.
   const retained = new Set<string>();
   for (const session of merged.history.sessions) {
     for (const id of backupImageIds(session.archiveJson)) retained.add(id);
@@ -2185,26 +2530,92 @@ export async function commitChatBackup(context: common.UIAbilityContext, history
     for (const id of backupImageIds(session.archiveJson, avifPreviews)) staged.add(id);
   }
   for (const id of staged) {
-    if (!retained.has(id)) await removeBackupImage(context, id);
+    if (!retained.has(id)) await removeBackupImage(context, id).catch(() => {});
   }
   // Save history and originals before spending space on optional PNG previews.
   for (const id of avifPreviews) {
-    if (retained.has(id)) await writeNativeAvifPreview(backupImagePath(context, id), backupAvifPreviewPath(context, id));
+    if (retained.has(id)) {
+      await writeNativeAvifPreview(backupImagePath(context, id), backupAvifPreviewPath(context, id)).catch(() => {});
+    }
   }
   return merged;
 }
 
+/**
+ * 聊天历史备份导入与导出门面服务：提供空库大包流式恢复、URI/Picker 导入以及单会话/全量流式 ZIP 导出。
+ */
 export class NativeChatBackup {
   private readonly attachments = new NativeChatAttachments();
 
+  /**
+   * 针对超出内存合并阈值的大型 ZIP 备份执行空库直灌流式恢复；若输入为 JSON 或规模较小则返回 `null` 交由常规 `importFromUri` 合并。
+   */
+  async restoreLargeToEmpty(uri: string, context: common.UIAbilityContext,
+    restore: (feed: NativeBackupFeed) => Promise<NativeBackupMergeResult>,
+    onVerified?: () => Promise<void>, onProgress?: (sessions: number, images: number) => void):
+    Promise<NativeBackupMergeResult | null> {
+    const staged: string[] = [];
+    let published: NativeBackupMergeResult | undefined;
+    let publishedError: NativeHistoryPublishedError | undefined;
+    try {
+      return await withBackupInput<NativeBackupMergeResult | null>(uri,
+        async (input: NativeBackupZipInput): Promise<NativeBackupMergeResult | null> => {
+          const probe = await probeBackupHeader(input);
+          if (probe.kind === 'json') return null;
+          const plan = new BackupPlan();
+          const reader = await openBackupZip(input, undefined,
+            (name: string, size: number): boolean => plan.inspect(name, size), probe);
+          if (!plan.large()) return null;
+          if (!reader.complete || !plan.sessions) return invalidArchive();
+          await onVerified?.();
+          let started = false;
+          const feed: NativeBackupFeed = async (append: (session: NativeConversation) => Promise<void>,
+            allocateBlobId?: () => string): Promise<number> => {
+            if (started) return invalidArchive();
+            started = true;
+            return streamChatBackup(context, reader, plan, staged, append, allocateBlobId, onProgress);
+          };
+          try {
+            published = await restore(feed);
+            return published;
+          } catch (error) {
+            // Preserve the commit point even if closing the input also fails.
+            if (error instanceof NativeHistoryPublishedError) publishedError = error;
+            throw error as Error;
+          }
+        });
+    } catch (error) {
+      // A close failure on the input can happen after the new index is visible.
+      // The published index owns all staged files from that point on.
+      if (published) {
+        published.pendingSync = true;
+        return published;
+      }
+      if (publishedError) throw publishedError;
+      for (const id of staged) await removeBackupImage(context, id).catch(() => {});
+      throw error as Error;
+    }
+  }
+
+  /** 从指定本地文件 URI 读取并解析备份会话列表；若中途抛错则自动清理本次已暂存落盘的所有附件原件。 */
   async importFromUri(uri: string, context?: common.UIAbilityContext,
     onVerified?: () => Promise<void>,
     onProgress?: (sessions: number, images: number) => void): Promise<NativeConversation[]> {
-    return withBackupInput<NativeConversation[]>(uri,
-      (input: NativeBackupZipInput): Promise<NativeConversation[]> =>
-        readChatBackup(input, context, context ? undefined : MAX_BACKUP_BYTES, onVerified, onProgress));
+    const staged: string[] = [];
+    try {
+      return await withBackupInput<NativeConversation[]>(uri,
+        (input: NativeBackupZipInput): Promise<NativeConversation[]> =>
+          readChatBackup(input, context, context ? undefined : MAX_BACKUP_BYTES, onVerified, onProgress, staged));
+    } catch (error) {
+      // The caller never received the array and therefore cannot commit it.
+      if (context) {
+        for (const id of staged) await removeBackupImage(context, id).catch(() => {});
+      }
+      throw error as Error;
+    }
   }
 
+  /** 拉起系统文档选择器选取 `.zip` / `.json` / `.nuwa` 备份文件并解析为会话列表（用户取消时返回 `null`）。 */
   async importFromPicker(context: common.UIAbilityContext, onFileSelected?: () => Promise<boolean>,
     onVerified?: () => Promise<void>,
     onProgress?: (sessions: number, images: number) => void): Promise<NativeConversation[] | null> {
@@ -2219,126 +2630,110 @@ export class NativeChatBackup {
     return this.importFromUri(selected[0], context, onVerified, onProgress);
   }
 
-  private originalImagePath(context: common.UIAbilityContext, image: BackupImageSource): string {
+  private originalImagePath(context: common.UIAbilityContext, image: BackupOriginalSource): string {
     if (image.retained?.blobId) return backupImagePath(context, image.retained.blobId);
     return image.live ? this.attachments.originalPath(context, image.live) : '';
   }
 
-  private async hasOriginalImage(context: common.UIAbilityContext, image: BackupImageSource): Promise<boolean> {
-    if (image.retained?.bytes !== undefined) return true;
-    const path = this.originalImagePath(context, image);
-    if (!path) return false;
-    try {
-      const stat = await fileIo.stat(path);
-      if (!stat.isFile() || stat.size <= 0) return false;
-      const expected = image.retained?.size ?? image.live?.size;
-      if (expected !== undefined && stat.size !== expected) return false;
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private async collectExportImages(context: common.UIAbilityContext, file: ArchiveSession,
-    candidates: Map<string, BackupImageSource>, images: Map<string, BackupImageSource>): Promise<void> {
-    const references = new Map<string, ArchiveFile[]>();
-    for (const message of file.messages) {
-      forEachArchiveImageFile(message, (attachment: ArchiveFile): void => {
-        const path = attachment.export_path;
-        if (!path) return;
-        const entries = references.get(path) ?? [];
-        entries.push(attachment);
-        references.set(path, entries);
-      });
-    }
-    for (const path of references.keys()) {
-      const image = candidates.get(path);
-      if (image && await this.hasOriginalImage(context, image)) {
-        images.set(path, image);
-      } else {
-        for (const attachment of references.get(path) ?? []) attachment.export_path = null;
-      }
-    }
-  }
-
-  private async writeImage(context: common.UIAbilityContext, writer: NativeBackupZipWriter, name: string,
-    image: BackupImageSource): Promise<void> {
+  private async writeOriginal(context: common.UIAbilityContext, writer: NativeBackupZipWriter, name: string,
+    image: BackupOriginalSource): Promise<void> {
     const retained = image.retained;
     if (retained?.bytes !== undefined) {
       if (retained.bytes.length > Math.ceil(MAX_BACKUP_ENTRY_BYTES / 3) * 4) {
-        throw new Error('单个图片原件超过 64 MB。');
+        throw new Error('单个附件原件超过 64 MB。');
       }
       const bytes = base64.decodeSync(retained.bytes);
+      if (!bytes.length || bytes.length > MAX_BACKUP_ENTRY_BYTES) throw new Error('附件原件大小无效。');
       const crc = await writer.add(name, memoryBackupInput(bytes));
       if ((retained.size !== undefined && retained.size !== bytes.length) ||
         (retained.crc !== undefined && retained.crc !== crc)) {
-        throw new Error('图片原件校验失败。');
+        throw new Error('附件原件校验失败。');
       }
       return;
     }
     const live = image.live;
     const path = this.originalImagePath(context, image);
     if (!path) {
-      throw new Error('本地图片原件未能读取：' + (live?.name ?? name));
+      throw new Error('本地附件原件未能读取：' + (live?.name ?? name));
     }
-    await withBackupInput<void>(path, async (input: NativeBackupZipInput): Promise<void> => {
-      if (input.size !== (retained?.size ?? live?.size)) {
-        throw new Error('图片原件大小无效。');
+    try {
+      await withBackupInput<void>(path, async (input: NativeBackupZipInput): Promise<void> => {
+        if (input.size > MAX_BACKUP_ENTRY_BYTES) throw new Error('单个附件原件超过 64 MB。');
+        if (!input.size || input.size !== (retained?.size ?? live?.size)) {
+          throw new Error('附件原件大小无效。');
+        }
+        const crc = await writer.add(name, input);
+        if (retained?.crc !== undefined && retained.crc !== crc) {
+          throw new Error('附件原件校验失败。');
+        }
+      });
+    } catch (error) {
+      if ((error as BusinessError).code === BACKUP_ORIGINAL_NOT_FOUND) {
+        throw new Error('本地附件原件未能读取：' + (live?.name ?? name));
       }
-      const crc = await writer.add(name, input);
-      if (retained?.crc !== undefined && retained.crc !== crc) {
-        throw new Error('图片原件校验失败。');
-      }
-    });
+      throw error as Error;
+    }
   }
 
   private async writeArchive(context: common.UIAbilityContext, path: string,
-    sessions: NativeConversation[], locale: NativeLocale): Promise<void> {
-    const exportable = sessions.filter((s: NativeConversation): boolean => s.unreadable !== true);
-    if (exportable.length === 0 && sessions.some((s: NativeConversation): boolean => s.unreadable === true)) {
-      throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
-    }
-    await writeBackupFile(path, true, async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
-      const writer = new NativeBackupZipWriter(write);
+    sessions: NativeConversation[], locale: NativeLocale, loadBody?: LoadBackupSession,
+    checkCurrent?: () => boolean, includeDocuments: boolean = false): Promise<void> {
+    if (!sessions.length) throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
+    const assertCurrent = (): void => {
+      if (checkCurrent && !checkCurrent()) throw new Error(NATIVE_BACKUP_EXPORT_CHANGED);
+    };
+    assertCurrent();
+    const expected = sessions.length;
+    await writeBackupOutput(path, SESSION_INDEX, async (writer: NativeBackupZipWriter,
+      indexRow: (row: Object) => Promise<void>): Promise<void> => {
       const manifest: ArchiveManifest = { export_format_version: VERSION };
-      const images = new Map<string, BackupImageSource>();
-      const index: ArchiveIndexEntry[] = [];
       await writer.addJson(MANIFEST, manifest);
-      for (const session of exportable) {
-        try {
-          const previous = await loadArchiveOrigin(context, session).catch(() => undefined);
-          const candidates = new Map<string, BackupImageSource>();
-          const file = archiveSession(session, candidates, locale, previous);
-          await this.collectExportImages(context, file, candidates, images);
-          await writer.addJson(sessionPath(file.id), file);
-          index.push(summaryEntry(file));
-        } catch {
-          // Skip a single malformed session so the rest of the user's backup always exports cleanly.
+      let completed = 0;
+      let lastYield = Date.now();
+      for (const row of sessions) {
+        assertCurrent();
+        if (row.unreadable || (row.unloaded && !loadBody)) throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
+        const session = row.unloaded && loadBody ? await loadBody(row.id) : row;
+        if (!session || session.id !== row.id || session.unloaded || session.unreadable) {
+          throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
+        }
+        const previous = await loadArchiveOrigin(context, session);
+        const candidates = new Map<string, BackupOriginalSource>();
+        const file = archiveSession(session, candidates, locale, previous, includeDocuments);
+        const images = collectExportOriginals(file, candidates);
+        await writer.addJson(sessionPath(file.id), file);
+        for (const name of images.keys()) {
+          const image = images.get(name);
+          if (!image) return invalidOriginals();
+          await this.writeOriginal(context, writer, name, image);
+        }
+        await indexRow(summaryEntry(file));
+        completed++;
+        if ((completed & 0x3f) === 0 && Date.now() - lastYield >= 16) {
+          await yieldNativeTurn();
+          lastYield = Date.now();
         }
       }
-      await writer.addJson(SESSION_INDEX, index);
-      for (const name of images.keys()) {
-        const image = images.get(name);
-        if (image) {
-          await this.writeImage(context, writer, name, image);
-        }
-      }
-      await writer.finish();
-    });
+      if (completed !== expected) throw new Error(NATIVE_BACKUP_EXPORT_CHANGED);
+    }, assertCurrent);
   }
 
+  /** 将单个会话及其图片原件按 v3 归档格式流式导出至指定本地路径。 */
   async exportSessionToPath(context: common.UIAbilityContext, session: NativeConversation,
     path: string, locale: NativeLocale = 'zh-CN'): Promise<void> {
     await this.writeArchive(context, path, [session], locale);
   }
 
+  /** 将一组会话（支持按需 `loadBody` 加载冷数据与 `checkCurrent` 并发变更中止）流式导出至指定路径。 */
   async exportSessionsToPath(context: common.UIAbilityContext, sessions: NativeConversation[],
-    path: string, locale: NativeLocale = 'zh-CN'): Promise<void> {
-    await this.writeArchive(context, path, sessions, locale);
+    path: string, locale: NativeLocale = 'zh-CN', loadBody?: LoadBackupSession,
+    checkCurrent?: () => boolean): Promise<void> {
+    await this.writeArchive(context, path, sessions, locale, loadBody, checkCurrent);
   }
 
+  /** 先在缓存目录流式打包完整备份 ZIP（含非图片文档原件），再拉起系统保存选择器导出至用户指定位置并清理临时文件。 */
   async exportToPicker(context: common.UIAbilityContext, sessions: NativeConversation[],
-    locale: NativeLocale = 'zh-CN'): Promise<boolean> {
+    locale: NativeLocale = 'zh-CN', loadBody?: LoadBackupSession, checkCurrent?: () => boolean): Promise<boolean> {
     const options = new picker.DocumentSaveOptions();
     const date = new Date();
     const day = date.getFullYear().toString() + '-' + (date.getMonth() + 1).toString().padStart(2, '0') + '-' +
@@ -2346,7 +2741,7 @@ export class NativeChatBackup {
     options.newFileNames = ['deepseek_data-' + day + '.zip'];
     const temporary = (context.cacheDir || context.filesDir) + '/nuwa-backup-' + util.generateRandomUUID(true) + '.zip';
     try {
-      await this.writeArchive(context, temporary, sessions, locale);
+      await this.writeArchive(context, temporary, sessions, locale, loadBody, checkCurrent, true);
       const selected = await new picker.DocumentViewPicker(context).save(options);
       if (!selected[0]) {
         return false;

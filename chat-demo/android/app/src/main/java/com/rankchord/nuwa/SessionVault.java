@@ -28,11 +28,15 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 /**
- * Android 原生沙盒会话保险库（getFilesDir()/nuwa_vault/sessions/<key>.json.gz）。
- *
- * 每个会话独立保存为 GZIP 压缩 JSON，写入采用「临时文件 + fsync + 原子重命名」，
- * 完全独立于 WebView IndexedDB（LevelDB），防止切后台强杀（大退）、LevelDB 损坏
- * 或系统清理 WebView 临时配额时造成历史对话全部丢失。
+ * 模块职责：Android 原生沙盒会话保险库（getFilesDir()/nuwa_vault/sessions/<key>.json.gz），
+ * 为每个会话独立维护一份 GZIP 压缩的崩溃安全 JSON 镜像，作为 WebView IndexedDB 的原生容灾备份。
+ * 调用链与依赖：上游由 {@link DeepSeekMigrationPlugin} 的 vaultSaveSession / vaultDeleteSession /
+ * vaultClearSessions / vaultListSessionIds / vaultReadSession 调用；下游直接操作应用内部文件系统与单线程守护执行器。
+ * 核心约束：
+ * 1. 完全独立于 WebView LevelDB 存储，防止切后台强杀、LevelDB 损坏或系统回收 WebView 配额导致历史对话丢失；
+ * 2. 同一会话的高频连续写入通过 pendingWrites 内存合并，并在单线程 executor 中按「.tmp 写入 + fsync + ATOMIC_MOVE/renameTo」原子落盘；
+ * 3. 同步读取/列举/删除均投递至同一单线程 executor 串行化，且优先命中尚未落盘的 pendingWrites 最新快照，保证读写线性一致；
+ * 4. 非安全字符或超长会话 ID 自动退化为 SHA-256 前 16 字节十六进制键（h_<hex>），杜绝路径穿越。
  */
 final class SessionVault {
     private static final String VAULT_REL_PATH = "nuwa_vault/sessions";
@@ -57,6 +61,7 @@ final class SessionVault {
         });
     }
 
+    /** 获取全局单例 SessionVault（双重检查加锁，绑定 ApplicationContext 防止泄漏）。 */
     static SessionVault getInstance(Context context) {
         SessionVault local = instance;
         if (local == null) {
@@ -71,6 +76,9 @@ final class SessionVault {
         return local;
     }
 
+    /**
+     * 将任意原始会话 ID 映射为安全文件名键：合法短键直接保留，特殊字符/路径分隔符/超长键转 SHA-256 摘要前缀。
+     */
     static String toSafeKey(String rawId) {
         if (rawId == null) {
             return null;
@@ -111,6 +119,7 @@ final class SessionVault {
         }
     }
 
+    /** 循环消费指定键的最新待写快照并执行原子 GZIP 落盘，直到没有新挂起写入为止。 */
     private void flushKey(String key) {
         while (true) {
             String payload;
@@ -135,49 +144,54 @@ final class SessionVault {
         }
     }
 
-    void deleteSync(String rawId) {
+    private static boolean deleteIfPresent(File file) {
+        return !file.exists() || file.delete() || !file.exists();
+    }
+
+    /** 同步清除指定会话的内存挂起写与磁盘镜像文件（主文件及残留临时文件），成功清理后返回 true。 */
+    boolean deleteSync(String rawId) {
         final String key = toSafeKey(rawId);
         if (key == null) {
-            return;
+            return false;
         }
         synchronized (pendingLock) {
             pendingWrites.remove(key);
         }
-        runOnExecutorSync(() -> {
+        return Boolean.TRUE.equals(runOnExecutorSync(() -> {
             synchronized (pendingLock) {
                 pendingWrites.remove(key);
             }
             File target = new File(sessionsDir, key + SUFFIX);
             File tmp = new File(sessionsDir, key + TMP_SUFFIX);
-            //noinspection ResultOfMethodCallIgnored
-            target.delete();
-            //noinspection ResultOfMethodCallIgnored
-            tmp.delete();
-            return null;
-        });
+            boolean deleted = deleteIfPresent(target);
+            return deleteIfPresent(tmp) && deleted;
+        }));
     }
 
-    void clearSync() {
+    /** 同步清空所有会话的内存挂起写与保险库目录下的全部镜像文件。 */
+    boolean clearSync() {
         synchronized (pendingLock) {
             pendingWrites.clear();
         }
-        runOnExecutorSync(() -> {
+        return Boolean.TRUE.equals(runOnExecutorSync(() -> {
             synchronized (pendingLock) {
                 pendingWrites.clear();
             }
             File[] files = sessionsDir.listFiles();
-            if (files != null) {
-                for (File f : files) {
-                    if (f != null && f.isFile()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        f.delete();
-                    }
+            if (files == null) {
+                return !sessionsDir.exists();
+            }
+            boolean deleted = true;
+            for (File file : files) {
+                if (file != null && file.isFile() && !deleteIfPresent(file)) {
+                    deleted = false;
                 }
             }
-            return null;
-        });
+            return deleted;
+        }));
     }
 
+    /** 同步列举当前保险库中所有有效会话键（合并内存待落盘键与磁盘已落盘 .json.gz 键）。 */
     List<String> listKeysSync() {
         List<String> result = runOnExecutorSync(() -> {
             Set<String> keys = new LinkedHashSet<>();
@@ -200,6 +214,7 @@ final class SessionVault {
         return result != null ? result : new ArrayList<>();
     }
 
+    /** 同步读取指定会话的 JSON 原文：若内存中存在未落盘的最新快照则直接返回，否则解压磁盘 GZIP 文件。 */
     String readSync(String rawId) {
         final String key = toSafeKey(rawId);
         if (key == null) {
@@ -220,6 +235,7 @@ final class SessionVault {
         });
     }
 
+    /** 将任务提交至单线程保险库执行器并阻塞等待结果，异常时安全降级返回 null。 */
     private <T> T runOnExecutorSync(Callable<T> task) {
         try {
             Future<T> future = executor.submit(task);
@@ -235,6 +251,7 @@ final class SessionVault {
         }
     }
 
+    /** 以「写入 .tmp + GZIP finish + FileDescriptor.sync + 原子替换目标文件」流程安全持久化会话 JSON。 */
     private void writeAtomicGzip(String key, String json) throws IOException {
         ensureDir();
         File tmp = new File(sessionsDir, key + TMP_SUFFIX);
@@ -283,6 +300,7 @@ final class SessionVault {
         }
     }
 
+    /** 解压并按 UTF-8 读取磁盘上的 .json.gz 会话文件；损坏或 I/O 异常时返回 null。 */
     private static String readGzipUtf8(File file) {
         try (FileInputStream fis = new FileInputStream(file);
              GZIPInputStream gz = new GZIPInputStream(fis, 8192);

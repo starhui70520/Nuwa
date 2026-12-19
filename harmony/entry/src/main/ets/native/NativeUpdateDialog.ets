@@ -1,6 +1,14 @@
+/**
+ * 模块职责：展示应用新版本更新提示弹窗（`NativeUpdateDialog`），呈现当前版本与最新版本对比、可滚动更新日志、AppGallery 上架提示以及“暂不更新”/“前往下载”操作入口。
+ * 调用链与依赖：上游由 `NativeChat` 版本检查控制器通过 `CustomDialogController` 弹出；下游依赖 `./NativeUpdates`（`NativeUpdateCheck`）与 `./NativeLocation`（`NativeLocale`）。
+ * 核心约束：
+ * 1. 自适应紧凑小屏/分屏模式（`compact`）、字体缩放比例（`fontScale`）与中英双语切换，更新日志区限高 180vp 独立滚动以防长文本撑破小窗口。
+ * 2. 当服务端提供合法的 `appGalleryUrl` 时主按钮优先引导“前往 AppGallery”，否则显示“前往下载”。
+ */
 import { NativeLocale } from './NativeLocation';
 import { NativeUpdateCheck } from './NativeUpdates';
 
+/** 更新提示自定义弹窗绑定的响应式视图模型。 */
 export interface NativeUpdateDialogModel {
   update: NativeUpdateCheck;
   locale: NativeLocale;
@@ -10,6 +18,7 @@ export interface NativeUpdateDialogModel {
   maxHeight: number;
 }
 
+/** 原生应用版本更新提示自定义弹窗组件。 */
 @CustomDialog
 export struct NativeUpdateDialog {
   controller?: CustomDialogController;

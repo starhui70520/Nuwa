@@ -1,10 +1,27 @@
+//
+//  CharacterStudioTests.swift
+//  NuwaTests
+//
+//  模块职责：验证角色工坊（Character Studio）四大核心子系统：SQLite 双轨记忆防侵蚀机制、三层世界书检索与信息迷雾权限隔离、
+//           PNG V2/V3 / CHARX / Studio 全量备份编解码与防串包校验，以及多气泡 IM 切分与导演 `<call_character>` 标签解析。
+//  调用链与依赖：CharacterStudioTests -> KnowledgeDatabase / CharacterCreationService / CharacterCardImageCodec /
+//              CharacterCardSource / StudioPackageCodec。
+//  核心约束：
+//  1. 不可变「事件」记忆严禁被 AI 的 `update` 指令覆盖篡改；可变「状态」槽位按 `slotKey` 原地去重更新且强制保持 `isPinned == false`；
+//  2. 世界书检索严格执行信息迷雾（`allCharacters` / `specificCharacters` / `directorOnly`），禁止跨角色或向角色泄露导演机密，且 200+ 条目 p99 检索 < 25ms；
+//  3. 同时内嵌 `chara`（V2）与 `ccv3`（V3）块的 PNG 角色卡必须优先采信 V3，且 Studio 导入器必须拒绝普通聊天备份 JSON；
+//  4. 导演流 `<call_character>` 标签闭合后模型幻觉续写的角色台词必须从可见前缀中剥离。
+//
+
 import Foundation
 import XCTest
 @testable import Nuwa
 
+/// 角色工坊知识库持久化、双轨记忆防侵蚀、信息迷雾检索、卡片编解码与导演标签解析测试套件。
 final class CharacterStudioTests: XCTestCase {
     private var tempDir: URL!
 
+    /// 创建每个测试用例隔离的临时目录以存放测试 SQLite 数据库文件。
     override func setUpWithError() throws {
         try super.setUpWithError()
         tempDir = FileManager.default.temporaryDirectory
@@ -12,6 +29,7 @@ final class CharacterStudioTests: XCTestCase {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     }
 
+    /// 销毁临时目录及测试数据库。
     override func tearDownWithError() throws {
         if let tempDir {
             try? FileManager.default.removeItem(at: tempDir)
@@ -21,7 +39,8 @@ final class CharacterStudioTests: XCTestCase {
 
     // MARK: - 1. SQLite KnowledgeDatabase Persistence & Dual-Track Memory Anti-Erosion
 
-    func testKnowledgeDatabaseRoundTripAndDualTrackMemoryAntiErosion() {
+    /// 验证 SQLite 角色记忆往返持久化及双轨防侵蚀守卫：拦截对不可变「事件」的非法覆写、按 `slotKey` 去重更新可变「状态」（禁置顶）并正常追加新「偏好」。
+    func testKnowledgeDatabaseRoundTripAndDualTrackMemoryAntiErosion() throws {
         let dbURL = tempDir.appendingPathComponent("test_knowledge.sqlite3")
         let db = KnowledgeDatabase(url: dbURL)
 
@@ -33,7 +52,7 @@ final class CharacterStudioTests: XCTestCase {
             persona: "清冷克制的江湖医者，说话短促克制。",
             openingGreeting: "怎么这么晚才来？"
         )
-        db.upsertCharacter(card)
+        try db.upsertCharacter(card)
 
         let eventMem = CharacterMemoryEntry(
             id: "mem-event-1",
@@ -53,8 +72,8 @@ final class CharacterStudioTests: XCTestCase {
             slotKey: "当前住处",
             isPinned: false
         )
-        db.upsertCharacterMemory(eventMem)
-        db.upsertCharacterMemory(stateMem)
+        try db.upsertCharacterMemory(eventMem)
+        try db.upsertCharacterMemory(stateMem)
 
         // Incoming AI mutation attempts:
         // 1) Illegal `update` trying to overwrite immutable `事件` (#1) -> MUST be blocked by anti-erosion guard!
@@ -78,7 +97,7 @@ final class CharacterStudioTests: XCTestCase {
             sourceSessionId: "sess-1"
         )
         for m in parsed {
-            db.upsertCharacterMemory(m)
+            try db.upsertCharacterMemory(m)
         }
 
         let reloaded = KnowledgeDatabase(url: dbURL).loadAllCharacters()
@@ -95,15 +114,16 @@ final class CharacterStudioTests: XCTestCase {
 
     // MARK: - 2. Information Fog Isolation & 3-Tier Retrieval Stress (<15ms p99 over 200 entries)
 
-    func testInformationFogAndThreeTierRetrievalStress() {
+    /// 验证世界书三层检索（常驻法则 / 关键词触发 / FTS 召回）在不同角色与导演视角下的信息迷雾机密隔离，以及 203 条目下 100 次检索 p99 < 25ms 性能指标。
+    func testInformationFogAndThreeTierRetrievalStress() throws {
         let db = KnowledgeDatabase(url: tempDir.appendingPathComponent("fog_test.sqlite3"))
         let charA = CharacterCard(id: "char-a", name: "顾清辞", persona: "冷静谋士")
         let charB = CharacterCard(id: "char-b", name: "陆沉舟", persona: "热血少年")
-        db.upsertCharacter(charA)
-        db.upsertCharacter(charB)
+        try db.upsertCharacter(charA)
+        try db.upsertCharacter(charB)
 
         let group = CreationGroup(id: "grp-1", name: "长安诡事录", description: "盛唐悬疑", characterIds: [charA.id, charB.id])
-        db.upsertCreationGroup(group)
+        try db.upsertCreationGroup(group)
 
         var entries: [WorldbookEntry] = [
             WorldbookEntry(
@@ -154,7 +174,7 @@ final class CharacterStudioTests: XCTestCase {
                 priority: 50
             ))
         }
-        db.upsertWorldbookEntries(entries)
+        try db.upsertWorldbookEntries(entries)
 
         // Character A sees public + specific, NEVER director secret!
         let resA = db.retrieveKnowledge(
@@ -207,6 +227,7 @@ final class CharacterStudioTests: XCTestCase {
 
     // MARK: - 3. PNG V3/V2 & CHARX & SillyTavern Card Codec
 
+    /// 验证 PNG（V3 优先于 V2 并提取内嵌世界书）、`.charx` 无压缩 ZIP 角色包与 Studio 全量 JSON 备份的编解码往返，并确保聊天会话备份 JSON 不会被误识别为工坊包。
     func testPngCharacterCardAndCharxAndStudioBackupRoundTrip() {
         // Construct a minimal valid PNG with both `chara` (V2) and `ccv3` (V3) tEXt chunks -> V3 must win!
         let v2Json = #"{"spec":"chara_card_v2","data":{"name":"旧版名","description":"V2描述","first_mes":"V2开场"}}"#
@@ -234,6 +255,15 @@ final class CharacterStudioTests: XCTestCase {
         XCTAssertNotNil(charxDraft)
         XCTAssertEqual(charxDraft?.name, "星野凛")
         XCTAssertEqual(charxDraft?.sourceKind, .charxV3)
+
+        #if canImport(UIKit)
+        for bytes in [png, charxData, Data(v3Json.utf8)] {
+            guard case .local(let value, _) = CharacterCardSource.inspect(bytes) else {
+                return XCTFail("An embedded card must stay on the local path")
+            }
+            XCTAssertEqual(value.name, "星野凛")
+        }
+        #endif
 
         // Studio Full Backup JSON round-trip & Chat-Backup Guard
         let card = CharacterCard(
@@ -263,6 +293,7 @@ final class CharacterStudioTests: XCTestCase {
 
     // MARK: - 4. Multi-Bubble IM Splitter, Style Override & Director <call_character> Parser
 
+    /// 验证人设文风覆盖检测、IM 多气泡切分（保护 Markdown 代码围栏完整）、流式空内容输入态指示器、导演 `<call_character>` 幻觉后缀截断及联网搜索系统提示词注入。
     func testMultiBubbleSplitterStyleOverrideAndCharacterCalls() {
         XCTAssertFalse(CharacterCreationService.hasExplicitStyleOrFormatOverride(persona: "温柔毒舌的青梅竹马"))
         XCTAssertTrue(CharacterCreationService.hasExplicitStyleOrFormatOverride(persona: "要求每次输出500字以上，带环境描写"))
@@ -281,7 +312,7 @@ final class CharacterStudioTests: XCTestCase {
         XCTAssertTrue(emptyStream.showTypingIndicator)
         XCTAssertTrue(emptyStream.committedBubbles.isEmpty)
 
-        // Director `<call_character>` extraction & cutover
+        // The director's call stays hidden while later frames are still pending.
         let directorRaw = """
         夜色渐沉，巷口传来脚步声。
         <call_character name="沈听澜">
@@ -289,9 +320,9 @@ final class CharacterStudioTests: XCTestCase {
         <prompt>你听到身后有脚步声逼近，第一反应是什么？</prompt>
         </call_character>
         """
-        XCTAssertFalse(CharacterCreationService.shouldCutoverToCharacterExecution(directorRaw))
         let hallucinatedAfterTag = directorRaw + "\n沈听澜冷冷地回答：这绝不可能，我方才已经查验过现场的每一处细节。"
-        XCTAssertTrue(CharacterCreationService.shouldCutoverToCharacterExecution(hallucinatedAfterTag))
+        XCTAssertEqual(CharacterCreationService.visibleDirectorStreamPrefix(hallucinatedAfterTag), "夜色渐沉，巷口传来脚步声。")
+        XCTAssertEqual(try CharacterCreationService.completedDirectorPlan(hallucinatedAfterTag).calls.count, 1)
         let visiblePrefix = CharacterCreationService.visibleDirectorStreamPrefix(directorRaw)
         XCTAssertEqual(visiblePrefix, "夜色渐沉，巷口传来脚步声。")
         let extracted = CharacterCreationService.extractCharacterCalls(directorRaw)
@@ -314,6 +345,7 @@ final class CharacterStudioTests: XCTestCase {
 
     // MARK: - Binary Helpers
 
+    /// 构造带大端长度头、4 字节块类型与占位 CRC 尾部的合成 PNG 数据块。
     private func makePngChunk(type: String, payload: Data) -> Data {
         var out = Data()
         var len = UInt32(payload.count).bigEndian
@@ -325,6 +357,7 @@ final class CharacterStudioTests: XCTestCase {
         return out
     }
 
+    /// 构造采用 STORE（无压缩）方式的最小标准 ZIP 字节流，用于合成 `.charx` 测试归档。
     private func makeStoredZip(entries: [(name: String, data: Data)]) -> Data {
         var body = Data()
         var central = Data()
@@ -380,11 +413,13 @@ final class CharacterStudioTests: XCTestCase {
         return body
     }
 
+    /// 向缓冲区追加小端序 16 位无符号整数。
     private func appendU16(_ data: inout Data, _ value: UInt16) {
         var v = value.littleEndian
         data.append(Data(bytes: &v, count: 2))
     }
 
+    /// 向缓冲区追加小端序 32 位无符号整数。
     private func appendU32(_ data: inout Data, _ value: UInt32) {
         var v = value.littleEndian
         data.append(Data(bytes: &v, count: 4))

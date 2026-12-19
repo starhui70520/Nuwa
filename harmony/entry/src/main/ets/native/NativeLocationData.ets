@@ -1,5 +1,11 @@
+/**
+ * 模块职责：提供静态的中国省级/地市级行政区划代码字典、ISO 3166-1 alpha-2 全球国家/地区代码表及港澳台固定中英文标准名称覆盖映射。
+ * 调用链与依赖：上游仅由 `NativeLocation.ets` 引用；数据与 Web 端 `chat-demo/src/services/locationData.ts` 保持严格镜像对齐，无外部依赖。
+ * 核心约束：行政区划代码键名必须保持 6 位数字字符串格式（前两位代表省份前缀），港澳台地区展示名统一通过 `nativeRegionNameOverride` 固定输出，不依赖不同系统 ROM 的 ICU 本地化差异。
+ */
 // Province, city and region codes mirror chat-demo/src/services/locationData.ts.
 
+/** 中国省级行政区划 6 位代码到中文名称的静态字典。 */
 export const provinceNames: Record<string, string> = {
   '110000': '北京市',
   '120000': '天津市',
@@ -37,6 +43,7 @@ export const provinceNames: Record<string, string> = {
   '820000': '澳门特别行政区',
 };
 
+/** 中国地市级（及省直辖县级）行政区划 6 位代码到中文名称的静态字典。 */
 export const cityNames: Record<string, string> = {
   '110100': '北京市',
   '120100': '天津市',
@@ -432,6 +439,7 @@ export const cityNames: Record<string, string> = {
   '712800': '连江县',
 };
 
+/** 受支持的 ISO 3166-1 二字母国家与地区代码列表。 */
 export const regionCodes: string[] =
   'AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW'.split(
     ' '
@@ -452,6 +460,7 @@ const englishRegionNames = new Map<string, string>([
   ['MO', 'Macao, China'],
 ]);
 
+/** 查询特定地区代码（如 `TW`、`HK`、`MO`）在指定语言下的固定规范展示名覆盖值。 */
 export function nativeRegionNameOverride(code: string, locale: string): string | undefined {
   return (locale === 'zh-CN' ? chineseRegionNames : englishRegionNames).get(code);
 }

@@ -1,4 +1,15 @@
+/**
+ * 模块职责：统一管理应用非敏感用户偏好（ArkData `Preferences`）与 BYOK API 密钥（`AssetStoreKit` 双槽位加密存储）的原子读写、渠道隔离及旧版 WebView 配置迁移。
+ * 调用链与依赖：上游由 `NativeChat`、`NativeOnboarding`、`NativeSettingsSheet` 及 `NativeLegacyPreferences` 调用；下游依赖 `@kit.ArkData`、`@kit.AssetStoreKit`、`./NativeCredentialBoundary`、`./NativeCredentialPresence`、`./NativeLocation` 与 `./NativeDevicePerf`。
+ * 核心约束：
+ * 1. API 密钥绝不落入明文 `Preferences`，而是与 `{ baseUrl, protocol }` 绑定标签共同存入 Asset Store 主备双槽位（`nuwa_native_api_key` / `_secondary`），先写入新槽位并成功 `flush()` 槽位指针后才清理旧槽位，防止掉电或刷盘失败丢失原可用凭据。
+ * 2. 所有偏好修改与登出操作必须通过模块级 `serializedWrites` 链严格串行化，刷盘异常时调用 `removePreferencesFromCache` 驱逐脏内存缓存。
+ * 3. `load()` 仅在端点满足安全边界（`secureNativeKeyEndpoint`）、密钥符合个人密钥规范（排除内置 `RANKAI_API_KEY`）且绑定标签精确匹配当前 `{ baseUrl, protocol }` 时才导出 `apiKey`，否则置空并标记 `apiBindingMismatch`，杜绝跨地址或未验证改绑泄露密钥。
+ */
 import { common } from '@kit.AbilityKit';
+import type { NativeApiCredential } from './NativeApiCredential';
+import { secureNativeKeyEndpoint } from './NativeCredentialBoundary';
+import { hasNativeAssetRecord } from './NativeCredentialPresence';
 import { preferences } from '@kit.ArkData';
 import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
@@ -10,7 +21,7 @@ import {
 import { HarmonySpeechEngine, HarmonySpeechVoice } from '../speech/HarmonySpeechOptions';
 
 export type NativeApiProtocol = 'openai' | 'anthropic' | 'gemini';
-export type NativeAuthMode = 'api-key' | 'deepseek-account' | 'rankai-free';
+export type NativeAuthMode = 'api-key' | 'deepseek-account' | 'rankai-free' | 'unselected';
 export type NativeTheme = 'system' | 'light' | 'dark';
 export type NativeManualPreference = 'locale' | 'location';
 export const NATIVE_CHAT_FONT_SIZES: number[] = [12, 14, 16, 18, 20, 22];
@@ -18,6 +29,12 @@ export const RANKAI_BASE_URL: string = 'https://api.rankai.rankchord.com/v1';
 export const RANKAI_MODEL: string = 'deepseek-v4.1-flash';
 export const RANKAI_API_KEY: string = 'chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc';
 
+/** 校验密钥是否为合法的个人 BYOK 密钥（非空可见 ASCII、长度 <= 1024 且不等于内置托管密钥）。 */
+export function personalNativeKey(key: string): boolean {
+  return /^[\x21-\x7e]+$/.test(key) && key.length <= 1024 && key !== RANKAI_API_KEY;
+}
+
+/** 内置模型服务商连接预设项定义。 */
 export interface NativeProviderPreset {
   id: string;
   nameZh: string;
@@ -70,21 +87,24 @@ export const NATIVE_PROVIDER_PRESETS: NativeProviderPreset[] = [
   },
 ];
 
+/** 尚未完成密钥验证但已暂存的服务端地址、模型与协议草稿。 */
 export interface NativeApiCredentialDraft {
   baseUrl: string;
   model: string;
   protocol: NativeApiProtocol;
 }
 
-/** User-configurable settings. API credentials are held separately in Asset Store Kit. */
+/** 用户可配置运行期设置快照；敏感 API 凭据独立存放于 Asset Store Kit 并在加载时校验端点绑定。 */
 export interface NativeSettings {
   baseUrl: string;
   apiKey: string;
   model: string;
   protocol: NativeApiProtocol;
   credentialDraft?: NativeApiCredentialDraft | null;
+  apiBindingMismatch?: boolean;
   authMode: NativeAuthMode;
   signedOut: boolean;
+  deepSeekSignedOut?: boolean;
   locale: NativeLocale;
   location: NativeUserLocation | null;
   theme: NativeTheme;
@@ -95,6 +115,9 @@ export interface NativeSettings {
   thinking: boolean;
   search: boolean;
   autoCompactEnabled: boolean;
+  automaticCompactionBinding: string;
+  automaticMemoryBinding: string;
+  locationReminderBinding: string;
   ttsMuted: boolean;
   speechEngine: HarmonySpeechEngine;
   speechVoice: HarmonySpeechVoice;
@@ -172,7 +195,8 @@ const readCredential = async (secondary: boolean): Promise<StoredCredential | nu
   return { apiKey: decode(secret), binding: decode(binding) };
 };
 
-const writeApiKey = async (apiKey: string, binding: string, secondary: boolean): Promise<void> => {
+const writeApiKey = async (apiKey: string, binding: string, secondary: boolean,
+  insertOnly: boolean = false): Promise<void> => {
   const alias = encode(keyAlias(secondary));
   const query: asset.AssetMap = new Map();
   query.set(asset.Tag.ALIAS, alias);
@@ -190,17 +214,17 @@ const writeApiKey = async (apiKey: string, binding: string, secondary: boolean):
   const attributes: asset.AssetMap = new Map();
   attributes.set(asset.Tag.SECRET, encode(apiKey));
   attributes.set(CREDENTIAL_BINDING_TAG, encode(binding));
-  try {
-    await asset.update(query, attributes);
-  } catch (error) {
-    // A missing alias is the normal first-save path; adding stores it encrypted.
-    if ((error as BusinessError).code !== 24000002) {
-      throw new Error((error as BusinessError).message ?? '无法更新安全凭据');
+  if (!insertOnly) {
+    try {
+      await asset.update(query, attributes);
+      return;
+    } catch (error) {
+      if ((error as BusinessError).code !== 24000002) throw new Error('无法更新安全凭据');
     }
-    attributes.set(asset.Tag.ALIAS, alias);
-    attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_FIRST_UNLOCKED);
-    await asset.add(attributes);
   }
+  attributes.set(asset.Tag.ALIAS, alias);
+  attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_FIRST_UNLOCKED);
+  await asset.add(attributes);
 };
 
 const clearStoredApiKeys = async (): Promise<void> => {
@@ -208,8 +232,32 @@ const clearStoredApiKeys = async (): Promise<void> => {
   await writeApiKey('', '', true).catch(() => {});
 };
 
-/** Persists non-secret preferences using Preferences and the API key using encrypted Asset Store Kit. */
+async function hasStoredApiRecord(): Promise<boolean> {
+  return await hasNativeAssetRecord(API_KEY_ALIAS) || await hasNativeAssetRecord(SECONDARY_API_KEY_ALIAS);
+}
+
+function changeSettings(context: common.UIAbilityContext,
+  edit: (store: preferences.Preferences) => Promise<void>): Promise<void> {
+  const operation = serializedWrites.then(async (): Promise<void> => {
+    const store = await preferences.getPreferences(context, PREFERENCES_NAME);
+    try {
+      await edit(store);
+      await store.flush();
+    } catch (error) {
+      await preferences.removePreferencesFromCache(context, PREFERENCES_NAME).catch(() => {});
+      throw error as Error;
+    }
+  });
+  serializedWrites = operation.catch(() => {});
+  return operation;
+}
+
+/**
+ * 原生设置与安全凭据持久化控制器。
+ * 使用 `Preferences` 存储普通偏好，使用双槽位加密 `AssetStoreKit` 存储绑定到特定端点的个人 API 密钥。
+ */
 export class NativeSettingsController {
+  /** 等待在途写入完成后读取并归一化全部设置项，校验当前槽位 API 密钥与端点协议绑定关系。 */
   async load(context: common.UIAbilityContext): Promise<NativeSettings> {
     await serializedWrites;
     const store = await preferences.getPreferences(context, PREFERENCES_NAME);
@@ -220,7 +268,8 @@ export class NativeSettingsController {
     const baseUrl = await store.get('baseUrl', DEFAULT_BASE_URL) as string;
     const model = await store.get('model', DEFAULT_MODEL) as string;
     const protocol = await store.get('protocol', 'anthropic') as string;
-    const authMode = await store.get('authMode', 'api-key') as string;
+    const authMode = await store.get('authMode', 'unselected') as string;
+    const deepSeekSignedOut = await store.get('deepSeekSignedOut', false) === true;
     const locale = await store.get('locale', '') as string;
     const location = restoreNativeLocation(await store.get('location', 'null') as string);
     const theme = await store.get('theme', 'system') as string;
@@ -242,6 +291,9 @@ export class NativeSettingsController {
     const thinking = await store.get('thinking', false) as boolean;
     const search = await store.get('search', false) as boolean;
     const autoCompactEnabled = await store.get('autoCompactEnabled', false) as boolean;
+    const automaticCompactionBinding = await store.get('automaticCompactionBinding', '') as string;
+    const automaticMemoryBinding = await store.get('automaticMemoryBinding', '') as string;
+    const locationReminderBinding = await store.get('locationReminderBinding', '') as string;
     const ttsMuted = await store.get('ttsMuted', true) as boolean;
     const speechEngine = await store.get('speechEngine', 'auto') as string;
     const speechVoice = await store.get('speechVoice', 'stella') as string;
@@ -254,7 +306,8 @@ export class NativeSettingsController {
     const resolvedProtocol: NativeApiProtocol = protocol === 'anthropic'
       ? 'anthropic'
       : (protocol === 'gemini' ? 'gemini' : 'openai');
-    const apiKey = credential && credential.binding === bindingFor(baseUrl, resolvedProtocol)
+    const apiKey = credential && credential.binding === bindingFor(baseUrl, resolvedProtocol) &&
+      secureNativeKeyEndpoint(baseUrl) && personalNativeKey(credential.apiKey)
       ? credential.apiKey : '';
     return {
       baseUrl,
@@ -262,9 +315,11 @@ export class NativeSettingsController {
       model,
       protocol: resolvedProtocol,
       credentialDraft,
-      authMode: authMode === 'deepseek-account' ? 'deepseek-account' :
-        (authMode === 'rankai-free' ? 'rankai-free' : 'api-key'),
+      apiBindingMismatch: !!credential && !apiKey,
+      authMode: authMode === 'deepseek-account' || authMode === 'rankai-free' || authMode === 'api-key' ?
+        authMode as NativeAuthMode : 'unselected',
       signedOut,
+      deepSeekSignedOut,
       locale: locale === 'zh-CN' || locale === 'en-US' ? locale : defaultNativeLocale(),
       location,
       theme: theme === 'dark' || theme === 'light' ? theme : 'system',
@@ -275,6 +330,9 @@ export class NativeSettingsController {
       thinking,
       search,
       autoCompactEnabled,
+      automaticCompactionBinding,
+      automaticMemoryBinding,
+      locationReminderBinding,
       ttsMuted,
       speechEngine: speechEngine === 'native' || speechEngine === 'cloud' ? speechEngine : 'auto',
       speechVoice: speechVoice === 'tide' ? 'tide' : 'stella',
@@ -286,12 +344,13 @@ export class NativeSettingsController {
     };
   }
 
-  /** Commit the disconnected state before removing credentials from separate stores. */
+  /** 先持久化全局已登出标记并清空草稿，随后再移除 Asset Store 双槽位密钥，确保任意步骤中断均不会意外恢复登录态。 */
   async markSignedOut(context: common.UIAbilityContext): Promise<void> {
     const operation = serializedWrites.then(async (): Promise<void> => {
       const store = await preferences.getPreferences(context, PREFERENCES_NAME);
       try {
         await store.put('signedOut', true);
+        await store.put('deepSeekSignedOut', true);
         await writeCredentialDraft(store, null);
         await store.flush();
       } catch (error) {
@@ -304,21 +363,67 @@ export class NativeSettingsController {
     return operation;
   }
 
-  async saveCredentialDraft(context: common.UIAbilityContext, draft: NativeApiCredentialDraft | null): Promise<void> {
-    const operation = serializedWrites.then(async (): Promise<void> => {
-      const store = await preferences.getPreferences(context, PREFERENCES_NAME);
-      try {
-        await writeCredentialDraft(store, draft);
-        await store.flush();
-      } catch (error) {
-        await preferences.removePreferencesFromCache(context, PREFERENCES_NAME).catch(() => {});
-        throw error as Error;
-      }
+  /** 单独记录 DeepSeek 网页账号已登出状态并轮换附件隔离绑定标识，不依赖无关的 API Key 安全存储可读性。 */
+  markDeepSeekSignedOut(context: common.UIAbilityContext, activeBinding: string): Promise<void> {
+    return changeSettings(context, async (store: preferences.Preferences): Promise<void> => {
+      await store.put('deepSeekSignedOut', true);
+      if (activeBinding) await store.put('attachmentBinding', activeBinding);
     });
-    serializedWrites = operation.catch(() => {});
-    return operation;
   }
 
+  /** 持久化未验证的接口配置草稿。 */
+  saveCredentialDraft(context: common.UIAbilityContext, draft: NativeApiCredentialDraft | null): Promise<void> {
+    return changeSettings(context, (store: preferences.Preferences): Promise<void> => writeCredentialDraft(store, draft));
+  }
+
+  /** 为仅保存了单一有效凭据但尚未写入 `authMode` 的旧版安装执行一次性渠道模式补齐。 */
+  async restoreMissingMode(context: common.UIAbilityContext, mode: NativeAuthMode): Promise<boolean> {
+    let restored = false;
+    await changeSettings(context, async (store: preferences.Preferences): Promise<void> => {
+      if (await store.has('authMode') || await store.get('signedOut', false) === true) return;
+      await store.put('authMode', mode);
+      restored = true;
+    });
+    return restored;
+  }
+
+  /** 消费一次性旧版匿名免费通道升级提示标记，保证同一设备最多弹窗提示一次。 */
+  async takeFreeUpgradeNotice(context: common.UIAbilityContext): Promise<boolean> {
+    let show = false;
+    await changeSettings(context, async (store: preferences.Preferences): Promise<void> => {
+      if (await store.get('authMode', '') !== 'rankai-free' || await store.get('signedOut', false) === true ||
+        await store.get('legacyFreeUpgradeHandled', false) === true) return;
+      await store.put('legacyFreeUpgradeHandled', true);
+      show = true;
+    });
+    return show;
+  }
+
+  /**
+   * 一次性导入旧版 WebView 阶段保存的缺失偏好；若旧版携带合规个人密钥且当前无受保护渠道记录，则写入备用槽位并与迁移完成标记原子刷盘。
+   */
+  importLegacy(context: common.UIAbilityContext,
+    apply: (store: preferences.Preferences, protectedKey: boolean) => Promise<NativeApiCredential | null>): Promise<void> {
+    return changeSettings(context, async (store: preferences.Preferences): Promise<void> => {
+      if (await store.get('legacyWebViewPreferencesMigratedV1', false) === true) return;
+      const protectedKey = await store.has('authMode') || await store.get('signedOut', false) === true ||
+        await store.get('deepSeekSignedOut', false) === true || await hasStoredApiRecord();
+      const credential = await apply(store, protectedKey);
+      if (credential) {
+        if (protectedKey || !secureNativeKeyEndpoint(credential.baseUrl) || !personalNativeKey(credential.apiKey) ||
+          await store.get('baseUrl', '') !== credential.baseUrl ||
+          await store.get('protocol', '') !== credential.protocol) throw new Error('无法确认旧版服务配置');
+        const secondary = await store.get(API_KEY_SLOT_PREFERENCE, false) !== true;
+        await writeApiKey(credential.apiKey, bindingFor(credential.baseUrl, credential.protocol), secondary, true);
+        await store.put(API_KEY_SLOT_PREFERENCE, secondary);
+      }
+      await store.put('legacyWebViewPreferencesMigratedV1', true);
+    });
+  }
+
+  /**
+   * 原子保存用户设置快照：校验密钥安全性与验证状态，采用双槽位轮换写入新密钥，仅在显式指定 `manualPreference` 时覆写语言或位置偏好。
+   */
   async save(context: common.UIAbilityContext, settings: NativeSettings,
     manualPreference?: NativeManualPreference | NativeManualPreference[], verifiedCredential: boolean = false): Promise<void> {
     const operation = serializedWrites.then(async (): Promise<void> => {
@@ -326,10 +431,14 @@ export class NativeSettingsController {
       const currentSecondary = await store.get(API_KEY_SLOT_PREFERENCE, false) === true;
       const credential = await readCredential(currentSecondary);
       const nextBinding = bindingFor(settings.baseUrl, settings.protocol);
-      // Only verification can bind an unchanged key to new endpoint settings.
+      // A theme change or a channel switch must never remove or rebind an unreadable/dormant key.
       const key = settings.signedOut ? '' : settings.apiKey;
-      const replaceKey = key ? !credential || credential.apiKey !== key ||
-        (verifiedCredential && credential.binding !== nextBinding) : credential !== null;
+      if (key && (!secureNativeKeyEndpoint(settings.baseUrl) || !personalNativeKey(key) ||
+        (!verifiedCredential && (credential?.apiKey !== key || credential?.binding !== nextBinding)))) {
+        throw new Error('请重新验证当前接口和密钥');
+      }
+      const replaceKey = (verifiedCredential || settings.signedOut) &&
+        (key ? !credential || credential.apiKey !== key || credential.binding !== nextBinding : credential !== null);
       const nextSecondary = replaceKey ? !currentSecondary : currentSecondary;
       // Keep the prior key usable until preferences persist the slot and its endpoint together.
       if (replaceKey) await writeApiKey(key, nextBinding, nextSecondary);
@@ -342,6 +451,7 @@ export class NativeSettingsController {
           store.put('protocol', settings.protocol),
           store.put('authMode', settings.authMode),
           store.put('signedOut', settings.signedOut),
+          store.put('deepSeekSignedOut', settings.signedOut || settings.deepSeekSignedOut === true),
           store.put('theme', settings.theme),
           store.put('visualEffectMode', settings.visualEffectMode),
           store.put('chatFontSize', settings.chatFontSize),
@@ -350,6 +460,9 @@ export class NativeSettingsController {
           store.put('thinking', settings.thinking),
           store.put('search', settings.search),
           store.put('autoCompactEnabled', settings.autoCompactEnabled),
+          store.put('automaticCompactionBinding', settings.automaticCompactionBinding),
+          store.put('automaticMemoryBinding', settings.automaticMemoryBinding),
+          store.put('locationReminderBinding', settings.locationReminderBinding),
           store.put('ttsMuted', settings.ttsMuted),
           store.put('speechEngine', settings.speechEngine),
           store.put('speechVoice', settings.speechVoice),
@@ -388,12 +501,9 @@ export class NativeSettingsController {
     return operation;
   }
 
-  /** Detect even a stored credential whose endpoint binding no longer matches current preferences. */
-  async hasStoredCredential(context: common.UIAbilityContext): Promise<boolean> {
+  /** 检测主备任一安全槽位是否存在凭据记录（含未完成写入或旧版绑定格式）。 */
+  async hasStoredCredential(_context: common.UIAbilityContext): Promise<boolean> {
     await serializedWrites;
-    const store = await preferences.getPreferences(context, PREFERENCES_NAME);
-    if (await store.get('signedOut', false) === true) return false;
-    const secondary = await store.get(API_KEY_SLOT_PREFERENCE, false) === true;
-    return (await readCredential(secondary)) !== null;
+    return hasStoredApiRecord();
   }
 }

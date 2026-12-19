@@ -1,9 +1,13 @@
 /**
- * Messages API（Anthropic 兼容格式）协议类型，只取本应用用到的部分。
- * 文档：https://api-docs.deepseek.com/zh-cn/api/create-message
- * 声明 deepseek_web_search / deepseek_read_url 或设置 safety_check.level 为 high 时进入扩展模式。
+ * 模块职责：跨协议统一对话消息、内容块、联网搜索/网页抓取工具块、流式增量事件（`MessageStreamEvent`）、Token 用量统计与 Files API 数据模型定义。
+ * 调用链与依赖：作为 API 层与 Chat 业务层的核心协议契约被 `api/client.ts`、`anthropic.ts`、`openai.ts`、`gemini.ts`、`parseEvent.ts`、`usage.ts` 及 `chat/*` 模块广泛导入；无运行时依赖。
+ * 核心约束：
+ * - 以 DeepSeek / Anthropic Messages API 内容块模型为内部基准表示，OpenAI 与 Google Gemini 适配器均在流解析层将各自增量帧归一化为本模块定义的 `MessageStreamEvent`（含扩展事件 `openai_tool_blocks` 与 `openai_text_annotations`）；
+ * - 历史多轮请求仅回传 `kind === 'read_link'` 的工具调用及携带加密 `signature` 的 `web_fetch_tool_result`，普通搜索结果块不回传以节省上下文配额；
+ * - 扩展角色 `latest_reminder` 仅发往支持 DeepSeek Chat Engine 的网关，标准 OpenAI / Gemini / 官方 Anthropic 渠道须先经 `withInlineReminders` 内联折叠。
  */
 
+/** 对话模型名称字符串标识。 */
 export type ChatModel = string
 
 // ---------- 响应：内容块 ----------
@@ -42,18 +46,19 @@ export type ServerToolInput =
   | { action: 'find_in_page'; url: string; pattern: string }
   | { action: 'read_link'; url: string }
 
-/** 服务端工具调用块：原子下发，content_block_start 即携带完整 input */
+/** 服务端工具调用块：DeepSeek 原子下发完整 input，官方 Anthropic 可通过 input_json_delta 流式补全 */
 export type ServerToolUseBlock = {
   type: 'server_tool_use'
-  /** srvtoolu_{s|ds|rl|is|dis}_{序号}_{32 位 hex} */
+  /** srvtoolu_{s|ds|rl|is|dis}_{序号}_{32 位 hex} 或官方 srvtoolu_* */
   id: string
-  /** 文字搜索与图搜均为 deepseek_web_search；read_link 为 deepseek_read_url */
-  name: 'deepseek_web_search' | 'deepseek_read_url'
+  /** 文字搜索与图搜为 deepseek_web_search 或官方 web_search；read_link 为 deepseek_read_url */
+  name: 'deepseek_web_search' | 'deepseek_read_url' | 'web_search'
   input: ServerToolInput
   caller: { type: 'direct' }
   kind: ServerToolKind
 }
 
+/** 单条网页搜索命中结果项（含可见摘要、站点信息及服务端加密上下文）。 */
 export type WebSearchResult = {
   type: 'web_search_result'
   title: string
@@ -72,11 +77,18 @@ export type WebSearchResult = {
   page_age: string | null
 }
 
+/** 网页搜索工具不可用或输入受限时返回的错误项。 */
 export type WebSearchToolResultError = {
   type: 'web_search_tool_result_error'
-  error_code: 'unavailable'
+  error_code:
+    | 'unavailable'
+    | 'invalid_tool_input'
+    | 'max_uses_exceeded'
+    | 'too_many_requests'
+    | 'query_too_long'
 }
 
+/** 服务端网页搜索工具执行结果内容块。 */
 export type WebSearchToolResultBlock = {
   type: 'web_search_tool_result'
   tool_use_id: string
@@ -85,6 +97,7 @@ export type WebSearchToolResultBlock = {
   kind: 'search' | 'deep_search' | 'image_search' | 'deep_image_search'
 }
 
+/** 网页抓取（阅读链接 / 深度搜索打开页面）成功结果载体。 */
 export type WebFetchResult = {
   type: 'web_fetch_result'
   url: string
@@ -98,12 +111,14 @@ export type WebFetchResult = {
   published_at: string | null
 }
 
+/** 网页抓取失败错误载体（区分无法访问、域名受限与服务不可用）。 */
 export type WebFetchToolResultError = {
   type: 'web_fetch_tool_result_error'
   /** url_not_accessible 抓取失败；url_not_allowed 被拦截；unavailable 服务异常或未完成就结束 */
   error_code: 'url_not_accessible' | 'url_not_allowed' | 'unavailable'
 }
 
+/** 服务端网页抓取工具结果内容块。 */
 export type WebFetchToolResultBlock = {
   type: 'web_fetch_tool_result'
   tool_use_id: string
@@ -113,6 +128,7 @@ export type WebFetchToolResultBlock = {
   signature?: string
 }
 
+/** 服务端原生工具（搜索 / 抓取）相关内容块的联合类型。 */
 export type ServerToolBlock =
   | ServerToolUseBlock
   | WebSearchToolResultBlock
@@ -123,15 +139,18 @@ export type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: 
 
 // ---------- 请求 ----------
 
+/** 请求消息中的纯文本内容块参数。 */
 export type TextBlockParam = { type: 'text'; text: string }
 
 /**
- * 文件块：引用经 Files API 上传的文件，图片用 image、其余用 document；
- * 图片请求需带 anthropic-beta: files-api-2025-04-14；扩展模式不支持 document，返回 400。
+ * 文件块：引用经 Files API 上传的文件或标准 Anthropic 内联 Base64 数据，图片用 image、其余用 document；
+ * 通过 file_id 引用图片时需带 anthropic-beta: files-api-2025-04-14；扩展模式不支持 document，返回 400。
  */
 export type FileBlockParam = {
   type: 'image' | 'document'
-  source: { type: 'file'; file_id: string }
+  source:
+    | { type: 'file'; file_id: string }
+    | { type: 'base64'; media_type: string; data: string }
 }
 
 /** OpenAI 兼容协议使用的内联图片 data URL 块 */
@@ -165,6 +184,7 @@ export type WebSearchToolResultBlockParam = WebSearchToolResultBlock
 /** 只回传 read_link 结果；成功时原样保留 signature，供服务端解密恢复网页上下文 */
 export type WebFetchToolResultBlockParam = WebFetchToolResultBlock
 
+/** 多轮对话回传的助手消息内容块联合类型。 */
 export type AssistantBlockParam =
   | TextBlockParam
   | ThinkingBlock
@@ -202,6 +222,7 @@ export type DeepseekReadUrlTool = {
   name: 'deepseek_read_url'
 }
 
+/** 跨协议统一的创建流式对话请求参数结构。 */
 export type CreateMessageRequest = {
   model: ChatModel
   system: string
@@ -214,10 +235,28 @@ export type CreateMessageRequest = {
 
 // ---------- 响应：流式事件 ----------
 
-export type StopReason = 'end_turn' | 'max_tokens' | 'tool_use' | 'refusal'
+/** 模型停止生成的标准原因枚举。 */
+export type StopReason =
+  | 'end_turn'
+  | 'max_tokens'
+  | 'tool_use'
+  | 'refusal'
+  | 'pause_turn'
+  | 'stop_sequence'
 
+/** 模型拒绝回答时的附加详情结构。 */
 export type StopDetails = { type: 'refusal'; category: null; explanation: null }
 
+/** 单次模型请求自身的 Token 用量快照（多段续写时用于上下文窗口占用展示，不随续写累加）。 */
+export type RequestUsageSnapshot = {
+  /** 未命中缓存的输入 Token */
+  input_tokens: number
+  cache_creation_input_tokens: number
+  cache_read_input_tokens: number
+  output_tokens: number
+}
+
+/** 单轮回复的输入、缓存创建/命中与输出 Token 用量统计。 */
 export type MessageUsage = {
   /** 未命中缓存的输入 Token */
   input_tokens: number
@@ -227,11 +266,14 @@ export type MessageUsage = {
   output_tokens: number
   /** 仅当 message_delta 中有对外输出的搜索结果块时出现 */
   server_tool_use?: { web_search_requests: number; tool_search: number }
+  /** 多段续写时最后一次模型请求自身的用量；缺省时以整条 usage 作为单次请求口径。 */
+  lastRequest?: RequestUsageSnapshot
 }
 
 /** content_block_start 携带的初始内容块；工具块已是完整内容 */
 export type OutputBlockStart = TextBlock | ThinkingBlock | ServerToolBlock | ToolUseBlock
 
+/** 流式内容块增量更新载荷联合类型。 */
 export type ContentBlockDelta =
   | { type: 'text_delta'; text: string }
   | { type: 'thinking_delta'; thinking: string }
@@ -239,6 +281,7 @@ export type ContentBlockDelta =
   | { type: 'citations_delta'; citation: TextCitation }
   | { type: 'input_json_delta'; partial_json: string }
 
+/** OpenAI / Gemini 流式响应归一化后的正文内联 URL 引用定位注解。 */
 export type OpenAITextAnnotation = {
   start_index?: number
   end_index?: number
@@ -251,7 +294,7 @@ export type MessageStreamEvent =
   | {
       type: 'message_start'
       /** id 为不带 msg_ 前缀的 UUID，等于响应头 x-ds-request-id */
-      message: { id: string; model: string; usage?: MessageUsage }
+      message: { id: string; model: string; usage?: Partial<MessageUsage> }
     }
   | { type: 'content_block_start'; index: number; content_block: OutputBlockStart }
   | { type: 'content_block_delta'; index: number; delta: ContentBlockDelta }
@@ -267,7 +310,7 @@ export type MessageStreamEvent =
         stop_details?: StopDetails
         title?: string
       }
-      usage?: MessageUsage
+      usage?: Partial<MessageUsage>
     }
   | { type: 'message_stop' }
   | { type: 'ping' }
@@ -283,6 +326,7 @@ export type FileObject = {
   id: string
   type: 'file'
   size_bytes: number
+  expires_at?: number | string | null
   created_at: string
   filename: string
   mime_type: string

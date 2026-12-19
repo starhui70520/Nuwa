@@ -1,8 +1,11 @@
 import Foundation
 import UIKit
 
-/// Isolated launch-argument fixture strictly for automated XCUITest / Firebase Test Lab runs.
-/// Never activates for regular users (`-NUWA_UI_TEST_STRESS` is only passed by `NuwaUITests`).
+/// 模块职责：为自动化 XCUITest / Firebase Test Lab 极限压力测试生成真实的 50,000 会话数据集（含 1,200 轮 + 500 张独立高清 JPEG + 240 份文档的超长主会话）、按需归档会话物化器及离线确定性流式输出分块。
+/// 调用链与依赖：仅当进程启动参数包含 `-NUWA_UI_TEST_STRESS` 时由 `ChatStore`、`SettingsStore` 等测试分支调用；依赖 `AttachmentStore`、`ChatSession`、`ChatMessage`、`CompactionSpan` 与 `UIKit` 离屏图像渲染器。
+/// 核心约束：
+/// 1. 生产环境零激活：普通用户启动无 `-NUWA_UI_TEST_STRESS` 参数，`isStressTestEnabled` 恒为 `false`。
+/// 2. 真实内存与缓存淘汰压力：生成的 650 张测试图片在磁盘上各自拥有独立文件名与末尾唯一字节标记，确保 `AttachmentStore.thumbnailCache`、`CGImageSource` 与大图灯箱承受真实的解码与 LRU 淘汰压力，并在同沙盒重启间复用磁盘文件以加速后续用例启动。
 enum NuwaUITestMode {
     static let stressLaunchArgument = "-NUWA_UI_TEST_STRESS"
     static let primaryMegaSessionTurns = 1200

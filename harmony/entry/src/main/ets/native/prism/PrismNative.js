@@ -1,3 +1,10 @@
+/**
+ * 模块职责：在纯 JS 层将 `stage-prism.mjs` 生成的 Prism 1.30.0 语法树 HTML 标记流与亮/暗双主题 CSS 规则匹配归并为原源码偏移区间样式数组，供 ArkTS 原生 `Text`/`Span` 零 WebView 渲染代码高亮。
+ * 调用链与依赖：上游由 ArkTS 代码块高亮模块通过 `PrismNative.d.ts` 调用；下游依赖构建期生成的 `./PrismGrammars.js` 与 `./PrismStyles.js`。
+ * 核心约束：
+ * 1. 仅使用 Prism 输出的 `<span>` 标签层级解析样式，最终切片与字符偏移严格对齐原始 `source` 码元（兼容 Prism 将 NBSP 转为空格的特性）；若偏移或闭合栈存在任何偏差立即返回 `''` 拒绝输出。
+ * 2. 严格限制 DOM 嵌套深度 `MAX_DEPTH = 160` 与合并后样式段数 `MAX_RUNS = 8192`，防止病态代码触发栈溢出或 ArkUI Span 节点爆炸。
+ */
 import { prismMarkup } from './PrismGrammars.js'
 import { light, dark } from './PrismStyles.js'
 
@@ -56,6 +63,9 @@ function appendRun(runs, offset, length, context) {
   }
 }
 
+/**
+ * 执行指定语言的 Prism 语法分析并计算亮/暗双主题颜色与字形标志位（粗体/斜体），相邻同样式区间自动合并后返回 JSON 字符串；语言不支持或校验失败返回 `''`。
+ */
 export function tokenizePrism(language, source) {
   const markup = prismMarkup(language, source)
   if (markup === undefined) return ''

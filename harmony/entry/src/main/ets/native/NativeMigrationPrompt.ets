@@ -1,5 +1,13 @@
+/**
+ * 模块职责：渲染首次进入聊天主页时的“是否从官方 DeepSeek 迁移历史对话”引导悬浮卡片组件（提供一键迁移、上传本地 ZIP 与稍后再说三个入口）。
+ * 调用链与依赖：上游由聊天主界面在检测到用户尚未处理迁移引导时挂载；下游仅依赖 `NativeLocation.ets` 的 `NativeLocale`。
+ * 核心约束：正在导入期间（`importing === true`）统一禁用关闭按钮与所有操作入口，防止重复触发迁移或并发文件选择器。
+ */
 import { NativeLocale } from './NativeLocation';
 
+/**
+ * DeepSeek 历史对话一键迁移引导提示卡片组件。
+ */
 @Component
 export struct NativeMigrationPrompt {
   @Prop locale: NativeLocale = 'zh-CN';

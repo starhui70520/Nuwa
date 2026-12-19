@@ -1,7 +1,20 @@
+/**
+ * @file UserMessage.tsx
+ * @description 用户已发送消息卡片与分叉重编辑组件（模块职责：展示用户消息关联的图片/文档附件网格、文本气泡、复制/重编辑按钮与版本分支切换器，并支持原地展开自适应高度编辑器创建新对话分支）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`MessageList.tsx`（遍历可见消息流中的 `role === 'user'` 节点）。
+ * - 下游依赖：`MessageFile`、`CopyButton`、`BranchSwitcher`、`editMessage` / `retryUpload`（`services/chat/store.js`）、`ensureApiKey` 与 `stopReadAloud`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 高度上限自适应：进入 `editing` 编辑态后在 `useLayoutEffect` 中按 `scrollHeight` 动态调整 `<textarea>` 高度，封顶 202px 后转为内部滚动。
+ * - 快捷键与发送守卫：非 IME 组合态下按 `Escape` 退出编辑，桌面端按 `Enter`（不含 `Shift`/`Ctrl`）提交编辑并自动创建新消息分支；流式生成忙态（`busy`）或文本为空且无附件时锁定发送。
+ */
 import { useTranslate } from '../../i18n/index.js'
 import clsx from 'clsx'
 import { memo, useLayoutEffect, useRef, useState } from 'react'
 import { useIsMobile } from '../../app/viewport.js'
+import { isNativeAndroid, isNativeIos } from '../../services/nativeBridge.js'
 import { IconEditOutline16 } from '../base/icons.js'
 import { editMessage, retryUpload } from '../../services/chat/store.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
@@ -18,6 +31,13 @@ import { MessageFile } from './MessageFile.js'
 import { CopyButton } from './CopyButton.js'
 import styles from './UserMessage.module.css'
 
+/** 检测当前主输入设备是否为触屏等粗指针（涵盖横屏平板与触屏设备） */
+const isCoarsePointer = () =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(pointer: coarse)').matches
+
+/** 用户提问气泡与内联分支编辑器组件 */
 export const UserMessage = memo(function UserMessage({
   sessionId,
   message,
@@ -93,9 +113,16 @@ export const UserMessage = memo(function UserMessage({
               if (event.nativeEvent.isComposing) {
                 return
               }
+              const enterNewline =
+                isMobile || isNativeAndroid() || isNativeIos() || isCoarsePointer()
               if (event.key === 'Escape') {
                 setEditing(false)
-              } else if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !isMobile) {
+              } else if (
+                event.key === 'Enter' &&
+                !event.shiftKey &&
+                !event.ctrlKey &&
+                !enterNewline
+              ) {
                 event.preventDefault()
                 sendEdit()
               }

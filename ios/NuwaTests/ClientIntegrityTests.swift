@@ -1,0 +1,167 @@
+//
+//  ClientIntegrityTests.swift
+//  NuwaTests
+//
+//  模块职责：验证客户端基础路由与状态机不变量，涵盖 Provider 验活与文件 `purpose` 路由、语音识别路由前置校验、
+//           流式回复文本缓冲与时间线重绘键、相册缩略图批次代际隔离、草稿箱一次性语音票据与长图切片连带删除、
+//           App Store 国家区号回退及 iCloud 云备份容器准入策略。
+//  调用链与依赖：ClientIntegrityTests -> ProviderRouting / SpeechRoute / ReplyTextBuffer / TimelineReplyState /
+//              ThumbnailBatch / DraftStore / StorefrontLookup / CloudBackupPolicy。
+//  核心约束：
+//  1. 官方 Anthropic 与兼容端点严格区分鉴权头（`x-api-key` vs `Authorization`）且拒绝伪造后缀域名、明文 HTTP、非标端口及含 userinfo 的 URL；
+//  2. 草稿箱语音回调票据仅允许消费一次，跨会话切换、显式作废或用户打字编辑均使在途票据失效；
+//  3. 删除某张照片生成的任一切片附件时，必须按 `sourcePhotoAssetId` 连带移除同源切片并保护其他独立图片。
+//
+
+import Foundation
+import XCTest
+@testable import Nuwa
+
+/// 客户端路由鉴权、时间线状态键、缩略图批次、草稿箱交互与云备份策略完整性测试套件。
+final class ClientIntegrityTests: XCTestCase {
+    /// 验证官方 Anthropic、Anthropic 兼容端点与 Gemini 的密钥校验请求构造、文件 Beta 头按需附加及非法/欺骗域名拦截。
+    func testVerificationMatchesOfficialHostsAndPreservesCompatibleEndpoints() throws {
+        let value = UUID().uuidString
+        for base in ["https://api.anthropic.com", "https://api.anthropic.com/v1/"] {
+            var request = try ProviderRouting.verificationRequest(key: value, api: .anthropic, baseURL: base)
+            XCTAssertEqual(request.url?.path, "/v1/models")
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertTrue(request.value(forHTTPHeaderField: "x-api-key") == value)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "anthropic-version"), "2023-06-01")
+            XCTAssertNil(request.value(forHTTPHeaderField: "anthropic-beta"))
+            ProviderRouting.authenticateAnthropic(&request, secret: value, account: false, files: true)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "anthropic-beta"), AIClient.filesBetaHeader)
+        }
+        let compatible = try ProviderRouting.verificationRequest(key: value, api: .anthropic, baseURL: AIClient.deepSeekOrigin)
+        XCTAssertEqual(compatible.url?.path, "/models")
+        XCTAssertTrue(compatible.value(forHTTPHeaderField: "Authorization") != nil)
+        let gemini = try ProviderRouting.verificationRequest(key: value, api: .gemini, baseURL: " \n")
+        XCTAssertEqual(gemini.url?.host, URL(string: AIClient.defaultGeminiBaseUrl)?.host)
+        XCTAssertTrue(gemini.value(forHTTPHeaderField: "x-goog-api-key") == value)
+        XCTAssertFalse(ProviderRouting.isAnthropic("https://api.anthropic.com.test.invalid"))
+        XCTAssertFalse(ProviderRouting.isDeepSeek("http://api.deepseek.com"))
+        XCTAssertFalse(ProviderRouting.isDeepSeek("https://api.deepseek.com:8080"))
+        XCTAssertThrowsError(try ProviderRouting.verificationRequest(key: value, api: .anthropic, baseURL: "https://user@test.invalid"))
+    }
+
+    /// 验证云端语音识别路由仅对激活中的兼容 OpenAI 协议生效（拦截官方 DeepSeek 自动欺骗后缀与 Gemini/Anthropic），且文件上传 `purpose` 严格遵循协议规范。
+    func testSpeechUsesOnlyActiveCompatibleAPIKeyAndVisionPurposeFollowsProtocol() {
+        func route(_ engine: SpeechEngineOption, _ active: Bool, _ api: ApiProtocol, _ url: String) -> SpeechRoute? {
+            SpeechRoute(engine: engine, usesAPIKey: active, api: api, baseURL: url, secret: UUID().uuidString)
+        }
+        XCTAssertTrue(route(.auto, true, .openai, AIClient.deepSeekOrigin) != nil)
+        XCTAssertTrue(route(.cloud, false, .openai, AIClient.deepSeekOrigin) == nil)
+        XCTAssertTrue(route(.auto, true, .openai, "https://api.deepseek.com.test.invalid") == nil)
+        XCTAssertTrue(route(.cloud, true, .openai, "https://proxy.test.invalid") != nil)
+        XCTAssertTrue(route(.cloud, true, .gemini, AIClient.defaultGeminiBaseUrl) == nil)
+        XCTAssertTrue(route(.cloud, true, .anthropic, "https://api.anthropic.com") == nil)
+        for official in [true, false] {
+            XCTAssertNil(ProviderRouting.filePurpose("vision", openAI: false, officialAnthropic: official, isImage: true))
+        }
+        XCTAssertNil(ProviderRouting.filePurpose("user_data", openAI: false, officialAnthropic: true, isImage: false))
+        XCTAssertEqual(ProviderRouting.filePurpose("vision", openAI: true, officialAnthropic: false, isImage: true), "vision")
+    }
+
+    /// 验证 `ReplyTextBuffer` 按块类型分流正文与思考增量，且 `TimelineReplyState` 包含思考展开开关、记忆提取角色 ID 与子角色调用状态以驱动精准刷新。
+    func testReplyStartsAndTimelineKeyContainAllVisibleState() {
+        var text = ReplyTextBuffer(content: "前", reasoning: "")
+        text.begin(.text(id: UUID(), text: "文", citations: [], isTemplate: false))
+        text.begin(.thinking(id: UUID(), text: "思", signature: nil, startedAt: nil, endedAt: nil, elapsedSeconds: nil))
+        text.content += "后"
+        text.reasoning += "考"
+        XCTAssertEqual(text.content, "前文后")
+        XCTAssertEqual(text.reasoning, "思考")
+        var call = CharacterInvocationRecord(sessionId: "s", assistantMessageId: "a", characterId: "c", characterName: "A")
+        func state(_ expand: Bool = false, _ memory: String? = nil) -> TimelineReplyState {
+            TimelineReplyState(alwaysExpandThinking: expand, extractingMemoryCharacterId: memory, invocations: [call])
+        }
+        let old = state()
+        XCTAssertNotEqual(old, state(true))
+        XCTAssertNotEqual(old, state(false, "c"))
+        call.status = .done
+        XCTAssertNotEqual(old, state())
+    }
+
+    /// 验证相册重开递增代际后，旧代际迟到的缩略图入队与定时刷盘均被拒绝，不污染新批次。
+    func testThumbnailTimerCannotFlushReopenedPicker() {
+        var batch = ThumbnailBatch<String>()
+        let first = batch.restart()
+        XCTAssertTrue(batch.enqueue("old", id: "A", generation: first))
+        let second = batch.restart()
+        XCTAssertFalse(batch.enqueue("late", id: "B", generation: first))
+        XCTAssertTrue(batch.enqueue("new", id: "A", generation: second))
+        XCTAssertNil(batch.drain(generation: first))
+        XCTAssertFalse(batch.enqueue("next", id: "B", generation: second))
+        XCTAssertEqual(batch.drain(generation: second), ["A": "new", "B": "next"])
+        XCTAssertTrue(batch.enqueue("more", id: "C", generation: second))
+    }
+
+    /// 验证草稿箱语音输入票据具备一次性消费语义，不会串入其他会话、不会在作废后生效，也不会覆盖用户在识别期间新键入的文本。
+    @MainActor
+    func testVoiceCallbackIsOneShotAndCannotCrossSessionOrOverwriteTyping() async {
+        let store = DraftStore()
+        let first = UUID(), second = UUID()
+        let stale = store.beginVoiceInput(for: first)
+        XCTAssertFalse(store.acceptVoiceInput("voice", ticket: stale, activeSession: second))
+        let aba = store.beginVoiceInput(for: first)
+        store.invalidateVoiceInput()
+        XCTAssertFalse(store.acceptVoiceInput("voice", ticket: aba, activeSession: first))
+        let changed = store.beginVoiceInput(for: first)
+        store.setText("typed", for: first)
+        XCTAssertFalse(store.acceptVoiceInput("voice", ticket: changed, activeSession: first))
+        let fresh = store.beginVoiceInput(for: first)
+        XCTAssertTrue(store.acceptVoiceInput("voice", ticket: fresh, activeSession: first))
+        XCTAssertFalse(store.acceptVoiceInput("again", ticket: fresh, activeSession: first))
+        XCTAssertEqual(store.draft(for: first).text, "typed voice")
+        XCTAssertEqual(store.draft(for: second), DraftEntry())
+    }
+
+    /// 验证相册选图失败保留各自具体的 Toast 错误提示，且移除某张照片附件时仅一并清理共享同一 `sourcePhotoAssetId` 的长图切片。
+    @MainActor
+    func testPickerRejectionKeepsSpecificErrorAndRemovingPhotoDropsOnlyItsSlices() async {
+        let store = DraftStore(), id = UUID()
+        var toasts: [String] = []
+        let batch = store.beginPhotoSelection(for: id, onToast: { toasts.append($0) }) { _, name, _ in
+            toasts.append(name)
+            return name == "size" ? nil : Task { false }
+        }
+        await batch.receive(Data(), "size", nil)
+        await batch.receive(Data(), "limit", nil)
+        batch.finish()
+        XCTAssertTrue(store.draft(for: id).attachments.isEmpty)
+        XCTAssertEqual(toasts, ["size", "limit"])
+        let files = ["A", "B", "C"].map { name in
+            FileAttachment(name: name, size: 1, isImage: true, localFileName: name)
+        }
+        var removed = Set<String>()
+        store.onDiscardFiles = { removed.formUnion($0) }
+        store.drafts[id.uuidString] = DraftEntry(attachments: files.map {
+            DraftAttachment(id: $0.id, file: $0, status: .done, sourcePhotoAssetId: $0.name == "B" ? nil : "same")
+        })
+        store.removeAttachment(fileId: files[0].id, for: id)
+        XCTAssertEqual(store.draft(for: id).attachments.map(\.file.name), ["B"])
+        XCTAssertEqual(removed, ["A", "C"])
+    }
+
+    /// 验证版本更新检查优先采用 App Store Storefront 国家码并回退至系统区域设置，未知或缺失时不硬编码特定国家参数。
+    func testAppUpdateUsesStorefrontWithLocaleFallbackAndNoHardcodedCountry() throws {
+        XCTAssertEqual(StorefrontLookup.country("USA", fallback: "CN"), "us")
+        XCTAssertEqual(StorefrontLookup.country("JPN", fallback: "DE"), "jp")
+        XCTAssertEqual(StorefrontLookup.country("GBR", fallback: nil), "gb")
+        XCTAssertEqual(StorefrontLookup.country("CHN", fallback: "US"), "cn")
+        XCTAssertEqual(StorefrontLookup.country(nil, fallback: "SG"), "sg")
+        XCTAssertEqual(StorefrontLookup.country("unknown", fallback: "FR"), "fr")
+        let url = try XCTUnwrap(StorefrontLookup.url(bundleID: "test.example", storefront: nil, region: nil))
+        XCTAssertFalse(url.absoluteString.contains("country="))
+    }
+
+    /// 验证 iCloud 备份目录解析同时要求已配置合法容器标识符（非空且非未展开宏）、用户已登录 iCloud 且容器路径实际可打开。
+    func testCloudBackupRequiresConfiguredIdentifierSignedInAccountAndOpenContainer() {
+        let folder = URL(fileURLWithPath: "container")
+        XCTAssertNil(CloudBackupPolicy.resolve(nil, signedIn: true) { _ in XCTFail("Unexpected resolution"); return folder })
+        XCTAssertNil(CloudBackupPolicy.resolve("$(UNCONFIGURED)", signedIn: true) { _ in folder })
+        XCTAssertNil(CloudBackupPolicy.resolve("iCloud.example.test", signedIn: false) { _ in folder })
+        XCTAssertNil(CloudBackupPolicy.resolve("iCloud.example.test", signedIn: true) { _ in nil })
+        XCTAssertEqual(CloudBackupPolicy.resolve("iCloud.example.test", signedIn: true) { _ in folder }, folder)
+    }
+}

@@ -9,8 +9,18 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * 核心对话树模型、消息块展示聚合（[ReplyPresentation]）与数据库 JSON 编解码去重压测套件。
+ *
+ * - **模块职责**：验证对话分支标题防冲突生成、多版本消息树追加与切换（`appendBranch` / `selectVersion`）、活动路径深拷贝分叉（`clonedAsBranch`）、包含附件/思考/引用/用量/记忆压缩跨度/显式 `null` 字段的全量 JSON 往返编解码、[ReplyPresentation] 思考与联网搜索步骤折叠及拒答识别、长篇小说文本与 `ReplyBlock` 存储去重及解码零拷贝 `String` 实例共享，以及 1,000 轮 + 400 张图片 + 6 个大文档极限会话的全链路编码/解码/搜索建体/上下文统计吞吐基准。
+ * - **调用链与依赖**：由 JUnit4 运行；覆盖 `ChatModels`、[ReplyPresentation]、[ChatDatabase.encodeSession]/[ChatDatabase.decodeSession]/[ChatDatabase.buildSearchBodyLower] 与 [com.rankchord.nuwa.nativeapp.service.ContextCompaction.inspectContextStats]。
+ * - **核心约束**：
+ *   1. `STREAMING` 等在途消息在分支克隆或持久化编码解码后必须安全降级为 `ReplyStatus.STOPPED`。
+ *   2. 当顶层 `content`/`reasoning` 与 `blocks` 文本一致时，编码 JSON 禁止双倍冗余存储（体积 `< 1.35x` 原始文本），且解码后单文本块必须与 `message.content` 共享同一 `String` 引用（`===`）以节省约 45% 堆内存。
+ */
 class ChatModelsAndDbCodecTest {
 
+    /** 验证派生分支标题生成器能识别已有 `· 分支 N` 后缀并递增序号，避免产生 `· 分支 2 · 分支` 链式叠加及空白标题异常。 */
     @Test
     fun makeUniqueBranchTitle_avoidsCollisionsAndChainedSuffixes() {
         assertEquals("春日随笔 · 分支", makeUniqueBranchTitle("春日随笔", emptySet()))
@@ -22,6 +32,7 @@ class ChatModelsAndDbCodecTest {
         assertEquals("新对话 · 分支", makeUniqueBranchTitle("   ", emptySet()))
     }
 
+    /** 验证同一父节点下重新生成回答会建立兄弟分支版本列表，并支持通过 `selectVersion` 在新旧版本间无损来回切换可见消息链。 */
     @Test
     fun branchingTree_tracksVersionsAndSwitchesBranchesCleanly() {
         var session = ChatSession(id = "s-tree", title = "分支测试")
@@ -45,6 +56,7 @@ class ChatModelsAndDbCodecTest {
         assertEquals(listOf("u1", "a1"), session.visibleMessages().map { it.id })
     }
 
+    /** 验证 `clonedAsBranch` 仅深拷贝当前激活路径并为所有消息重分配全新 ID、清除置顶态、将 `STREAMING` 归一化为 `STOPPED` 且不改动源会话。 */
     @Test
     fun clonedAsBranch_deepClonesActivePathAndNormalizesInFlightStatus() {
         val u1 = ChatMessage(id = "m-1", role = "user", content = "hello", parentId = null)
@@ -76,6 +88,7 @@ class ChatModelsAndDbCodecTest {
         assertEquals(ReplyStatus.STREAMING, src.messages[1].status)
     }
 
+    /** 验证包含压缩跨度、附件、思考块、网页引用、Token 用量、回溯记忆及显式 JSON `null` 字段的会话经编解码往返后所有字段精确还原。 */
     @Test
     fun dbCodec_roundTripsFullSessionIncludingBlocksCompactionsAndNulls() {
         val span = CompactionSpan(
@@ -182,6 +195,7 @@ class ChatModelsAndDbCodecTest {
         assertNull(decodedNull.messages[0].thinkingSeconds)
     }
 
+    /** 验证 [ReplyPresentation.build] 正确聚合思考与联网搜索披露步骤、提取最终回答与搜索结果，并将 `stopReason = "refusal"` 标记为无折叠披露的拒答态。 */
     @Test
     fun replyPresentation_coalescesStepsAndHandlesSearchAndRefusal() {
         val msg = ChatMessage(
@@ -226,6 +240,7 @@ class ChatModelsAndDbCodecTest {
         assertFalse(refusedPres.hasDisclosure)
     }
 
+    /** 验证长篇小说消息编码时消除顶层 `content`/`reasoning` 与 `blocks` 之间的重复存储，且解码后实现单块文本 `===` 引用共享零拷贝还原。 */
     @Test
     fun dbCodec_deduplicatesLongNovelBlocksAndRecoversContentAndReasoningLosslessly() {
         val longThinking = "推演本章长安暗线与人物动机：".repeat(220)
@@ -267,6 +282,7 @@ class ChatModelsAndDbCodecTest {
         assertTrue(decoded.messages[0].content === decodedTextBlock.text)
     }
 
+    /** 压测 1,000 轮（2,000 条消息、400 张图片、6 份 2MB 文档、含双引号/反斜杠/制表符转义字符）超大长篇会话的编解码、全文索引文本提取与上下文 Token 估算全流水线耗时（<5000ms）。 */
     @Test
     fun ultraScaleSession_1000Rounds_400Images_encodesDecodesIndexesAndComputesStatsQuickly() {
         val msgs = ArrayList<ChatMessage>(2000)

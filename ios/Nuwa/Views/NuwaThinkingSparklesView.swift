@@ -1,13 +1,12 @@
 import SwiftUI
 
-/// Native SwiftUI Canvas port of the Nuwa tri-sparkle AI thinking badge
-/// (`viewBox="10 12 100 100"`, 3 four-point quadratic Bézier stars with staggered
-/// breathing scale/opacity and gentle alternating tilt).
-///
-/// - Uses a shared monotonic reference clock (`Date.timeIntervalSinceReferenceDate`)
-///   so transitioning from the pre-token "思考中..." placeholder to `ReplyProcessView`
-///   keeps exact phase continuity with zero jump.
-/// - Renders a static `Canvas` (0% idle CPU/GPU) when `animating == false` or Reduce Motion is enabled.
+/// 模块职责：渲染 Nuwa 三星闪烁 AI 思考状态徽标（基于 SwiftUI `Canvas` 的二次贝塞尔四芒星矢量动画）。
+/// 调用链与依赖：被 `ChatTimeline`（首字前“思考中...”占位）与 `ReplyProcessView`（思考过程折叠栏头部）复用；读取 `accessibilityReduceMotion` 与 `nuwaVisualTier` 环境值。
+/// 核心约束：
+/// 1. 动画相位统一锚定单调参考时钟 `Date.timeIntervalSinceReferenceDate`，确保从占位态切换到 `ReplyProcessView` 时呼吸与摆动相位无缝衔接、零跳帧。
+/// 2. 当 `animating == false` 或系统开启“减弱动态效果”时退化为静态 `Canvas`，保持 0% 空闲 CPU/GPU 开销；流畅档（`.smooth`）自动降频至 24fps。
+
+/// Nuwa 三星呼吸与微倾思考状态动画视图。
 struct NuwaThinkingSparklesView: View {
     var size: CGFloat = 18
     var animating: Bool = true
@@ -16,6 +15,7 @@ struct NuwaThinkingSparklesView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.nuwaVisualTier) private var visualTier
 
+    /// 单颗四芒星在 `100x100` 归一化画布中的几何中心、半径与呼吸/摆动相位参数。
     private struct StarSpec {
         let cx: CGFloat      // viewBox x - 10
         let cy: CGFloat      // viewBox y - 12
@@ -67,6 +67,7 @@ struct NuwaThinkingSparklesView: View {
         .accessibilityHidden(true)
     }
 
+    /// 根据参考时间戳绘制静态或动态三星闪烁画布。
     private func sparkleCanvas(time: TimeInterval, animated: Bool) -> some View {
         let mainColor: Color = muted ? Color.nuwaLabelTertiary : Color.nuwaBrandText
         let subColor: Color = muted ? Color.nuwaLabelTertiary.opacity(0.82) : Self.subSparkleColor
@@ -120,19 +121,20 @@ struct NuwaThinkingSparklesView: View {
         }
     }
 
+    /// 将任意参考时间与相位延迟映射为 `[0, 1)` 区间内的非负归一化周期进度。
     private func positivePhase(time: TimeInterval, delay: Double, duration: Double) -> Double {
         let shifted = (time - delay).truncatingRemainder(dividingBy: duration)
         let normalized = shifted < 0 ? (shifted + duration) : shifted
         return normalized / duration
     }
 
-    /// Evaluates symmetric `0 -> 1 -> 0` keyframe oscillation with cubic-bezier `(x1, 0, x2, 1)`.
+    /// 计算基于三次贝塞尔 `(x1, 0, x2, 1)` 的对称 `0 -> 1 -> 0` 往复缓动波形。
     private func symmetricEase(progress: Double, x1: Double, x2: Double) -> Double {
         let half = progress <= 0.5 ? (progress * 2.0) : ((1.0 - progress) * 2.0)
         return cubicBezierY(t: half, x1: x1, x2: x2)
     }
 
-    /// Evaluates cubic-bezier `(x1, 0, x2, 1)` for normalized `x` in `[0, 1]`.
+    /// 使用 4 次牛顿-拉夫逊迭代求解归一化横坐标 `x`（`[0, 1]`）对应的三次贝塞尔纵坐标。
     private func cubicBezierY(t x: Double, x1: Double, x2: Double) -> Double {
         let clampedX = min(1.0, max(0.0, x))
         var u = clampedX

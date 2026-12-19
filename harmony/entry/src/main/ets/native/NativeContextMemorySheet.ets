@@ -1,3 +1,12 @@
+/**
+ * 模块职责：提供聊天时间线内联的上下文记忆折叠分割卡片、历史回溯胶囊徽章，以及统一的“会话设置与上下文记忆管理”半模态面板组件。
+ * 调用链与依赖：
+ * - 上游由聊天主页消息列表（渲染 `NativeCompactionTimelineCard` 与 `NativeRecalledMemoryPill`）及顶部会话设置入口（挂载 `NativeContextMemorySheet`）调用；
+ * - 下游依赖 `NativeContextCompaction.ets`（轮次提取与容量格式化）、`NativeConversation.ets`、`NativeImmersiveUI.ets`（弹簧曲线与触觉反馈）及 `NativeLocation.ets`（双语区域设置）。
+ * 核心约束：
+ * 1. 纯受控 UI 状态同步：压缩进度（`compactProgress`）、统计指标（`stats`）与开关均通过 `@Prop` 单向流入，所有变更通过回调事件上抛给宿主 Store 持久化。
+ * 2. 破坏性/长耗时二次确认：自选轮次导出（Markdown / ZIP）必须弹窗由用户显式选择“保存到文件”或“系统分享”，编辑记忆摘要须非空才允许保存。
+ */
 import { pasteboard } from '@kit.BasicServicesKit';
 import {
   assistantContextText,
@@ -20,7 +29,7 @@ import {
 } from './NativeImmersiveUI';
 import { NativeLocale } from './NativeLocation';
 
-/** Inline divider card rendered in the chat timeline right after a compacted span's end message. */
+/** 聊天消息流内联分割卡片：渲染在某个已生效压缩跨度的结束消息下方，点击可快速打开记忆详情面板。 */
 @Component
 export struct NativeCompactionTimelineCard {
   @Prop spanTitle: string = '';
@@ -68,7 +77,7 @@ export struct NativeCompactionTimelineCard {
   }
 }
 
-/** Subtle badge rendered above an assistant reply when 0ms local IDF memory recall injected earlier snippets. */
+/** 助手回复顶部的轻量回溯提示胶囊：当本地 0ms IDF 记忆召回向该轮注入了早期历史原文切片时展示。 */
 @Component
 export struct NativeRecalledMemoryPill {
   @Prop recalled: NativeRecalledMemory = { roundNumbers: [], spanTitles: [] };
@@ -112,7 +121,9 @@ export struct NativeRecalledMemoryPill {
   }
 }
 
-/** Unified 会话设置 (Chat Settings) sheet: Voice Readout, Context Pressure, Auto-Compact, Handoff, Selective Export & Memory Blocks. */
+/**
+ * 统一“会话设置”半模态面板：集成回复自动语音朗读开关、上下文窗口压力可视化、单会话自动压缩、带记忆开新对话（Handoff）、自选轮次导出子页面及阶段记忆块查看/编辑/恢复原文操作。
+ */
 @Component
 export struct NativeContextMemorySheet {
   @Prop session: NativeConversation | null = null;
@@ -125,6 +136,8 @@ export struct NativeContextMemorySheet {
     uncompactedTokens: 0,
     effectiveTokens: 0,
     estimatedProjectedTokens: 0,
+    retainedTailRounds: 0,
+    uncoveredGapRounds: 0,
     pressure: 0,
     canManualCompact: false,
     shouldAutoCompact: false,
@@ -335,12 +348,12 @@ export struct NativeContextMemorySheet {
           .width(9)
           .height(9)
           .fill(nativeContextStatusColor(this.stats.pressure, this.sessionAutoCompact))
-        Text(this.label('上下文容量', 'Context Usage'))
+        Text(this.label('当前历史 · 本地估算', 'History · Local estimate'))
           .fontSize(this.scaled(15))
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.native_chat_primary'))
           .layoutWeight(1)
-        Text(`${formatNativeTokens(this.stats.effectiveTokens)} / ${formatNativeTokens(DISPLAY_CONTEXT_WINDOW_TOKENS)}`)
+        Text(`${formatNativeTokens(this.stats.estimatedProjectedTokens)} / ${formatNativeTokens(DISPLAY_CONTEXT_WINDOW_TOKENS)}`)
           .fontSize(this.scaled(13))
           .fontWeight(FontWeight.Medium)
           .fontFeature('"tnum" 1')
@@ -355,18 +368,42 @@ export struct NativeContextMemorySheet {
           .borderRadius(999)
           .backgroundColor($r('app.color.native_chat_field'))
         Row()
-          .width(`${Math.max(this.stats.effectiveTokens > 0 ? 2 : 0, Math.min(100, this.stats.pressure * 100)).toFixed(1)}%`)
+          .width(`${Math.max(this.stats.estimatedProjectedTokens > 0 ? 2 : 0, Math.min(100, this.stats.pressure * 100)).toFixed(1)}%`)
           .height(7)
           .borderRadius(999)
           .backgroundColor(nativeContextStatusColor(this.stats.pressure, this.sessionAutoCompact))
       }
       .width('100%')
 
+      Text(this.stats.latestRequestInputTokens === undefined
+        ? this.label('最近实际输入 · 暂无用量报告', 'Last input · No usage reported')
+        : this.label(`最近已报告的实际输入 · ${this.stats.latestRequestInputTokens} tokens`,
+          `Last reported input · ${this.stats.latestRequestInputTokens} tokens`) +
+          (this.stats.latestRequestPredatesCompaction ? this.label('（整理前）', ' (before changes)') : ''))
+        .width('100%')
+        .fontSize(this.scaled(13))
+        .fontColor($r('app.color.native_chat_primary'))
+      Text(this.label('本地估算仅计原文和摘要，未计系统提示、召回和附件展开等额外输入。',
+        'Estimate covers original turns and summaries. System prompts, recalled text and expanded files are excluded.'))
+        .width('100%')
+        .fontSize(this.scaled(12))
+        .lineHeight(this.scaled(18))
+        .fontColor($r('app.color.native_chat_secondary'))
+
+      Text(this.label(
+        '整理仅提取可读文档的部分文字，不识别图片。后续请求最多附带 4 份文档和 6 张图片，普通文本限 40 KB，规则文本限 200 KB。超限、缺失或排除的附件不会自动带入，请把关键要求写在消息中。',
+        'Summaries use excerpts of readable documents. Images are not analyzed. Later requests can carry up to 4 documents and 6 images, with a 40 KB limit for plain text or 200 KB for rule text. Put essential rules in your message. Oversized, missing or excluded files are omitted.'
+      ))
+        .width('100%')
+        .fontSize(this.scaled(12))
+        .lineHeight(this.scaled(18))
+        .fontColor($r('app.color.native_chat_secondary'))
+
       Text(this.stats.totalRounds === 0
         ? this.label('当前为空对话，发送消息后自动统计轮次与上下文容量', 'Empty chat — rounds and context usage appear once you start chatting')
         : this.label(
-          `共 ${this.stats.totalRounds} 轮 · 已折叠 ${this.stats.compactedRounds} 轮（${this.stats.activeCompactions.length} 段记忆） · 保留原文 ${this.stats.uncompactedCount} 轮`,
-          `${this.stats.totalRounds} rounds · ${this.stats.compactedRounds} compacted (${this.stats.activeCompactions.length} blocks) · ${this.stats.uncompactedCount} verbatim`
+          `共 ${this.stats.totalRounds} 轮 · 已折叠 ${this.stats.compactedRounds} 轮（${this.stats.activeCompactions.length} 段记忆） · 保留原文 ${this.stats.uncompactedCount} 轮（缺口 ${this.stats.uncoveredGapRounds} 轮，末尾 ${this.stats.retainedTailRounds} 轮）`,
+          `${this.stats.totalRounds} rounds · ${this.stats.compactedRounds} compacted (${this.stats.activeCompactions.length} blocks) · ${this.stats.uncompactedCount} verbatim (${this.stats.uncoveredGapRounds} in gaps, ${this.stats.retainedTailRounds} at the end)`
         ))
         .width('100%')
         .fontSize(this.scaled(12))
@@ -388,8 +425,8 @@ export struct NativeContextMemorySheet {
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.native_chat_primary'))
         Text(this.label(
-          '长对话超过 20 轮或 28k Tokens 时自动折叠早期轮次并保护近期 8 轮原文，本地原文无损随时可恢复',
-          'Automatically folds earlier turns beyond 20 rounds or 28k tokens while keeping recent 8 turns verbatim and restorable'
+          '超过 20 轮或 28k Tokens 后，将早期对话、摘要和附件文本发给 RankAI 压缩，费用由平台承担。保留近期 8 轮原文，本地可恢复。',
+          'After 20 rounds or 28k tokens, earlier turns, summaries and attachment text go to RankAI at the platform’s expense. The last 8 rounds stay verbatim. Originals remain local.'
         ))
           .fontSize(this.scaled(12))
           .lineHeight(this.scaled(17))

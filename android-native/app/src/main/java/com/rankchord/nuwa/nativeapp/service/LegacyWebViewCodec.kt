@@ -1,6 +1,7 @@
 package com.rankchord.nuwa.nativeapp.service
 
-import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import com.rankchord.nuwa.nativeapp.data.AccountProfileCodec
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AppSettings
@@ -30,9 +31,12 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Pure-Kotlin lossless converter from legacy Capacitor/WebView (`chat-demo`) localStorage,
- * IndexedDB (`chat-demo.sessions`), and native `SessionVault` (`nuwa_vault/sessions/<id>.json.gz`)
- * formats into native `android-native` [AppSettings] and [ChatSession] models.
+ * 模块职责：旧版 Capacitor/WebView（`chat-demo`）`localStorage` 配置、IndexedDB 会话记录与原生 `SessionVault`（`nuwa_vault/sessions/<id>.json.gz`）向原生领域模型的纯函数无损转换器。
+ * 调用链与依赖：被 [LegacyWebViewMigrator] 调用；依赖 [AccountProfileCodec]、[AttachmentStore.mimeFromExtension] 与 `model` 包各实体。
+ * 核心约束与容错边界：
+ * 1. 原生凭据优先零覆盖（[mergeLegacySettings]）：仅当原生端尚未登录账号、未配置任何密钥且未主动关闭迁移提示时才迁入旧版登录态与 API Key；毫秒级过期时间自动折算为原生秒级，且自定义 BaseURL 必须通过无凭据 HTTPS 校验才允许导入对应 API Key。
+ * 2. 确定性文件名支持断点续传（[safeLegacyFileKey]）：将旧版附件 ID 映射为安全可重入的 `legacy_<stem>` 词干，使中断后重试可直接复用已落盘附件并支持通过 [backfillMissingAttachments] 为早期仅从 Vault 抢救出文本的会话回填附件绑定。
+ * 3. 状态与协议全兼容：自动将未完成流式消息（`isLive`）收敛为 `STOPPED`，兼容旧版下划线 `usage`（合并 `cache_creation` 与 `cache_read` 到总输入 Token）及扁平 Anthropic 搜索/网页抓取块结构。
  */
 object LegacyWebViewCodec {
     private val SAFE_KEY_REGEX = Regex("^[A-Za-z0-9_-]{1,96}$")
@@ -64,6 +68,7 @@ object LegacyWebViewCodec {
     fun mergeLegacySettings(
         current: AppSettings,
         legacyStorage: Map<String, String>,
+        hasNativeAccountProfile: Boolean = false,
     ): Pair<AppSettings, Boolean> {
         if (legacyStorage.isEmpty()) return current to false
 
@@ -81,38 +86,47 @@ object LegacyWebViewCodec {
             legacyRcExpiresRaw
         }
         val legacyRcSessionId = str("chat-demo:rc-session-id")
-        val legacyRcUser = SettingsPrefs.decodeUser(str("chat-demo:rc-user"))
+        val legacyRcUser = AccountProfileCodec.decodeUser(str("chat-demo:rc-user"))
         val legacyRcRankaiKey = str("chat-demo:rc-rankai-api-key")
         val legacyRcRankaiKeyId = str("chat-demo:rc-rankai-key-id")
         val legacyRcQuotaMode = str("chat-demo:rc-daily-quota-mode")
         val legacyRcDeviceId = str("chat-demo:rc-device-id")
-        val legacyApiKey = str("chat-demo:api-key")
         val legacyProtocolRaw = str("chat-demo:api-protocol")
         val legacyBaseUrl = str("chat-demo:api-base-url")
         val legacyModel = str("chat-demo:api-model")
-        val legacyAuthModeRaw = str("chat-demo:auth-mode")
 
-        val hasLegacyCredential = !legacyDshToken.isNullOrBlank() ||
-            !legacyApiKey.isNullOrBlank() ||
-            ((!legacyRcRefresh.isNullOrBlank() || !legacyRcAccess.isNullOrBlank()) && !legacyRcUser?.id.isNullOrBlank())
-
-        val importCredentials = !current.hasActiveCredential && hasLegacyCredential
+        // Import a credential together with its original route. An explicitly malformed URL
+        // must not silently select either the native profile's host or the web default.
+        val legacyEndpoint = if ("chat-demo:api-base-url" in legacyStorage) legacyBaseUrl
+            else NuwaDefaults.DEEPSEEK_ORIGIN
+        val safeEndpoint = legacyEndpoint?.toHttpUrlOrNull()?.takeIf {
+            it.isHttps && it.username.isEmpty() && it.password.isEmpty()
+        }
+        val legacyApiKey = str("chat-demo:api-key")?.takeIf { safeEndpoint != null }
+        val legacySignedIn = (legacyRcRefresh != null || legacyRcAccess != null) && !legacyRcUser?.id.isNullOrBlank()
+        val hasLegacyCredential = legacyDshToken != null || legacyApiKey != null || legacySignedIn
+        val acceptProfile = !hasNativeAccountProfile && !current.legacyFreeNoticeDismissed &&
+            current.apiKey.isBlank() && current.dshToken.isBlank() && current.rcUser == null &&
+            current.rcAccessToken.isBlank() && current.rcRefreshToken.isBlank() && current.rcRankaiApiKey.isBlank()
+        val importCredentials = acceptProfile && hasLegacyCredential
+        val importRank = importCredentials && legacySignedIn
+        val importProvider = importCredentials && legacyApiKey != null
 
         val nextDshToken = if (importCredentials && legacyDshToken != null) legacyDshToken else current.dshToken
         val nextDshLabel = if (importCredentials && legacyDshLabel != null) legacyDshLabel else current.dshAccountLabel
-        val nextRcAccess = if (importCredentials && legacyRcAccess != null) legacyRcAccess else current.rcAccessToken
-        val nextRcRefresh = if (importCredentials && legacyRcRefresh != null) legacyRcRefresh else current.rcRefreshToken
-        val nextRcExpires = if (importCredentials && legacyRcExpiresSec > 0L) legacyRcExpiresSec else current.rcAccessExpiresAtSec
-        val nextRcSessionId = if (importCredentials && legacyRcSessionId != null) legacyRcSessionId else current.rcSessionId
-        val nextRcUser = if (importCredentials && legacyRcUser != null) legacyRcUser else current.rcUser
-        val nextRcRankaiKey = if (importCredentials && legacyRcRankaiKey != null) legacyRcRankaiKey else current.rcRankaiApiKey
-        val nextRcRankaiKeyId = if (importCredentials && legacyRcRankaiKeyId != null) legacyRcRankaiKeyId else current.rcRankaiKeyId
-        val nextRcQuotaMode = if (importCredentials && legacyRcQuotaMode != null) legacyRcQuotaMode else current.rcDailyQuotaMode
-        val nextRcDeviceId = if (importCredentials && legacyRcDeviceId != null) legacyRcDeviceId else current.rcDeviceId
+        val nextRcAccess = if (importRank && legacyRcAccess != null) legacyRcAccess else current.rcAccessToken
+        val nextRcRefresh = if (importRank && legacyRcRefresh != null) legacyRcRefresh else current.rcRefreshToken
+        val nextRcExpires = if (importRank && legacyRcExpiresSec > 0L) legacyRcExpiresSec else current.rcAccessExpiresAtSec
+        val nextRcSessionId = if (importRank && legacyRcSessionId != null) legacyRcSessionId else current.rcSessionId
+        val nextRcUser = if (importRank && legacyRcUser != null) legacyRcUser else current.rcUser
+        val nextRcRankaiKey = if (importRank && legacyRcRankaiKey != null) legacyRcRankaiKey else current.rcRankaiApiKey
+        val nextRcRankaiKeyId = if (importRank && legacyRcRankaiKeyId != null) legacyRcRankaiKeyId else current.rcRankaiKeyId
+        val nextRcQuotaMode = if (importRank && legacyRcQuotaMode != null) legacyRcQuotaMode else current.rcDailyQuotaMode
+        val nextRcDeviceId = if (importRank && legacyRcDeviceId != null) legacyRcDeviceId else current.rcDeviceId
         val nextApiKey = if (importCredentials && legacyApiKey != null) legacyApiKey else current.apiKey
 
         // Match legacy chat-demo default (`openai`) when a legacy API key/baseUrl existed without explicit protocol key
-        val nextProtocol = if (importCredentials) {
+        val nextProtocol = if (importProvider) {
             when (legacyProtocolRaw?.lowercase()) {
                 "anthropic" -> ApiProtocol.ANTHROPIC
                 "gemini" -> ApiProtocol.GEMINI
@@ -121,37 +135,25 @@ object LegacyWebViewCodec {
             }
         } else current.apiProtocol
 
-        val nextBaseUrl = if (importCredentials && legacyBaseUrl != null) legacyBaseUrl else current.apiBaseUrl
+        val nextBaseUrl = if (importProvider) requireNotNull(legacyEndpoint) else current.apiBaseUrl
         val defaultModelForProtocol = when (nextProtocol) {
             ApiProtocol.OPENAI -> NuwaDefaults.DEFAULT_OPENAI_MODEL
             ApiProtocol.GEMINI -> NuwaDefaults.DEFAULT_GEMINI_MODEL
             ApiProtocol.ANTHROPIC -> NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
         }
-        val nextModel = if (importCredentials) {
+        val nextModel = if (importProvider) {
             legacyModel ?: defaultModelForProtocol
         } else current.apiModel
 
-        val isNextRcSignedIn = (nextRcRefresh.isNotBlank() || nextRcAccess.isNotBlank()) && !nextRcUser?.id.isNullOrBlank()
-        val nextAuthMode = if (importCredentials) {
-            when (legacyAuthModeRaw) {
-                AuthMode.RANKAI_FREE.key -> if (isNextRcSignedIn) AuthMode.RANKAI_FREE else AuthMode.RANKAI_FREE
-                AuthMode.DEEPSEEK_ACCOUNT.key -> if (nextDshToken.isNotBlank()) AuthMode.DEEPSEEK_ACCOUNT else AuthMode.API_KEY
-                AuthMode.API_KEY.key -> AuthMode.API_KEY
-                else -> when {
-                    isNextRcSignedIn -> AuthMode.RANKAI_FREE
-                    nextDshToken.isNotBlank() -> AuthMode.DEEPSEEK_ACCOUNT
-                    else -> AuthMode.API_KEY
-                }
-            }
-        } else if (!current.hasActiveCredential && legacyAuthModeRaw == AuthMode.RANKAI_FREE.key) {
-            // Preserve legacy free-tier upgrade prompt state if old app had unauthenticated rankai-free mode
-            AuthMode.RANKAI_FREE
-        } else {
-            current.authMode
-        }
+        val nextAuthMode = if (!acceptProfile) current.authMode else AuthMode.restore(
+            raw = legacyStorage["chat-demo:auth-mode"]?.trim(),
+            rank = legacyRcUser != null || legacyRcRefresh != null || legacyRcAccess != null,
+            deepSeek = legacyDshToken != null,
+            custom = str("chat-demo:api-key") != null,
+        )
 
         // Import general UI/chat preferences if present in legacy localStorage (only when current hasn't diverged or credential imported)
-        val importPrefs = importCredentials || !current.hasActiveCredential
+        val importPrefs = acceptProfile
         val nextLocale = if (importPrefs && legacyStorage.containsKey("chat-demo:locale")) {
             AppLocale.fromKey(legacyStorage["chat-demo:locale"])
         } else current.locale
@@ -211,8 +213,8 @@ object LegacyWebViewCodec {
             rcDailyQuotaMode = nextRcQuotaMode,
             rcDeviceId = nextRcDeviceId,
             apiProtocol = nextProtocol,
-            apiBaseUrl = nextBaseUrl.ifBlank { NuwaDefaults.DEEPSEEK_ORIGIN },
-            apiModel = nextModel.ifBlank { defaultModelForProtocol },
+            apiBaseUrl = nextBaseUrl,
+            apiModel = nextModel,
             migrationPromptHandled = nextMigrationHandled,
             thinkingEnabled = nextThinking,
             searchEnabled = nextSearch,
@@ -288,7 +290,7 @@ object LegacyWebViewCodec {
     private fun decodeLegacyCompactionSpan(o: JSONObject, fallbackTime: Long): CompactionSpan {
         val kwArr = o.optJSONArray("keywords")
         val keywords = if (kwArr != null) {
-            List(kwArr.length()) { kwArr.optString(it) }.filter { it.isNotBlank() }
+            List(kwArr.length()) { kwArr.textOr(it) }.filter { it.isNotBlank() }
         } else null
         return CompactionSpan(
             id = o.optSafe("id") ?: UUID.randomUUID().toString(),
@@ -340,6 +342,7 @@ object LegacyWebViewCodec {
                         isImage = fo.optBoolean("isImage", false),
                         mimeType = mime,
                         localFileName = localFileName,
+                        excludeFromMemory = fo.optBoolean("excludeFromMemory", false),
                     )
                 )
             }
@@ -434,7 +437,7 @@ object LegacyWebViewCodec {
             val tArr = recalledObj.optJSONArray("spanTitles") ?: JSONArray()
             RecalledMemory(
                 roundNumbers = List(rArr.length()) { rArr.optInt(it) },
-                spanTitles = List(tArr.length()) { tArr.optString(it) },
+                spanTitles = List(tArr.length()) { tArr.textOr(it) }.filter { it.isNotBlank() },
                 blockText = recalledObj.optSafe("blockText"),
             )
         } else null
@@ -478,7 +481,9 @@ object LegacyWebViewCodec {
             recalledMemory = recalled,
             usage = usage,
             model = m.optSafe("model"),
-            billingSource = m.optSafe("billingSource")?.takeIf { it == "rankai" || it == "deepseek" },
+            billingSource = m.optSafe("billingSource")?.takeIf {
+                it == "rankai" || it == "rankai-billed" || it == "deepseek"
+            },
             createdAt = createdAt,
             errorMessage = errorMessage,
         )
@@ -551,7 +556,7 @@ object LegacyWebViewCodec {
                             name = nativeInfo.optSafe("name") ?: "deepseek_web_search",
                             kind = nativeInfo.optSafe("kind") ?: "search",
                             action = nativeInfo.optSafe("action") ?: "search",
-                            queries = List(qArr.length()) { qArr.optString(it) }.filter { it.isNotBlank() },
+                            queries = List(qArr.length()) { qArr.textOr(it) }.filter { it.isNotBlank() },
                             url = nativeInfo.optSafe("url"),
                             pattern = nativeInfo.optSafe("pattern"),
                         ),
@@ -561,7 +566,7 @@ object LegacyWebViewCodec {
                     val input = o.optJSONObject("input")
                     val queries = mutableListOf<String>()
                     input?.optJSONArray("queries")?.let { qa ->
-                        for (i in 0 until qa.length()) qa.optString(i).takeIf { it.isNotBlank() }?.let { queries.add(it) }
+                        for (i in 0 until qa.length()) qa.textOr(i).takeIf { it.isNotBlank() }?.let { queries.add(it) }
                     }
                     input?.optSafe("query")?.takeIf { it.isNotBlank() && it !in queries }?.let { queries.add(it) }
                     val kind = o.optSafe("kind") ?: "search"

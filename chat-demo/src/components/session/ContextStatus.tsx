@@ -1,3 +1,22 @@
+/**
+ * @file ContextStatus.tsx
+ * @description 会话上下文水位指示器、会话级综合设置弹窗与自选轮次导出模块（模块职责：实时计算当前分支在 1M 上下文窗口中的 Token 压力水位并以四色圆环呈现；点击展开会话设置面板，统一管控 TTS 朗读静音、自动/手动上下文记忆压缩、跨会话接力 Handoff、记忆摘要增删改恢复及按轮次选择性导出 Markdown/ZIP）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`SessionView.tsx`（桌面端顶栏右侧挂载 `ContextStatus`）与 `MobileHeader.tsx`（消费 `getSessionPressureLevel` 并在单击标题胶囊时打开 `SessionSettingsModal`）。
+ * - 下游依赖：`compaction.js` / `compactionConsent.js`、`backup.js`（`exportAndSaveSelectedRounds`）、`useChatStore`、`useReadAloud`、`useSettings`、`Modal` 与 `showToast`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 四色压力分级：按预计投影 Token 占 1,000,000 窗口比例划分 `green`（<50%）、`yellow`（50%-75%）、`orange`（75%-90%）、`red`（>=90%）；压缩执行中圆环切换为旋转动效。
+ * - 隐私与平台授权守卫：开启自动压缩或对需授权渠道触发手动压缩前，强制弹出知情同意/单次授权二级确认 `Modal`（校验 `compactionScope` 一致性）；存在已撤销记忆时覆盖压缩前二次确认防误删。
+ * - 无障碍语义：自动压缩开关使用 `role="switch"` + `aria-checked`，导出格式切换栏使用 `role="tablist"` / `role="tab"` + `aria-selected`。
+ */
+import {
+  compactionScope,
+  mayAutoCompact,
+  needsCompactionConsent,
+  setPlatformCompactionEnabled,
+} from '../../services/chat/compactionConsent.js'
 import clsx from 'clsx'
 import { memo, useMemo, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
@@ -9,7 +28,7 @@ import { getVisibleMessages } from '../../services/chat/branches.js'
 import {
   buildSessionHandoffText,
   inspectContextStats,
-  PROTECTED_TAIL_ROUNDS,
+  retryCompactionTargets,
 } from '../../services/chat/compaction.js'
 import { getContextRounds, getReplyText } from '../../services/chat/reply.js'
 import {
@@ -22,6 +41,7 @@ import {
   stopCompaction,
   updateCompactionSummary,
   useChatStore,
+  warmSessionRuleDocs,
 } from '../../services/chat/store.js'
 import type { CompactionSpan, Session } from '../../services/chat/types.js'
 import { setTtsMuted, useSettings } from '../../services/settings.js'
@@ -37,6 +57,7 @@ import { Modal } from '../base/Modal.js'
 import { showToast } from '../base/toastState.js'
 import styles from './ContextStatus.module.css'
 
+/** 将整数 Token 数量格式化为紧凑可读字符串（`<1k` 原样、`k` 保留 1 位小数、`M` 保留 2 位小数） */
 const formatTokens = (tokens: number): string => {
   if (tokens >= 1_000_000) {
     return `${(tokens / 1_000_000).toFixed(2)}M`
@@ -52,8 +73,10 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 /** 进度环与进度条对应的满载上下文刻度（DeepSeek 1M 窗口） */
 const DISPLAY_CONTEXT_WINDOW_TOKENS = 1_000_000
 
+/** 上下文容量压力四色等级枚举 */
 export type ContextPressureLevel = 'green' | 'yellow' | 'orange' | 'red'
 
+/** 根据归一化压力比值（0~1）映射对应的四色等级 */
 const getPressureLevel = (pressure: number): ContextPressureLevel => {
   if (pressure >= 0.9) {
     return 'red'
@@ -71,10 +94,11 @@ const getPressureLevel = (pressure: number): ContextPressureLevel => {
 export const getSessionPressureLevel = (session: Session): ContextPressureLevel => {
   const visible = getVisibleMessages(session)
   const base = inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
-  const pressure = Math.min(1, base.effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
+  const pressure = Math.min(1, base.estimatedProjectedTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
   return getPressureLevel(pressure)
 }
 
+/** 会话设置弹窗内的单条已生效记忆压缩片段折叠/编辑项组件 */
 const MemoryListItem = ({
   sessionId,
   span,
@@ -211,15 +235,15 @@ export const ContextStatus = memo(function ContextStatus({
   const stats = useMemo(() => {
     const visible = getVisibleMessages(session)
     const base = inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
-    const pressure = Math.min(1, base.effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
+    const pressure = Math.min(1, base.estimatedProjectedTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
     return {
       ...base,
       pressure,
     }
   }, [session])
 
-  const globalAutoCompact = useSettings((state) => state.autoCompactEnabled)
-  const autoCompact = globalAutoCompact && session.autoCompact === true
+  const globalAutoCompact = useSettings((state) => state.autoCompactEnabled && mayAutoCompact(state))
+  const autoCompact = globalAutoCompact && session.autoCompact === true && !session.autoCompactNeedsConsent
 
   if (
     stats.totalRounds < 1 &&
@@ -250,7 +274,7 @@ export const ContextStatus = memo(function ContextStatus({
         type="button"
         className={styles.trigger}
         aria-label={t('contextStatusModalTitle')}
-        title={t('contextStatusCurrentTokens', { tokens: formatTokens(stats.effectiveTokens) })}
+        title={t('contextStatusCurrentTokens', { tokens: formatTokens(stats.estimatedProjectedTokens) })}
         onClick={() => setOpen(true)}
       >
         <svg
@@ -306,18 +330,22 @@ export const SessionSettingsModal = ({
   const t = useTranslate()
   const reading = useReadAloud((state) => state.status !== 'idle')
   const ttsMuted = useSettings((state) => state.ttsMuted)
-  const globalAutoCompact = useSettings((state) => state.autoCompactEnabled)
+  const globalAutoCompact = useSettings((state) => state.autoCompactEnabled && mayAutoCompact(state))
+  const needsConsent = useSettings(needsCompactionConsent)
   const speakerActive = reading || !ttsMuted
   const compactProgress = useChatStore((state) =>
     session ? state.compacting[session.id] : undefined
   )
   const compacting = Boolean(compactProgress)
   const importingHistory = useChatStore((state) => state.importingHistory)
-  const autoCompact = globalAutoCompact && session?.autoCompact === true
+  const autoCompact = globalAutoCompact && session?.autoCompact === true && !session.autoCompactNeedsConsent
   const [selectiveExportOpen, setSelectiveExportOpen] = useState(false)
   const [confirmRestoreAllOpen, setConfirmRestoreAllOpen] = useState(false)
   const [confirmOverwriteDisabledOpen, setConfirmOverwriteDisabledOpen] = useState(false)
   const [confirmAutoCompactOnOpen, setConfirmAutoCompactOnOpen] = useState(false)
+  const [manualApproval, setManualApproval] = useState<{
+    id: string; scope: string; purgeDisabled: boolean; retryOnly: boolean
+  } | null>(null)
 
   const stats = useMemo(() => {
     if (!session) {
@@ -325,15 +353,18 @@ export const SessionSettingsModal = ({
     }
     const visible = getVisibleMessages(session)
     const base = inspectContextStats(visible, session.compactions, session.compactionsUpdatedAt)
-    const compactedRounds = base.activeCompactions.reduce(
-      (sum, item) => sum + item.span.coveredRounds,
-      0
-    )
-    const pressure = Math.min(1, base.effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
+    const compactedRounds = base.totalRounds - base.uncompactedCount
+    const lastReport = session.compactionReport
+    const report = lastReport && visible.some((item) => item.id === lastReport.endMessageId)
+      ? lastReport : undefined
+    const retries = report?.failures.length ? retryCompactionTargets(visible, session) : []
+    const pressure = Math.min(1, base.estimatedProjectedTokens / DISPLAY_CONTEXT_WINDOW_TOKENS)
     return {
       ...base,
       compactedRounds,
       pressure,
+      report,
+      retries,
     }
   }, [session])
 
@@ -347,11 +378,16 @@ export const SessionSettingsModal = ({
           ? styles.barYellow
           : styles.barGreen
 
-  const runManualCompact = (purgeDisabled: boolean) => {
+  const runManualCompact = (purgeDisabled: boolean, retryOnly = false, approval?: string) => {
     if (!session) {
       return
     }
-    void compactSession(session.id, 'manual', undefined, undefined, purgeDisabled).then(
+    if (!mayAutoCompact() && !approval) {
+      const scope = compactionScope()
+      if (scope) {setManualApproval({ id: session.id, scope, purgeDisabled, retryOnly })}
+      return
+    }
+    void compactSession(session.id, 'manual', undefined, undefined, purgeDisabled, retryOnly, approval).then(
       (outcome) => {
         if (outcome.status === 'busy') {
           return
@@ -476,7 +512,12 @@ export const SessionSettingsModal = ({
         <>
           <div className={styles.overview}>
             <div className={styles.tokenLine}>
-              {t('contextStatusCurrentTokens', { tokens: formatTokens(stats.effectiveTokens) })}
+              {t('contextStatusCurrentTokens', { tokens: formatTokens(stats.estimatedProjectedTokens) })}
+            </div>
+            <div className={styles.subMeta}>
+              {stats.lastRequestInput === undefined
+                ? t('contextStatusInputUnavailable')
+                : t('contextStatusLastInput', { tokens: stats.lastRequestInput.toLocaleString() })}
             </div>
             <div className={styles.barTrack}>
               <div
@@ -488,9 +529,42 @@ export const SessionSettingsModal = ({
               {t('contextStatusBreakdown', {
                 total: stats.totalRounds,
                 compacted: stats.compactedRounds,
-                tail: Math.min(stats.uncompactedCount, PROTECTED_TAIL_ROUNDS),
+                tail: stats.uncompactedCount,
               })}
             </div>
+            {stats.uncoveredEarlier > 0 ? (
+              <div className={styles.subMeta}>
+                {t('contextStatusGaps', { count: stats.uncoveredEarlier })}
+              </div>
+            ) : null}
+            <div className={styles.subMeta}>{t('contextEstimateScope')}</div>
+            {stats.report && !compacting ? (
+              <div className={styles.subMeta}>
+                {t('contextCompactionResult', {
+                  succeeded: stats.report.succeeded, total: stats.report.total,
+                  before: formatTokens(stats.report.before), after: formatTokens(stats.report.after),
+                })}
+              </div>
+            ) : null}
+            {stats.retries.length && !compacting ? (
+              <div className={styles.settingRow}>
+                <div className={styles.settingText}>
+                  <div className={styles.settingDesc}>
+                    {t('compactRetainedRounds', {
+                      rounds: stats.retries.map((range) => `${range.startRoundNumber}–${range.endRoundNumber}`).join(', '),
+                    })}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={styles.btn}
+                  disabled={streaming || importingHistory}
+                  onClick={() => runManualCompact(false, true)}
+                >
+                  {t('compactRetryRetained')}
+                </button>
+              </div>
+            ) : null}
           </div>
 
           <div className={styles.divider} />
@@ -556,17 +630,18 @@ export const SessionSettingsModal = ({
                 className={styles.btn}
                 disabled={streaming || importingHistory || stats.totalRounds === 0}
                 onClick={() => {
-                  const text = buildSessionHandoffText(
-                    getVisibleMessages(session),
-                    session.compactions
-                  )
-                  if (!text) {
-                    return
-                  }
-                  void copyText(text).then((copied) => {
-                    showToast({
-                      key: copied ? 'handoffCopiedToast' : 'handoffCopyFailedToast',
-                      ...(copied ? {} : { type: 'error' as const }),
+                  const visible = getVisibleMessages(session)
+                  // 先预热规则原文锚定缓存，确保复制出的交接文本与请求投影同样包含全程生效的规则原文（FL-28）。
+                  void warmSessionRuleDocs(session.id, visible, session.compactions).then(() => {
+                    const text = buildSessionHandoffText(visible, session.compactions)
+                    if (!text) {
+                      return
+                    }
+                    void copyText(text).then((copied) => {
+                      showToast({
+                        key: copied ? 'handoffCopiedToast' : 'handoffCopyFailedToast',
+                        ...(copied ? {} : { type: 'error' as const }),
+                      })
                     })
                   })
                 }}
@@ -578,10 +653,12 @@ export const SessionSettingsModal = ({
                 className={clsx(styles.btn, styles.btnPrimary)}
                 disabled={streaming || importingHistory || stats.totalRounds === 0}
                 onClick={() => {
-                  if (startHandoffSession(session.id)) {
-                    onClose()
-                    showToast({ key: 'handoffNewChatToast' })
-                  }
+                  void startHandoffSession(session.id).then((started) => {
+                    if (started) {
+                      onClose()
+                      showToast({ key: 'handoffNewChatToast' })
+                    }
+                  })
                 }}
               >
                 {t('handoffNewChatBtn')}
@@ -728,6 +805,35 @@ export const SessionSettingsModal = ({
           </p>
         </Modal>
       ) : null}
+      {manualApproval && session?.id === manualApproval.id ? (
+        <Modal
+          title={t('compactMemoryButton')}
+          closable
+          className={styles.modal}
+          onClose={() => setManualApproval(null)}
+          footer={
+            <div className={styles.exportFooterBtns}>
+              <button type="button" className={styles.btn} onClick={() => setManualApproval(null)}>
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                className={clsx(styles.btn, styles.btnPrimary)}
+                onClick={() => {
+                  setManualApproval(null)
+                  if (manualApproval.scope === compactionScope()) {
+                    runManualCompact(manualApproval.purgeDisabled, manualApproval.retryOnly, manualApproval.scope)
+                  }
+                }}
+              >
+                {t('platformCompactionAllowOnce')}
+              </button>
+            </div>
+          }
+        >
+          <p className={styles.confirmBody}>{t('platformCompactionOnce')}</p>
+        </Modal>
+      ) : null}
       {confirmAutoCompactOnOpen && session ? (
         <Modal
           title={t('autoCompactCautionTitle')}
@@ -748,6 +854,7 @@ export const SessionSettingsModal = ({
                 className={clsx(styles.btn, styles.btnPrimary)}
                 onClick={() => {
                   setConfirmAutoCompactOnOpen(false)
+                  if (needsConsent) {setPlatformCompactionEnabled(true)}
                   setSessionAutoCompact(session.id, true)
                   showToast({ key: 'contextStatusAutoCompactOnToast' })
                 }}
@@ -758,6 +865,7 @@ export const SessionSettingsModal = ({
           }
         >
           <p className={styles.confirmBody}>{t('autoCompactCautionDesc')}</p>
+          {needsConsent && <p className={styles.confirmBody}>{t('platformCompactionNotice')}</p>}
         </Modal>
       ) : null}
     </Modal>

@@ -1,3 +1,15 @@
+/**
+ * @file ChatInput.module.css.d.ts
+ * @description `ChatInput.module.css` 的 TypeScript CSS Modules 类型声明文件。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`ChatInput.tsx` 与 `DraftAttachments.tsx`。
+ * - 下游依赖：对应同目录下的 `ChatInput.module.css` 样式表类名映射。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 覆盖桌面/移动端聊天输入框、镜像自适应高度层、草稿附件卡片、功能开关组及移动端最近相册抽屉的只读样式类名契约。
+ */
+/** 聊天输入区 CSS Modules 类名映射表 */
 declare const styles: {
   readonly "wrapper": string;
   readonly "session": string;

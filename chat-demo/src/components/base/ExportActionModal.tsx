@@ -1,3 +1,15 @@
+/**
+ * @file ExportActionModal.tsx
+ * @description 数据导出目标选择弹窗（模块职责：提供「发送到其他软件/系统分享」与「保存到本机」两种备份导出方式的交互选择面板）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`Sider`（单会话/批量导出）、`SettingsDialog`（全量聊天记录导出）等备份入口。
+ * - 下游依赖：`Modal` 基础弹窗、`Button`、`icons`、`useTranslate` 国际化钩子及 `ExportDestination` 类型契约。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - `busy` 导出执行期间锁定遮罩/Esc 关闭与所有操作按钮，并根据 `activeMode` 将对应选项标题切换为「正在导出」状态提示，防止并发重入。
+ * - 装饰性图标设置 `aria-hidden="true"`，由按钮内标题与描述文本向辅助技术提供完整标签。
+ */
 import { useTranslate } from '../../i18n/index.js'
 import type { ExportDestination } from '../../services/chat/backup.js'
 import { Button } from './Button.js'

@@ -24,10 +24,14 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * OEM device detection and speech engine ranking for Xiaomi HyperOS/MIUI,
- * OPPO/OnePlus/Realme ColorOS, vivo/iQOO OriginOS, Honor/Huawei, Meizu Flyme, and Google.
+ * 模块职责：国产与国际主流 Android OEM 厂商（小米 HyperOS/MIUI、OPPO/一加/真我 ColorOS、vivo/iQOO OriginOS、荣耀/华为 MagicOS、魅族 Flyme、三星 OneUI）识别及原生语音识别（ASR）/ 语音合成（TTS）引擎智能优选排序器。
+ * 调用链与依赖：被 `SpeechService`（原生语音输入与朗读选引擎/选音色）及 {@link InAppBrowserHelper}（按厂商匹配首选浏览器与小米 MiCT）调用。
+ * 核心约束：
+ * 1. 纯无状态静态工具类，所有 `PackageManager` 查询、系统属性反射读取与 `TextToSpeech.getVoices()` 调用均做异常兜底，在裁剪严苛的定制 ROM 上绝不抛异常崩溃。
+ * 2. ASR 候选列表按“本机厂商系统内置引擎 > 讯飞/百度第三方中文引擎 > Google 语音服务 > 兜底默认 `null`”降序排列，并针对国产 ROM 放宽句末静音判停阈值（2400ms）以防说话停顿被过早截断。
  */
 public final class OemSpeechHelper {
+    /** 设备硬件厂商分类枚举。 */
     public enum Brand {
         XIAOMI,
         OPPO,
@@ -50,6 +54,7 @@ public final class OemSpeechHelper {
 
     private OemSpeechHelper() {}
 
+    /** 根据 `Build.MANUFACTURER`、`Build.BRAND` 及 Flyme 系统属性识别当前设备所属厂商分类。 */
     public static Brand detectBrand() {
         String id = ((Build.MANUFACTURER != null ? Build.MANUFACTURER : "")
             + " "
@@ -119,6 +124,7 @@ public final class OemSpeechHelper {
         }
     }
 
+    /** 将语音引擎包名转换为用户可读的中文引擎名称（未知包名回退至系统应用名或原包名）。 */
     public static String describeEnginePackage(Context context, String pkg) {
         if (pkg == null || pkg.isEmpty()) {
             return "";
@@ -204,6 +210,7 @@ public final class OemSpeechHelper {
         return 100;
     }
 
+    /** 枚举并按当前设备厂商与语种偏好降序排列可用的系统/第三方语音识别（ASR）服务组件（自动跳过已拉黑组件）。 */
     public static List<ComponentName> getRankedAsrCandidates(Context context, String locale, Set<String> blacklistedKeys) {
         boolean preferChinese = locale == null || !locale.toLowerCase(Locale.ROOT).startsWith("en");
         Brand brand = detectBrand();
@@ -249,6 +256,7 @@ public final class OemSpeechHelper {
         return result;
     }
 
+    /** 枚举并按厂商亲和度与系统级签名加分降序排列可用的本地 TTS 引擎包名列表。 */
     public static List<String> getRankedTtsEngines(Context context, String locale) {
         boolean preferChinese = locale == null || !locale.toLowerCase(Locale.ROOT).startsWith("en");
         Brand brand = detectBrand();
@@ -285,6 +293,7 @@ public final class OemSpeechHelper {
         return result;
     }
 
+    /** 构建针对目标语种与国产 ROM 静音截断特性调优的 {@link RecognizerIntent}。 */
     public static Intent buildRecognizerIntent(Context context, String locale, Brand brand) {
         Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
@@ -308,6 +317,7 @@ public final class OemSpeechHelper {
         return intent;
     }
 
+    /** 从已初始化的 {@link TextToSpeech} 实例中按国家匹配度、离线可用性、音质评分、延迟及男女声偏好（{@code tide}/{@code stella}）自动择优设置最佳 {@link Voice}。 */
     public static void selectBestVoice(TextToSpeech tts, Locale targetLocale, String tonePreference) {
         if (tts == null || targetLocale == null) {
             return;

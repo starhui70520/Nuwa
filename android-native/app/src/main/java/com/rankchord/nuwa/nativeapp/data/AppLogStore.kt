@@ -2,6 +2,7 @@ package com.rankchord.nuwa.nativeapp.data
 
 import android.content.Context
 import android.os.Build
+import androidx.core.content.edit
 import com.rankchord.nuwa.nativeapp.BuildConfig
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import kotlinx.coroutines.Dispatchers
@@ -21,62 +22,53 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
-enum class AppLogLevel(val key: String) {
-    ERROR("error"),
-    WARN("warn"),
-    INFO("info");
+/**
+ * 模块职责：客户端本地脱敏错误日志环形缓冲区与问题反馈上报服务。
+ * 调用链与依赖：由 [HistoryStorage] 持有单例并暴露给 `ChatViewModel` 与设置页问题反馈弹窗；
+ * 写入与加载均强制经由 [ClientDiagnostics.project] 执行隐私白名单投影，上报通过 OkHttp 直连 `dl.rankchord.com`。
+ * 核心约束：
+ * 1. 本地最多保留最近 150 条（`MAX_LOGS`）日志于 `nuwa_error_logs` SharedPreferences，避免无限增长。
+ * 2. `record()` 与 `clear()` 均使用 `@Synchronized` 串行化内存 `StateFlow` 与持久化更新；`submitReport()` 固定切换至 `Dispatchers.IO`。
+ * 3. 任何进出本仓库的日志均不得包含用户正文、文件名、服务端原始错误报文或密钥。
+ */
 
-    companion object {
-        fun fromKey(k: String?): AppLogLevel = entries.firstOrNull { it.key == k } ?: INFO
-    }
-}
-
-data class AppLogEntry(
-    val ts: String,
-    val level: AppLogLevel,
-    val source: String,
-    val message: String,
-    val detail: String? = null,
-) {
-    val id: String get() = "$ts-$source-${message.take(24)}"
-}
-
+/** 问题反馈提交成功后服务端返回的受理回执模型。 */
 data class IssueReportResult(
     val code: String,
     val createdAt: String? = null,
 )
 
+/** 线程安全的客户端诊断日志持久化仓库与工单上报客户端。 */
 class AppLogStore(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("nuwa_error_logs", Context.MODE_PRIVATE)
     private val _logs = MutableStateFlow<List<AppLogEntry>>(load())
     val logs: StateFlow<List<AppLogEntry>> = _logs.asStateFlow()
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
 
+    /** 记录一条诊断事件：先通过 [ClientDiagnostics.project] 清洗敏感字段，再截断保留最近 150 条并持久化。 */
     @Synchronized
     fun record(level: AppLogLevel, source: String, message: String, detail: String? = null) {
-        val entry = AppLogEntry(
-            ts = isoNow(),
-            level = level,
-            source = sanitize(source, 80),
-            message = sanitize(message, 800),
-            detail = detail?.let { sanitize(it, 2500) },
-        )
+        val entry = ClientDiagnostics.project(AppLogEntry(isoNow(), level, source, message, detail))
         val next = (_logs.value + entry).takeLast(MAX_LOGS)
         _logs.value = next
         save(next)
     }
 
+    /** 清空内存与本地持久化的全部诊断日志。 */
     @Synchronized
     fun clear() {
         _logs.value = emptyList()
-        prefs.edit().remove(STORAGE_KEY).apply()
+        prefs.edit { remove(STORAGE_KEY) }
     }
 
+    /** 将用户填写的问题分类、描述、联系方式及可选的脱敏日志与设备环境信息提交至反馈接口。 */
     suspend fun submitReport(
         issueType: String,
         description: String,
@@ -115,15 +107,15 @@ class AppLogStore(private val appContext: Context) {
         client.newCall(req).execute().use { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
-                val err = runCatching { JSONObject(raw).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() }
+                val err = runCatching { JSONObject(raw).optNullable("error") }.getOrNull()?.takeIf { it.isNotBlank() }
                 throw IllegalStateException(err ?: "上报失败（HTTP ${res.code}）")
             }
             val json = JSONObject(raw)
-            val code = json.optString("code", "").trim()
+            val code = json.optNullable("code")?.trim().orEmpty()
             if (code.isEmpty()) throw IllegalStateException("上报失败：未返回记录码")
             IssueReportResult(
                 code = code,
-                createdAt = json.optString("createdAt", "").takeIf { it.isNotBlank() },
+                createdAt = json.optNullable("createdAt")?.takeIf { it.isNotBlank() },
             )
         }
     }
@@ -156,15 +148,15 @@ class AppLogStore(private val appContext: Context) {
                 val o = arr.optJSONObject(i) ?: continue
                 out.add(
                     AppLogEntry(
-                        ts = o.optString("ts", ""),
-                        level = AppLogLevel.fromKey(o.optString("level")),
-                        source = o.optString("source", ""),
-                        message = o.optString("message", ""),
-                        detail = if (o.has("detail") && !o.isNull("detail")) o.optString("detail") else null,
+                        ts = o.optNullable("ts").orEmpty(),
+                        level = AppLogLevel.fromKey(o.optNullable("level")),
+                        source = o.optNullable("source").orEmpty(),
+                        message = o.optNullable("message").orEmpty(),
+                        detail = o.optNullable("detail"),
                     )
                 )
             }
-            out.takeLast(MAX_LOGS)
+            out.takeLast(MAX_LOGS).map(ClientDiagnostics::project)
         }.getOrDefault(emptyList())
     }
 
@@ -179,7 +171,7 @@ class AppLogStore(private val appContext: Context) {
                 if (entry.detail != null) put("detail", entry.detail)
             })
         }
-        prefs.edit().putString(STORAGE_KEY, arr.toString()).apply()
+        prefs.edit { putString(STORAGE_KEY, arr.toString()) }
     }
 
     companion object {
@@ -196,21 +188,6 @@ class AppLogStore(private val appContext: Context) {
             "界面显示或排版异常",
             "其他问题",
         )
-
-        private val sanitizeRules: List<Pair<Regex, String>> = listOf(
-            Regex("""sk-[a-zA-Z0-9_-]{8,}""") to "sk-***",
-            Regex("""chd_[a-zA-Z0-9_-]{8,}""") to "chd_***",
-            Regex("""(?i)Bearer\s+[a-zA-Z0-9._-]{8,}""") to "Bearer ***",
-            Regex("""(?i)(x-api-key|x-dsh-auth-token|apiKey|dshToken)\s*[:=]\s*["']?[^\s"',}]+""") to "$1: ***",
-        )
-
-        fun sanitize(input: String, maxLen: Int): String {
-            var res = input
-            for ((regex, repl) in sanitizeRules) {
-                res = regex.replace(res, repl)
-            }
-            return if (res.length > maxLen) res.take(maxLen) + "…" else res
-        }
 
         private fun isoNow(): String {
             val df = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)

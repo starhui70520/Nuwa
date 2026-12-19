@@ -1,34 +1,27 @@
+/**
+ * @fileoverview DeepSeek 分享链接与远程导出压缩包统一导入服务。
+ *
+ * 模块职责：
+ * - 从用户粘贴的混合分享文案、完整 URL、裸分享 ID 或短链重定向目标中提取 DeepSeek 分享 ID 或远程下载链接；
+ * - 拉取单条分享对话 JSON 并重建为本地消息树会话，或下载官方导出的远程 ZIP 压缩包并走增量归档合并流程。
+ *
+ * 调用链与依赖：
+ * - 上游：迁移弹窗与设置页链接导入入口（UI 层）；
+ * - 下游：`../../nativeBridge.js`（原生端免跨域请求与大文件下载）、`./shareSession.js`（分享消息转本地 `Session`）、`../store.js`（`importSingleSession`）、`../backup.js`（`importHistory`）。
+ *
+ * 核心约束：
+ * - Web 端直接调用 `fetch` 受浏览器 CORS 策略约束，失败时向用户抛出引导手动下载导入的明确提示；
+ * - 原生端（Android/iOS）通过 `DeepSeekMigration` 插件绕过 WebView CORS，并在跟随重定向后二次识别分享链接；
+ * - 非 ZIP 响应仅在体积不超过 512 KiB 时尝试按 HTML/文本嗅探内嵌分享 ID，防止大体积未知响应耗尽内存。
+ */
 import { Capacitor } from '@capacitor/core'
-import { createId } from '../../../utils/id.js'
 import { DeepSeekMigration, isNativeAndroid, isNativeIos } from '../../nativeBridge.js'
 import { importHistory } from '../backup.js'
 import { importSingleSession } from '../store.js'
-import type {
-  AssistantMessage,
-  Message,
-  ReplyBlock,
-  Session,
-  UserMessage,
-} from '../types.js'
+import { buildSessionFromShare, type ShareMessage } from './shareSession.js'
+import type { Session } from '../types.js'
 
-type ShareFragment = {
-  type?: string
-  content?: string
-  elapsed_secs?: number | null
-}
-
-type ShareMessage = {
-  message_id?: number
-  id?: number
-  parent_id?: number | null
-  role?: string
-  status?: string
-  thinking_enabled?: boolean
-  search_enabled?: boolean
-  inserted_at?: number | string
-  fragments?: ShareFragment[]
-}
-
+/** DeepSeek 官方分享内容接口（`/api/v0/share/content`）响应载荷结构。 */
 type ShareApiResponse = {
   code?: number
   msg?: string
@@ -43,7 +36,7 @@ type ShareApiResponse = {
 }
 
 const SHARE_URL_PATTERN =
-  /(?:https?:\/\/)?(?:[a-z0-9-]+\.)*deepseek\.com\/(?:a\/chat\/s|share)\/([A-Za-z0-9_-]{4,64})/i
+  /(?:https?:\/\/|(?<![A-Za-z0-9._:/@-]))(?:[a-z0-9-]+\.)*deepseek\.com\/(?:a\/chat\/s|share)\/([A-Za-z0-9_-]{4,64})/i
 const BARE_SHARE_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/
 const HTTP_URL_PATTERN = /https?:\/\/[^\s<>"'`）)】》]+/i
 
@@ -72,25 +65,14 @@ export const extractHttpUrl = (input: string): string | null => {
   return match[0].replace(/[.,;:!?。，；：！？]+$/, '')
 }
 
+/** 检测前 4 字节是否为标准 ZIP 文件头签名（`PK\x03\x04` 本地头或 `PK\x05\x06` 空归档尾）。 */
 const isZipHeader = (bytes: Uint8Array): boolean =>
   bytes.length >= 4 &&
   bytes[0] === 0x50 &&
   bytes[1] === 0x4b &&
   (bytes[2] === 0x03 || bytes[2] === 0x05)
 
-const parseTimestampMs = (raw: number | string | undefined, fallback: number): number => {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return raw > 1e12 ? Math.round(raw) : Math.round(raw * 1000)
-  }
-  if (typeof raw === 'string' && raw.trim()) {
-    const parsed = Date.parse(raw)
-    if (Number.isFinite(parsed)) {
-      return parsed
-    }
-  }
-  return fallback
-}
-
+/** 拉取指定 `shareId` 的分享接口 JSON；原生端走插件请求以规避 CORS，Web 端走浏览器 `fetch`。 */
 const fetchShareJson = async (shareId: string): Promise<ShareApiResponse> => {
   let status = 0
   let body = ''
@@ -112,129 +94,7 @@ const fetchShareJson = async (shareId: string): Promise<ShareApiResponse> => {
   return JSON.parse(body) as ShareApiResponse
 }
 
-const buildSessionFromShare = (
-  rawTitle: string | null | undefined,
-  rawMessages: ShareMessage[]
-): Session => {
-  const now = Date.now()
-  const idMap = new Map<number, string>()
-  const messages: Message[] = []
-  let firstUserText = ''
-
-  for (const item of rawMessages) {
-    const numId = typeof item.message_id === 'number' ? item.message_id : item.id
-    if (typeof numId !== 'number') {
-      continue
-    }
-    const localId = createId()
-    idMap.set(numId, localId)
-    const createdAt = parseTimestampMs(item.inserted_at, now)
-    const fragments = Array.isArray(item.fragments) ? item.fragments : []
-    const role = (item.role || '').toUpperCase()
-    let parentId: string | null = null
-    if (typeof item.parent_id === 'number' && item.parent_id > 0) {
-      const mapped = idMap.get(item.parent_id)
-      if (mapped) {
-        parentId = mapped
-      } else {
-        const expectedRole = role === 'USER' ? 'assistant' : 'user'
-        for (let p = messages.length - 1; p >= 0; p--) {
-          if (messages[p]?.role === expectedRole) {
-            parentId = messages[p]!.id
-            break
-          }
-        }
-        if (!parentId && messages.length > 0) {
-          parentId = messages[messages.length - 1]!.id
-        }
-      }
-    }
-
-    if (role === 'USER') {
-      const content = fragments
-        .filter((f) => f.type === 'REQUEST' && typeof f.content === 'string')
-        .map((f) => f.content ?? '')
-        .join('\n')
-        .trim()
-      if (!firstUserText && content) {
-        firstUserText = content
-      }
-      const userMsg: UserMessage = {
-        id: localId,
-        parentId,
-        role: 'user',
-        content,
-        files: [],
-        createdAt,
-      }
-      messages.push(userMsg)
-    } else if (role === 'ASSISTANT') {
-      const blocks: ReplyBlock[] = []
-      for (const f of fragments) {
-        if (!f.content) {
-          continue
-        }
-        if (f.type === 'THINK') {
-          blocks.push({
-            type: 'thinking',
-            thinking: f.content,
-            ...(typeof f.elapsed_secs === 'number' ? { elapsedSeconds: f.elapsed_secs } : {}),
-          })
-        } else if (f.type === 'RESPONSE') {
-          blocks.push({ type: 'text', text: f.content })
-        } else if (f.type === 'TEMPLATE_RESPONSE') {
-          blocks.push({ type: 'text', text: f.content, isTemplate: true })
-        }
-      }
-      const assistantMsg: AssistantMessage = {
-        id: localId,
-        parentId,
-        role: 'assistant',
-        createdAt,
-        model: null,
-        thinking: Boolean(item.thinking_enabled),
-        search: Boolean(item.search_enabled),
-        prefix: false,
-        status: item.status === 'FAILED' ? 'error' : 'done',
-        blocks,
-      }
-      messages.push(assistantMsg)
-    }
-  }
-
-  // 回填 selectedChildId 保证线性/分支链完整连通
-  const byId = new Map(messages.map((m) => [m.id, m]))
-  for (const m of messages) {
-    if (m.parentId) {
-      const parent = byId.get(m.parentId)
-      if (parent) {
-        parent.selectedChildId = m.id
-      }
-    }
-  }
-
-  const trimmedTitle = (rawTitle || '').trim()
-  const isGenericTitle =
-    !trimmedTitle ||
-    trimmedTitle === 'Shared Conversation' ||
-    trimmedTitle === '来自分享的对话'
-  const title = isGenericTitle
-    ? (firstUserText.replace(/\s+/g, ' ').slice(0, 28) || '分享导入的对话')
-    : trimmedTitle
-
-  const firstTs = messages[0]?.createdAt ?? now
-  const lastTs = messages.at(-1)?.createdAt ?? now
-
-  return {
-    id: createId(),
-    title,
-    createdAt: firstTs,
-    updatedAt: Math.max(now, lastTs),
-    messages,
-    rootMessageId: messages[0]?.id ?? null,
-  }
-}
-
+/** 根据分享 ID 拉取远端载荷、校验业务状态码并转换写入本地会话列表。 */
 const importByShareId = async (shareId: string): Promise<Session> => {
   const payload = await fetchShareJson(shareId)
   if (payload.code !== 0 || payload.data?.biz_code !== 0) {
@@ -261,6 +121,7 @@ export const importFromShareLink = async (input: string): Promise<Session> => {
   return importByShareId(shareId)
 }
 
+/** `importFromLink` 统一导入结果：单条分享对话或批量归档导入条数。 */
 export type ImportFromLinkResult =
   | { kind: 'share'; session: Session }
   | { kind: 'archive'; count: number }
@@ -293,24 +154,30 @@ export const importFromLink = async (
 
   if (isNativeAndroid() || isNativeIos()) {
     const res = await DeepSeekMigration.downloadRemoteFile({ url: remoteUrl })
-    const redirectedShareId = extractDeepSeekShareId(res.finalUrl)
-    if (redirectedShareId) {
-      onStage?.('正在拉取分享对话…')
-      const session = await importByShareId(redirectedShareId)
-      return { kind: 'share', session }
+    try {
+      const redirectedShareId = extractDeepSeekShareId(res.finalUrl)
+      if (redirectedShareId) {
+        onStage?.('正在拉取分享对话…')
+        const session = await importByShareId(redirectedShareId)
+        return { kind: 'share', session }
+      }
+      if (res.status === 403 || res.status === 404 || res.status === 410) {
+        throw new Error('导出链接已失效或无权访问（DeepSeek 导出链接有时效限制，请重新导出后再试）')
+      }
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`链接下载失败（HTTP ${res.status || '网络错误'}）`)
+      }
+      fileName = res.fileName || fileName
+      const localRes = await fetch(Capacitor.convertFileSrc(res.filePath))
+      if (!localRes.ok) {
+        throw new Error(`读取下载文件失败（HTTP ${localRes.status}）`)
+      }
+      blob = await localRes.blob()
+    } finally {
+      if (res.filePath) {
+        void DeepSeekMigration.cleanupRemoteFile?.({ filePath: res.filePath }).catch(() => {})
+      }
     }
-    if (res.status === 403 || res.status === 404 || res.status === 410) {
-      throw new Error('导出链接已失效或无权访问（DeepSeek 导出链接有时效限制，请重新导出后再试）')
-    }
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`链接下载失败（HTTP ${res.status || '网络错误'}）`)
-    }
-    fileName = res.fileName || fileName
-    const localRes = await fetch(Capacitor.convertFileSrc(res.filePath))
-    if (!localRes.ok) {
-      throw new Error(`读取下载文件失败（HTTP ${localRes.status}）`)
-    }
-    blob = await localRes.blob()
   } else {
     let res: Response
     try {

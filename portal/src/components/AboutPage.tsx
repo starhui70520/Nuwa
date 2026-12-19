@@ -1,7 +1,15 @@
+/**
+ * 模块职责：渲染 RankChord 官网“关于我们”（`/about`）页面，介绍核心研发方向（Chord A1 基础语言模型、OpenPivot 人机协作智能体系统、Nuwa 跨端 AI 客户端）。
+ * 调用链与依赖：由 `App.tsx` 在 `/about` 路径下渲染，通过 `onNavigate` 回调支持跳转至 `/nuwa` 下载中心。
+ * 核心约束：各研发方向卡片的 DOM `id`（`#chord-a1`、`#openpivot`）及 `scroll-mt-[110px]` 偏移量必须与顶栏“模型/成果”下拉菜单锚点跳转严格对齐，避免被吸顶导航栏遮挡。
+ */
+
+/** 关于我们页面组件属性 */
 interface AboutPageProps {
   onNavigate: (path: string) => void;
 }
 
+/** RankChord 关于我们与核心研发方向展示页面 */
 export function AboutPage({ onNavigate }: AboutPageProps) {
   return (
     <div className="bg-white">

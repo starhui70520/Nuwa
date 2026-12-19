@@ -5,8 +5,21 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * 设置页自适应下拉浮层定位算法（`computeSettingsDropdownPlacement`）单元测试。
+ *
+ * - 模块职责：验证 `NuwaSelectChip` / `SettingsSheet` 下拉菜单在屏幕上半部向下展开、靠近底部自动向上翻转、
+ *   超长选项列表（如 35 个省级行政区 + 大字体缩放）最大高度封顶，以及靠左触发器左边距钳制上的几何边界。
+ * - 调用链与依赖：被设置面板下拉选择器调用，根据触发器锚点矩形、容器宽高、选项数与系统 `fontScale` 计算浮层坐标与尺寸。
+ * - 核心约束：
+ *   1. 默认向下展开（锚点底边 + `6dp` 间距）并右对齐触发器右边缘；底部剩余空间不足时自动翻转为向上展开（锚点顶边 - `6dp` - 浮层高）。
+ *   2. 无论选项多少或字体放大（如 `1.15f`），菜单高度上限不超过 `310dp`，且上下左右四边始终保持至少 `16dp` 屏幕安全内边距。
+ */
 class SettingsDropdownPlacementTest {
 
+    /**
+     * 验证位于屏幕上半部的下拉触发器向下展开（间距 `6dp`），且菜单右边缘与触发器右边缘精确齐平。
+     */
     @Test
     fun upperRowOpensBelowAndRightAlignsToTrigger() {
         val p = computeSettingsDropdownPlacement(
@@ -24,6 +37,9 @@ class SettingsDropdownPlacementTest {
         assertTrue(p.leftDp >= 16f)
     }
 
+    /**
+     * 验证靠近容器底部的触发器自动翻转为向上展开，确保菜单底部不溢出且顶部留足安全边距。
+     */
     @Test
     fun lowerRowFlipsAboveCleanlyWithoutBottomOverflow() {
         val p = computeSettingsDropdownPlacement(
@@ -41,6 +57,9 @@ class SettingsDropdownPlacementTest {
         assertEquals(396f, p.leftDp + p.widthDp, 0.01f)
     }
 
+    /**
+     * 验证 35 项长省份列表在 `1.15x` 字体缩放下自动限制最大高度（`<= 310dp`），且四边严格处于容器 `16dp` 安全区内。
+     */
     @Test
     fun longProvinceListCapsHeightAndStaysInsideBounds() {
         val p = computeSettingsDropdownPlacement(
@@ -59,6 +78,9 @@ class SettingsDropdownPlacementTest {
         assertTrue(p.leftDp + p.widthDp <= 412f - 16f)
     }
 
+    /**
+     * 验证触发器靠近屏幕左侧（`anchorRightDp = 90dp`）时，右对齐不会导致左边缘越过 `16dp` 最小左边距。
+     */
     @Test
     fun leftAlignedTriggerClampsToLeftMargin() {
         val p = computeSettingsDropdownPlacement(

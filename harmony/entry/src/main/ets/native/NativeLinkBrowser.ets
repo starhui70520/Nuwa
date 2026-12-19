@@ -1,3 +1,12 @@
+/**
+ * 模块职责：提供聊天消息超链接与联网引用信源的应用内无痕安全网页浏览器组件（支持后退、加载进度条、系统分享链接与跳转外部浏览器）。
+ * 调用链与依赖：
+ * - 上游由聊天主页点击 Markdown 链接、信源卡片或阅读链接时以半模态/页面形式挂载；
+ * - 下游依赖 `@kit.ArkWeb`（无痕模式 `Web`）、`@kit.ShareKit`（`systemShare` 分享超链接）、`NativeChatSources.ets`（`safeNativeSourceUrl` URL 净化）与 `NativeLocation.ets`。
+ * 核心约束：
+ * 1. 隐私与协议沙箱：强制启用 `incognitoMode: true`（不污染也不共享应用内迁移/授权 Cookie）、禁用本地文件（`fileAccess(false)`）、数据库、弹窗及混合内容（`MixedMode.None`）。
+ * 2. 导航拦截防护：`onLoadIntercept` 严格校验每一次跳转的目标 URL 必须通过 `safeNativeSourceUrl`（仅放行无内嵌凭据的合法 `http`/`https`，子框架额外允许 `about:blank` / `about:srcdoc`），拦截一切自定义 Scheme 唤起或文件读取企图。
+ */
 import { webview } from '@kit.ArkWeb';
 import { url } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
@@ -6,6 +15,9 @@ import { systemShare } from '@kit.ShareKit';
 import { NativeLocale } from './NativeLocation';
 import { safeNativeSourceUrl } from './NativeChatSources';
 
+/**
+ * 原生应用内无痕安全链接浏览器组件。
+ */
 @Component
 export struct NativeLinkBrowser {
   @Prop @Watch('targetChanged') target: string = '';
@@ -27,11 +39,18 @@ export struct NativeLinkBrowser {
 
   private targetChanged(): void {
     const next = safeNativeSourceUrl(this.target);
+    const changed = next !== this.currentUrl;
     this.currentUrl = next;
     this.pageTitle = '';
     this.canNavigateBack = false;
     this.failed = next.length === 0;
     this.loadProgress = 0;
+    if (!changed || next.length === 0) return;
+    try {
+      this.controller.loadUrl(next);
+    } catch {
+      // 控制器尚未挂上时由 Web 的 src 完成首次加载。
+    }
   }
 
   private text(chinese: string, english: string): string {

@@ -1,32 +1,52 @@
+/**
+ * 模块职责：实现输入栏上方的内嵌实时取景相机卡片（`NativeInlineCameraCard`）及系统全屏相机选择器兜底入口（`pickSystemCameraPhotoUri`）。
+ * 调用链与依赖：
+ * - 上游由聊天主页输入栏拍照附件入口挂载或调用；
+ * - 下游依赖 `@kit.CameraKit`（`camera`、`cameraPicker`）、`@kit.AbilityKit`（相机运行时权限申请与跳转系统设置）、`NativeCameraCapture.ets`（底层会话资源托管、JPEG 拷贝与降采样压缩落盘）及 `NativeImmersiveUI.ets`。
+ * 核心约束：
+ * 1. 硬件会话生命周期串行化：所有打开与释放相机操作统一经 `cameraTransition` Promise 链与单调递增 `lifecycleToken` 串行排队；页面不可见（`pageVisible === false`）、拍照预览已就绪或组件卸载时立即释放底层 `PhotoSession` 防占用摄像头。
+ * 2. 临时文件零残留：无论是系统 `cameraPicker` 取消/抛错，还是内嵌连拍在动画切换前被页面销毁打断，均确保立即删除已创建的沙箱临时 JPEG 文件。
+ */
 import { abilityAccessCtrl, common, Want } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { camera, cameraPicker } from '@kit.CameraKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
-import { image } from '@kit.ImageKit';
+import {
+  cleanupCapturedCameraPhoto, copyNativeCameraJpeg, NativeCameraResources, NativeCapturedCameraPhoto,
+  saveAndDownscaleCapturedJpeg,
+} from './NativeCameraCapture';
 import { NATIVE_PILL_CLICK_EFFECT, NATIVE_ICON_CLICK_EFFECT, nativeSpringCurve, triggerNativeHaptic } from './NativeImmersiveUI';
 
+export { cleanupCapturedCameraPhoto, NativeCapturedCameraPhoto };
+
 const CAMERA_PERMISSION = 'ohos.permission.CAMERA';
-const MAX_CAPTURE_DIMENSION = 2560;
 
-export interface NativeCapturedCameraPhoto {
-  id: string;
-  filePath: string;
-  previewUri: string;
-}
-
-export async function cleanupCapturedCameraPhoto(photo: NativeCapturedCameraPhoto | null): Promise<void> {
-  if (!photo || !photo.filePath) {
-    return;
-  }
-  await fileIo.unlink(photo.filePath).catch((): void => {});
-}
-
+/** 调起系统全屏相机选择器拍摄完成后返回的图片 URI 及待清理沙箱暂存路径。 */
 export interface NativePickedSystemPhoto {
   uri: string;
   cleanupPath: string;
 }
 
+/**
+ * 将居中裁切预览上的归一化触点映射为 CameraKit 对焦坐标。
+ * rotation 为设备显示旋转（0/1/2/3 = 0°/90°/180°/270°）；前摄预览为镜像显示，先还原水平方向再参与旋转。
+ */
+export function mapNativeCameraFocusPoint(normalizedX: number, normalizedY: number,
+  rotation: number, useFront: boolean): camera.Point {
+  const u = Math.min(1, Math.max(0, normalizedX));
+  const v = Math.min(1, Math.max(0, normalizedY));
+  const x = useFront ? 1 - u : u;
+  const normalizedRotation = ((Math.round(rotation) % 4) + 4) % 4;
+  if (normalizedRotation === 1) return { x: x, y: v };
+  if (normalizedRotation === 2) return { x: 1 - v, y: x };
+  if (normalizedRotation === 3) return { x: 1 - x, y: 1 - v };
+  return { x: v, y: 1 - x };
+}
+
+/**
+ * 调起 HarmonyOS 系统全屏相机选择器（`cameraPicker.pick`）拍摄单张照片，用户取消时自动清理预创建的暂存文件并返回 `null`。
+ */
 export async function pickSystemCameraPhotoUri(
   context: common.UIAbilityContext,
   useFront: boolean = false
@@ -65,95 +85,9 @@ export async function pickSystemCameraPhotoUri(
   return null;
 }
 
-async function saveAndDownscaleCapturedJpeg(
-  context: common.UIAbilityContext,
-  rawBuffer: ArrayBuffer
-): Promise<NativeCapturedCameraPhoto | null> {
-  if (!rawBuffer || rawBuffer.byteLength <= 0) {
-    return null;
-  }
-  const stamp = Date.now().toString() + '_' + Math.floor(Math.random() * 100000).toString();
-  const rawPath = context.cacheDir + '/inline_raw_' + stamp + '.jpg';
-  const finalPath = context.cacheDir + '/camera_' + stamp + '.jpg';
-
-  const rawFile = await fileIo.open(
-    rawPath,
-    fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC
-  );
-  try {
-    let remaining = rawBuffer;
-    while (remaining.byteLength > 0) {
-      const written = await fileIo.write(rawFile.fd, remaining);
-      if (written <= 0) {
-        break;
-      }
-      remaining = remaining.slice(written);
-    }
-    await fileIo.fsync(rawFile.fd);
-  } finally {
-    await fileIo.close(rawFile);
-  }
-
-  let source: image.ImageSource | undefined;
-  let pixels: image.PixelMap | undefined;
-  let packer: image.ImagePacker | undefined;
-  try {
-    source = image.createImageSource(rawPath);
-    const info = await source.getImageInfo();
-    const w = info.size.width;
-    const h = info.size.height;
-    if (w > 0 && h > 0 && Math.max(w, h) > MAX_CAPTURE_DIMENSION) {
-      const scale = MAX_CAPTURE_DIMENSION / Math.max(w, h);
-      const targetSize: image.Size = {
-        width: Math.max(1, Math.floor(w * scale)),
-        height: Math.max(1, Math.floor(h * scale)),
-      };
-      const decodeOpts: image.DecodingOptions = { desiredSize: targetSize };
-      pixels = await source.createPixelMap(decodeOpts);
-      packer = image.createImagePacker();
-      const outFile = await fileIo.open(
-        finalPath,
-        fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC
-      );
-      try {
-        const packOpts: image.PackingOption = { format: 'image/jpeg', quality: 86 };
-        await packer.packToFile(pixels, outFile.fd, packOpts);
-        await fileIo.fsync(outFile.fd);
-      } finally {
-        await fileIo.close(outFile);
-      }
-      await fileIo.unlink(rawPath).catch((): void => {});
-      return {
-        id: stamp,
-        filePath: finalPath,
-        previewUri: fileUri.getUriFromPath(finalPath),
-      };
-    }
-  } catch {
-    await fileIo.unlink(finalPath).catch((): void => {});
-  } finally {
-    await pixels?.release().catch((): void => {});
-    await source?.release().catch((): void => {});
-    await packer?.release().catch((): void => {});
-  }
-
-  // Fallback: keep raw JPEG file directly when already <= MAX_CAPTURE_DIMENSION
-  try {
-    await fileIo.rename(rawPath, finalPath);
-    return {
-      id: stamp,
-      filePath: finalPath,
-      previewUri: fileUri.getUriFromPath(finalPath),
-    };
-  } catch {
-    return {
-      id: stamp,
-      filePath: rawPath,
-      previewUri: fileUri.getUriFromPath(rawPath),
-    };
-  }
-}
-
+/**
+ * 内嵌实时取景相机卡片组件：支持前后镜头切换、闪光灯三档切换、点击对焦、快门闪白反馈、拍后确认/重拍、下滑手势关闭及无权限/不支持时的系统相机降级。
+ */
 @Component
 export struct NativeInlineCameraCard {
   @Prop locale: string = 'zh_CN';
@@ -181,19 +115,20 @@ export struct NativeInlineCameraCard {
 
   private readonly xComponentController: XComponentController = new XComponentController();
   private surfaceId: string = '';
-  private cameraManager?: camera.CameraManager;
-  private cameraInput?: camera.CameraInput;
-  private previewOutput?: camera.PreviewOutput;
-  private photoOutput?: camera.PhotoOutput;
-  private photoSession?: camera.PhotoSession;
+  private activeCamera?: NativeCameraResources;
+  private displayRotation: number = 0;
+  private cameraTransition: Promise<void> = Promise.resolve();
+  private mounted: boolean = false;
   private lifecycleToken: number = 0;
   private focusHideTimer: number = -1;
 
   aboutToAppear(): void {
+    this.mounted = true;
     void this.requestPermissionAndStart();
   }
 
   aboutToDisappear(): void {
+    this.mounted = false;
     if (this.focusHideTimer >= 0) {
       clearTimeout(this.focusHideTimer);
       this.focusHideTimer = -1;
@@ -257,6 +192,7 @@ export struct NativeInlineCameraCard {
         context,
         [CAMERA_PERMISSION]
       );
+      if (!this.mounted) return;
       if (result.authResults.length > 0 &&
         result.authResults[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
         this.permissionState = 'authorized';
@@ -342,20 +278,24 @@ export struct NativeInlineCameraCard {
     return best ?? profiles[0];
   }
 
-  private async startCameraSession(): Promise<void> {
-    if (this.permissionState !== 'authorized' || !this.surfaceId || this.capturedPhoto !== null || !this.pageVisible) {
-      return;
+  private startCameraSession(): Promise<void> {
+    if (!this.mounted || this.permissionState !== 'authorized' || !this.surfaceId || this.capturedPhoto || !this.pageVisible) {
+      return Promise.resolve();
     }
     const token = ++this.lifecycleToken;
-    await this.releaseCameraSession(false);
-    if (token !== this.lifecycleToken) {
-      return;
-    }
+    this.isCapturing = false;
+    this.cameraTransition = this.cameraTransition.then(() => this.openCameraSession(token));
+    return this.cameraTransition;
+  }
 
+  private async openCameraSession(token: number): Promise<void> {
+    if (token !== this.lifecycleToken) return;
+    await this.closeActiveCamera();
+    if (token !== this.lifecycleToken) return;
+    const candidate = new NativeCameraResources();
     try {
       const context = this.hostContext();
       const manager = camera.getCameraManager(context);
-      this.cameraManager = manager;
       const device = this.selectCameraDevice(manager, this.useFrontCamera);
       if (!device) {
         this.permissionState = 'unavailable';
@@ -373,55 +313,31 @@ export struct NativeInlineCameraCard {
 
       const longSide = Math.max(previewProfile.size.width, previewProfile.size.height);
       const shortSide = Math.min(previewProfile.size.width, previewProfile.size.height);
-      let isLandscapeDisplay = false;
+      let rotation = 0;
       try {
-        const rot = display.getDefaultDisplaySync().rotation;
-        isLandscapeDisplay = (rot === 1 || rot === 3);
+        rotation = display.getDefaultDisplaySync().rotation;
       } catch {
-        isLandscapeDisplay = this.viewportWidth > this.viewportHeight;
+        rotation = this.viewportWidth > this.viewportHeight ? 1 : 0;
       }
+      this.displayRotation = rotation;
+      const isLandscapeDisplay = (rotation === 1 || rotation === 3);
       this.previewAspectWH = isLandscapeDisplay
         ? (longSide / Math.max(1, shortSide))
         : (shortSide / Math.max(1, longSide));
 
-      const input = manager.createCameraInput(device);
-      await input.open();
-      if (token !== this.lifecycleToken) {
-        await input.close().catch((): void => {});
-        return;
-      }
-
-      const previewOut = manager.createPreviewOutput(previewProfile, this.surfaceId);
-      const photoOut = manager.createPhotoOutput(photoProfile);
-      this.registerPhotoCallback(photoOut);
-
-      const session = manager.createSession(camera.SceneMode.NORMAL_PHOTO) as camera.PhotoSession;
-      session.beginConfig();
-      session.addInput(input);
-      session.addOutput(previewOut);
-      session.addOutput(photoOut);
-      await session.commitConfig();
-      await session.start();
-
-      if (token !== this.lifecycleToken) {
-        await session.stop().catch((): void => {});
-        await input.close().catch((): void => {});
-        await previewOut.release().catch((): void => {});
-        await photoOut.release().catch((): void => {});
-        await session.release().catch((): void => {});
-        return;
-      }
-
-      this.cameraInput = input;
-      this.previewOutput = previewOut;
-      this.photoOutput = photoOut;
-      this.photoSession = session;
-
-      this.configureFocusAndFlash(session);
+      await candidate.start(manager, device, previewProfile, photoProfile, this.surfaceId,
+        (photoOut: camera.PhotoOutput): void => {
+          photoOut.on('photoAvailable', (err: BusinessError, photo: camera.Photo): void => {
+            void this.receiveCapture(token, err, photo);
+          });
+        }, (): boolean => token === this.lifecycleToken);
+      if (token !== this.lifecycleToken || !candidate.session) return;
+      this.configureFocusAndFlash(candidate.session);
+      this.activeCamera = candidate;
     } catch {
-      if (token === this.lifecycleToken) {
-        this.permissionState = 'unavailable';
-      }
+      if (token === this.lifecycleToken) this.permissionState = 'unavailable';
+    } finally {
+      if (this.activeCamera !== candidate) await candidate.release();
     }
   }
 
@@ -463,81 +379,55 @@ export struct NativeInlineCameraCard {
     }
   }
 
-  private registerPhotoCallback(photoOut: camera.PhotoOutput): void {
-    photoOut.on('photoAvailable', (err: BusinessError, photo: camera.Photo): void => {
-      if (err || !photo) {
-        this.isCapturing = false;
-        return;
-      }
-      const mainImg: image.Image = photo.main;
-      if (!mainImg) {
-        void photo.release().catch((): void => {});
-        this.isCapturing = false;
-        return;
-      }
-      mainImg.getComponent(image.ComponentType.JPEG, (compErr: BusinessError, comp: image.Component): void => {
-        const buffer: ArrayBuffer | undefined = (!compErr && comp && comp.byteBuffer)
-          ? comp.byteBuffer.slice(0)
-          : undefined;
-        void mainImg.release().catch((): void => {});
-        void photo.release().catch((): void => {});
-        if (!buffer || buffer.byteLength <= 0) {
-          this.isCapturing = false;
-          return;
-        }
-        const ctx = this.hostContext();
-        void saveAndDownscaleCapturedJpeg(ctx, buffer).then((saved: NativeCapturedCameraPhoto | null): void => {
-          this.isCapturing = false;
-          if (saved) {
-            this.getUIContext().animateTo({ curve: nativeSpringCurve(0.24, 0.86) }, () => {
-              this.capturedPhoto = saved;
-            });
-            void this.releaseCameraSession();
-          }
-        });
+  private async receiveCapture(token: number, err: BusinessError, photo?: camera.Photo): Promise<void> {
+    const current = (): boolean => this.mounted && this.pageVisible && token === this.lifecycleToken;
+    let saved: NativeCapturedCameraPhoto | null = null;
+    try {
+      if (!photo) return;
+      const buffer = await copyNativeCameraJpeg(photo, !err && current());
+      if (!buffer || !current()) return;
+      saved = await saveAndDownscaleCapturedJpeg(this.hostContext(), buffer);
+      if (!saved || !current() || this.capturedPhoto) return;
+      const accepted = saved;
+      let presented = false;
+      this.getUIContext().animateTo({ curve: nativeSpringCurve(0.24, 0.86) }, () => {
+        if (!current()) return;
+        this.capturedPhoto = accepted;
+        presented = true;
       });
-    });
+      if (!presented) return;
+      saved = null;
+      void this.releaseCameraSession();
+    } catch {
+      if (current()) {
+        try {
+          this.getUIContext().getPromptAction().showToast({
+            message: this.text('照片保存失败，请检查存储空间后重试', 'Unable to save photo. Check storage and retry.'),
+          });
+        } catch {}
+      }
+    } finally {
+      if (current()) this.isCapturing = false;
+      if (saved) await cleanupCapturedCameraPhoto(saved);
+    }
   }
 
-  private async releaseCameraSession(bumpToken: boolean = true): Promise<void> {
-    if (bumpToken) {
-      this.lifecycleToken++;
-    }
-    const session = this.photoSession;
-    const input = this.cameraInput;
-    const previewOut = this.previewOutput;
-    const photoOut = this.photoOutput;
-    this.photoSession = undefined;
-    this.cameraInput = undefined;
-    this.previewOutput = undefined;
-    this.photoOutput = undefined;
+  private async closeActiveCamera(): Promise<void> {
+    const current = this.activeCamera;
+    this.activeCamera = undefined;
+    await current?.release();
+  }
 
-    if (photoOut) {
-      try {
-        photoOut.off('photoAvailable');
-      } catch {
-        // Ignore listener removal errors.
-      }
-    }
-    if (session) {
-      await session.stop().catch((): void => {});
-    }
-    if (input) {
-      await input.close().catch((): void => {});
-    }
-    if (previewOut) {
-      await previewOut.release().catch((): void => {});
-    }
-    if (photoOut) {
-      await photoOut.release().catch((): void => {});
-    }
-    if (session) {
-      await session.release().catch((): void => {});
-    }
+  private releaseCameraSession(): Promise<void> {
+    ++this.lifecycleToken;
+    this.isCapturing = false;
+    this.cameraTransition = this.cameraTransition.then(() => this.closeActiveCamera());
+    return this.cameraTransition;
   }
 
   private triggerShutter(): void {
-    const photoOut = this.photoOutput;
+    const token = this.lifecycleToken;
+    const photoOut = this.activeCamera?.photo;
     if (!photoOut || this.isCapturing) {
       return;
     }
@@ -563,7 +453,7 @@ export struct NativeInlineCameraCard {
         mirror: mirror,
       };
       photoOut.capture(setting, (err: BusinessError): void => {
-        if (err) {
+        if (err && token === this.lifecycleToken) {
           this.isCapturing = false;
         }
       });
@@ -573,7 +463,7 @@ export struct NativeInlineCameraCard {
   }
 
   private handleTapToFocus(localX: number, localY: number): void {
-    const session = this.photoSession;
+    const session = this.activeCamera?.session;
     if (!session) {
       return;
     }
@@ -591,10 +481,12 @@ export struct NativeInlineCameraCard {
     }, 850);
 
     try {
-      const normPoint: camera.Point = {
-        x: Math.min(1, Math.max(0, localY / h)),
-        y: Math.min(1, Math.max(0, 1 - localX / w)),
-      };
+      // XComponent 等比居中并可能被卡片裁切，先把卡片触点换回到完整预览的归一化坐标。
+      const surfaceW = Math.max(1, this.surfaceWidthVp());
+      const surfaceH = Math.max(1, this.surfaceHeightVp());
+      const previewX = (localX + (surfaceW - w) / 2) / surfaceW;
+      const previewY = (localY + (surfaceH - h) / 2) / surfaceH;
+      const normPoint = mapNativeCameraFocusPoint(previewX, previewY, this.displayRotation, this.useFrontCamera);
       session.setFocusPoint(normPoint);
     } catch {
       // Ignore if lens does not support point focus.
@@ -644,8 +536,8 @@ export struct NativeInlineCameraCard {
           .onClick(() => {
             triggerNativeHaptic('selection');
             this.flashModeIndex = (this.flashModeIndex + 1) % 3;
-            if (this.photoSession) {
-              this.applyFlashMode(this.photoSession, this.flashModeIndex);
+            if (this.activeCamera?.session) {
+              this.applyFlashMode(this.activeCamera.session, this.flashModeIndex);
             }
           })
       }
@@ -654,7 +546,7 @@ export struct NativeInlineCameraCard {
           triggerNativeHaptic('light');
           const front = this.useFrontCamera;
           void this.releaseCameraSession().then((): void => {
-            this.onOpenSystemCamera(front);
+            if (this.mounted && this.pageVisible) this.onOpenSystemCamera(front);
           });
         })
     }
@@ -903,6 +795,7 @@ export struct NativeInlineCameraCard {
             if (event.offsetY > 72 || event.velocityY > 420) {
               triggerNativeHaptic('light');
               this.dragOffsetY = 0;
+              void this.releaseCameraSession();
               this.onClose();
             } else {
               this.getUIContext().animateTo({ curve: nativeSpringCurve(0.26, 0.82) }, () => {
@@ -938,6 +831,7 @@ export struct NativeInlineCameraCard {
         .accessibilityText(this.text('关闭相机', 'Close camera'))
         .onClick(() => {
           triggerNativeHaptic('light');
+          void this.releaseCameraSession();
           this.onClose();
         })
 

@@ -21,11 +21,22 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    val keystoreFileEnv = System.getenv("NUWA_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }?.let { file(it) }
-    val hasReleaseKeystore = keystoreFileEnv != null && keystoreFileEnv.exists() &&
+    val scaleLab = defaultConfig.applicationId == "com.rankchord.nuwa.scalelab"
+    val keystoreFileEnv = System.getenv("NUWA_KEYSTORE_FILE")?.takeIf { !scaleLab && it.isNotBlank() }?.let { file(it) }
+    val hasReleaseKeystore = keystoreFileEnv != null && keystoreFileEnv.isFile &&
         !System.getenv("NUWA_KEYSTORE_PASSWORD").isNullOrBlank() &&
         !System.getenv("NUWA_KEY_ALIAS").isNullOrBlank() &&
         !System.getenv("NUWA_KEY_PASSWORD").isNullOrBlank()
+
+    // Both the instrumentation target and its minified cold-start build stay
+    // offline, without largeHeap, backups or access to release signing keys.
+    if (scaleLab) {
+        sourceSets.getByName("release").manifest.srcFile("src/scaleLab/AndroidManifest.xml")
+        sourceSets.getByName("debug").apply {
+            manifest.srcFile("src/scaleLab/debug/AndroidManifest.xml")
+            java.srcDir("src/scaleLab/debug/java")
+        }
+    }
 
     signingConfigs {
         if (hasReleaseKeystore) {
@@ -42,16 +53,29 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = if (hasReleaseKeystore) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            // Missing or incomplete production credentials yield an unsigned local artifact.
+            signingConfig = if (hasReleaseKeystore) signingConfigs.getByName("release") else null
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
         }
+    }
+
+    // Instrument UI performance without debug tooling. AndroidJUnitRunner needs
+    // symbols removed by R8, so compare with the external probe on the release APK.
+    if (scaleLab && System.getenv("NUWA_SCALE_PROFILE") == "true") {
+        buildTypes.create("benchmark") {
+            initWith(buildTypes.getByName("release"))
+            // Only the isolated instrumentation variant needs an installable test signature.
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            isMinifyEnabled = false
+            isShrinkResources = false
+            matchingFallbacks += "release"
+        }
+        sourceSets.getByName("benchmark").manifest.srcFile("src/scaleLab/AndroidManifest.xml")
+        testBuildType = "benchmark"
     }
 
     compileOptions {
@@ -89,6 +113,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.0")
     implementation("androidx.browser:browser:1.8.0")
+    implementation("androidx.webkit:webkit:1.14.0")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
@@ -100,7 +125,7 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraxVersion")
 
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20240303")
+    testImplementation("com.vaadin.external.google:android-json:0.0.20131108.vaadin1")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
 

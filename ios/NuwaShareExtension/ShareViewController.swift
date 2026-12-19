@@ -1,3 +1,7 @@
+/// 模块职责：iOS 系统分享扩展（`NuwaShareExtension`）主视图控制器，负责在 ~120MB 扩展内存上限内从 `NSItemProvider` 流式提取文件、图片与文本至 App Group `ShareInbox`，并根据快捷意图或文件类型自动路由或展示“对话 / 导入”双选面板后拉起主应用。
+/// 调用链与依赖：接收系统 `NSExtensionContext` 输入项与 `INSendMessageIntent`，依赖 `NuwaShareGroup` 管理共享暂存目录、写入 `handoff.json` 清单及构造 `nuwa://share` 深链。
+/// 核心约束与不变量：严禁在扩展进程内直接用 `UIImage` 解码原始高像素照片，必须优先走 `fileURL` / `loadFileRepresentation` 磁盘拷贝并用 `ImageIO` 流式降采样非 PNG 大图至 ≤3072px。体积超限（普通文件 64 MiB，归档 512 MiB）立即跳出 UTI 回退链。超 64KB 的内联文本必须经 `makeUniqueFileName` 溢写为独立 `.txt`；溢写失败且超过 2 MiB 时显式报错。
+
 import Foundation
 import ImageIO
 import Intents
@@ -5,6 +9,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// 系统分享面板挂载的根控制器，管理分享项流式暂存、模式分流 UI 与宿主应用跳转生命周期。
 final class ShareViewController: UIViewController {
     private var didStartProcessing = false
     private var stagedToken: String?
@@ -28,6 +33,7 @@ final class ShareViewController: UIViewController {
         processIncomingShare()
     }
 
+    /// 构建分享暂存期间居中展示的菊花加载指示器与状态文案布局。
     private func setupLoadingUI() {
         spinnerView.translatesAutoresizingMaskIntoConstraints = false
         spinnerView.startAnimating()
@@ -53,6 +59,7 @@ final class ShareViewController: UIViewController {
         ])
     }
 
+    /// 解析用户点击系统分享面板第一行 Siri 快捷建议传入的 `INSendMessageIntent`，映射为 `.chat` 或 `.import` 直达模式。
     private func resolveIntentMode() -> NuwaShareGroup.ActionMode? {
         guard let intent = extensionContext?.intent as? INSendMessageIntent,
               let convId = intent.conversationIdentifier
@@ -67,6 +74,7 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    /// 分享主处理流水线：校验共享容器、异步清理过期暂存项、流式提取所有附件/文本，并按快捷意图 -> `.nuwa` 专属包 -> ZIP/JSON 双选弹窗 -> 普通附件直达对话的优先级分发。
     private func processIncomingShare() {
         let intentMode = resolveIntentMode()
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
@@ -137,6 +145,7 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    /// 当从系统分享面板第二行主图标分享 ZIP 或 JSON 文件时，替换为 SwiftUI 双选面板让用户选择“用 Nuwa 对话”或“导入到 Nuwa”。
     private func presentModeChooser(fileNames: [String]) {
         spinnerView.stopAnimating()
         view.subviews.forEach { $0.removeFromSuperview() }
@@ -172,6 +181,7 @@ final class ShareViewController: UIViewController {
         host.didMove(toParent: self)
     }
 
+    /// 将大文本溢写落盘、原子写入 `handoff.json` 交接清单，并通过 `nuwa://share` 深链唤起宿主主应用后关闭扩展。
     private func commitAndOpenHostApp(mode: NuwaShareGroup.ActionMode) {
         guard let token = stagedToken, let folder = stagedFolder else {
             finishExtension()
@@ -180,13 +190,22 @@ final class ShareViewController: UIViewController {
 
         var finalFileNames = stagedFileNames
         var inlineText = stagedText
-        // Spill oversized shared text (>64 KB) into a standalone `.txt` file so JSONEncoder never triples it inside the 120MB extension ceiling.
+        // Spill oversized shared text (>64 KB) into a uniquely named `.txt` so JSONEncoder never triples it inside the 120MB extension ceiling.
         if let text = inlineText, text.utf8.count > 64 * 1024 {
-            let spillName = "shared_text_\(Int(Date().timeIntervalSince1970)).txt"
+            var usedNames = Set(finalFileNames.map { $0.lowercased() })
+            usedNames.insert("handoff.json")
+            let spillName = Self.makeUniqueFileName(
+                "shared_text_\(Int(Date().timeIntervalSince1970)).txt",
+                usedNames: &usedNames
+            )
             let spillURL = folder.appendingPathComponent(spillName)
             if (try? text.data(using: .utf8)?.write(to: spillURL, options: [.atomic])) != nil {
                 finalFileNames.append(spillName)
                 inlineText = nil
+            } else if text.utf8.count > 2 * 1024 * 1024 {
+                try? FileManager.default.removeItem(at: folder)
+                showFailureAndClose("分享文本过大，无法保存")
+                return
             }
         }
 
@@ -216,6 +235,7 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    /// 沿响应者链向上查找宿主 `UIApplication` 调用非弃用 `open(_:options:completionHandler:)`（适配 iOS 18+），若未命中则回退至 `extensionContext.open`。
     private func openHostApp(url: URL, completion: @escaping @MainActor () -> Void) {
         // iOS 18+ Share Extension host-app handoff: traverse responder chain to UIApplication
         // and invoke the non-deprecated `open(_:options:completionHandler:)`.
@@ -244,13 +264,15 @@ final class ShareViewController: UIViewController {
         completion()
     }
 
+    /// 用户取消分享时清理已创建的 App Group 暂存子目录并向宿主报告取消。
     private func cancelAndCleanup() {
         if let folder = stagedFolder {
-            try? FileManager.default.removeItem(at: folder)
+            NuwaShareGroup.removeHandoff(forToken: folder.lastPathComponent)
         }
         extensionContext?.cancelRequest(withError: NSError(domain: "com.rankchord.nuwa.share", code: 0))
     }
 
+    /// 展示失败提示文案并在延迟 1 秒后优雅结束扩展请求。
     private func showFailureAndClose(_ message: String) {
         spinnerView.stopAnimating()
         statusLabel.text = message
@@ -259,29 +281,36 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    /// 通知系统扩展上下文分享请求已完成并释放扩展界面。
     private func finishExtension() {
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
     }
 
     // MARK: - Low-Memory Streaming Extraction from NSItemProvider
 
+    /// 全部 `NSItemProvider` 流式提取完成后的汇总结果（落盘文件名有序列表与合并后的纯文本/链接）。
     private struct ExtractedPayload {
         let fileNames: [String]
         let text: String?
     }
 
+    /// 顺序遍历所有 `NSItemProvider`，优先以文件流拷贝二进制附件，未命中文件表示时提取网页 URL 或纯文本并按换行拼接。
     private static func extractProviders(_ providers: [NSItemProvider], into folder: URL) async -> ExtractedPayload {
         var fileNames: [String] = []
         var textParts: [String] = []
-        var usedNames = Set<String>()
+        var usedNames: Set<String> = ["handoff.json", ".", ".."]
 
         for provider in providers {
-            if let copiedName = await copyFileAttachment(from: provider, into: folder, usedNames: &usedNames) {
+            switch await copyFileAttachment(from: provider, into: folder, usedNames: &usedNames) {
+            case .copied(let copiedName):
                 fileNames.append(copiedName)
                 continue
-            }
-            if let text = await loadTextOrURL(from: provider), !text.isEmpty {
-                textParts.append(text)
+            case .oversized, .staged:
+                continue
+            case .missed:
+                if let text = await loadTextOrURL(from: provider), !text.isEmpty {
+                    textParts.append(text)
+                }
             }
         }
 
@@ -289,14 +318,42 @@ final class ShareViewController: UIViewController {
         return ExtractedPayload(fileNames: fileNames, text: combinedText)
     }
 
+    /// 普通分享附件单文件体积上限（64 MiB）。
     private static let maxSharedRegularFileBytes = 64 * 1024 * 1024
+    /// 历史归档与会话包（`.zip` / `.json` / `.nuwa`）单文件体积上限（512 MiB）。
     private static let maxSharedArchiveFileBytes = 512 * 1024 * 1024
 
+    /// 单个分享项的文件提取结果。超限是确定性拒绝，调用方不得再换 UTI 重试。
+    private enum SharedFilePull {
+        case copied(String)
+        case staged(URL, String)
+        case oversized
+        case missed
+    }
+
+    private static func adoptStagedFile(
+        _ pull: SharedFilePull,
+        folder: URL,
+        usedNames: inout Set<String>
+    ) -> SharedFilePull {
+        guard case .staged(let url, let name) = pull else { return pull }
+        let uniqueName = makeUniqueFileName(name, usedNames: &usedNames)
+        let finalURL = folder.appendingPathComponent(uniqueName)
+        do {
+            try FileManager.default.moveItem(at: url, to: finalURL)
+            return .copied(uniqueName)
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            return .missed
+        }
+    }
+
+    /// 按类型优先级尝试将单个 `NSItemProvider` 作为磁盘文件提取至暂存目录；对纯网页链接与纯文本主动返回 `.missed` 交由文本分支处理。体积超限立即返回 `.oversized`。
     private static func copyFileAttachment(
         from provider: NSItemProvider,
         into folder: URL,
         usedNames: inout Set<String>
-    ) async -> String? {
+    ) async -> SharedFilePull {
         // Check `fileURL` before `image` so high-res camera/gallery files copy directly via FileManager
         // without triggering NSItemProvider UIImage bitmap materialization inside the ~120MB Share Extension limit.
         let preferredTypes: [String] = [
@@ -312,13 +369,16 @@ final class ShareViewController: UIViewController {
         ]
 
         // Only handle file/data/image items here; let pure URL/plainText fall through to loadTextOrURL.
-        let isPureWebURL = provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
-            && !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-            && !provider.hasItemConformingToTypeIdentifier(UTType.zip.identifier)
-            && !provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
-            && !provider.hasItemConformingToTypeIdentifier(UTType.data.identifier)
+        // URL and plain text also conform to public.data. Check concrete
+        // representations, or a web link is mistaken for an opaque file.
+        let isPureWebURL = NuwaShareGroup.prefersURL(
+            hasURL: provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+            fileURL: provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+            image: provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
+            archive: provider.hasItemConformingToTypeIdentifier(UTType.zip.identifier)
+        )
         if isPureWebURL {
-            return nil
+            return .missed
         }
         let isPurePlainText = provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
             && !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
@@ -326,75 +386,71 @@ final class ShareViewController: UIViewController {
             && !provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
             && !provider.hasItemConformingToTypeIdentifier(UTType.json.identifier)
         if isPurePlainText {
-            return nil
+            return .missed
         }
 
         for typeId in preferredTypes where provider.hasItemConformingToTypeIdentifier(typeId) {
+            let pull: SharedFilePull
             if typeId == UTType.fileURL.identifier {
-                if let copied = await loadFileURLItem(provider: provider, folder: folder, usedNames: &usedNames) {
-                    return copied
-                }
+                pull = await loadFileURLItem(provider: provider, folder: folder, usedNames: &usedNames)
+            } else {
+                pull = await loadStreamedFile(provider: provider, typeIdentifier: typeId, folder: folder, usedNames: &usedNames)
+            }
+            switch pull {
+            case .copied, .oversized:
+                return pull
+            case .staged, .missed:
                 continue
             }
-            if let copied = await loadStreamedFile(provider: provider, typeIdentifier: typeId, folder: folder, usedNames: &usedNames) {
-                return copied
-            }
         }
-        return nil
+        return .missed
     }
 
+    /// 使用 `loadFileRepresentation` 获取系统临时文件句柄，经大小校验与可选图像降采样后移动为目标目录内的唯一文件名。
     private static func loadStreamedFile(
         provider: NSItemProvider,
         typeIdentifier: String,
         folder: URL,
         usedNames: inout Set<String>
-    ) async -> String? {
+    ) async -> SharedFilePull {
         let suggested = provider.suggestedName
-        let tempCopy: (url: URL, name: String)? = await withCheckedContinuation { continuation in
+        let tempCopy: SharedFilePull = await withCheckedContinuation { continuation in
             provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { tempURL, _ in
                 guard let tempURL else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .missed)
                     return
                 }
                 let rawName = resolveFileName(tempURL: tempURL, suggestedName: suggested, typeIdentifier: typeIdentifier)
                 guard isAllowedSharedFileSize(at: tempURL, fileName: rawName) else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .oversized)
                     return
                 }
                 let staging = folder.appendingPathComponent(".tmp_\(UUID().uuidString)")
                 if downsampleSharedImageIfNeeded(sourceURL: tempURL, rawName: rawName, destURL: staging) {
                     let stem = (rawName as NSString).deletingPathExtension
                     let jpgName = stem.isEmpty ? "\(rawName).jpg" : "\(stem).jpg"
-                    continuation.resume(returning: (staging, jpgName))
+                    continuation.resume(returning: .staged(staging, jpgName))
                     return
                 }
                 do {
                     try FileManager.default.copyItem(at: tempURL, to: staging)
-                    continuation.resume(returning: (staging, rawName))
+                    continuation.resume(returning: .staged(staging, rawName))
                 } catch {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .missed)
                 }
             }
         }
-        guard let tempCopy else { return nil }
-        let uniqueName = makeUniqueFileName(tempCopy.name, usedNames: &usedNames)
-        let finalURL = folder.appendingPathComponent(uniqueName)
-        do {
-            try FileManager.default.moveItem(at: tempCopy.url, to: finalURL)
-            return uniqueName
-        } catch {
-            try? FileManager.default.removeItem(at: tempCopy.url)
-            return nil
-        }
+        return adoptStagedFile(tempCopy, folder: folder, usedNames: &usedNames)
     }
 
+    /// 加载 `public.file-url` 类型分享项（自动开启并在 `defer` 中释放安全作用域资源访问权限），拷贝或降采样至暂存目录。
     private static func loadFileURLItem(
         provider: NSItemProvider,
         folder: URL,
         usedNames: inout Set<String>
-    ) async -> String? {
+    ) async -> SharedFilePull {
         let suggested = provider.suggestedName
-        let tempCopy: (url: URL, name: String)? = await withCheckedContinuation { continuation in
+        let tempCopy: SharedFilePull = await withCheckedContinuation { continuation in
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                 let sourceURL: URL?
                 if let url = item as? URL {
@@ -405,43 +461,35 @@ final class ShareViewController: UIViewController {
                     sourceURL = nil
                 }
                 guard let sourceURL, sourceURL.isFileURL else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .missed)
                     return
                 }
                 let accessed = sourceURL.startAccessingSecurityScopedResource()
                 defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
                 let rawName = resolveFileName(tempURL: sourceURL, suggestedName: suggested, typeIdentifier: UTType.fileURL.identifier)
                 guard isAllowedSharedFileSize(at: sourceURL, fileName: rawName) else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .oversized)
                     return
                 }
                 let staging = folder.appendingPathComponent(".tmp_\(UUID().uuidString)")
                 if downsampleSharedImageIfNeeded(sourceURL: sourceURL, rawName: rawName, destURL: staging) {
                     let stem = (rawName as NSString).deletingPathExtension
                     let jpgName = stem.isEmpty ? "\(rawName).jpg" : "\(stem).jpg"
-                    continuation.resume(returning: (staging, jpgName))
+                    continuation.resume(returning: .staged(staging, jpgName))
                     return
                 }
                 do {
                     try FileManager.default.copyItem(at: sourceURL, to: staging)
-                    continuation.resume(returning: (staging, rawName))
+                    continuation.resume(returning: .staged(staging, rawName))
                 } catch {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .missed)
                 }
             }
         }
-        guard let tempCopy else { return nil }
-        let uniqueName = makeUniqueFileName(tempCopy.name, usedNames: &usedNames)
-        let finalURL = folder.appendingPathComponent(uniqueName)
-        do {
-            try FileManager.default.moveItem(at: tempCopy.url, to: finalURL)
-            return uniqueName
-        } catch {
-            try? FileManager.default.removeItem(at: tempCopy.url)
-            return nil
-        }
+        return adoptStagedFile(tempCopy, folder: folder, usedNames: &usedNames)
     }
 
+    /// 校验分享源文件大小是否不超过对应扩展名类别的体积上限（归档 512 MiB / 常规文件 64 MiB）。
     private static func isAllowedSharedFileSize(at url: URL, fileName: String) -> Bool {
         guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else {
             return true
@@ -453,8 +501,7 @@ final class ShareViewController: UIViewController {
         return size <= limit
     }
 
-    /// Streams HEIC/48MP shared images directly via ImageIO to a <=3072px JPEG on disk so neither the
-    /// Share Extension (~120MB Jetsam limit) nor the host app ever decodes full-sensor RGBA bitmaps.
+    /// 通过 `ImageIO` 在不解码全尺寸位图的前提下，将非 PNG/非超长图的 HEIC/RAW/超 3072px 大图直接流式缩放转码为磁盘 JPEG，避免扩展或主应用触发 120MB Jetsam 崩溃。
     private static func downsampleSharedImageIfNeeded(sourceURL: URL, rawName: String, destURL: URL) -> Bool {
         let ext = (rawName as NSString).pathExtension.lowercased()
         let imageExts: Set<String> = ["heic", "heif", "avif", "tif", "tiff", "bmp", "jpg", "jpeg", "png", "webp"]
@@ -467,6 +514,8 @@ final class ShareViewController: UIViewController {
                   w > 0, h > 0
             else { return false }
 
+            let png = ext == "png" || (CGImageSourceGetType(source) as String?) == UTType.png.identifier
+            guard !NuwaShareGroup.preserveImageSource(isPNG: png, width: w, height: h) else { return false }
             let isNonWebFormat = ["heic", "heif", "avif", "tif", "tiff", "bmp"].contains(ext)
             let exceedsCap = max(w, h) > 3072
             guard isNonWebFormat || exceedsCap else { return false }
@@ -486,6 +535,7 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    /// 从 `NSItemProvider` 提取非本地文件的网页 URL 字符串或 ≤8 MiB 的 UTF-8 纯文本内容。
     private static func loadTextOrURL(from provider: NSItemProvider) async -> String? {
         if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             let urlText: String? = await withCheckedContinuation { continuation in
@@ -527,6 +577,7 @@ final class ShareViewController: UIViewController {
         return nil
     }
 
+    /// 综合临时文件末段路径、`suggestedName` 与 UTI 首选扩展名清洗并补全合法的落盘文件名（过滤 `/`、`\` 与空字符）。
     private static func resolveFileName(tempURL: URL, suggestedName: String?, typeIdentifier: String) -> String {
         let urlName = tempURL.lastPathComponent
         let chosen: String
@@ -538,6 +589,7 @@ final class ShareViewController: UIViewController {
             chosen = "shared_file"
         }
         let cleaned = chosen.replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_").replacingOccurrences(of: "\0", with: "_")
         if !(cleaned as NSString).pathExtension.isEmpty {
             return cleaned
         }
@@ -550,6 +602,7 @@ final class ShareViewController: UIViewController {
         return cleaned
     }
 
+    /// 基于大小写不敏感集合为同名附件追加 `_2`、`_3` 等递增后缀，确保暂存目录内文件名唯一且不覆盖 `handoff.json`。
     private static func makeUniqueFileName(_ raw: String, usedNames: inout Set<String>) -> String {
         var candidate = raw
         let stem = (raw as NSString).deletingPathExtension
@@ -564,6 +617,7 @@ final class ShareViewController: UIViewController {
     }
 }
 
+/// 分享 ZIP / JSON 文件时呈现的“用 Nuwa 对话 / 导入到 Nuwa”操作模式选择视图。
 private struct ShareModeChooserView: View {
     let fileTitle: String
     let isZip: Bool
@@ -666,6 +720,7 @@ private struct ShareModeChooserView: View {
     }
 }
 
+/// 分享扩展内部专用的轻量按压缩放按钮样式。
 private struct ShareTactileButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label

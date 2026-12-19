@@ -1,12 +1,22 @@
+/**
+ * 模块职责：渲染 RankChord 官网首页（`/`），包含自动/手动切换的实验室成果巨幕轮播（Sakalio Labs / FPV Dronecraft / Singularity / Monogatari）、动态拉取的“最新研究”前三篇文章卡片以及公司愿景介绍。
+ * 调用链与依赖：依赖 `ArticleStatus.tsx` 与 `src/utils.ts`（`formatDate`）；由 `App.tsx` 在默认根路径渲染。
+ * 核心约束：
+ *   1. 轮播定时器与悬停抑制：进入页面时预加载全部轮播大图避免切页闪烁；5 秒自动轮播定时器在鼠标悬停（`paused = true`）时暂停，手动切换页码或卸载时自动清理旧 `setInterval` 防止跳帧。
+ *   2. 无障碍语义：轮播区标注 `aria-roledescription="carousel"` 与 `role="tablist"` / `role="tab"` / `aria-selected`，保障键盘与屏幕阅读器可访问性。
+ */
 import { useEffect, useState } from 'react';
 import type { ArticleItem } from '../types';
+import { ArticleStatus, type ArticleStatusProps } from './ArticleStatus';
 import { formatDate } from '../utils';
 
-interface HomePageProps {
+/** 官网首页组件属性 */
+interface HomePageProps extends ArticleStatusProps {
   articles: ArticleItem[];
   onNavigate: (path: string) => void;
 }
 
+/** 首页顶部巨幕轮播单项配置结构 */
 interface HeroSlide {
   id: string;
   title: string;
@@ -27,6 +37,7 @@ interface HeroSlide {
   secondaryHref: string;
 }
 
+/** 首页静态配置的四大核心开源与智能体实验项目轮播数据 */
 const HERO_SLIDES: HeroSlide[] = [
   {
     id: 'sakaliolabs',
@@ -107,7 +118,8 @@ const HERO_SLIDES: HeroSlide[] = [
   }
 ];
 
-export function HomePage({ articles, onNavigate }: HomePageProps) {
+/** RankChord 官网首页主组件 */
+export function HomePage({ articles, onNavigate, ...status }: HomePageProps) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [paused, setPaused] = useState(false);
   const latestArticles = articles.slice(0, 3);
@@ -274,6 +286,7 @@ export function HomePage({ articles, onNavigate }: HomePageProps) {
             </button>
           </div>
 
+          <ArticleStatus {...status} />
           <div className="grid grid-cols-1 min-[681px]:grid-cols-2 min-[1041px]:grid-cols-3 gap-[28px]">
             {latestArticles.map((article) => (
               <article

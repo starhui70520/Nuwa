@@ -1,3 +1,16 @@
+/**
+ * @file anchored.ts
+ * @description 浮层锚定定位与交互关闭基础设施（模块职责：为下拉菜单、选择器、气泡提示及悬停卡片提供基于视口固定坐标的自适应定位、外部点击/Esc 关闭及悬停进出延迟控制）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`Menu`、`Select`、`Tooltip`、`HoverCard` 等 Portal 浮层组件。
+ * - 下游依赖：React DOM 生命周期（`useLayoutEffect` 同步测量）与浏览器 `ResizeObserver` / 窗口滚动缩放事件。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 浮层通过 `createPortal` 挂载至 `document.body` 并采用 `position: fixed`，必须在首帧绘制前通过 `useLayoutEffect` 同步完成尺寸测量，避免闪烁跳变。
+ * - `applyPosition` 对新旧坐标做浅比较去重，防止 `ResizeObserver` 或高频滚动引发无意义的重复渲染。
+ * - `useDismiss` 支持 `captureEscape` 捕获阶段拦截 `Escape`，用于防止内层下拉菜单按 Esc 时误关外层 `Modal`。
+ */
 import {
   useCallback,
   useEffect,
@@ -11,9 +24,12 @@ import {
 /** 浮层与视口边缘的最小间距 */
 export const VIEWPORT_PADDING = 8
 
+/** 浮层相对触发元素的主轴弹出方向 */
 export type Side = 'top' | 'bottom'
+/** 浮层相对触发元素的交叉轴水平对齐策略 */
 export type Align = 'start' | 'center' | 'end'
 
+/** 计算后的视口固定定位样式坐标（供浮层 `style` 直接消费） */
 export type AnchoredPosition = {
   top: number
   left?: number
@@ -21,6 +37,7 @@ export type AnchoredPosition = {
   maxHeight?: number
 }
 
+/** `useAnchoredPosition` 浮层定位配置项 */
 export type AnchoredOptions = {
   /** 优先出现的一侧，放不下时翻到另一侧 */
   side?: Side
@@ -49,15 +66,17 @@ export type AnchoredOptions = {
   measureKey?: unknown
 }
 
+/** 将水平 `left` 坐标限制在视口左右安全边距（`VIEWPORT_PADDING`）之内 */
 const clampLeft = (left: number, width: number) =>
   Math.max(VIEWPORT_PADDING, Math.min(left, window.innerWidth - width - VIEWPORT_PADDING))
 
+/** 根据触发元素矩形、浮层宽度与对齐模式计算水平 `left` 坐标 */
 const alignLeft = (anchor: DOMRect, width: number, align: Align, alignOffset: number) => {
   if (align === 'center') {
     return clampLeft(anchor.left + anchor.width / 2 - width / 2 + alignOffset, width)
   }
   if (align === 'end') {
-    return Math.max(VIEWPORT_PADDING, anchor.right - width + alignOffset)
+    return clampLeft(anchor.right - width + alignOffset, width)
   }
   return clampLeft(anchor.left + alignOffset, width)
 }
@@ -131,27 +150,44 @@ export const useAnchoredPosition = <T extends HTMLElement, F extends HTMLElement
     const rect = anchor.getBoundingClientRect()
     const spaceAbove = rect.top - offset - VIEWPORT_PADDING
     const spaceBelow = window.innerHeight - rect.bottom - offset - VIEWPORT_PADDING
+    const viewportMaxHeight = Math.max(0, window.innerHeight - VIEWPORT_PADDING * 2)
 
     if (maxHeight === undefined) {
       const { width, height } = floating.getBoundingClientRect()
+      const effectiveHeight = Math.min(height, viewportMaxHeight)
       const resolved = resolveSide(spaceAbove, spaceBelow, side, height)
+      const rawTop = resolved === 'top' ? rect.top - offset - effectiveHeight : rect.bottom + offset
+      const top = Math.max(
+        VIEWPORT_PADDING,
+        Math.min(rawTop, window.innerHeight - effectiveHeight - VIEWPORT_PADDING)
+      )
       applyPosition({
-        top: resolved === 'top' ? rect.top - offset - height : rect.bottom + offset,
+        top,
         left: alignLeft(rect, width, align, alignOffset),
+        ...(height > viewportMaxHeight && viewportMaxHeight > 0
+          ? { maxHeight: viewportMaxHeight }
+          : {}),
       })
       return
     }
 
+    const width = floating.offsetWidth || floating.getBoundingClientRect().width
     const resolved = resolveSide(spaceAbove, spaceBelow, side, minSpace)
     const available = Math.max(0, resolved === 'top' ? spaceAbove : spaceBelow)
-    // 内容比可用空间小时按内容收口，避免浮层留出多余空白
-    const height = Math.max(40, Math.min(maxHeight, available, floating.scrollHeight + 2))
+    const minHeight = Math.min(40, viewportMaxHeight)
+    // 内容比可用空间小时按内容收口，避免浮层留出多余空白；同时限制在视口最大高度内
+    const height = Math.min(
+      viewportMaxHeight,
+      Math.max(minHeight, Math.min(maxHeight, available, floating.scrollHeight + 2))
+    )
+    const rawTop = resolved === 'top' ? rect.top - offset - height : rect.bottom + offset
+    const top = Math.max(
+      VIEWPORT_PADDING,
+      Math.min(rawTop, window.innerHeight - height - VIEWPORT_PADDING)
+    )
     applyPosition({
-      top:
-        resolved === 'top'
-          ? Math.max(VIEWPORT_PADDING, rect.top - offset - height)
-          : rect.bottom + offset,
-      right: Math.max(VIEWPORT_PADDING, window.innerWidth - rect.right),
+      top,
+      left: alignLeft(rect, width, align, alignOffset),
       maxHeight: height,
     })
   }, [align, alignOffset, applyPosition, floatingRef, getAnchor, maxHeight, minSpace, offset, side])

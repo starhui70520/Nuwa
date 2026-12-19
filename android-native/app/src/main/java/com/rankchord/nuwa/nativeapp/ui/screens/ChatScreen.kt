@@ -10,12 +10,8 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.EaseInOut
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -43,6 +39,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -81,7 +78,6 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -92,9 +88,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -151,6 +149,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -161,14 +160,13 @@ import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
-import com.rankchord.nuwa.nativeapp.model.CompactionSpan
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.model.ImportProgress
 import com.rankchord.nuwa.nativeapp.model.MessageVersionInfo
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
 import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.AppSettings
-import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
 import com.rankchord.nuwa.nativeapp.model.CreationGroup
 import com.rankchord.nuwa.nativeapp.model.CreationStudioUiState
@@ -177,7 +175,6 @@ import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.model.WebSearchResultItem
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
-import com.rankchord.nuwa.nativeapp.service.CharacterCreationService
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
 import com.rankchord.nuwa.nativeapp.service.ReplyBilling
 import com.rankchord.nuwa.nativeapp.service.ReplyBillingEstimate
@@ -199,21 +196,15 @@ import com.rankchord.nuwa.nativeapp.ui.components.ContextStatusRing
 import com.rankchord.nuwa.nativeapp.ui.components.ImageLightboxDialog
 import com.rankchord.nuwa.nativeapp.ui.components.LazyThoughtBlockRow
 import com.rankchord.nuwa.nativeapp.ui.components.LazyToolStepRow
-import com.rankchord.nuwa.nativeapp.ui.components.NuwaMdBlock
 import com.rankchord.nuwa.nativeapp.ui.components.RecalledMemoryPill
 import com.rankchord.nuwa.nativeapp.ui.components.RenderNuwaMdBlock
 import com.rankchord.nuwa.nativeapp.ui.components.ReplyProcessView
 import com.rankchord.nuwa.nativeapp.ui.components.ThinkingDisplayMode
-import com.rankchord.nuwa.nativeapp.ui.components.resolveThinkingDisplayMode
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSheet
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSummaryButton
-import com.rankchord.nuwa.nativeapp.ui.components.DrawerRow
+import com.rankchord.nuwa.nativeapp.viewmodel.DrawerRow
 import com.rankchord.nuwa.nativeapp.ui.components.SessionDrawer
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
-import com.rankchord.nuwa.nativeapp.ui.components.markdownBlockTopGapDp
-import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocks
-import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocksCached
-import com.rankchord.nuwa.nativeapp.ui.components.splitStreamingMarkdownPrefix
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
@@ -226,384 +217,39 @@ import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import com.rankchord.nuwa.nativeapp.viewmodel.ActiveTimeline
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatUiState
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.min
-import kotlin.math.sin
 
 /**
- * Flattened LazyColumn row model so long Markdown replies recycle block-by-block
- * at 120fps instead of measuring 30+ paragraphs inside one giant item.
+ * 模块职责：Nuwa 主聊天舞台与全局交互编排屏幕（`ChatScreen`），负责宽窄屏自适应侧边栏抽屉架构、
+ * 120 条滑动窗口双向分页时间线（`ChatTimelinePane`）、VSync 自适应流式令牌平滑配速器、搜索命中精确居中与三脉冲高亮、
+ * 底部粘滞阻尼上滑新建会话手势与双层推入转场（`NewChatTransition`）、悬浮毛玻璃顶栏/底栏边缘渐隐，以及角色卡/世界书/账单/灯箱弹窗编排。
+ *
+ * 状态流与事件调用链：
+ * - 多轨状态隔离订阅：顶层仅订阅低频 `uiState`、`speechState` 与 `creationStudioState`；
+ *   高频输入草稿隔离在 `ChatComposerHost`（订阅 `composerDraft`），抽屉列表与检索隔离在 `SessionDrawerHost`（订阅 `drawerState`），
+ *   轻提示隔离在 `FloatingToastOverlay`（订阅 `toastState`），流式回复在 `ChatTimelinePane` 协程内按帧消费 `liveReply` 并差量写入 `LiveReplyRows`。
+ * - 下游事件：用户发送、停止、编辑历史提问、切换消息分支、重新生成、继续生成、上下文压缩与角色创作操作全部转发至 `ChatViewModel` 或宿主回调。
+ *
+ * UI线程/手势阻尼/重组性能约束：
+ * - 零重组抽屉跟手架构：永远不在 `ChatScreen` 组合体直接读取 `drawerProgress.value`；抽屉在历史加载后延迟 `260ms` 预热常驻挂载，
+ *   闭合态通过 `alpha = 0f` 跳过 GPU 绘制并用 `clearAndSetSemantics` 隔离无障碍焦点；手势锁定前走 `PointerEventPass.Main`（子视图滚动优先），锁定后切 `PointerEventPass.Initial` 接管 120Hz 速度追踪。
+ * - VSync 流式配速与粘性触底：通过 `Channel.CONFLATED` + `withFrameNanos` 按积压字符数动态调节吐字速率（零积压时挂起至 `0%` CPU），
+ *   `SMOOTH` 档或帧耗时 `> 24ms` 时自动降频至 `30Hz` 发布，仅重组 `live_tail_<id>` 单节点；`stickyAtBottom` 仅允许真实用户拖拽脱离，免疫软键盘与多行输入框高度跳变。
+ * - 超长会话 `O(1)` 跳页与上滑防误触：双击顶栏或点击跳底按钮时先执行 `85ms` 视觉助跑再切换 `ChatHistoryWindowState` 窗口；
+ *   上滑新建对话要求严格静止触底起手、`28dp` 死区、渐进粘滞橡皮筋阻尼（有效蓄力 `168dp`）及 `180ms` 最短驻留防误触。
  */
-@Immutable
-private sealed class ChatListRow {
-    abstract val key: String
-    abstract val contentType: String
 
-    @Immutable
-    data class User(
-        val message: ChatMessage,
-        val versionInfo: MessageVersionInfo?,
-        val topPadding: Dp,
-    ) : ChatListRow() {
-        override val key: String get() = "u_${message.id}"
-        override val contentType: String get() = "user"
-    }
-
-    @Immutable
-    data class AssistantHeader(
-        val message: ChatMessage,
-        val presentation: ReplyPresentation,
-        val isLast: Boolean,
-        val compactingBeforeReply: Boolean,
-        val compactProgress: CompactionProgress?,
-        val topPadding: Dp,
-        val renderExpandedStepsInline: Boolean = false,
-    ) : ChatListRow() {
-        override val key: String get() = "ah_${message.id}"
-        override val contentType: String get() = "asst_hdr"
-    }
-
-    @Immutable
-    data class AssistantThoughtBlock(
-        val messageId: String,
-        val stepIndex: Int,
-        val blockIndex: Int,
-        val block: NuwaMdBlock,
-        val isFirstInStep: Boolean,
-        val drawRailAbove: Boolean,
-        val drawRailBelow: Boolean,
-        val topPadding: Dp,
-    ) : ChatListRow() {
-        override val key: String get() = "atb_${messageId}_${stepIndex}_$blockIndex"
-        override val contentType: String get() = "atb_${block.typeTag}"
-    }
-
-    @Immutable
-    data class AssistantToolStep(
-        val messageId: String,
-        val stepIndex: Int,
-        val step: ReplyStep,
-        val hasNextStep: Boolean,
-        val topPadding: Dp,
-    ) : ChatListRow() {
-        override val key: String get() = "ats_${messageId}_$stepIndex"
-        override val contentType: String get() = when (step) {
-            is ReplyStep.Search -> "ats_search"
-            is ReplyStep.Pages -> "ats_pages"
-            else -> "ats_other"
-        }
-    }
-
-    @Immutable
-    data class AssistantBlock(
-        val messageId: String,
-        val blockIndex: Int,
-        val block: NuwaMdBlock,
-        val topPadding: Dp,
-        val isStreamingTail: Boolean = false,
-        val searchSources: List<WebSearchResultItem> = emptyList(),
-    ) : ChatListRow() {
-        override val key: String get() = "ab_${messageId}_$blockIndex"
-        override val contentType: String get() = block.typeTag
-    }
-
-    @Immutable
-    data class AssistantFooter(
-        val message: ChatMessage,
-        val presentation: ReplyPresentation,
-        val isLast: Boolean,
-        val versionInfo: MessageVersionInfo?,
-        val topPadding: Dp,
-    ) : ChatListRow() {
-        override val key: String get() = "af_${message.id}"
-        override val contentType: String get() = "asst_ftr"
-    }
-
-    @Immutable
-    data class Compaction(
-        val sessionId: String,
-        val span: CompactionSpan,
-    ) : ChatListRow() {
-        override val key: String get() = "cp_${span.id}"
-        override val contentType: String get() = "compaction"
-    }
-
-    /**
-     * LINE / WeChat-style single chat bubble emitted per natural text segment in 1v1 Character Chat.
-     * Hides all LLM thinking/process chrome so the conversation feels like messaging a real person.
-     */
-    @Immutable
-    data class CharacterBubble(
-        val message: ChatMessage,
-        val presentation: ReplyPresentation,
-        val bubbleIndex: Int,
-        val text: String,
-        val isFirstInGroup: Boolean,
-        val isLastInGroup: Boolean,
-        val isLastMessage: Boolean,
-        val topPadding: Dp,
-        val isStreamingTail: Boolean = false,
-        val isLiveAppear: Boolean = false,
-    ) : ChatListRow() {
-        override val key: String get() = "cb_${message.id}_$bubbleIndex"
-        override val contentType: String get() = "char_bubble"
-    }
-
-    /**
-     * LINE-style animated `...` typing bubble shown while the character is thinking or composing the next bubble.
-     */
-    @Immutable
-    data class CharacterTyping(
-        val messageId: String,
-        val showAvatar: Boolean,
-        val topPadding: Dp,
-        val searchStatusLabel: String? = null,
-    ) : ChatListRow() {
-        override val key: String get() = "ct_$messageId"
-        override val contentType: String get() = "char_typing"
-    }
-}
-
-private class CachedStaticMessageRows(
-    val message: ChatMessage,
-    val versionInfo: MessageVersionInfo?,
-    val compactionSpan: CompactionSpan?,
-    val isFirst: Boolean,
-    val isLast: Boolean,
-    val compactProgress: CompactionProgress?,
-    val thinkingExpanded: Boolean,
-    val classicUi: Boolean,
-    val hasCharCalls: Boolean,
-    val isCharacterSession: Boolean,
-    val rows: List<ChatListRow>,
-)
-
-private fun buildFlatChatRowsMemoized(
-    messages: List<ChatMessage>,
-    timeline: ActiveTimeline?,
-    activeSessionId: String?,
-    compactProgress: CompactionProgress?,
-    cache: HashMap<String, CachedStaticMessageRows>,
-    hasMoreBefore: Boolean = false,
-    hasMoreAfter: Boolean = false,
-    alwaysExpandThinking: Boolean = false,
-    classicUi: Boolean = false,
-    disclosureOverrides: Map<String, ThinkingDisplayMode> = emptyMap(),
-    hasCharacterCallMessageIds: Set<String> = emptySet(),
-    isCharacterSession: Boolean = false,
-): List<ChatListRow> {
-    if (messages.isEmpty()) {
-        cache.clear()
-        return emptyList()
-    }
-    val rows = ArrayList<ChatListRow>(messages.size * 4)
-    val seenIds = HashSet<String>(messages.size * 2)
-    messages.forEachIndexed { idx, msg ->
-        seenIds.add(msg.id)
-        val isFirst = !hasMoreBefore && idx == 0
-        val isLast = !hasMoreAfter && idx == messages.lastIndex
-        val versionInfo = timeline?.versions?.get(msg.id)
-        val compactionSpan = timeline?.compactionAfterMessage?.get(msg.id)
-        val effectiveCompact = if (isLast && msg.isStreaming) compactProgress else null
-        val pres = if (msg.role == "user") null else {
-            timeline?.prebuiltPresentations?.get(msg.id) ?: ReplyPresentation.build(msg)
-        }
-        val thinkingExpanded = if (pres != null && pres.steps.isNotEmpty()) {
-            resolveThinkingDisplayMode(
-                presentation = pres,
-                modeOverride = disclosureOverrides[msg.id],
-                alwaysExpandThinking = alwaysExpandThinking,
-                classicUi = classicUi,
-            ) == ThinkingDisplayMode.EXPANDED
-        } else {
-            false
-        }
-
-        val hasCharCalls = msg.id in hasCharacterCallMessageIds
-        val cached = cache[msg.id]
-        if (cached != null &&
-            cached.message === msg &&
-            cached.versionInfo == versionInfo &&
-            cached.compactionSpan === compactionSpan &&
-            cached.isFirst == isFirst &&
-            cached.isLast == isLast &&
-            cached.compactProgress == effectiveCompact &&
-            cached.thinkingExpanded == thinkingExpanded &&
-            cached.classicUi == classicUi &&
-            cached.hasCharCalls == hasCharCalls &&
-            cached.isCharacterSession == isCharacterSession
-        ) {
-            rows.addAll(cached.rows)
-            return@forEachIndexed
-        }
-
-        val msgRows = ArrayList<ChatListRow>(6)
-        val msgTopPad = when {
-            isFirst && classicUi && msg.role == "user" -> 22.dp
-            isFirst -> 0.dp
-            isCharacterSession -> 14.dp
-            else -> 18.dp
-        }
-        if (msg.role == "user") {
-            msgRows.add(ChatListRow.User(msg, versionInfo, msgTopPad))
-        } else if (isCharacterSession) {
-            // Character 1v1 Messenger Mode: hide all thinking/recall/AI-disclaimer scaffolding,
-            // split reply segments into natural stacked LINE/WeChat-style bubbles!
-            val nonNullPres = pres!!
-            val bubbles = CharacterCreationService.splitCharacterChatBubbles(nonNullPres.answer)
-            bubbles.forEachIndexed { bIdx, seg ->
-                msgRows.add(
-                    ChatListRow.CharacterBubble(
-                        message = msg,
-                        presentation = nonNullPres,
-                        bubbleIndex = bIdx,
-                        text = seg,
-                        isFirstInGroup = bIdx == 0,
-                        isLastInGroup = bIdx == bubbles.lastIndex,
-                        isLastMessage = isLast,
-                        topPadding = if (bIdx == 0) msgTopPad else 5.dp,
-                    )
-                )
-            }
-            if (!msg.errorMessage.isNullOrBlank() || (bubbles.isEmpty() && !msg.isStreaming)) {
-                msgRows.add(
-                    ChatListRow.AssistantFooter(
-                        message = msg,
-                        presentation = nonNullPres,
-                        isLast = isLast,
-                        versionInfo = null,
-                        topPadding = if (bubbles.isNotEmpty()) 8.dp else msgTopPad,
-                    )
-                )
-            }
-        } else {
-            val nonNullPres = pres!!
-            val compactingBefore = isLast && msg.isStreaming && effectiveCompact != null
-            val showHeader = hasCharCalls ||
-                msg.recalledMemory != null ||
-                nonNullPres.hasDisclosure ||
-                nonNullPres.steps.isNotEmpty() ||
-                (nonNullPres.answer.isEmpty() && (compactingBefore || msg.isStreaming))
-
-            if (showHeader) {
-                msgRows.add(
-                    ChatListRow.AssistantHeader(
-                        message = msg,
-                        presentation = nonNullPres,
-                        isLast = isLast,
-                        compactingBeforeReply = compactingBefore,
-                        compactProgress = effectiveCompact,
-                        topPadding = msgTopPad,
-                        renderExpandedStepsInline = false,
-                    )
-                )
-            }
-
-            if (thinkingExpanded) {
-                nonNullPres.steps.forEachIndexed { sIdx, step ->
-                    val hasNextStep = sIdx < nonNullPres.steps.lastIndex
-                    when (step) {
-                        is ReplyStep.Thought, is ReplyStep.Preamble -> {
-                            val stepText = if (step is ReplyStep.Thought) step.text else (step as ReplyStep.Preamble).text
-                            val tBlocks = parseMarkdownBlocksCached(stepText)
-                            tBlocks.forEachIndexed { bIdx, tBlock ->
-                                val gapDp = if (bIdx == 0) 4.dp else markdownBlockTopGapDp(tBlock, tBlocks[bIdx - 1], muted = true, classicUi = classicUi).dp
-                                msgRows.add(
-                                    ChatListRow.AssistantThoughtBlock(
-                                        messageId = msg.id,
-                                        stepIndex = sIdx,
-                                        blockIndex = bIdx,
-                                        block = tBlock,
-                                        isFirstInStep = bIdx == 0,
-                                        drawRailAbove = (hasNextStep || classicUi) && bIdx > 0,
-                                        drawRailBelow = hasNextStep || classicUi,
-                                        topPadding = gapDp,
-                                    )
-                                )
-                            }
-                        }
-                        is ReplyStep.Search, is ReplyStep.Pages -> {
-                            msgRows.add(
-                                ChatListRow.AssistantToolStep(
-                                    messageId = msg.id,
-                                    stepIndex = sIdx,
-                                    step = step,
-                                    hasNextStep = hasNextStep,
-                                    topPadding = 4.dp,
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-
-            val blocks = if (nonNullPres.answer.isNotEmpty()) parseMarkdownBlocksCached(nonNullPres.answer) else emptyList()
-            blocks.forEachIndexed { bIdx, block ->
-                val pad = when {
-                    bIdx == 0 && !showHeader -> msgTopPad
-                    bIdx == 0 -> 12.dp
-                    else -> markdownBlockTopGapDp(block, blocks[bIdx - 1], muted = false, classicUi = classicUi).dp
-                }
-                msgRows.add(
-                    ChatListRow.AssistantBlock(
-                        messageId = msg.id,
-                        blockIndex = bIdx,
-                        block = block,
-                        topPadding = pad,
-                        searchSources = nonNullPres.sources,
-                    )
-                )
-            }
-
-            val showFooter = nonNullPres.citations.isNotEmpty() ||
-                !msg.errorMessage.isNullOrBlank() ||
-                !msg.isStreaming
-            if (showFooter) {
-                msgRows.add(
-                    ChatListRow.AssistantFooter(
-                        message = msg,
-                        presentation = nonNullPres,
-                        isLast = isLast,
-                        versionInfo = versionInfo,
-                        topPadding = if (blocks.isNotEmpty() || showHeader) 10.dp else msgTopPad,
-                    )
-                )
-            }
-        }
-
-        if (compactionSpan != null && activeSessionId != null && !isCharacterSession) {
-            msgRows.add(ChatListRow.Compaction(activeSessionId, compactionSpan))
-        }
-
-        cache[msg.id] = CachedStaticMessageRows(
-            message = msg,
-            versionInfo = versionInfo,
-            compactionSpan = compactionSpan,
-            isFirst = isFirst,
-            isLast = isLast,
-            compactProgress = effectiveCompact,
-            thinkingExpanded = thinkingExpanded,
-            classicUi = classicUi,
-            hasCharCalls = hasCharCalls,
-            isCharacterSession = isCharacterSession,
-            rows = msgRows,
-        )
-        rows.addAll(msgRows)
-    }
-    if (cache.size > seenIds.size + 16) {
-        cache.keys.retainAll(seenIds)
-    }
-    return rows
-}
-
+/**
+ * 主聊天界面根组件：协调宽屏双栏与窄屏全屏手势抽屉、主舞台 `ChatMainSurface` 以及检索来源、图片灯箱、计费预估、重命名与角色工作台弹窗。
+ */
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
@@ -862,12 +508,15 @@ fun ChatScreen(
                 )
             }
         } else {
+            val isHoldVoiceActive = speechState.isHoldToTalk || speechState.isRecording || speechState.isTranscribing
+            val speechStateNow = rememberUpdatedState(speechState)
             val swipeEnabled = editingMessageId == null &&
                 previewBitmap == null &&
                 billingEstimateToShow == null &&
                 !showCharacterSheet &&
                 !showCreationGroupSheet &&
-                newInGroupChoiceTarget == null
+                newInGroupChoiceTarget == null &&
+                !isHoldVoiceActive
             val isSmooth = visualTier == NuwaVisualTier.SMOOTH
             val effectiveParallaxPx = if (isSmooth) with(density) { 16.dp.toPx() } else parallaxPx
             // Stationary gesture container: handles full-screen right-swipe to open drawer AND
@@ -940,6 +589,8 @@ fun ChatScreen(
                                     val requiredSlop = if (isCurrentlyClosed) touchSlop * 1.15f else touchSlop * 0.85f
                                     val requiredAxisRatio = if (isCurrentlyClosed) 1.55f else 1.15f
                                     if (absX >= requiredSlop && absX > absY * requiredAxisRatio) {
+                                        val curSpeech = speechStateNow.value
+                                        if (curSpeech.isHoldToTalk || curSpeech.isRecording || curSpeech.isTranscribing) break
                                         val canEngage = !isCurrentlyClosed || (totalDx > 0f)
                                         if (!canEngage) break
                                         locked = true
@@ -1167,29 +818,20 @@ fun ChatScreen(
                 createCharacterImmediately = false
                 attachCharacterToGroupId = null
             },
-            onSaveCharacter = { card, attachGid, embeddedLore, loreName ->
-                viewModel.saveCharacterCard(
-                    card = card,
-                    attachToGroupId = attachGid,
-                    embeddedWorldbook = embeddedLore,
-                    embeddedWorldbookName = loreName,
-                )
-            },
+            onSaveCharacter = viewModel::saveCharacterCard,
             onDeleteCharacter = { charId ->
                 viewModel.deleteCharacterCard(charId)
             },
             onImportAvatarUri = { uri, cb ->
                 viewModel.importCharacterAvatar(uri, cb)
             },
+            onCancelCardImport = viewModel::cancelCharacterImport,
+            onDiscardPortraits = viewModel::discardCharacterPortraits,
             onImportCharacterCardUri = { uri, onProgress, onResult ->
                 viewModel.importCharacterCardFromUri(uri, onProgress, onResult)
             },
-            onSaveMemory = { mem ->
-                viewModel.saveCharacterMemory(mem)
-            },
-            onDeleteMemory = { memId ->
-                viewModel.deleteCharacterMemory(memId)
-            },
+            onSaveMemory = viewModel::saveCharacterMemory,
+            onDeleteMemory = viewModel::deleteCharacterMemory,
             onExtractMemoriesFromSession = { charId ->
                 viewModel.extractCharacterMemoriesFromActiveSession(charId)
             },
@@ -1213,18 +855,12 @@ fun ChatScreen(
                 showCreationGroupSheet = false
                 editingCreationGroupTarget = null
             },
-            onSaveGroup = { group ->
-                viewModel.saveCreationGroup(group)
-            },
+            onSaveGroup = viewModel::saveCreationGroup,
             onDeleteGroup = { gid ->
                 viewModel.deleteCreationGroup(gid)
             },
-            onSaveWorldbookEntry = { entry ->
-                viewModel.saveWorldbookEntry(entry)
-            },
-            onDeleteWorldbookEntry = { eid ->
-                viewModel.deleteWorldbookEntry(eid)
-            },
+            onSaveWorldbookEntry = viewModel::saveWorldbookEntry,
+            onDeleteWorldbookEntry = viewModel::deleteWorldbookEntry,
             onRequestCreateCharacterForGroup = { gid ->
                 openCharacterStudio(target = null, createImmediately = true, attachGroupId = gid)
             },
@@ -1252,6 +888,9 @@ fun ChatScreen(
     }
 }
 
+/**
+ * 窄屏抽屉返回键拦截器：通过 `derivedStateOf` 将 `drawerProgress` 连续浮点状态收敛为布尔开关，避免拖拽期间触发外层重组。
+ */
 @Composable
 private fun DrawerBackHandler(
     drawerProgress: Animatable<Float, *>,
@@ -1262,8 +901,7 @@ private fun DrawerBackHandler(
 }
 
 /**
- * Isolated drawer host: collects `viewModel.drawerState` ONLY here so searching,
- * active highlight switching, or catalog updates never recompose ChatScreen or ChatTimelinePane.
+ * 隔离的侧边抽屉状态宿主：仅在此处收集 `viewModel.drawerState`，确保抽屉内 FTS 搜索、分页加载或高亮切换绝不触发主聊天区重组。
  */
 @Composable
 private fun SessionDrawerHost(
@@ -1291,11 +929,16 @@ private fun SessionDrawerHost(
     val drawer by viewModel.drawerState.collectAsState()
     SessionDrawer(
         snapshot = drawer.snapshot,
+        paging = drawer.paging,
+        onPage = viewModel::loadHistoryPage,
+        onShowProjects = viewModel::showProjectWindows,
+        onProjectPage = viewModel::loadProjectPage,
         totalSessionCount = drawer.totalSessionCount,
         activeSessionId = drawer.activeSessionId,
         searchQuery = drawer.searchQuery,
         isSearching = drawer.isSearching,
         searchHitsBySessionId = drawer.searchHitsBySessionId,
+        searchNotice = drawer.searchNotice,
         settings = settings,
         studioState = studioState,
         onSearchChange = viewModel::updateSearchQuery,
@@ -1326,11 +969,12 @@ private fun SessionDrawerHost(
 }
 
 /**
- * Isolated composer host: collects `viewModel.composerDraft` ONLY here so typing
- * keystrokes or staging attachments NEVER recomposes ChatMainSurface, Header, Drawer, or Timeline!
+ * 隔离的底部输入框状态宿主：仅在此处收集 `viewModel.composerDraft`，确保每次按键输入或附件暂存不会引发顶栏、抽屉或时间线重组。
  */
 @Composable
 private fun ChatComposerHost(
+    activeSessionId: String?,
+    isCharacterSession: Boolean,
     viewModel: ChatViewModel,
     settings: AppSettings,
     isGenerating: Boolean,
@@ -1349,12 +993,15 @@ private fun ChatComposerHost(
 ) {
     val draft by viewModel.composerDraft.collectAsState()
     ChatComposer(
+        showModelControls = !isCharacterSession,
         text = draft.text,
         attachments = draft.attachments,
         thinkingEnabled = settings.thinkingEnabled,
         searchEnabled = settings.searchEnabled,
         isAttachmentPanelOpen = isAttachmentPanelOpen,
         isInlineCameraOpen = isInlineCameraOpen,
+        sessionKey = activeSessionId,
+        pendingReads = draft.pendingReads,
         locale = settings.locale,
         hasActiveCredential = settings.hasActiveCredential,
         canSend = draft.canSend(isGenerating, importingHistory),
@@ -1408,6 +1055,9 @@ private fun ChatComposerHost(
     )
 }
 
+/**
+ * 隔离的顶部悬浮毛玻璃 Toast 提示层，独立订阅 `viewModel.toastState` 以免轻提示进出影响聊天树。
+ */
 @Composable
 private fun FloatingToastOverlay(
     viewModel: ChatViewModel,
@@ -1438,6 +1088,9 @@ private fun FloatingToastOverlay(
     }
 }
 
+/**
+ * 现代 UI 底部输入框与软键盘/导航栏上方的渐隐遮罩底座，避免滚动消息文字在毛玻璃输入区背后产生重影，并在上滑新建转场时同步淡出。
+ */
 @Composable
 private fun BottomComposerEdgeFade(
     composerTotalHeightPx: Int,
@@ -1481,6 +1134,9 @@ private fun BottomComposerEdgeFade(
     }
 }
 
+/**
+ * 窄屏抽屉展开时覆盖在主聊天卡片上的半透明遮罩与左侧细边框，点击即可平滑收起抽屉。
+ */
 @Composable
 private fun DrawerScrimOverlay(
     drawerProgress: Animatable<Float, *>,
@@ -1511,6 +1167,9 @@ private fun DrawerScrimOverlay(
     }
 }
 
+/**
+ * 主聊天舞台表面组件：组合时间线/空态欢迎双层视图、上下边缘渐隐、顶部导入横幅与悬浮顶栏、跳至底部悬浮按钮、角色创作快捷栏、输入框及按住说话极光浮层。
+ */
 @Composable
 private fun ChatMainSurface(
     viewModel: ChatViewModel,
@@ -1555,8 +1214,6 @@ private fun ChatMainSurface(
             activeRoleBinding.characterId?.let { cid -> studioState.characters.firstOrNull { it.id == cid } }
         } else null
     }
-    val isAttachmentPanelOpenState = rememberUpdatedState(isAttachmentPanelOpen)
-    val isInlineCameraOpenState = rememberUpdatedState(isInlineCameraOpen)
     val listState = rememberLazyListState()
     val timeline = state.activeTimeline
     val hasMessages = !timeline?.messages.isNullOrEmpty()
@@ -1565,90 +1222,40 @@ private fun ChatMainSurface(
         state.streamingSessionId != null &&
         state.streamingSessionId == state.activeSessionId
 
-    // Live measured heights (header includes statusBar + import banner; composer includes IME/navBar + card + attachment drawer)
-    var headerTotalHeightPx by remember { mutableIntStateOf(with(density) { 96.dp.roundToPx() }) }
-    var composerTotalHeightPx by remember { mutableIntStateOf(with(density) { 148.dp.roundToPx() }) }
-    var contentAreaHeightPx by remember { mutableIntStateOf(with(density) { 760.dp.roundToPx() }) }
-    val headerTotalHeightDp = with(density) { headerTotalHeightPx.toDp() }
-    val composerTotalHeightDp = with(density) { composerTotalHeightPx.toDp() }
+    val measurements = remember { ChatSurfaceMeasurements(density) }
+    val pushUp = remember { NewChatTransition(scope) }
+    val isPushingUpNewChat by pushUp.running
 
-    // Bottom-to-top push-up transition when creating a new chat (from viscous pull-up or header "+" button)
-    var isPushingUpNewChat by remember { mutableStateOf(false) }
-    var pushUpSawEmptySession by remember { mutableStateOf(false) }
-    var pushUpStartOffsetPx by remember { mutableFloatStateOf(0f) }
-    var frozenOutgoingTimeline by remember { mutableStateOf<ActiveTimeline?>(null) }
-    var frozenOutgoingSessionId by remember { mutableStateOf<String?>(null) }
-    var frozenOutgoingTitle by remember { mutableStateOf("") }
-    val pushUpProgress = remember { Animatable(0f) }
-    var pushUpJob by remember { mutableStateOf<Job?>(null) }
-
-    fun cancelPushUpTransition() {
-        pushUpJob?.cancel()
-        pushUpJob = null
-        isPushingUpNewChat = false
-        pushUpSawEmptySession = false
-        pushUpStartOffsetPx = 0f
-        frozenOutgoingTimeline = null
-        frozenOutgoingSessionId = null
-        frozenOutgoingTitle = ""
-    }
-
-    fun triggerPushUpNewChat(startVisualPullPx: Float = 0f) {
+    fun triggerPushUpNewChat(startVisualPullPx: Float) {
         focusManager.clearFocus(force = true)
         keyboard?.hide()
-        if (!hasMessages) {
-            viewModel.newChat()
-            return
-        }
-        if (isPushingUpNewChat) return
-        frozenOutgoingTimeline = timeline
-        frozenOutgoingSessionId = state.activeSessionId
-        frozenOutgoingTitle = state.activeSession?.title?.ifBlank { L10n.t("untitledChat", locale) } ?: ""
-        pushUpStartOffsetPx = startVisualPullPx.coerceAtLeast(0f)
-        pushUpSawEmptySession = false
-        isPushingUpNewChat = true
-        viewModel.newChat()
-        pushUpJob?.cancel()
-        pushUpJob = scope.launch {
-            pushUpProgress.snapTo(0f)
-            pushUpProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(
-                    durationMillis = 440,
-                    easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f),
-                ),
-            )
-            isPushingUpNewChat = false
-            pushUpSawEmptySession = false
-            pushUpStartOffsetPx = 0f
-            frozenOutgoingTimeline = null
-            frozenOutgoingSessionId = null
-            frozenOutgoingTitle = ""
-            pushUpProgress.snapTo(0f)
-        }
+        pushUp.start(state, viewModel, startVisualPullPx)
     }
 
     LaunchedEffect(isPushingUpNewChat, state.activeSessionId, hasMessages) {
-        if (!isPushingUpNewChat) return@LaunchedEffect
-        if (!hasMessages && state.activeSessionId == null) {
-            pushUpSawEmptySession = true
-        } else if (pushUpSawEmptySession && (hasMessages || state.activeSessionId != null)) {
-            // User switched sessions or sent a new message mid-animation -> abort smoothly
-            cancelPushUpTransition()
-            pushUpProgress.snapTo(0f)
-        }
+        pushUp.onSessionChanged(state.activeSessionId, hasMessages)
     }
 
-    val displayTimeline = if (isPushingUpNewChat) frozenOutgoingTimeline else timeline
-    val displaySessionId = if (isPushingUpNewChat) frozenOutgoingSessionId else state.activeSessionId
-    val windowState = remember(displaySessionId) { ChatHistoryWindowState() }
+    val displayTimeline = if (isPushingUpNewChat) pushUp.outgoingTimeline else timeline
+    val displaySessionId = if (isPushingUpNewChat) pushUp.outgoingSessionId else state.activeSessionId
+    // A search can select the id before its messages arrive. Set up the
+    // opening window once the matching timeline becomes available.
+    val windowState = remember(displaySessionId, displayTimeline?.sessionId) {
+        ChatHistoryWindowState(
+            openingTimeline = displayTimeline?.takeIf { it.sessionId == displaySessionId },
+            openingTarget = if (isPushingUpNewChat) null else state.pendingJumpMessageId,
+        )
+    }
     val displayStaticCount = remember(displayTimeline) {
         val msgs = displayTimeline?.messages.orEmpty()
         val last = msgs.lastOrNull()
         if (last != null && last.isStreaming) (msgs.size - 1).coerceAtLeast(0) else msgs.size
     }
     val displayStaticCountState = rememberUpdatedState(displayStaticCount)
-    var jumpScrollJob by remember(displaySessionId) { mutableStateOf<Job?>(null) }
+    var jumpScrollJob by remember(windowState) { mutableStateOf<Job?>(null) }
+    DisposableEffect(windowState) {
+        onDispose { jumpScrollJob?.cancel() }
+    }
     var jumpScrollToken by remember(displaySessionId) { mutableIntStateOf(0) }
 
     fun triggerJumpToVeryTop() {
@@ -1658,21 +1265,12 @@ private fun ChatMainSurface(
         jumpScrollJob = scope.launch {
             windowState.isProgrammaticJumping = true
             try {
-                val range = computeHistoryWindow(
-                    totalCount = displayStaticCountState.value,
-                    tailAnchored = windowState.tailAnchored,
-                    tailVisibleCount = windowState.tailVisibleCount,
-                    headVisibleCount = windowState.headVisibleCount,
-                    customStartIndex = windowState.customStartIndex,
-                    customEndIndexExclusive = windowState.customEndIndexExclusive,
-                )
+                val range = windowState.range(displayStaticCountState.value)
                 if (range.hiddenBefore > 0) {
                     if (listState.canScrollBackward) {
                         listState.glideUpLaunch(durationSec = 0.085f)
                     }
-                    val prevGen = windowState.appliedWindowGeneration
-                    windowState.jumpToHeadWindow()
-                    snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                    windowState.jumpToHead(displayStaticCountState.value)
                     withFrameNanos { }
                     val totalAfter = listState.layoutInfo.totalItemsCount
                     val landingIdx = minOf(10, (totalAfter - 1).coerceAtLeast(0))
@@ -1704,21 +1302,12 @@ private fun ChatMainSurface(
         jumpScrollJob = scope.launch {
             windowState.isProgrammaticJumping = true
             try {
-                val range = computeHistoryWindow(
-                    totalCount = displayStaticCountState.value,
-                    tailAnchored = windowState.tailAnchored,
-                    tailVisibleCount = windowState.tailVisibleCount,
-                    headVisibleCount = windowState.headVisibleCount,
-                    customStartIndex = windowState.customStartIndex,
-                    customEndIndexExclusive = windowState.customEndIndexExclusive,
-                )
+                val range = windowState.range(displayStaticCountState.value)
                 if (range.hiddenAfter > 0) {
                     if (listState.canScrollForward) {
                         listState.glideDownLaunch(durationSec = 0.085f)
                     }
-                    val prevGen = windowState.appliedWindowGeneration
-                    windowState.jumpToTailWindow()
-                    snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                    windowState.jumpToTail(displayStaticCountState.value)
                     withFrameNanos { }
                     val totalAfter = listState.layoutInfo.totalItemsCount
                     val landingIdx = (totalAfter - 11).coerceAtLeast(0)
@@ -1737,16 +1326,9 @@ private fun ChatMainSurface(
         }
     }
 
-    val isAtBottom by remember(windowState) {
+    val isAtBottom = remember(windowState, listState) {
         derivedStateOf {
-            val range = computeHistoryWindow(
-                totalCount = displayStaticCountState.value,
-                tailAnchored = windowState.tailAnchored,
-                tailVisibleCount = windowState.tailVisibleCount,
-                headVisibleCount = windowState.headVisibleCount,
-                customStartIndex = windowState.customStartIndex,
-                customEndIndexExclusive = windowState.customEndIndexExclusive,
-            )
+            val range = windowState.range(displayStaticCountState.value)
             if (range.hiddenAfter > 0) return@derivedStateOf false
             val info = listState.layoutInfo
             val total = info.totalItemsCount
@@ -1766,213 +1348,121 @@ private fun ChatMainSurface(
             .fillMaxSize()
             .background(palette.chatBackground),
     ) {
-        // Content Area — child-first tap-on-blank detection dismisses composer focus/IME without interfering with 120fps scroll, child buttons, or drawer swipe.
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .onSizeChanged { if (it.height > 0) contentAreaHeightPx = it.height }
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
-                        if (down.isConsumed) return@awaitEachGesture
-                        val downPos = down.position
-                        val downTime = down.uptimeMillis
-                        val slopSq = viewConfiguration.touchSlop * viewConfiguration.touchSlop
-                        while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Main)
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
-                            if (change.isConsumed) return@awaitEachGesture
-                            val dx = change.position.x - downPos.x
-                            val dy = change.position.y - downPos.y
-                            if (dx * dx + dy * dy > slopSq) return@awaitEachGesture
-                            if (!change.pressed) {
-                                if ((change.uptimeMillis - downTime) < 400L) {
-                                    focusManager.clearFocus(force = true)
-                                    keyboard?.hide()
-                                    if (isAttachmentPanelOpenState.value) {
-                                        onSetAttachmentPanelOpen(false)
-                                    }
-                                    if (isInlineCameraOpenState.value) {
-                                        onSetInlineCameraOpen(false)
-                                    }
-                                }
-                                return@awaitEachGesture
-                            }
-                        }
-                    }
-                },
+        ChatContentViewport(
+            measurements = measurements,
+            historyLoadFailed = state.historyLoadFailed,
+            sessionLoading = state.activeSessionLoading,
+            sessionLoadFailed = state.activeSessionLoadFailed,
+            onRetry = viewModel::retryLoadActiveSession,
+            onBlankTap = {
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+                if (isAttachmentPanelOpen) onSetAttachmentPanelOpen(false)
+                if (isInlineCameraOpen) onSetInlineCameraOpen(false)
+            },
         ) {
-        when {
-            state.historyLoadFailed -> {
-                CenterStatusMessage(
-                    title = "无法读取对话记录",
-                    subtitle = "数据未被修改，请重新打开 Nuwa 后重试。",
-                    actionLabel = null,
-                    onAction = null,
-                )
-            }
-            state.activeSessionLoading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = palette.brand, strokeWidth = 2.5.dp)
-                }
-            }
-            state.activeSessionLoadFailed -> {
-                CenterStatusMessage(
-                    title = "无法打开此对话",
-                    subtitle = "请点击重试加载本地历史记录。",
-                    actionLabel = "重试",
-                    onAction = viewModel::retryLoadActiveSession,
-                )
-            }
-            else -> {
-                val showTimelineLayer = displayTimeline != null && displayTimeline.messages.isNotEmpty()
-                val showWelcomeLayer = !hasMessages || isPushingUpNewChat
+            val headerTotalHeightDp = with(density) { measurements.headerPx.toDp() }
+            val composerTotalHeightDp = with(density) { measurements.composerPx.toDp() }
+            val showTimelineLayer = displayTimeline != null && displayTimeline.messages.isNotEmpty()
+            val showWelcomeLayer = !hasMessages || isPushingUpNewChat
 
-                // Incoming / Empty New Chat Welcome Layer: rises smoothly upward from bottom during push-up transition
-                if (showWelcomeLayer) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                if (isPushingUpNewChat) {
-                                    val p = pushUpProgress.value
-                                    val h = contentAreaHeightPx.toFloat().coerceAtLeast(1200f)
-                                    translationY = h * 0.72f * (1f - p)
-                                    alpha = ((p - 0.05f) / 0.45f).coerceIn(0f, 1f)
-                                    val s = 0.95f + 0.05f * p
-                                    scaleX = s
-                                    scaleY = s
-                                }
+            // Incoming / Empty New Chat Welcome Layer: rises smoothly upward from bottom during push-up transition
+            if (showWelcomeLayer) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            if (isPushingUpNewChat) {
+                                val p = pushUp.progress.value
+                                val h = measurements.contentPx.toFloat().coerceAtLeast(1200f)
+                                translationY = h * 0.72f * (1f - p)
+                                alpha = ((p - 0.05f) / 0.45f).coerceIn(0f, 1f)
+                                val s = 0.95f + 0.05f * p
+                                scaleX = s
+                                scaleY = s
+                            }
+                        },
+                ) {
+                    if (activeRoleBinding != null && !isPushingUpNewChat) {
+                        RoleCreationWelcomeOverlay(
+                            binding = activeRoleBinding,
+                            studioState = studioState,
+                            topClearance = headerTotalHeightDp,
+                            bottomClearance = composerTotalHeightDp,
+                            onFillStarterPrompt = { prompt ->
+                                viewModel.updateComposerText(prompt)
                             },
-                    ) {
-                        if (activeRoleBinding != null && !isPushingUpNewChat) {
-                            RoleCreationWelcomeOverlay(
-                                binding = activeRoleBinding,
-                                studioState = studioState,
-                                topClearance = headerTotalHeightDp,
-                                bottomClearance = composerTotalHeightDp,
-                                onFillStarterPrompt = { prompt ->
-                                    viewModel.updateComposerText(prompt)
-                                },
-                                onOpenCharacterCard = { ch ->
-                                    onOpenCharacterHub(ch)
-                                },
-                                onOpenWorldbook = { grp ->
-                                    onOpenCreationGroupSheet(grp)
-                                },
-                            )
-                        } else {
-                            AuthenticWelcomeView(
-                                locale = locale,
-                                topClearance = headerTotalHeightDp,
-                                bottomClearance = composerTotalHeightDp,
-                            )
-                        }
+                            onOpenCharacterCard = { ch ->
+                                onOpenCharacterHub(ch)
+                            },
+                            onOpenWorldbook = { grp ->
+                                onOpenCreationGroupSheet(grp)
+                            },
+                        )
+                    } else {
+                        AuthenticWelcomeView(
+                            locale = locale,
+                            topClearance = headerTotalHeightDp,
+                            bottomClearance = composerTotalHeightDp,
+                        )
                     }
                 }
+            }
 
-                // Active / Outgoing Chat Timeline Layer: stays intact during push-up and glides continuously upward off-screen
-                if (showTimelineLayer) {
-                    ChatTimelinePane(
-                        viewModel = viewModel,
-                        studioState = studioState,
-                        listState = listState,
-                        windowState = windowState,
-                        timeline = displayTimeline,
-                        activeSessionId = displaySessionId,
-                        settings = state.settings,
-                        locale = locale,
-                        isGenerating = isActiveSessionGenerating && !isPushingUpNewChat,
-                        anySessionGenerating = state.isGenerating,
-                        pendingJumpMessageId = if (isPushingUpNewChat) null else state.pendingJumpMessageId,
-                        pendingJumpQuery = if (isPushingUpNewChat) null else state.pendingJumpQuery,
-                        pendingJumpToken = state.pendingJumpToken,
-                        speakingMessageId = speechState.speakingMessageId,
-                        compactProgress = if (isPushingUpNewChat) null else compactProgress,
-                        topContentPadding = headerTotalHeightDp + 12.dp,
-                        bottomContentPadding = composerTotalHeightDp + 16.dp,
-                        editingMessageId = if (isPushingUpNewChat || isCharacterSession) null else editingMessageId,
-                        isCharacterSession = isCharacterSession,
-                        activeCharacter = activeCharacter,
-                        isAtBottom = isAtBottom,
-                        canPullUpNewChat = activeRoleBinding == null &&
-                            state.settings.pullUpNewChatEnabled && hasMessages &&
-                            !isPushingUpNewChat && !isActiveSessionGenerating &&
-                            !isAttachmentPanelOpen && !isInlineCameraOpen && editingMessageId == null,
-                        isDrawerOpenProvider = { !isWide && drawerProgress.value > 0.002f },
-                        isPushingUpOut = isPushingUpNewChat,
-                        pushUpStartOffsetPx = pushUpStartOffsetPx,
-                        contentAreaHeightPx = contentAreaHeightPx,
-                        pushUpProgressProvider = { pushUpProgress.value },
-                        hapticEnabled = state.settings.hapticFeedbackEnabled,
-                        onPullUpNewChat = { visualPullPx ->
-                            triggerPushUpNewChat(visualPullPx)
-                        },
-                        onSetEditingMessageId = onSetEditingMessageId,
-                        onOpenSources = onOpenSources,
-                        onPreviewBitmap = onPreviewBitmap,
-                        onOpenBilling = onOpenBilling,
-                        onOpenUrl = onOpenUrl,
-                        onOpenApiKeySettings = { onOpenSettings(SettingsPage.ACCOUNT) },
-                        onOpenTopUp = {
-                            if (state.settings.isUsingRankAIFree) onOpenSettings(SettingsPage.BALANCE)
-                            else onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
-                        },
-                        onOpenCharacterCard = { card -> onOpenCharacterHub(card) },
-                    )
-                }
+            // Active / Outgoing Chat Timeline Layer: stays intact during push-up and glides continuously upward off-screen
+            if (showTimelineLayer) {
+                ChatTimelinePane(
+                    viewModel = viewModel,
+                    studioState = studioState,
+                    listState = listState,
+                    windowState = windowState,
+                    timeline = displayTimeline,
+                    activeSessionId = displaySessionId,
+                    settings = state.settings,
+                    locale = locale,
+                    isGenerating = isActiveSessionGenerating && !isPushingUpNewChat,
+                    anySessionGenerating = state.isGenerating,
+                    pendingJumpMessageId = if (isPushingUpNewChat) null else state.pendingJumpMessageId,
+                    pendingJumpQuery = if (isPushingUpNewChat) null else state.pendingJumpQuery,
+                    pendingJumpToken = state.pendingJumpToken,
+                    speakingMessageId = speechState.speakingMessageId,
+                    compactProgress = if (isPushingUpNewChat) null else compactProgress,
+                    topContentPadding = headerTotalHeightDp + 12.dp,
+                    bottomContentPadding = composerTotalHeightDp + 16.dp,
+                    editingMessageId = if (isPushingUpNewChat || isCharacterSession) null else editingMessageId,
+                    isCharacterSession = isCharacterSession,
+                    activeCharacter = activeCharacter,
+                    isAtBottom = isAtBottom.value,
+                    canPullUpNewChat = activeRoleBinding == null &&
+                        state.settings.pullUpNewChatEnabled && hasMessages &&
+                        !isPushingUpNewChat && !isActiveSessionGenerating &&
+                        !isAttachmentPanelOpen && !isInlineCameraOpen && editingMessageId == null,
+                    isDrawerOpenProvider = { !isWide && drawerProgress.value > 0.002f },
+                    isPushingUpOut = isPushingUpNewChat,
+                    pushUpStartOffsetPx = pushUp.startOffsetPx,
+                    contentAreaHeightPx = measurements.contentPx,
+                    pushUpProgressProvider = { pushUp.progress.value },
+                    hapticEnabled = state.settings.hapticFeedbackEnabled,
+                    onPullUpNewChat = { visualPullPx ->
+                        triggerPushUpNewChat(visualPullPx)
+                    },
+                    onSetEditingMessageId = onSetEditingMessageId,
+                    onOpenSources = onOpenSources,
+                    onPreviewBitmap = onPreviewBitmap,
+                    onOpenBilling = onOpenBilling,
+                    onOpenUrl = onOpenUrl,
+                    onOpenApiKeySettings = { onOpenSettings(SettingsPage.ACCOUNT) },
+                    onOpenTopUp = {
+                        if (state.settings.isUsingRankAIFree) onOpenSettings(SettingsPage.BALANCE)
+                        else onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
+                    },
+                    onOpenCharacterCard = { card -> onOpenCharacterHub(card) },
+                )
             }
         }
-        }
 
-        // Top & bottom progressive edge fades:
-        // - Modern: solid backdrop behind status bar/header & composer + 24dp smooth gradient lip (zero text ghosting!).
-        // - Classic: crisp solid bgBase header & composer bars + subtle 10dp soft edge lip so scrolled bubbles never hard-slice.
-        val classicUi = LocalNuwaClassicUi.current
-        if (!classicUi && (hasMessages || isPushingUpNewChat)) {
-            val topFadeLip = 24.dp
-            val topTotal = headerTotalHeightDp + topFadeLip
-            val topSolidFraction = (headerTotalHeightDp.value / topTotal.value.coerceAtLeast(1f)).coerceIn(0.55f, 0.88f)
-            NuwaEdgeFade(
-                topToBottom = true,
-                solidFraction = topSolidFraction,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .height(topTotal)
-                    .graphicsLayer {
-                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
-                    },
-            )
-            BottomComposerEdgeFade(
-                composerTotalHeightPx = composerTotalHeightPx,
-                isPushingUpNewChat = isPushingUpNewChat,
-                pushUpProgress = pushUpProgress,
-                modifier = Modifier.align(Alignment.BottomCenter),
-            )
-        } else if (classicUi && (hasMessages || isPushingUpNewChat)) {
-            NuwaEdgeFade(
-                topToBottom = true,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .padding(top = headerTotalHeightDp)
-                    .height(10.dp)
-                    .graphicsLayer {
-                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
-                    },
-            )
-            NuwaEdgeFade(
-                topToBottom = false,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(bottom = composerTotalHeightDp)
-                    .height(10.dp)
-                    .graphicsLayer {
-                        if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
-                    },
-            )
+        if (hasMessages || isPushingUpNewChat) {
+            ChatSurfaceEdgeFades(measurements, pushUp)
         }
 
         // Tap-to-dismiss scrim ONLY while the attachment panel is open
@@ -1992,36 +1482,12 @@ private fun ChatMainSurface(
             )
         }
 
-        // Top Import Progress Banner + Floating Glass Header (solid bgBase in Classic v0.1.39)
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .then(if (classicUi) Modifier.background(palette.bgBase) else Modifier)
-                .onSizeChanged { if (it.height > 0) headerTotalHeightPx = it.height }
-                .statusBarsPadding(),
+        ChatHeaderArea(
+            measurements = measurements,
+            importingHistory = state.importingHistory,
+            importProgress = state.importProgress,
+            shareImportStage = state.shareImportStage,
         ) {
-            if (state.importingHistory) {
-                val ip = state.importProgress
-                val bannerText = when {
-                    !state.shareImportStage.isNullOrBlank() -> state.shareImportStage!!
-                    ip?.stage == "saving" -> "正在写入本地数据库（共 ${ip.sessionCount} 个会话）..."
-                    ip != null && ip.sessionCount > 0 -> "正在导入：已读取 ${ip.sessionCount} 个会话，${ip.attachmentCount} 个附件..."
-                    else -> "正在导入并合并历史对话，请稍候..."
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.brand)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.White)
-                    Text(bannerText, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-
             val pendingRoleTitle = remember(activeRoleBinding, studioState.characters, studioState.creationGroups) {
                 when (activeRoleBinding?.mode) {
                     SessionRoleMode.CHARACTER_CHAT -> {
@@ -2042,13 +1508,13 @@ private fun ChatMainSurface(
                 isCharacterTyping = isCharacterSession && isActiveSessionGenerating && !isPushingUpNewChat,
                 hasMessages = hasMessages || isPushingUpNewChat || pendingRoleTitle.isNotBlank(),
                 sessionTitle = when {
-                    isPushingUpNewChat -> frozenOutgoingTitle
+                    isPushingUpNewChat -> pushUp.outgoingTitle
                     isCharacterSession && pendingRoleTitle.isNotBlank() -> pendingRoleTitle
                     state.activeSession != null -> state.activeSession.title.ifBlank { L10n.t("untitledChat", locale) }
                     pendingRoleTitle.isNotBlank() -> pendingRoleTitle
                     else -> ""
                 },
-                titlePushOutProgressProvider = { if (isPushingUpNewChat) pushUpProgress.value else 0f },
+                titlePushOutProgressProvider = { if (isPushingUpNewChat) pushUp.progress.value else 0f },
                 autoCompactEnabled = state.activeSession?.autoCompact == true,
                 locale = locale,
                 timeline = timeline,
@@ -2075,44 +1541,27 @@ private fun ChatMainSurface(
             )
         }
 
-        // Floating Scroll-to-Bottom Glass Circle (rides cleanly 12dp above live composer / keyboard)
-        AnimatedVisibility(
-            visible = hasMessages && !isAtBottom,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = composerTotalHeightDp + 12.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .nuwaGlassSurface(palette, CircleShape)
-                    .nuwaTactileClickable(pressedScale = 0.88f) {
-                        triggerJumpToVeryBottom()
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (classicUi) ClassicWebViewIcons.ArrowUpBold16 else Icons.Rounded.ArrowDownward,
-                    contentDescription = "跳到最新消息",
-                    tint = palette.labelPrimary,
-                    modifier = Modifier
-                        .size(if (classicUi) 16.dp else 17.dp)
-                        .then(if (classicUi) Modifier.graphicsLayer { rotationZ = 180f } else Modifier),
-                )
-            }
-        }
+        ChatJumpToBottomButton(
+            hasMessages = hasMessages,
+            isAtBottom = isAtBottom,
+            measurements = measurements,
+            onJump = { triggerJumpToVeryBottom() },
+        )
 
+        val classicUi = LocalNuwaClassicUi.current
         // Bottom Floating Composer + Optional Role/Creation Mode Strip
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .then(if (classicUi) Modifier.background(palette.bgBase) else Modifier)
-                .onSizeChanged { if (it.height > 0) composerTotalHeightPx = it.height },
+                .onSizeChanged { if (it.height > 0) measurements.composerPx = it.height },
         ) {
-            if (activeRoleBinding != null && activeRoleBinding.mode == SessionRoleMode.CREATION_SESSION && !isPushingUpNewChat) {
+            if (activeRoleBinding != null &&
+                (activeRoleBinding.mode == SessionRoleMode.CREATION_SESSION ||
+                    activeRoleBinding.mode == SessionRoleMode.CHARACTER_CHAT) &&
+                !isPushingUpNewChat
+            ) {
                 ActiveRoleCreationComposerBar(
                     binding = activeRoleBinding,
                     studioState = studioState,
@@ -2128,6 +1577,8 @@ private fun ChatMainSurface(
                 )
             }
             ChatComposerHost(
+                activeSessionId = state.activeSessionId,
+                isCharacterSession = isCharacterSession,
                 viewModel = viewModel,
                 settings = state.settings,
                 isGenerating = isActiveSessionGenerating,
@@ -2173,8 +1624,312 @@ private fun ChatMainSurface(
 }
 
 /**
- * Brief upward cruise launch used before an O(1) window leapfrog to Message #1
- * so double-tapping the top bar on 1,000+ round sessions starts gliding on frame 1 with zero pause.
+ * 跨会话切换保持稳定的舞台几何测量容器（顶栏高度、输入区高度、内容视口高度），仅由内边距、渐隐遮罩与跳底按钮在组合期按需读取。
+ */
+@Stable
+private class ChatSurfaceMeasurements(density: Density) {
+    var headerPx by mutableIntStateOf(with(density) { 96.dp.roundToPx() })
+    var composerPx by mutableIntStateOf(with(density) { 148.dp.roundToPx() })
+    var contentPx by mutableIntStateOf(with(density) { 760.dp.roundToPx() })
+}
+
+/**
+ * 上滑或点击新建对话时的无缝双层推入转场控制器：
+ * 在 `viewModel.newChat()` 清空活跃会话的同时保留旧会话时间线快照继续向上滑出，新会话欢迎层同步从底部上浮，若中途切换会话或发送首条消息则立即中止清理。
+ */
+@Stable
+private class NewChatTransition(private val scope: CoroutineScope) {
+    private val runningState = mutableStateOf(false)
+    val running: State<Boolean> get() = runningState
+    val progress = Animatable(0f)
+    var startOffsetPx by mutableFloatStateOf(0f)
+        private set
+    var outgoingTimeline by mutableStateOf<ActiveTimeline?>(null)
+        private set
+    var outgoingSessionId by mutableStateOf<String?>(null)
+        private set
+    var outgoingTitle by mutableStateOf("")
+        private set
+
+    private var sawEmptySession = false
+    private var animation: Job? = null
+
+    fun start(state: ChatUiState, viewModel: ChatViewModel, visualPullPx: Float) {
+        if (state.activeTimeline?.messages.isNullOrEmpty()) {
+            viewModel.newChat()
+            return
+        }
+        if (running.value) return
+        outgoingTimeline = state.activeTimeline
+        outgoingSessionId = state.activeSessionId
+        outgoingTitle = state.activeSession?.title?.ifBlank { L10n.t("untitledChat", state.settings.locale) } ?: ""
+        startOffsetPx = visualPullPx.coerceAtLeast(0f)
+        sawEmptySession = false
+        runningState.value = true
+        viewModel.newChat()
+        animation?.cancel()
+        animation = scope.launch {
+            progress.snapTo(0f)
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 440,
+                    easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f),
+                ),
+            )
+            reset()
+        }
+    }
+
+    suspend fun onSessionChanged(sessionId: String?, hasMessages: Boolean) {
+        if (!running.value) return
+        if (!hasMessages && sessionId == null) {
+            sawEmptySession = true
+        } else if (sawEmptySession && (hasMessages || sessionId != null)) {
+            // Another chat opened, or the first new message arrived mid-animation.
+            animation?.cancel()
+            animation = null
+            reset()
+        }
+    }
+
+    private suspend fun reset() {
+        runningState.value = false
+        sawEmptySession = false
+        startOffsetPx = 0f
+        outgoingTimeline = null
+        outgoingSessionId = null
+        outgoingTitle = ""
+        progress.snapTo(0f)
+    }
+}
+
+/**
+ * 聊天主内容视口容器：统一处理历史读取失败、会话加载中/失败占位态，并在 `PointerEventPass.Main` 检测未消费的空白区轻点以收起软键盘和扩展面板。
+ */
+@Composable
+private fun ChatContentViewport(
+    measurements: ChatSurfaceMeasurements,
+    historyLoadFailed: Boolean,
+    sessionLoading: Boolean,
+    sessionLoadFailed: Boolean,
+    onRetry: () -> Unit,
+    onBlankTap: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    // Keep the gesture alive across panel changes, but dismiss the current panels on release.
+    val currentBlankTap by rememberUpdatedState(onBlankTap)
+
+    // Content Area — child-first tap-on-blank detection dismisses composer focus/IME without interfering with 120fps scroll, child buttons, or drawer swipe.
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { if (it.height > 0) measurements.contentPx = it.height }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
+                    if (down.isConsumed) return@awaitEachGesture
+                    val downPos = down.position
+                    val downTime = down.uptimeMillis
+                    val slopSq = viewConfiguration.touchSlop * viewConfiguration.touchSlop
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                        if (change.isConsumed) return@awaitEachGesture
+                        val dx = change.position.x - downPos.x
+                        val dy = change.position.y - downPos.y
+                        if (dx * dx + dy * dy > slopSq) return@awaitEachGesture
+                        if (!change.pressed) {
+                            if ((change.uptimeMillis - downTime) < 400L) {
+                                currentBlankTap()
+                            }
+                            return@awaitEachGesture
+                        }
+                    }
+                }
+            },
+    ) {
+        when {
+            historyLoadFailed -> {
+                CenterStatusMessage(
+                    title = "无法读取对话记录",
+                    subtitle = "请重新打开 Nuwa 后重试。若仍无法读取，请保留应用数据，不要卸载或清除存储。",
+                    actionLabel = null,
+                    onAction = null,
+                )
+            }
+            sessionLoading -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = palette.brand, strokeWidth = 2.5.dp)
+                }
+            }
+            sessionLoadFailed -> {
+                CenterStatusMessage(
+                    title = "无法打开此对话",
+                    subtitle = "请点击重试加载本地历史记录。",
+                    actionLabel = "重试",
+                    onAction = onRetry,
+                )
+            }
+            else -> content()
+        }
+    }
+}
+
+/**
+ * 聊天视口上下边缘渐隐层（适配 Modern 毛玻璃遮罩与 Classic 紧凑柔边），在上滑新建对话转场期间随进度淡出。
+ */
+@Composable
+private fun BoxScope.ChatSurfaceEdgeFades(
+    measurements: ChatSurfaceMeasurements,
+    pushUp: NewChatTransition,
+) {
+    val density = LocalDensity.current
+    val headerTotalHeightDp = with(density) { measurements.headerPx.toDp() }
+    val isPushingUpNewChat by pushUp.running
+    val pushUpProgress = pushUp.progress
+    // Top & bottom progressive edge fades:
+    // - Modern: solid backdrop behind status bar/header & composer + 24dp smooth gradient lip (zero text ghosting!).
+    // - Classic: crisp solid bgBase header & composer bars + subtle 10dp soft edge lip so scrolled bubbles never hard-slice.
+    val classicUi = LocalNuwaClassicUi.current
+    if (!classicUi) {
+        val topFadeLip = 24.dp
+        val topTotal = headerTotalHeightDp + topFadeLip
+        val topSolidFraction = (headerTotalHeightDp.value / topTotal.value.coerceAtLeast(1f)).coerceIn(0.55f, 0.88f)
+        NuwaEdgeFade(
+            topToBottom = true,
+            solidFraction = topSolidFraction,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(topTotal)
+                .graphicsLayer {
+                    if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+                },
+        )
+        BottomComposerEdgeFade(
+            composerTotalHeightPx = measurements.composerPx,
+            isPushingUpNewChat = isPushingUpNewChat,
+            pushUpProgress = pushUpProgress,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+    } else {
+        val composerTotalHeightDp = with(density) { measurements.composerPx.toDp() }
+        NuwaEdgeFade(
+            topToBottom = true,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .padding(top = headerTotalHeightDp)
+                .height(10.dp)
+                .graphicsLayer {
+                    if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+                },
+        )
+        NuwaEdgeFade(
+            topToBottom = false,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(bottom = composerTotalHeightDp)
+                .height(10.dp)
+                .graphicsLayer {
+                    if (isPushingUpNewChat) alpha = (1f - pushUpProgress.value).coerceIn(0f, 1f)
+                },
+        )
+    }
+}
+
+/**
+ * 顶部状态栏安全区、历史对话导入实时进度横幅与悬浮顶栏的承载容器，实时上报像素高度至 `ChatSurfaceMeasurements`。
+ */
+@Composable
+private fun BoxScope.ChatHeaderArea(
+    measurements: ChatSurfaceMeasurements,
+    importingHistory: Boolean,
+    importProgress: ImportProgress?,
+    shareImportStage: String?,
+    content: @Composable () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
+    // Top Import Progress Banner + Floating Glass Header (solid bgBase in Classic v0.1.39)
+    Column(
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .fillMaxWidth()
+            .then(if (classicUi) Modifier.background(palette.bgBase) else Modifier)
+            .onSizeChanged { if (it.height > 0) measurements.headerPx = it.height }
+            .statusBarsPadding(),
+    ) {
+        if (importingHistory) {
+            val ip = importProgress
+            val bannerText = when {
+                !shareImportStage.isNullOrBlank() -> shareImportStage
+                ip?.stage == "saving" -> "正在写入本地数据库（共 ${ip.sessionCount} 个会话）..."
+                ip != null && ip.sessionCount > 0 -> "正在导入：已读取 ${ip.sessionCount} 个会话，${ip.attachmentCount} 个附件..."
+                else -> "正在导入并合并历史对话，请稍候..."
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.brand)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.White)
+                Text(bannerText, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        content()
+    }
+}
+
+/**
+ * 悬浮在输入框右上方 `12dp` 的「跳到最新消息」圆形毛玻璃按钮，仅在非触底且存在消息时淡入显示。
+ */
+@Composable
+private fun BoxScope.ChatJumpToBottomButton(
+    hasMessages: Boolean,
+    isAtBottom: State<Boolean>,
+    measurements: ChatSurfaceMeasurements,
+    onJump: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
+    val composerTotalHeightDp = with(LocalDensity.current) { measurements.composerPx.toDp() }
+    // Floating Scroll-to-Bottom Glass Circle (rides cleanly 12dp above live composer / keyboard)
+    AnimatedVisibility(
+        visible = hasMessages && !isAtBottom.value,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(end = 16.dp, bottom = composerTotalHeightDp + 12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .nuwaGlassSurface(palette, CircleShape)
+                .nuwaTactileClickable(pressedScale = 0.88f, onClick = onJump),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (classicUi) ClassicWebViewIcons.ArrowUpBold16 else Icons.Rounded.ArrowDownward,
+                contentDescription = "跳到最新消息",
+                tint = palette.labelPrimary,
+                modifier = Modifier
+                    .size(if (classicUi) 16.dp else 17.dp)
+                    .then(if (classicUi) Modifier.graphicsLayer { rotationZ = 180f } else Modifier),
+            )
+        }
+    }
+}
+
+/**
+ * 执行跨窗口 `O(1)` 跳回首条消息前的短暂向上巡航助跑（默认 `85ms`），让千轮长对话双击顶栏在第 1 帧立即平滑起飞而无停顿感。
  */
 private suspend fun LazyListState.glideUpLaunch(durationSec: Float = 0.085f) {
     if (!canScrollBackward) return
@@ -2199,7 +1954,7 @@ private suspend fun LazyListState.glideUpLaunch(durationSec: Float = 0.085f) {
 }
 
 /**
- * Brief downward cruise launch used before an O(1) window leapfrog back to the latest round.
+ * 执行跨窗口 `O(1)` 跳回最新消息前的短暂向下巡航助跑（默认 `85ms`）。
  */
 private suspend fun LazyListState.glideDownLaunch(durationSec: Float = 0.085f) {
     if (!canScrollForward) return
@@ -2224,9 +1979,8 @@ private suspend fun LazyListState.glideDownLaunch(durationSec: Float = 0.085f) {
 }
 
 /**
- * Continuous zero-pause scroll-to-top for variable-height chat lists.
- * Replaces Compose's built-in `animateScrollToItem(0)` which estimates distance from visible average item height
- * and frequently decelerates to a halt mid-scroll whenever taller items (code blocks, long replies) lie above.
+ * 针对不等高聊天列表定制的连续零停顿平滑滚顶算法：
+ * 替代 Compose 原生因平均高度估算失准而在长代码块/长回复上方中途刹停的 `animateScrollToItem(0)`，远距离时自动衔接跳跃（leapfrog）与指数减速收尾。
  */
 private suspend fun LazyListState.smoothScrollToTop(
     initialCruise: Boolean = false,
@@ -2289,7 +2043,7 @@ private suspend fun LazyListState.smoothScrollToTop(
 }
 
 /**
- * Continuous zero-pause scroll-to-bottom matching [smoothScrollToTop].
+ * 与 [smoothScrollToTop] 对称的不等高聊天列表连续零停顿平滑滚底算法。
  */
 private suspend fun LazyListState.smoothScrollToBottom(
     initialCruise: Boolean = false,
@@ -2359,288 +2113,60 @@ private suspend fun LazyListState.smoothScrollToBottom(
 }
 
 /**
- * Isolated streaming message list: collects `liveReply` here ONLY so token ticks
- * never recompose the Drawer, Header, or Composer.
+ * 同会话搜索跳转的首帧预定位辅助：等待目标消息进入最新静态行快照后调用非挂起 `requestScrollToItem`，避免在旧窗口上误消费跳转令牌。
  */
-private fun advanceSafeCharIndex(text: String, current: Int, step: Int): Int {
-    val rawNext = (current + step).coerceAtMost(text.length)
-    if (rawNext in 1 until text.length && text[rawNext - 1].isHighSurrogate()) {
-        return (rawNext + 1).coerceAtMost(text.length)
-    }
-    return rawNext
-}
-
-private fun pacingSpeedForBacklog(backlog: Int): Float = when {
-    backlog <= 4 -> 36f
-    backlog <= 16 -> 52f + (backlog - 4) * 4.5f
-    backlog <= 60 -> 106f + (backlog - 16) * 5.0f
-    backlog <= 200 -> 326f + (backlog - 60) * 6.5f
-    else -> backlog * 6.5f
-}
-
-private fun safePacedAnswerLength(answer: String, rawLen: Int): Int {
-    val clamped = rawLen.coerceIn(0, answer.length)
-    if (clamped >= answer.length) return clamped
-    // Never slice mid-way through a `[citation:N]` token while streaming character-by-character.
-    val lookbackStart = (clamped - 15).coerceAtLeast(0)
-    val openIdx = answer.lastIndexOf('[', clamped - 1)
-    if (openIdx >= lookbackStart) {
-        val afterOpen = answer.substring(openIdx)
-        val isCitationPrefix = "[citation:".startsWith(afterOpen.take(clamped - openIdx)) ||
-            afterOpen.startsWith("[citation:")
-        if (isCitationPrefix) {
-            val closeIdx = answer.indexOf(']', openIdx)
-            if (closeIdx in openIdx until (openIdx + 16)) {
-                return openIdx
-            }
-        }
-    }
-    return clamped
-}
-
-private fun buildPacedReplyPresentation(
-    target: ReplyPresentation,
-    displayedAnswerLen: Int,
-    displayedThoughtLen: Int,
-): ReplyPresentation {
-    val safeLen = safePacedAnswerLength(target.answer, displayedAnswerLen)
-    val pacedAnswer = if (safeLen < target.answer.length) {
-        target.answer.substring(0, safeLen)
-    } else {
-        target.answer
-    }
-    val lastStep = target.steps.lastOrNull()
-    val pacedSteps = if (lastStep is ReplyStep.Thought && displayedThoughtLen < lastStep.text.length) {
-        target.steps.dropLast(1) + lastStep.copy(
-            text = lastStep.text.substring(0, displayedThoughtLen.coerceAtLeast(0)),
-        )
-    } else {
-        target.steps
-    }
-    return if (pacedAnswer === target.answer && pacedSteps === target.steps) {
-        target
-    } else {
-        target.copy(answer = pacedAnswer, steps = pacedSteps)
-    }
-}
-
-/**
- * Isolated mutable snapshot state for the single actively streaming reply.
- * Reading [tailBlockRows] and [headerRow] ONLY inside their tiny leaf LazyColumn items guarantees
- * that 60-120fps character pacing NEVER recomposes [ChatTimelinePane] or diffs hundreds of historical rows!
- */
-private class LiveStreamUiState {
-    var headerRow by mutableStateOf<ChatListRow.AssistantHeader?>(null)
-    var stableBlockRows by mutableStateOf<List<ChatListRow.AssistantBlock>>(emptyList())
-    var tailBlockRows by mutableStateOf<List<ChatListRow.AssistantBlock>>(emptyList())
-    var characterBubbleRows by mutableStateOf<List<ChatListRow.CharacterBubble>>(emptyList())
-    var characterTypingRow by mutableStateOf<ChatListRow.CharacterTyping?>(null)
-    var footerRow by mutableStateOf<ChatListRow.AssistantFooter?>(null)
-}
-
-private const val VISIBLE_HISTORY_INITIAL = 40
-private const val VISIBLE_HISTORY_PAGE_SIZE = 40
-
-internal data class ChatHistoryWindowRange(
-    val startIndex: Int,
-    val endIndexExclusive: Int,
-    val hiddenBefore: Int,
-    val hiddenAfter: Int,
-)
-
-internal fun computeHistoryWindow(
-    totalCount: Int,
-    tailAnchored: Boolean,
-    tailVisibleCount: Int,
-    headVisibleCount: Int,
-    customStartIndex: Int? = null,
-    customEndIndexExclusive: Int? = null,
-): ChatHistoryWindowRange {
-    val safeTotal = totalCount.coerceAtLeast(0)
-    if (safeTotal == 0) {
-        return ChatHistoryWindowRange(0, 0, 0, 0)
-    }
-    if (customStartIndex != null && customEndIndexExclusive != null) {
-        val start = customStartIndex.coerceIn(0, safeTotal - 1)
-        val end = customEndIndexExclusive.coerceIn(start + 1, safeTotal)
-        return ChatHistoryWindowRange(
-            startIndex = start,
-            endIndexExclusive = end,
-            hiddenBefore = start,
-            hiddenAfter = (safeTotal - end).coerceAtLeast(0),
-        )
-    }
-    return if (tailAnchored) {
-        val count = tailVisibleCount.coerceAtLeast(1).coerceAtMost(safeTotal)
-        val start = (safeTotal - count).coerceAtLeast(0)
-        ChatHistoryWindowRange(
-            startIndex = start,
-            endIndexExclusive = safeTotal,
-            hiddenBefore = start,
-            hiddenAfter = 0,
-        )
-    } else {
-        val count = headVisibleCount.coerceAtLeast(1).coerceAtMost(safeTotal)
-        val hiddenAfter = (safeTotal - count).coerceAtLeast(0)
-        ChatHistoryWindowRange(
-            startIndex = 0,
-            endIndexExclusive = count,
-            hiddenBefore = 0,
-            hiddenAfter = hiddenAfter,
-        )
-    }
-}
-
-@Stable
-private class ChatHistoryWindowState {
-    /** True = tail-anchored [max(0, N - tailVisibleCount), N); False = head-anchored [0, min(N, headVisibleCount)). */
-    var tailAnchored by mutableStateOf(true)
-    var tailVisibleCount by mutableIntStateOf(VISIBLE_HISTORY_INITIAL)
-    var headVisibleCount by mutableIntStateOf(VISIBLE_HISTORY_INITIAL)
-    /** Optional centered O(1) window used when jumping directly to a matched search round in a mega-novel. */
-    var customStartIndex by mutableStateOf<Int?>(null)
-    var customEndIndexExclusive by mutableStateOf<Int?>(null)
-    var isProgrammaticJumping by mutableStateOf(false)
-    var appliedWindowGeneration by mutableIntStateOf(0)
-
-    fun resetToTail() {
-        customStartIndex = null
-        customEndIndexExclusive = null
-        tailAnchored = true
-        tailVisibleCount = VISIBLE_HISTORY_INITIAL
-        headVisibleCount = VISIBLE_HISTORY_INITIAL
-    }
-
-    fun jumpToHeadWindow() {
-        customStartIndex = null
-        customEndIndexExclusive = null
-        tailAnchored = false
-        headVisibleCount = VISIBLE_HISTORY_INITIAL
-    }
-
-    fun jumpToTailWindow() {
-        customStartIndex = null
-        customEndIndexExclusive = null
-        tailAnchored = true
-        tailVisibleCount = VISIBLE_HISTORY_INITIAL
-    }
-
-    fun jumpToCenterAround(targetIndex: Int, totalCount: Int) {
-        if (totalCount <= VISIBLE_HISTORY_INITIAL) {
-            resetToTail()
-            return
-        }
-        val half = VISIBLE_HISTORY_INITIAL / 2
-        val start = (targetIndex - half).coerceIn(0, (totalCount - VISIBLE_HISTORY_INITIAL).coerceAtLeast(0))
-        val end = (start + VISIBLE_HISTORY_INITIAL).coerceAtMost(totalCount)
-        if (end >= totalCount) {
-            customStartIndex = null
-            customEndIndexExclusive = null
-            tailAnchored = true
-            tailVisibleCount = (totalCount - start).coerceAtLeast(VISIBLE_HISTORY_INITIAL)
-        } else {
-            customStartIndex = start
-            customEndIndexExclusive = end
-        }
-    }
-}
-
-private fun nuwaMdBlockSearchText(block: NuwaMdBlock): String = when (block) {
-    is NuwaMdBlock.Heading -> block.text
-    is NuwaMdBlock.Paragraph -> block.text
-    is NuwaMdBlock.Blockquote -> block.text
-    is NuwaMdBlock.ListItem -> block.text
-    is NuwaMdBlock.Code -> block.code
-    is NuwaMdBlock.MathBlock -> block.formula
-    is NuwaMdBlock.Table -> buildString {
-        for (h in block.headers) {
-            append(h); append(' ')
-        }
-        for (r in block.rows) {
-            for (cell in r) {
-                append(cell); append(' ')
-            }
-        }
-    }
-    NuwaMdBlock.Divider -> ""
-}
-
-private fun findBestSearchJumpRowIndex(
+private fun ChatHistoryWindowState.requestJumpPosition(
+    token: Long,
+    list: LazyListState,
     rows: List<ChatListRow>,
     targetId: String,
     clauses: List<String>,
-): Int {
-    if (clauses.isNotEmpty()) {
-        // 1. Prefer exact all-clauses match inside an answer paragraph block or character chat bubble
-        val exactAnswer = rows.indexOfFirst { row ->
-            (row is ChatListRow.AssistantBlock && row.messageId == targetId &&
-                SearchTokenizer.matchesAllClauses(nuwaMdBlockSearchText(row.block), clauses)) ||
-                (row is ChatListRow.CharacterBubble && row.message.id == targetId &&
-                    SearchTokenizer.matchesAllClauses(row.text, clauses))
-        }
-        if (exactAnswer >= 0) return exactAnswer
-
-        // 2. Partial clause match inside an answer paragraph block or character bubble
-        val partialAnswer = rows.indexOfFirst { row ->
-            when {
-                row is ChatListRow.AssistantBlock && row.messageId == targetId -> {
-                    val norm = SearchTokenizer.normalizeForMatch(nuwaMdBlockSearchText(row.block))
-                    clauses.any { norm.contains(it) }
-                }
-                row is ChatListRow.CharacterBubble && row.message.id == targetId -> {
-                    val norm = SearchTokenizer.normalizeForMatch(row.text)
-                    clauses.any { norm.contains(it) }
-                }
-                else -> false
-            }
-        }
-        if (partialAnswer >= 0) return partialAnswer
-
-        // 3. Exact or partial match inside expanded thinking/reasoning blocks
-        val exactThought = rows.indexOfFirst { row ->
-            row is ChatListRow.AssistantThoughtBlock && row.messageId == targetId &&
-                SearchTokenizer.matchesAllClauses(nuwaMdBlockSearchText(row.block), clauses)
-        }
-        if (exactThought >= 0) return exactThought
-
-        val partialThought = rows.indexOfFirst { row ->
-            if (row is ChatListRow.AssistantThoughtBlock && row.messageId == targetId) {
-                val norm = SearchTokenizer.normalizeForMatch(nuwaMdBlockSearchText(row.block))
-                clauses.any { norm.contains(it) }
-            } else false
-        }
-        if (partialThought >= 0) return partialThought
-    }
-
-    // 4. Fallback: first visible row of the target message (prefer User or first Answer block/bubble over collapsed Header)
-    val firstUserOrAnswer = rows.indexOfFirst { row ->
-        (row is ChatListRow.User && row.message.id == targetId) ||
-            (row is ChatListRow.AssistantBlock && row.messageId == targetId) ||
-            (row is ChatListRow.CharacterBubble && row.message.id == targetId)
-    }
-    if (firstUserOrAnswer >= 0) return firstUserOrAnswer
-
-    return rows.indexOfFirst { row ->
-        when (row) {
-            is ChatListRow.AssistantHeader -> row.message.id == targetId
-            is ChatListRow.AssistantThoughtBlock -> row.messageId == targetId
-            is ChatListRow.AssistantFooter -> row.message.id == targetId
-            else -> false
-        }
-    }
+    headerSlots: Int,
+    offset: Int,
+) {
+    if (positionedToken == token) return
+    val row = findBestSearchJumpRowIndex(rows, targetId, clauses)
+    if (row < 0) return
+    positionedToken = token
+    if (list.isScrollInProgress || list.layoutInfo.visibleItemsInfo.any { it.key == rows[row].key }) return
+    list.requestScrollToItem(row + headerSlots, offset)
 }
 
-private data class ExpandEarlierAnchor(
+/**
+ * 将搜索命中的目标行精确滚动至指定视口偏移；若触达列表首尾边界导致目标中心不可达则直接安全收敛。
+ */
+private suspend fun LazyListState.centerSearchRow(index: Int, key: String, offset: Int) {
+    // Both settling passes use the latest measured row. A boundary can make
+    // a requested center unreachable even on a long timeline.
+    val row = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index && it.key == key }
+    if (row != null && !isScrollInProgress) {
+        val desiredTop = -offset
+        when {
+            row.offset == desiredTop -> return
+            row.offset > desiredTop && !canScrollForward -> return
+            row.offset < desiredTop && !canScrollBackward -> return
+        }
+    }
+    scrollToItem(index, scrollOffset = offset)
+}
+
+/**
+ * 历史滑动窗口向前或向后翻页时的视觉锚点快照，用于在窗口增删头部行后首帧无感恢复滚动偏移。
+ */
+private data class HistoryPageAnchor(
     val key: String,
     val scrollOffset: Int,
-    val prevFirstKey: String?,
-    val prevHiddenBefore: Int,
-    val fromUserClick: Boolean,
-    val requestId: Long,
+    val revealEarlier: Boolean,
+    val expected: ChatHistoryWindowRange,
 )
 
+/**
+ * 核心聊天时间线面板：
+ * 负责静态消息双向窗口投影（`ChatTimelineRows`）、流式回复 VSync 自适应配速与分槽渲染（`LiveReplyRows`）、
+ * 软键盘/内边距联动保位、两阶段搜索命中精确居中与三脉冲闪烁、触顶/触底自动扩窗以及底部粘滞橡皮筋上滑新建会话手势。
+ */
 @Composable
-private fun ChatTimelinePane(
+internal fun ChatTimelinePane(
     viewModel: ChatViewModel,
     studioState: CreationStudioUiState,
     listState: LazyListState,
@@ -2700,24 +2226,14 @@ private fun ChatTimelinePane(
     // Bidirectional O(1) windowed rendering for ultra-scale sessions (1,500+ rounds / 3,000+ messages):
     // Opening a session renders the newest 40 messages (<20ms); double-tapping the top bar leaps O(1)
     // straight to Message #1..#40 without blocking Main Thread or spiking RAM, and tapping ↓ leaps right back!
-    var pendingExpandAnchor by remember(activeSessionId) { mutableStateOf<ExpandEarlierAnchor?>(null) }
-    var isExpandingHistory by remember(activeSessionId) { mutableStateOf(false) }
-    var expandEarlierRequestSeq by remember(activeSessionId) { mutableLongStateOf(0L) }
+    var pendingPageAnchor by remember(windowState) { mutableStateOf<HistoryPageAnchor?>(null) }
     var initialBottomSettled by remember(activeSessionId) { mutableStateOf(false) }
 
-    // Per-message memoized static rows: previous chapters hit referential O(1) cache on every turn!
-    val staticRowCache = remember(activeSessionId) { HashMap<String, CachedStaticMessageRows>() }
+    val rowProjector = remember(activeSessionId) { ChatTimelineRows(activeSessionId) }
     val staticMessages = remember(baseMessages, liveId) {
         if (liveId != null && baseMessages.isNotEmpty()) baseMessages.dropLast(1) else baseMessages
     }
-    val windowRange = computeHistoryWindow(
-        totalCount = staticMessages.size,
-        tailAnchored = windowState.tailAnchored,
-        tailVisibleCount = windowState.tailVisibleCount,
-        headVisibleCount = windowState.headVisibleCount,
-        customStartIndex = windowState.customStartIndex,
-        customEndIndexExclusive = windowState.customEndIndexExclusive,
-    )
+    val windowRange = windowState.range(staticMessages.size)
     val hiddenBeforeCount = windowRange.hiddenBefore
     val hiddenAfterCount = windowRange.hiddenAfter
     val windowedStaticMessages = remember(staticMessages, windowRange.startIndex, windowRange.endIndexExclusive) {
@@ -2727,7 +2243,7 @@ private fun ChatTimelinePane(
             staticMessages.subList(windowRange.startIndex, windowRange.endIndexExclusive)
         }
     }
-    val hasCharCallMsgIds = remember(studioState.invocationsByMessageId.keys.size, activeSessionId) {
+    val hasCharCallMsgIds = remember(studioState.invocationsByMessageId, activeSessionId) {
         studioState.invocationsByMessageId.filterValues { it.isNotEmpty() }.keys.toSet()
     }
     val staticRows = remember(
@@ -2743,12 +2259,12 @@ private fun ChatTimelinePane(
         hasCharCallMsgIds,
         isCharacterSession,
     ) {
-        buildFlatChatRowsMemoized(
+        rowProjector.project(
             messages = windowedStaticMessages,
-            timeline = timeline,
-            activeSessionId = activeSessionId,
+            versions = timeline?.versions.orEmpty(),
+            compactionAfterMessage = timeline?.compactionAfterMessage.orEmpty(),
+            prebuiltPresentations = timeline?.prebuiltPresentations.orEmpty(),
             compactProgress = compactProgress,
-            cache = staticRowCache,
             hasMoreBefore = hiddenBeforeCount > 0,
             hasMoreAfter = hiddenAfterCount > 0 || liveId != null,
             alwaysExpandThinking = settings.alwaysExpandThinking,
@@ -2759,142 +2275,91 @@ private fun ChatTimelinePane(
         )
     }
 
-    LaunchedEffect(windowRange.startIndex, windowRange.endIndexExclusive, staticRows.firstOrNull()?.key, staticRows.lastOrNull()?.key) {
-        windowState.appliedWindowGeneration += 1
+    val jumpClauses = if (pendingJumpMessageId == null) emptyList() else remember(pendingJumpQuery) {
+        pendingJumpQuery?.let { SearchTokenizer.parseQuery(it)?.clauses }.orEmpty()
     }
+    // Position the first measure of a fresh static window near the hit.
+    // Retain both settling passes for disclosure, IME and exact row height.
+    if (pendingJumpMessageId != null && timeline?.sessionId == activeSessionId && liveId == null) {
+        SideEffect {
+            val offset = with(density) {
+                estimatedSearchOffset(contentAreaHeightPx, topContentPadding.roundToPx(), bottomContentPadding.roundToPx())
+            }
+            windowState.requestJumpPosition(
+                pendingJumpToken, listState, staticRows, pendingJumpMessageId, jumpClauses,
+                headerSlots = if (hiddenBeforeCount > 0) 1 else 0, offset = offset,
+            )
+        }
+    }
+
+    SideEffect { windowState.onComposed(windowRange) }
 
     val liveHiddenBeforeState = rememberUpdatedState(hiddenBeforeCount)
     val liveHiddenAfterState = rememberUpdatedState(hiddenAfterCount)
-    val liveStaticRowsForExpandState = rememberUpdatedState(staticRows)
-    val liveStaticMessagesSizeState = rememberUpdatedState(staticMessages.size)
+    val liveRange = rememberUpdatedState(windowRange)
+    val liveRows = rememberUpdatedState(staticRows)
+
+    fun moveHistoryPage(earlier: Boolean, fromUserClick: Boolean = false) {
+        if (pendingPageAnchor != null) return
+        val from = liveRange.value
+        val next = windowState.page(from, earlier) ?: return
+        if (next.startIndex == from.startIndex) return
+
+        // Keys outside LazyColumn's nearest range may disappear during a page shift.
+        // Capture the first real row before either prepending or trimming the front.
+        val first = listState.layoutInfo.visibleItemsInfo.firstOrNull {
+            val key = it.key as? String
+            key != null && !key.startsWith("__")
+        }
+        val key = first?.key as? String ?: if (earlier) liveRows.value.firstOrNull()?.key
+            else liveRows.value.lastOrNull()?.key
+        if (key != null) {
+            pendingPageAnchor = HistoryPageAnchor(
+                key = key,
+                scrollOffset = -(first?.offset ?: 0),
+                revealEarlier = earlier && fromUserClick,
+                expected = next,
+            )
+        }
+    }
 
     fun requestExpandEarlierHistory(fromUserClick: Boolean = false) {
-        val curHiddenBefore = liveHiddenBeforeState.value
-        if (curHiddenBefore <= 0 || windowState.isProgrammaticJumping) return
-        if (isExpandingHistory && !fromUserClick) return
-        val curRows = liveStaticRowsForExpandState.value
-        val firstRealVisible = listState.layoutInfo.visibleItemsInfo
-            .firstOrNull { (it.key as? String) != "__load_earlier__" }
-        val anchorKey = (firstRealVisible?.key as? String) ?: curRows.firstOrNull()?.key
-        val anchorScrollOffset = if (firstRealVisible != null) -firstRealVisible.offset else 0
-
-        val cStart = windowState.customStartIndex
-        if (cStart != null) {
-            val nextStart = (cStart - VISIBLE_HISTORY_PAGE_SIZE).coerceAtLeast(0)
-            if (nextStart == cStart) return
-            if (anchorKey != null) {
-                isExpandingHistory = true
-                expandEarlierRequestSeq += 1L
-                pendingExpandAnchor = ExpandEarlierAnchor(
-                    key = anchorKey,
-                    scrollOffset = anchorScrollOffset,
-                    prevFirstKey = curRows.firstOrNull()?.key,
-                    prevHiddenBefore = curHiddenBefore,
-                    fromUserClick = fromUserClick,
-                    requestId = expandEarlierRequestSeq,
-                )
-            }
-            windowState.customStartIndex = nextStart
-        } else {
-            val curTotal = liveStaticMessagesSizeState.value
-            val curRange = computeHistoryWindow(
-                totalCount = curTotal,
-                tailAnchored = windowState.tailAnchored,
-                tailVisibleCount = windowState.tailVisibleCount,
-                headVisibleCount = windowState.headVisibleCount,
-            )
-            if (curRange.hiddenBefore <= 0) return
-            if (anchorKey != null) {
-                isExpandingHistory = true
-                expandEarlierRequestSeq += 1L
-                pendingExpandAnchor = ExpandEarlierAnchor(
-                    key = anchorKey,
-                    scrollOffset = anchorScrollOffset,
-                    prevFirstKey = curRows.firstOrNull()?.key,
-                    prevHiddenBefore = curHiddenBefore,
-                    fromUserClick = fromUserClick,
-                    requestId = expandEarlierRequestSeq,
-                )
-            }
-            windowState.tailVisibleCount = (windowState.tailVisibleCount + VISIBLE_HISTORY_PAGE_SIZE).coerceAtMost(curTotal)
-        }
+        moveHistoryPage(earlier = true, fromUserClick = fromUserClick)
     }
 
     fun requestExpandLaterHistory() {
-        val curHiddenAfter = liveHiddenAfterState.value
-        val curTotal = liveStaticMessagesSizeState.value
-        if (curHiddenAfter <= 0 || windowState.isProgrammaticJumping) return
-        val cEnd = windowState.customEndIndexExclusive
-        if (cEnd != null) {
-            val nextEnd = (cEnd + VISIBLE_HISTORY_PAGE_SIZE).coerceAtMost(curTotal)
-            if (nextEnd >= curTotal) {
-                val keepCount = (curTotal - (windowState.customStartIndex ?: 0))
-                    .coerceAtLeast(VISIBLE_HISTORY_INITIAL)
-                windowState.customStartIndex = null
-                windowState.customEndIndexExclusive = null
-                windowState.tailAnchored = true
-                windowState.tailVisibleCount = keepCount
-            } else {
-                windowState.customEndIndexExclusive = nextEnd
-            }
-        } else {
-            val nextCount = windowState.headVisibleCount + VISIBLE_HISTORY_PAGE_SIZE
-            if (nextCount >= curTotal) {
-                windowState.tailAnchored = true
-                windowState.tailVisibleCount = curTotal.coerceAtLeast(VISIBLE_HISTORY_INITIAL)
-            } else {
-                windowState.headVisibleCount = nextCount
-            }
-        }
+        moveHistoryPage(earlier = false)
     }
 
-    // Restore visual anchor after prepending earlier history rows.
-    // Uses non-suspending `requestScrollToItem` + `try/finally` so active user drags/flings
-    // NEVER throw MutationInterruptedException and NEVER deadlock `isExpandingHistory`!
-    LaunchedEffect(staticRows.firstOrNull()?.key, hiddenBeforeCount, expandEarlierRequestSeq) {
-        val anchor = pendingExpandAnchor ?: return@LaunchedEffect
-        val windowActuallyShrank = hiddenBeforeCount < anchor.prevHiddenBefore ||
-            staticRows.firstOrNull()?.key != anchor.prevFirstKey
-        if (!windowActuallyShrank) {
-            withFrameNanos { }
-            if (liveHiddenBeforeState.value >= anchor.prevHiddenBefore &&
-                liveStaticRowsForExpandState.value.firstOrNull()?.key == anchor.prevFirstKey
-            ) {
-                pendingExpandAnchor = null
-                isExpandingHistory = false
-            }
-            return@LaunchedEffect
-        }
-        try {
-            if (!windowState.isProgrammaticJumping) {
-                val targetRowIdx = staticRows.indexOfFirst { it.key == anchor.key }
-                if (targetRowIdx >= 0) {
-                    val headerSlots = if (hiddenBeforeCount > 0) 1 else 0
-                    val targetLazyIdx = targetRowIdx + headerSlots
-                    if (anchor.fromUserClick) {
-                        // Reveal ~160dp of the newly loaded earlier message immediately above the prior top item
-                        val revealPx = with(density) { 160.dp.roundToPx() }
-                        listState.requestScrollToItem(targetLazyIdx, anchor.scrollOffset - revealPx)
-                    } else {
-                        listState.requestScrollToItem(targetLazyIdx, anchor.scrollOffset)
-                    }
+    // Request a non-suspending reposition before measure and suppress edge triggers
+    // until the new layout has had a frame to replace the old visible indices.
+    val anchor = pendingPageAnchor
+    if (anchor != null) {
+        LaunchedEffect(anchor, windowRange) {
+            try {
+                if (windowState.isProgrammaticJumping || anchor.expected != windowRange) return@LaunchedEffect
+                val row = staticRows.indexOfFirst { it.key == anchor.key }
+                if (row >= 0) {
+                    val marker = if (hiddenBeforeCount > 0) 1 else 0
+                    val reveal = if (anchor.revealEarlier) with(density) { 160.dp.roundToPx() } else 0
+                    listState.requestScrollToItem(row + marker, anchor.scrollOffset - reveal)
+                    withFrameNanos { }
                 }
+            } finally {
+                if (pendingPageAnchor === anchor) pendingPageAnchor = null
             }
-        } finally {
-            pendingExpandAnchor = null
-            isExpandingHistory = false
         }
     }
 
-    val liveStreamState = remember(liveId) { LiveStreamUiState() }
+    val liveStreamState = remember(liveId, isCharacterSession) { LiveReplyRows(isCharacterSession) }
     val timelineState = rememberUpdatedState(timeline)
     val compactProgressState = rememberUpdatedState(compactProgress)
+    val liveHasCharCalls = liveId != null && !studioState.invocationsByMessageId[liveId].isNullOrEmpty()
+    val liveHasCharCallsState = rememberUpdatedState(liveHasCharCalls)
     val isFirstLiveState = rememberUpdatedState(windowedStaticMessages.isEmpty())
     val visualTierState = rememberUpdatedState(visualTier)
-    val isCharacterSessionState = rememberUpdatedState(isCharacterSession)
 
-    // O(1) isolated VSync streaming pipeline: collects `liveReply` WITHOUT recomposing ChatTimelinePane,
-    // appends newly completed paragraphs incrementally in O(1), and updates ONLY the tiny active tail slot!
+    // Keep the collector and frame clock scoped to this reply and display mode.
     LaunchedEffect(liveId, isCharacterSession) {
         if (liveId == null) return@LaunchedEffect
 
@@ -2911,233 +2376,19 @@ private fun ChatTimelinePane(
         var lastPublishNanos = 0L
         var smoothedDtSec = 0.016f
 
-        var stablePrefixLen = 0
-        var stablePrefixTailSig = ""
-        var stableBlocks: List<NuwaMdBlock> = emptyList()
-        var lastHeaderPres: ReplyPresentation? = null
-        var lastHeaderShow = false
-        var lastFooterShow = false
-        var lastFooterErr: String? = null
-        var lastFooterCitCount = -1
-
         val wakeChannel = Channel<Unit>(Channel.CONFLATED)
 
         fun publishPacedFrame() {
-            val msg = targetMsg
-            val pres = buildPacedReplyPresentation(targetPres, displayedAnswerLen, displayedThoughtLen)
-            val isFirst = isFirstLiveState.value
-
-            if (isCharacterSessionState.value) {
-                // LINE / WeChat Messenger Streaming: hide thinking completely, show bouncing `...` bubble
-                // while thinking or composing short segments, and pop finished segments in bubble-by-bubble!
-                val msgTopPad = if (isFirst) 0.dp else 14.dp
-                liveStreamState.headerRow = null
-                liveStreamState.stableBlockRows = emptyList()
-                liveStreamState.tailBlockRows = emptyList()
-
-                val staged = CharacterCreationService.splitStreamingCharacterBubbles(
-                    text = pres.answer,
-                    isStreaming = msg.isStreaming,
-                )
-                val allTexts = buildList {
-                    addAll(staged.committedBubbles)
-                    staged.activeBubble?.let { add(it) }
-                }
-                liveStreamState.characterBubbleRows = allTexts.mapIndexed { idx, seg ->
-                    val isTailActive = staged.activeBubble != null && idx == allTexts.lastIndex
-                    ChatListRow.CharacterBubble(
-                        message = msg,
-                        presentation = pres,
-                        bubbleIndex = idx,
-                        text = seg,
-                        isFirstInGroup = idx == 0,
-                        isLastInGroup = idx == allTexts.lastIndex && !staged.showTypingIndicator,
-                        isLastMessage = true,
-                        topPadding = if (idx == 0) msgTopPad else 5.dp,
-                        isStreamingTail = isTailActive,
-                        isLiveAppear = true,
-                    )
-                }
-                val activeSearchStep = pres.steps.lastOrNull { it is ReplyStep.Search || it is ReplyStep.Pages }
-                val liveSearchLabel: String? = when (activeSearchStep) {
-                    is ReplyStep.Search -> if (activeSearchStep.status == com.rankchord.nuwa.nativeapp.model.ToolStepStatus.ACTIVE) {
-                        val q = activeSearchStep.queries.firstOrNull { it.isNotBlank() }?.take(14)
-                        if (locale == AppLocale.EN_US) {
-                            if (q != null) "Searching \"$q\"" else "Searching web"
-                        } else {
-                            if (q != null) "正在搜索「$q」" else "正在搜索网页"
-                        }
-                    } else null
-                    is ReplyStep.Pages -> if (activeSearchStep.items.any { it.status == com.rankchord.nuwa.nativeapp.model.ToolStepStatus.ACTIVE }) {
-                        if (locale == AppLocale.EN_US) "Reading pages" else "正在查阅网页"
-                    } else null
-                    else -> null
-                }
-                liveStreamState.characterTypingRow = if (staged.showTypingIndicator || liveSearchLabel != null) {
-                    ChatListRow.CharacterTyping(
-                        messageId = msg.id,
-                        showAvatar = allTexts.isEmpty(),
-                        topPadding = if (allTexts.isEmpty()) msgTopPad else 5.dp,
-                        searchStatusLabel = liveSearchLabel,
-                    )
-                } else null
-
-                val showErrFooter = !msg.errorMessage.isNullOrBlank()
-                if (showErrFooter != lastFooterShow || msg.errorMessage != lastFooterErr) {
-                    lastFooterShow = showErrFooter
-                    lastFooterErr = msg.errorMessage
-                    liveStreamState.footerRow = if (showErrFooter) {
-                        ChatListRow.AssistantFooter(
-                            message = msg,
-                            presentation = pres,
-                            isLast = true,
-                            versionInfo = null,
-                            topPadding = 8.dp,
-                        )
-                    } else null
-                }
-                return
-            }
-
-            liveStreamState.characterBubbleRows = emptyList()
-            liveStreamState.characterTypingRow = null
-            val msgTopPad = if (isFirst) 0.dp else 18.dp
-            val compactProg = compactProgressState.value
-            val compactingBefore = msg.isStreaming && compactProg != null
-            val showHeader = msg.recalledMemory != null ||
-                pres.hasDisclosure ||
-                pres.steps.isNotEmpty() ||
-                (pres.answer.isEmpty() && (compactingBefore || msg.isStreaming))
-
-            // Only update header slot when header content actually changes (stops updating once answer streams!)
-            val headerChanged = showHeader != lastHeaderShow ||
-                (showHeader && (
-                    lastHeaderPres == null ||
-                        lastHeaderPres!!.hasDisclosure != pres.hasDisclosure ||
-                        lastHeaderPres!!.processing != pres.processing ||
-                        lastHeaderPres!!.totalThinkingSeconds != pres.totalThinkingSeconds ||
-                        lastHeaderPres!!.steps != pres.steps ||
-                        (lastHeaderPres!!.answer.isEmpty() != pres.answer.isEmpty())
-                    ))
-            if (headerChanged) {
-                lastHeaderShow = showHeader
-                lastHeaderPres = pres
-                liveStreamState.headerRow = if (showHeader) {
-                    ChatListRow.AssistantHeader(
-                        message = msg,
-                        presentation = pres,
-                        isLast = true,
-                        compactingBeforeReply = compactingBefore,
-                        compactProgress = compactProg,
-                        topPadding = msgTopPad,
-                        renderExpandedStepsInline = true,
-                    )
-                } else null
-            }
-
-            // O(1) incremental stable paragraph parsing: parse ONLY the newly finished delta paragraph!
-            val (stablePrefix, activeTail) = splitStreamingMarkdownPrefix(pres.answer)
-            if (stablePrefix.length != stablePrefixLen) {
-                val canAppendDelta = stablePrefixLen > 0 &&
-                    stablePrefix.length > stablePrefixLen &&
-                    stablePrefixTailSig.isNotEmpty() &&
-                    stablePrefix.regionMatches(
-                        stablePrefixLen - stablePrefixTailSig.length,
-                        stablePrefixTailSig,
-                        0,
-                        stablePrefixTailSig.length,
-                    )
-                if (canAppendDelta) {
-                    val delta = stablePrefix.substring(stablePrefixLen)
-                    val deltaBlocks = if (delta.isBlank()) emptyList() else parseMarkdownBlocks(delta)
-                    if (deltaBlocks.isNotEmpty()) {
-                        val startIndex = stableBlocks.size
-                        val prevStableBlock = stableBlocks.lastOrNull()
-                        stableBlocks = stableBlocks + deltaBlocks
-                        val addedRows = deltaBlocks.mapIndexed { offset, block ->
-                            val bIdx = startIndex + offset
-                            val prev = if (offset == 0) prevStableBlock else deltaBlocks[offset - 1]
-                            val pad = when {
-                                bIdx == 0 && !showHeader -> msgTopPad
-                                bIdx == 0 -> 12.dp
-                                else -> markdownBlockTopGapDp(block, prev, muted = false, classicUi = settings.isClassicUi).dp
-                            }
-                            ChatListRow.AssistantBlock(
-                                messageId = msg.id,
-                                blockIndex = bIdx,
-                                block = block,
-                                topPadding = pad,
-                                isStreamingTail = false,
-                                searchSources = pres.sources,
-                            )
-                        }
-                        liveStreamState.stableBlockRows = liveStreamState.stableBlockRows + addedRows
-                    }
-                } else {
-                    stableBlocks = if (stablePrefix.isEmpty()) emptyList() else parseMarkdownBlocks(stablePrefix)
-                    liveStreamState.stableBlockRows = stableBlocks.mapIndexed { bIdx, block ->
-                        val pad = when {
-                            bIdx == 0 && !showHeader -> msgTopPad
-                            bIdx == 0 -> 12.dp
-                            else -> markdownBlockTopGapDp(block, stableBlocks[bIdx - 1], muted = false, classicUi = settings.isClassicUi).dp
-                        }
-                        ChatListRow.AssistantBlock(
-                            messageId = msg.id,
-                            blockIndex = bIdx,
-                            block = block,
-                            topPadding = pad,
-                            isStreamingTail = false,
-                            searchSources = pres.sources,
-                        )
-                    }
-                }
-                stablePrefixLen = stablePrefix.length
-                stablePrefixTailSig = if (stablePrefixLen > 0) {
-                    stablePrefix.substring((stablePrefixLen - 48).coerceAtLeast(0), stablePrefixLen)
-                } else ""
-            }
-
-            // Tiny active tail (< 150 chars typically): updates ONLY the isolated `live_tail` item!
-            val tailBlocks = if (activeTail.isEmpty()) emptyList() else parseMarkdownBlocks(activeTail)
-            val baseIdx = stableBlocks.size
-            val prevBeforeTail = stableBlocks.lastOrNull()
-            liveStreamState.tailBlockRows = tailBlocks.mapIndexed { offset, block ->
-                val bIdx = baseIdx + offset
-                val prev = if (offset == 0) prevBeforeTail else tailBlocks[offset - 1]
-                val pad = when {
-                    bIdx == 0 && !showHeader -> msgTopPad
-                    bIdx == 0 -> 12.dp
-                    else -> markdownBlockTopGapDp(block, prev, muted = false, classicUi = settings.isClassicUi).dp
-                }
-                ChatListRow.AssistantBlock(
-                    messageId = msg.id,
-                    blockIndex = bIdx,
-                    block = block,
-                    topPadding = pad,
-                    isStreamingTail = offset == tailBlocks.lastIndex,
-                    searchSources = pres.sources,
-                )
-            }
-
-            val showFooter = pres.citations.isNotEmpty() || !msg.errorMessage.isNullOrBlank() || !msg.isStreaming
-            val footerChanged = showFooter != lastFooterShow ||
-                msg.errorMessage != lastFooterErr ||
-                pres.citations.size != lastFooterCitCount
-            if (footerChanged) {
-                lastFooterShow = showFooter
-                lastFooterErr = msg.errorMessage
-                lastFooterCitCount = pres.citations.size
-                val totalBlocks = stableBlocks.size + tailBlocks.size
-                liveStreamState.footerRow = if (showFooter) {
-                    ChatListRow.AssistantFooter(
-                        message = msg,
-                        presentation = pres,
-                        isLast = true,
-                        versionInfo = timelineState.value?.versions?.get(msg.id),
-                        topPadding = if (totalBlocks > 0 || showHeader) 10.dp else msgTopPad,
-                    )
-                } else null
-            }
+            liveStreamState.publish(
+                msg = targetMsg,
+                pres = buildPacedReplyPresentation(targetPres, displayedAnswerLen, displayedThoughtLen),
+                isFirst = isFirstLiveState.value,
+                locale = locale,
+                classicUi = settings.isClassicUi,
+                compactProgress = compactProgressState.value,
+                versionInfo = timelineState.value?.versions?.get(targetMsg.id),
+                hasCharCalls = liveHasCharCallsState.value,
+            )
         }
 
         // Seed initial state immediately on mount (zero flicker on Continue Reply or initial Thinking)
@@ -3154,6 +2405,10 @@ private fun ChatTimelinePane(
                         wakeChannel.trySend(Unit)
                     }
                 }
+            }
+            val metaJob = launch {
+                snapshotFlow { compactProgressState.value to liveHasCharCallsState.value }
+                    .collect { wakeChannel.trySend(Unit) }
             }
 
             try {
@@ -3224,6 +2479,7 @@ private fun ChatTimelinePane(
                     }
                 }
             } finally {
+                metaJob.cancel()
                 collectorJob.cancel()
             }
         }
@@ -3331,10 +2587,8 @@ private fun ChatTimelinePane(
             return@LaunchedEffect
         }
 
-        if (!windowState.tailAnchored || windowState.customStartIndex != null || windowState.customEndIndexExclusive != null) {
-            val prevGen = windowState.appliedWindowGeneration
-            windowState.resetToTail()
-            snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+        if (!windowState.followsTail) {
+            windowState.jumpToTail(staticMessages.size)
         }
         stickyAtBottom = true
         try {
@@ -3367,61 +2621,39 @@ private fun ChatTimelinePane(
         if (timeline == null || timeline.sessionId != activeSessionId || baseMessages.isEmpty()) {
             return@LaunchedEffect
         }
-        val targetIdx = baseMessages.indexOfFirst { it.id == targetId }
+        val targetIdx = windowState.jumpIndex(baseMessages, targetId)
         if (targetIdx < 0) {
             viewModel.consumePendingJump()
             return@LaunchedEffect
         }
-        val clauses = pendingJumpQuery?.let { SearchTokenizer.parseQuery(it)?.clauses }.orEmpty()
+        val clauses = jumpClauses
         stickyAtBottom = false
         windowState.isProgrammaticJumping = true
         jumpSettleUntilMs = System.currentTimeMillis() + 750L
         try {
             if (liveId != null && targetId == liveId) {
-                val prevGen = windowState.appliedWindowGeneration
-                windowState.resetToTail()
-                snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                windowState.jumpToTail(staticMessages.size)
                 withFrameNanos { }
                 val total = listState.layoutInfo.totalItemsCount
                 if (total > 0) listState.scrollToItem(total - 1)
             } else {
-                val curRange = computeHistoryWindow(
-                    totalCount = staticMessages.size,
-                    tailAnchored = windowState.tailAnchored,
-                    tailVisibleCount = windowState.tailVisibleCount,
-                    headVisibleCount = windowState.headVisibleCount,
-                    customStartIndex = windowState.customStartIndex,
-                    customEndIndexExclusive = windowState.customEndIndexExclusive,
-                )
+                val curRange = windowState.range(staticMessages.size)
                 if (targetIdx !in curRange.startIndex until curRange.endIndexExclusive) {
-                    val prevGen = windowState.appliedWindowGeneration
-                    windowState.jumpToCenterAround(targetIdx, staticMessages.size)
-                    snapshotFlow { windowState.appliedWindowGeneration }.first { it != prevGen }
+                    windowState.jumpToHit(targetIdx, staticMessages.size)
                 }
                 withFrameNanos { }
 
-                var rowsNow = latestStaticRowsState.value
-                var rowIdx = findBestSearchJumpRowIndex(rowsNow, targetId, clauses)
-
-                // If the searched keyword only lives inside collapsed thinking/reasoning, expand that message's thinking
-                // so we can scroll straight to the exact matched reasoning paragraph.
-                if (clauses.isNotEmpty()) {
-                    val targetMsg = baseMessages[targetIdx]
-                    val answerMatches = SearchTokenizer.matchesAllClauses(targetMsg.content, clauses)
-                    val thoughtMatches = !answerMatches && SearchTokenizer.matchesAllClauses(targetMsg.reasoning, clauses)
-                    if (thoughtMatches && disclosureOverrides[targetId] != ThinkingDisplayMode.EXPANDED && !settings.alwaysExpandThinking) {
-                        disclosureOverrides[targetId] = ThinkingDisplayMode.EXPANDED
-                        disclosureVersion += 1
-                        withFrameNanos { }
-                        withFrameNanos { }
-                        rowsNow = latestStaticRowsState.value
-                        rowIdx = findBestSearchJumpRowIndex(rowsNow, targetId, clauses)
-                    }
+                val targetMsg = baseMessages[targetIdx]
+                if (shouldExpandSearchThought(targetMsg, clauses, settings.alwaysExpandThinking, disclosureOverrides[targetId])) {
+                    disclosureOverrides[targetId] = ThinkingDisplayMode.EXPANDED
+                    disclosureVersion += 1
+                    withFrameNanos { }
+                    withFrameNanos { }
                 }
 
+                val rowsNow = latestStaticRowsState.value
+                val rowIdx = findBestSearchJumpRowIndex(rowsNow, targetId, clauses)
                 if (rowIdx >= 0) {
-                    val minTopMarginPx = with(density) { 24.dp.roundToPx() }
-                    val maxRestingBottomPx = with(density) { 180.dp.roundToPx() }
                     val targetRowKey = rowsNow[rowIdx].key
                     val headerSlots = if (latestHiddenBeforeState.value > 0) 1 else 0
                     val lazyIdx = (rowIdx + headerSlots).coerceAtLeast(0)
@@ -3431,38 +2663,31 @@ private fun ChatTimelinePane(
                     // (cap afterContentPadding so a dismissing sidebar IME never skews the center upward!)
                     val initInfo = listState.layoutInfo
                     val initFullH = (initInfo.viewportEndOffset - initInfo.viewportStartOffset).coerceAtLeast(0)
-                    val initRestingBottom = initInfo.afterContentPadding.coerceAtMost(maxRestingBottomPx)
-                    val initUsableH = (initFullH - initInfo.beforeContentPadding - initRestingBottom).coerceAtLeast(0)
-                    val estimatedCenterOffset = if (initUsableH > 0) {
-                        -((initUsableH * 0.42f).toInt().coerceAtLeast(minTopMarginPx))
-                    } else {
-                        -minTopMarginPx
-                    }
-                    listState.scrollToItem(lazyIdx, scrollOffset = estimatedCenterOffset)
+                    val estimatedCenterOffset = density.estimatedSearchOffset(
+                        initFullH, initInfo.beforeContentPadding, initInfo.afterContentPadding,
+                    )
+                    listState.centerSearchRow(lazyIdx, targetRowKey, estimatedCenterOffset)
 
                     // Wait 2 frames for newly composed Markdown blocks & drawer/IME layout to settle,
                     // then center using the paragraph's EXACT measured pixel height!
                     withFrameNanos { }
                     withFrameNanos { }
                     val settledRows = latestStaticRowsState.value
-                    val settledRowIdx = findBestSearchJumpRowIndex(settledRows, targetId, clauses)
+                    // The static row builder returns a new list when the displayed blocks change.
+                    val settledRowIdx = if (settledRows === rowsNow) rowIdx
+                        else findBestSearchJumpRowIndex(settledRows, targetId, clauses)
                     if (settledRowIdx >= 0) {
                         val settledKey = settledRows[settledRowIdx].key
                         val settledHeaderSlots = if (latestHiddenBeforeState.value > 0) 1 else 0
                         val settledLazyIdx = (settledRowIdx + settledHeaderSlots).coerceAtLeast(0)
                         val info = listState.layoutInfo
                         val fullH = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(0)
-                        val restingBottom = info.afterContentPadding.coerceAtMost(maxRestingBottomPx)
-                        val usableH = (fullH - info.beforeContentPadding - restingBottom).coerceAtLeast(0)
                         val measuredItem = info.visibleItemsInfo.firstOrNull { it.key == settledKey }
                             ?: info.visibleItemsInfo.firstOrNull { it.index == settledLazyIdx }
-                        val exactCenterOffset = if (usableH > 0) {
-                            val itemH = measuredItem?.size ?: (usableH / 6)
-                            -(((usableH - itemH) / 2).coerceAtLeast(minTopMarginPx))
-                        } else {
-                            -minTopMarginPx
-                        }
-                        listState.scrollToItem(settledLazyIdx, scrollOffset = exactCenterOffset)
+                        val exactCenterOffset = density.measuredSearchOffset(
+                            fullH, info.beforeContentPadding, info.afterContentPadding, measuredItem?.size,
+                        )
+                        listState.centerSearchRow(settledLazyIdx, settledKey, exactCenterOffset)
                         blinkingRowKey = settledKey
                         blinkTriggerToken += 1L
                     } else {
@@ -3480,12 +2705,12 @@ private fun ChatTimelinePane(
     }
 
     // Automatically expand earlier history pages when scrolling near the top of the current window.
-    // Tracks (firstIdx, isScrollInProgress, isExpandingHistory) and waits out any post-jump settle window
+    // Tracks the first row, gesture and pending page anchor and waits out any post-jump settle window
     // so reaching index 0 during a search-jump settle NEVER drops the expansion trigger!
     LaunchedEffect(activeSessionId, hiddenBeforeCount, initialBottomSettled) {
         if (hiddenBeforeCount <= 0 || !initialBottomSettled) return@LaunchedEffect
         snapshotFlow {
-            Triple(listState.firstVisibleItemIndex, listState.isScrollInProgress, isExpandingHistory)
+            Triple(listState.firstVisibleItemIndex, listState.isScrollInProgress, pendingPageAnchor != null)
         }.collect { (firstIdx, _, expanding) ->
             if (firstIdx <= 3 && !expanding && !windowState.isProgrammaticJumping && liveHiddenBeforeState.value > 0) {
                 val settleWait = jumpSettleUntilMsState.value - System.currentTimeMillis()
@@ -3493,7 +2718,7 @@ private fun ChatTimelinePane(
                     kotlinx.coroutines.delay(settleWait + 16L)
                 }
                 if (listState.firstVisibleItemIndex <= 3 &&
-                    !isExpandingHistory &&
+                    pendingPageAnchor == null &&
                     !windowState.isProgrammaticJumping &&
                     liveHiddenBeforeState.value > 0
                 ) {
@@ -3509,9 +2734,9 @@ private fun ChatTimelinePane(
         snapshotFlow {
             val info = listState.layoutInfo
             val lastIdx = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            Triple(lastIdx, info.totalItemsCount, listState.isScrollInProgress)
-        }.collect { (lastIdx, total, _) ->
-            if (total > 0 && lastIdx >= total - 5 && !windowState.isProgrammaticJumping && liveHiddenAfterState.value > 0) {
+            Triple(lastIdx, info.totalItemsCount, pendingPageAnchor != null)
+        }.collect { (lastIdx, total, moving) ->
+            if (!moving && total > 0 && lastIdx >= total - 5 && !windowState.isProgrammaticJumping && liveHiddenAfterState.value > 0) {
                 val settleWait = jumpSettleUntilMsState.value - System.currentTimeMillis()
                 if (settleWait > 0L) {
                     kotlinx.coroutines.delay(settleWait + 16L)
@@ -3520,6 +2745,7 @@ private fun ChatTimelinePane(
                 val lastNow = infoNow.visibleItemsInfo.lastOrNull()?.index ?: -1
                 if (infoNow.totalItemsCount > 0 &&
                     lastNow >= infoNow.totalItemsCount - 5 &&
+                    pendingPageAnchor == null &&
                     !windowState.isProgrammaticJumping &&
                     liveHiddenAfterState.value > 0
                 ) {
@@ -3626,10 +2852,7 @@ private fun ChatTimelinePane(
                                 records = charCalls,
                                 extractingCharacterId = studioState.extractingMemoryCharacterId,
                                 onExtractMemoryFromRecord = { rec ->
-                                    viewModel.extractCharacterMemoriesFromActiveSession(
-                                        rec.characterId,
-                                        "【情境】${rec.promptToCharacter}\n【${rec.characterName}回应】${rec.characterReply}",
-                                    )
+                                    viewModel.extractCharacterMemoriesFromInvocationRecord(rec)
                                 },
                             )
                         }
@@ -3749,6 +2972,7 @@ private fun ChatTimelinePane(
                                 onCitationClick = if (row.searchSources.isNotEmpty()) {
                                     { citationIndex -> onOpenSources(row.searchSources, citationIndex) }
                                 } else null,
+                                onOpenUrl = onOpenUrl,
                             )
                         }
                     }
@@ -3866,6 +3090,7 @@ private fun ChatTimelinePane(
                             onOpenBilling(estimate)
                         },
                         onOpenSources = onOpenSources,
+                        onOpenUrl = onOpenUrl,
                         onRegenerate = {
                             activeCharacterActionBubbleKey = null
                             if (row.isLastMessage && !isGenerating) {
@@ -4293,10 +3518,7 @@ private fun ChatTimelinePane(
                                     records = liveCalls,
                                     extractingCharacterId = studioState.extractingMemoryCharacterId,
                                     onExtractMemoryFromRecord = { rec ->
-                                        viewModel.extractCharacterMemoriesFromActiveSession(
-                                            rec.characterId,
-                                            "【情境】${rec.promptToCharacter}\n【${rec.characterName}回应】${rec.characterReply}",
-                                        )
+                                        viewModel.extractCharacterMemoriesFromInvocationRecord(rec)
                                     },
                                 )
                             }
@@ -4384,8 +3606,8 @@ private fun ChatTimelinePane(
 }
 
 /**
- * Counts how many subsequent conversation rounds lie after [messageId] on the active visible timeline.
- * Returns 0 when [messageId] is the newest message (so normal 1-tap regeneration stays frictionless).
+ * 统计当前可见时间线中位于 [messageId] 之后的用户提问轮数。
+ * 若 [messageId] 已是最新消息则返回 `0`（保持单次点击无阻尼重生成）；若其后存在历史轮次则返回至少 `1` 以触发新分支折叠确认弹窗。
  */
 internal fun countFollowingRoundsAfter(messages: List<ChatMessage>, messageId: String): Int {
     val idx = messages.indexOfFirst { it.id == messageId }
@@ -4397,6 +3619,9 @@ internal fun countFollowingRoundsAfter(messages: List<ChatMessage>, messageId: S
     return userTurns.coerceAtLeast(1)
 }
 
+/**
+ * 底部上滑新建对话蓄力胶囊指示器：实时展示环形进度弧，蓄力达标且驻留满 `180ms` 后弹性切换为高亮「松手创建新对话」状态。
+ */
 @Composable
 private fun PullUpNewChatPill(
     rawPullProvider: () -> Float,
@@ -4511,6 +3736,9 @@ private fun PullUpNewChatPill(
 
 // MARK: - Authentic Nuwa Floating Header Bar (Left Circle | Plain Title | Right Glass Capsule)
 
+/**
+ * 悬浮毛玻璃聊天顶栏：左侧边栏圆形按钮，中部支持双击滚顶与角色「对方正在输入...」副标题的会话标题，右侧聚合上下文压力环、TTS 静音开关与新建对话胶囊。
+ */
 @Composable
 private fun NuwaFloatingHeader(
     isWide: Boolean,
@@ -4696,6 +3924,9 @@ private fun NuwaFloatingHeader(
     }
 }
 
+/**
+ * 自绘圆弧对话气泡加号矢量图标（对齐 iOS `plus.bubble` 线条比例）。
+ */
 @Composable
 private fun NuwaNewChatBubbleIcon(
     tint: Color,
@@ -4743,6 +3974,9 @@ private fun NuwaNewChatBubbleIcon(
 
 // MARK: - Authentic Nuwa Welcome Screen (46dp Rounded Logo + Greeting)
 
+/**
+ * 标准空白会话居中欢迎视图（圆角 Nuwa 品牌图标 + 多语言问候语，自动避让顶栏与输入区高度）。
+ */
 @Composable
 private fun AuthenticWelcomeView(
     locale: AppLocale,
@@ -4785,6 +4019,9 @@ private fun AuthenticWelcomeView(
     }
 }
 
+/**
+ * 历史数据库或单会话读取异常时的居中状态提示与重试按钮组件。
+ */
 @Composable
 private fun CenterStatusMessage(
     title: String,
@@ -4819,6 +4056,9 @@ private fun CenterStatusMessage(
 
 // MARK: - User Message Row (Uneven 22/22/22/6dp Bubble + Inline Editor + Attachments + Branch Switcher)
 
+/**
+ * 用户消息行组件：渲染附件缩略图条（超过 4 个自动切换 `LazyRow`）、不对称圆角气泡（支持搜索命中闪烁高亮与角色私聊模式长按复制）、行内重编辑框以及分支切换/复制/编辑工具栏。
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun UserMessageRow(
@@ -5016,6 +4256,9 @@ private fun UserMessageRow(
     }
 }
 
+/**
+ * 用户消息气泡上方的单个附件预览块：图片采用固定尺寸占位 + 异步缩略图加载防止多图会话横向抖动，非图片文件展示文件名与格式化大小。
+ */
 @Composable
 private fun MessageAttachmentPreview(
     file: FileAttachment,
@@ -5081,6 +4324,9 @@ private fun MessageAttachmentPreview(
     }
 }
 
+/**
+ * 用户历史消息行内重编辑器：允许修改提问文本并重新提交生成新对话分支（含附件时允许纯附件空文本提交）。
+ */
 @Composable
 private fun InlineUserMessageEditor(
     initialText: String,
@@ -5183,6 +4429,10 @@ private fun InlineUserMessageEditor(
 
 // MARK: - Assistant Footer Row (Citations, Error Banner, Sources, Disclaimer, Actions)
 
+/**
+ * 助手消息尾部组件：聚合展示联网引用胶囊条、带快捷修复入口（`401` 更换 Key / `402` 充值 / 继续生成 / 重试）的错误横幅、
+ * 搜索来源汇总按钮、AI 免责声明，以及复制、TTS 朗读、单轮计费预估、分支切换、截断续写与重新生成操作栏。
+ */
 @Composable
 private fun AssistantFooterRow(
     message: ChatMessage,
@@ -5559,382 +4809,6 @@ private fun AssistantFooterRow(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-// MARK: - Character 1v1 Messenger Bubbles (LINE / WeChat Multi-Bubble + Typing Indicator)
-
-private val CHARACTER_BUBBLE_MD_REGEX = Regex("""(\*\*|__|`|~~|\[.+]\(.+\)|^\s*(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\|))""", RegexOption.MULTILINE)
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun CharacterBubbleRow(
-    row: ChatListRow.CharacterBubble,
-    character: CharacterCard?,
-    settings: AppSettings,
-    locale: AppLocale,
-    isGenerating: Boolean,
-    speakingMessageId: String?,
-    showActions: Boolean,
-    blinkAlphaProvider: (() -> Float)?,
-    onTapAvatar: () -> Unit = {},
-    onTapBubble: () -> Unit,
-    onLongPressBubble: () -> Unit,
-    onCopyBubble: () -> Unit,
-    onToggleSpeak: () -> Unit,
-    onOpenBilling: (ReplyBillingEstimate) -> Unit,
-    onOpenSources: (List<WebSearchResultItem>, Int?) -> Unit,
-    onRegenerate: () -> Unit,
-) {
-    val palette = LocalNuwaPalette.current
-    val context = LocalContext.current
-    val avatarSize = 34.dp
-    val charName = character?.name?.ifBlank { "角色" } ?: "角色"
-    val charPreset = character?.avatarPreset ?: CharacterAvatarPreset.INK_SWORD
-    val charAvatarUri = character?.avatarUri
-
-    val bubbleShape = remember(row.isFirstInGroup, row.isLastInGroup) {
-        when {
-            row.isFirstInGroup && row.isLastInGroup -> RoundedCornerShape(
-                topStart = 6.dp,
-                topEnd = 18.dp,
-                bottomStart = 18.dp,
-                bottomEnd = 18.dp,
-            )
-            row.isFirstInGroup -> RoundedCornerShape(
-                topStart = 6.dp,
-                topEnd = 18.dp,
-                bottomStart = 12.dp,
-                bottomEnd = 18.dp,
-            )
-            row.isLastInGroup -> RoundedCornerShape(
-                topStart = 12.dp,
-                topEnd = 18.dp,
-                bottomStart = 18.dp,
-                bottomEnd = 18.dp,
-            )
-            else -> RoundedCornerShape(
-                topStart = 12.dp,
-                topEnd = 18.dp,
-                bottomStart = 12.dp,
-                bottomEnd = 18.dp,
-            )
-        }
-    }
-
-    val appearAnim = remember(row.key) { Animatable(if (row.isLiveAppear) 0f else 1f) }
-    LaunchedEffect(row.key, row.isLiveAppear) {
-        if (row.isLiveAppear && appearAnim.value < 1f) {
-            appearAnim.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = 0.78f,
-                    stiffness = 520f,
-                ),
-            )
-        }
-    }
-
-    val bubbleBg = if (palette.isDark) palette.drawerCardFill else palette.sheetBg
-    val hasSources = row.presentation.sources.isNotEmpty()
-    val hasMarkdown = remember(row.text, hasSources) {
-        hasSources || CHARACTER_BUBBLE_MD_REGEX.containsMatchIn(row.text)
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = row.topPadding),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(end = 44.dp),
-            verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.Start,
-        ) {
-            if (row.isFirstInGroup) {
-                CharacterAvatarBadge(
-                    name = charName,
-                    preset = charPreset,
-                    avatarUri = charAvatarUri,
-                    size = avatarSize,
-                    modifier = Modifier
-                        .padding(top = 1.dp)
-                        .clip(CircleShape)
-                        .clickable(enabled = character != null, onClick = onTapAvatar),
-                )
-            } else {
-                Spacer(modifier = Modifier.width(avatarSize))
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-
-            Box(
-                modifier = Modifier
-                    .graphicsLayer {
-                        val p = appearAnim.value
-                        if (p < 0.999f) {
-                            alpha = p.coerceIn(0f, 1f)
-                            val sc = 0.94f + 0.06f * p
-                            scaleX = sc
-                            scaleY = sc
-                            translationY = (1f - p) * 6.dp.toPx()
-                            transformOrigin = TransformOrigin(0f, 0.5f)
-                        }
-                    }
-                    .clip(bubbleShape)
-                    .background(bubbleBg, bubbleShape)
-                    .border(0.6.dp, palette.controlBorder, bubbleShape)
-                    .then(
-                        if (blinkAlphaProvider != null) {
-                            Modifier.drawBehind {
-                                val a = blinkAlphaProvider()
-                                if (a > 0.004f) {
-                                    drawRect(
-                                        color = palette.brand.copy(alpha = (if (palette.isDark) 0.28f else 0.18f) * a),
-                                    )
-                                }
-                            }
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .combinedClickable(
-                        onClick = onTapBubble,
-                        onLongClick = onLongPressBubble,
-                    )
-                    .padding(horizontal = 13.5.dp, vertical = 9.5.dp),
-            ) {
-                if (hasMarkdown) {
-                    val blocks = remember(row.text) { parseMarkdownBlocksCached(row.text) }
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        blocks.forEachIndexed { idx, block ->
-                            RenderNuwaMdBlock(
-                                block = block,
-                                baseTextSizeSp = 15.5f,
-                                textColor = palette.labelPrimary,
-                                selectable = false,
-                                isStreamingTail = row.isStreamingTail && idx == blocks.lastIndex,
-                                validCitationCount = row.presentation.sources.size,
-                                onCitationClick = if (hasSources) {
-                                    { citationIdx -> onOpenSources(row.presentation.sources, citationIdx) }
-                                } else null,
-                            )
-                        }
-                    }
-                } else {
-                    AdaptiveNuwaText(
-                        text = row.text,
-                        baseTextSizeSp = 15.5f,
-                        color = palette.labelPrimary,
-                        selectable = false,
-                    )
-                }
-            }
-        }
-
-        if (row.isLastInGroup && !row.message.isStreaming && hasSources) {
-            Box(modifier = Modifier.padding(start = avatarSize + 8.dp)) {
-                SearchSourcesSummaryButton(
-                    results = row.presentation.sources,
-                    locale = locale,
-                    onClick = { onOpenSources(row.presentation.sources, null) },
-                )
-            }
-        }
-
-        // Sleek compact action bar revealed ONLY on long-press (zero clutter in resting chat view!)
-        AnimatedVisibility(
-            visible = showActions && !row.message.isStreaming,
-            enter = fadeIn(tween(140)) + slideInVertically(tween(140)) { -it / 3 },
-            exit = fadeOut(tween(110)),
-        ) {
-            val billingEstimate = remember(
-                row.message.usage,
-                row.message.model,
-                row.message.billingSource,
-                row.message.createdAt,
-                row.message.thinkingEnabled,
-                settings.authMode,
-                settings.apiProtocol,
-                settings.apiBaseUrl,
-                settings.apiModel,
-            ) {
-                ReplyBilling.estimateForMessage(row.message, settings)
-            }
-            val isSpeakingThis = speakingMessageId == row.message.id
-            Row(
-                modifier = Modifier
-                    .padding(start = avatarSize + 8.dp)
-                    .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .clickable {
-                            copyToClipboard(context, row.text)
-                            onCopyBubble()
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制气泡", tint = palette.labelSecondary, modifier = Modifier.size(15.dp))
-                }
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onToggleSpeak),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (isSpeakingThis) Icons.Rounded.StopCircle else Icons.AutoMirrored.Rounded.VolumeUp,
-                        contentDescription = "朗读",
-                        tint = if (isSpeakingThis) palette.brandText else palette.labelSecondary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-                if (billingEstimate != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable { onOpenBilling(billingEstimate) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CoinsOutlineIcon(tint = palette.labelSecondary, modifier = Modifier.size(15.dp))
-                    }
-                }
-                if (row.isLastMessage && !isGenerating) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onRegenerate),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "重新生成", tint = palette.labelSecondary, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * LINE / iMessage-style animated `...` typing bubble shown while the character is thinking silently
- * or composing the next message segment. Driven purely via `graphicsLayer` at 120fps.
- */
-@Composable
-private fun CharacterTypingBubbleRow(
-    character: CharacterCard?,
-    showAvatar: Boolean,
-    topPadding: Dp,
-    searchStatusLabel: String? = null,
-    onTapAvatar: () -> Unit = {},
-) {
-    val palette = LocalNuwaPalette.current
-    val avatarSize = 34.dp
-    val charName = character?.name?.ifBlank { "角色" } ?: "角色"
-    val charPreset = character?.avatarPreset ?: CharacterAvatarPreset.INK_SWORD
-    val charAvatarUri = character?.avatarUri
-
-    val bubbleShape = remember(showAvatar) {
-        if (showAvatar) {
-            RoundedCornerShape(topStart = 6.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
-        } else {
-            RoundedCornerShape(topStart = 12.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
-        }
-    }
-    val bubbleBg = if (palette.isDark) palette.drawerCardFill else palette.sheetBg
-    val dotColor = palette.labelTertiary
-
-    val infiniteTransition = rememberInfiniteTransition(label = "lineTypingBubble")
-    val phase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1050, easing = androidx.compose.animation.core.LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "lineTypingPhase",
-    )
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = topPadding),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Start,
-    ) {
-        if (showAvatar) {
-            CharacterAvatarBadge(
-                name = charName,
-                preset = charPreset,
-                avatarUri = charAvatarUri,
-                size = avatarSize,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable(enabled = character != null, onClick = onTapAvatar),
-            )
-        } else {
-            Spacer(modifier = Modifier.width(avatarSize))
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-
-        Row(
-            modifier = Modifier
-                .heightIn(min = 38.dp)
-                .clip(bubbleShape)
-                .background(bubbleBg, bubbleShape)
-                .border(0.6.dp, palette.controlBorder, bubbleShape)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (!searchStatusLabel.isNullOrBlank()) {
-                Icon(
-                    imageVector = Icons.Rounded.Language,
-                    contentDescription = null,
-                    tint = palette.brandText,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = searchStatusLabel,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = palette.labelSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            for (idx in 0 until 3) {
-                Box(
-                    modifier = Modifier
-                        .size(6.5.dp)
-                        .graphicsLayer {
-                            // Staggered smooth wave like LINE / iMessage typing dots
-                            val local = ((phase - idx * 0.16f) % 1f + 1f) % 1f
-                            val wave = if (local < 0.56f) {
-                                sin((local / 0.56f) * PI).toFloat()
-                            } else {
-                                0f
-                            }
-                            translationY = -wave * 3.8.dp.toPx()
-                            alpha = 0.36f + 0.64f * wave
-                            val sc = 0.90f + 0.14f * wave
-                            scaleX = sc
-                            scaleY = sc
-                        }
-                        .clip(CircleShape)
-                        .background(dotColor, CircleShape),
-                )
             }
         }
     }

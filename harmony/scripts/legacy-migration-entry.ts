@@ -1,3 +1,10 @@
+/**
+ * 模块职责：注入到旧版 WebView 源域上下文中的只读数据迁移桥接入口脚本（`window.nuwaLegacyMigration`），负责读取 `localStorage` 白名单偏好及 `IndexedDB`（`chat-demo`）历史会话/图片/文档附件，并打包为 v3 ZIP 归档按分片 Base64 回传给 ArkTS 原生层。
+ * 调用链与依赖：构建期由 `harmony/scripts/stage-legacy-migration.mjs`（esbuild IIFE 打包）编译为 `rawfile/migration/legacy-migration.js`，运行期由原生迁移 WebView 注入并轮询调用；下游复用 `chat-demo/src/services/chat/history/*` 归档格式化与 ZIP 写入器。
+ * 核心约束：
+ * 1. 严格只读检查：打开 `IndexedDB` 若触发 `onupgradeneeded` 意味着旧库不存在，必须立即 `abort()` 事务并静默返回 `null`，绝不在迁移探测期间新建空数据库或改动旧版数据。
+ * 2. 仅导出 `ALLOWED_SETTINGS_KEYS` 显式白名单内的偏好项；图片原件随会话打入 ZIP，非图片文档单独登记至 `documentEntries` 供宿主按索引分片拉取（通过递增 `readGeneration` 丢弃并发过期切片回调）。
+ */
 import { EXPORT_FORMAT_VERSION, type Manifest, type SessionIndexEntry } from '../../chat-demo/src/services/chat/history/format.js'
 import { INDEX_PATH, MANIFEST_PATH, imagePath, sessionPath } from '../../chat-demo/src/services/chat/history/paths.js'
 import { toIndexEntry, toSessionFile } from '../../chat-demo/src/services/chat/history/toArchive.js'
@@ -159,6 +166,7 @@ let documentEntries: LegacyDocumentEntry[] = []
 let prepareStarted = false
 let readGeneration = 0
 
+/** 执行一次性旧版 `localStorage` 与 `IndexedDB` 扫描，在内存中组装迁移 ZIP 归档与独立文档列表并更新 `statusState`。 */
 async function runPrepare(): Promise<void> {
   const settings = readAllowedSettings()
   const db = await openExistingDatabase()
@@ -265,6 +273,7 @@ async function runPrepare(): Promise<void> {
   }
 }
 
+/** 暴露在 `window.nuwaLegacyMigration` 上供 HarmonyOS ArkTS 宿主通过 `runJavaScript` 轮询调用的跨端迁移桥接协议。 */
 interface NuwaLegacyMigrationBridge {
   prepare: () => void
   status: () => string
@@ -281,7 +290,8 @@ const bridge: NuwaLegacyMigrationBridge = {
     void runPrepare().catch(() => {
       archiveBlob = null
       documentEntries = []
-      statusState = { state: 'error', size: 0, settings: {}, pins: [], documents: 0 }
+      prepareStarted = false
+      statusState = { state: 'error', size: 0, settings: readAllowedSettings(), pins: [], documents: 0 }
     })
   },
   status() {

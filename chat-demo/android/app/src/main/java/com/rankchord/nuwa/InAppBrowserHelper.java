@@ -31,9 +31,14 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * In-app external link pre-warming and instant browser launcher.
- * Uses Xiaomi MiCT SDK via reflection when bundled & configured, and seamlessly
- * falls back to AndroidX Custom Tabs (Xiaomi Browser / OEM Browser / Chrome).
+ * 模块职责：应用内外部链接预热（URL Pre-warming）与即时浏览器启动器（单例）。
+ * 调用链与依赖：上游由 {@link MainActivity#onCreate} 初始化，并由 {@link DeepSeekMigrationPlugin} 的
+ * prepareExternalUrls / openExternalUrl / getSpeechEngineInfo 调用；下游优先在小米机型上通过反射接入小米 MiCT SDK，
+ * 并无缝降级至 AndroidX Custom Tabs（OEM 浏览器或 Chrome）及系统 ACTION_VIEW Intent。
+ * 核心约束：
+ * 1. prewarmedUrls 采用容量上限 64 的同步 LRU 集合去重，单次最多预热 4 个 http(s) 链接，防止过度占用浏览器后台内存；
+ * 2. 严格校验仅允许 http:// 与 https:// 协议进入预热或打开流程，拒绝任意自定义 Scheme 注入；
+ * 3. 所有反射调用与 CustomTabsService 绑定异常均做全捕获降级，保证无 Custom Tabs 服务的精简系统仍能打开外链。
  */
 final class InAppBrowserHelper {
     private static final InAppBrowserHelper INSTANCE = new InAppBrowserHelper();
@@ -81,10 +86,12 @@ final class InAppBrowserHelper {
 
     private InAppBrowserHelper() {}
 
+    /** 获取全局唯一的外链浏览器管理实例。 */
     static InAppBrowserHelper getInstance() {
         return INSTANCE;
     }
 
+    /** 幂等初始化小米 MiCT（若满足条件）并绑定系统最佳 Custom Tabs 服务。 */
     synchronized void init(Context context) {
         if (initialized || context == null) {
             return;
@@ -95,6 +102,7 @@ final class InAppBrowserHelper {
         bindStandardCustomTabs(appCtx);
     }
 
+    /** 返回当前生效的外链打开模式标识（"mict" / "custom-tabs" / "system"）。 */
     String getMode() {
         if (mictHelper != null && mictReady) {
             return "mict";
@@ -105,6 +113,7 @@ final class InAppBrowserHelper {
         return "system";
     }
 
+    /** 返回当前绑定的目标浏览器包名（无绑定时返回空串）。 */
     String getProviderPackage() {
         if (mictHelper != null && mictReady) {
             return "com.android.browser";
@@ -112,6 +121,7 @@ final class InAppBrowserHelper {
         return customTabsPkg != null ? customTabsPkg : "";
     }
 
+    /** 对尚未预热过的 http(s) 链接执行单批最多 4 条的浏览器连接与渲染预热（MiCT prepare + CustomTabs mayLaunchUrl）。 */
     void prepareUrls(Context context, List<String> urls) {
         if (context == null || urls == null || urls.isEmpty()) {
             return;
@@ -163,6 +173,7 @@ final class InAppBrowserHelper {
         }
     }
 
+    /** 按当前明暗主题配色以应用内 Custom Tab（或 MiCT / 系统浏览器降级）打开指定 http(s) 链接。 */
     void openUrl(Activity activity, String url, boolean dark) {
         if (activity == null || !isHttpUrl(url)) {
             return;
@@ -211,6 +222,7 @@ final class InAppBrowserHelper {
         }
     }
 
+    /** 在小米设备上读取 Manifest 元数据并通过反射初始化与鉴权 MiCT CustomTabsHelper。 */
     private void tryInitXiaomiMict(Context appCtx) {
         if (OemSpeechHelper.detectBrand() != OemSpeechHelper.Brand.XIAOMI) {
             return;
@@ -265,6 +277,7 @@ final class InAppBrowserHelper {
         }
     }
 
+    /** 从 AndroidManifest application meta-data 中读取小米应用标识 com.xiaomi.xms.APP_ID。 */
     private static String readXiaomiAppId(Context context) {
         try {
             ApplicationInfo ai = context.getPackageManager().getApplicationInfo(
@@ -282,6 +295,7 @@ final class InAppBrowserHelper {
         return "";
     }
 
+    /** 解析最佳支持 Custom Tabs 协议的浏览器包名并发起后台 Service 绑定与 warmup。 */
     private void bindStandardCustomTabs(Context appCtx) {
         customTabsPkg = resolveBestCustomTabsPackage(appCtx);
         if (customTabsPkg != null && !customTabsPkg.isEmpty() && !serviceBound) {
@@ -293,6 +307,7 @@ final class InAppBrowserHelper {
         }
     }
 
+    /** 尝试通过小米 MiCT 反射接口打开目标链接，失败时返回 false 以便回退至标准 Custom Tabs。 */
     private boolean tryOpenWithMict(Activity activity, Uri uri, CustomTabsIntent customTabsIntent) {
         try {
             Class<?> helperClass = mictHelper.getClass();
@@ -321,6 +336,7 @@ final class InAppBrowserHelper {
         return false;
     }
 
+    /** 按 OEM 品牌偏好、系统默认浏览器与已安装 CustomTabsService 列表决策最优浏览器包名。 */
     private static String resolveBestCustomTabsPackage(Context context) {
         PackageManager pm = context.getPackageManager();
         Intent activityIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.example.com"));
@@ -370,6 +386,7 @@ final class InAppBrowserHelper {
         return supporting.iterator().next();
     }
 
+    /** 返回各手机品牌对应的首选浏览器包名优先级列表。 */
     private static List<String> getPreferredBrowsersForBrand(OemSpeechHelper.Brand brand) {
         switch (brand) {
             case XIAOMI:
@@ -389,6 +406,7 @@ final class InAppBrowserHelper {
         }
     }
 
+    /** 校验字符串是否为合法的 http:// 或 https:// 协议前缀。 */
     private static boolean isHttpUrl(String url) {
         return url != null && (url.startsWith("https://") || url.startsWith("http://"));
     }

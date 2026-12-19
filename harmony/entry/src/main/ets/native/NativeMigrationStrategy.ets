@@ -1,8 +1,22 @@
+/**
+ * 模块职责：定义 DeepSeek 网页端历史迁移的执行意图数据结构，并生成注入 `https://chat.deepseek.com` 的自动化设置导航与历史导出触发 JS 脚本。
+ * 调用链与依赖：上游由 `NativeDataSettings.ets`（用户选择迁移模式）及迁移 WebView 容器调用；注入脚本在网页内通过 `window.HarmonyMigrationBridge` 回调通知原生层等待导出或超时。
+ * 核心约束：
+ * 1. 严格 Origin 自锁与危险按钮隔离：注入脚本首行强校验 `location.origin === 'https://chat.deepseek.com'`，并在文本检索器 `findVisibleByText` 中开启 `excludeDanger` 显式排除“删除 / Delete”按钮，杜绝 DOM 改版误点删库风险。
+ * 2. 有界轮询防死循环：以 700ms 为周期驱动状态机（汉堡菜单/个人栏 -> 系统设置 -> 数据管理 -> 重新导出/导出 -> 确认 -> 下载），未触发导出限时 30 拍、等待服务端打包限时 260 拍，超时自动清理定时器并回调原生层。
+ */
+
+/** 用户选择的 DeepSeek 网页历史迁移策略意图（是否清理既有登录态切换账号、是否强制重新打包导出最新记录）。 */
 export interface NativeMigrationIntent {
   clearSession: boolean;
   forceReExport: boolean;
 }
 
+/**
+ * 构造注入官方 DeepSeek 对话网页的自动化历史数据导出脚本字符串。
+ * @param manualTrigger 是否由用户手动点击按钮触发（为 `true` 时先重置上一轮挂起定时器与运行锁）
+ * @param forceReExport 当页面已存在旧的“下载”按钮时，是否优先点击“重新导出”获取最新历史
+ */
 export function buildNativeMigrationExportScript(manualTrigger: boolean, forceReExport: boolean): string {
   const resetJs = manualTrigger
     ? "if (window.__dsappAutoExportTimer) { clearInterval(window.__dsappAutoExportTimer); window.__dsappAutoExportTimer = null; } window.__dsappAutoExportRunning = false;"

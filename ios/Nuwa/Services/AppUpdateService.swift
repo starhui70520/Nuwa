@@ -1,6 +1,12 @@
+/// 模块职责：App Store 官方版本检查服务（`AppUpdateService`）与前后台周期性更新提示编排器（`AppUpdateMonitor`）。
+/// 调用链与依赖：由 `NuwaApp` 生命周期驱动 `start()`、`handleForegroundActive()` 与 `handleBackground()`，内部通过 StoreKit `Storefront.current` 与 `StorefrontLookup` 构造符合审核规范的苹果官方 Lookup 请求。
+/// 核心约束与不变量：后台每 30 分钟的静默轮询（`promptOnFound: false`）仅写入本地缓存而绝不中途打断用户正在进行的聊天，留待下次冷启动或前台恢复（节流 10 分钟）时展示；用户点击“稍后再说”对同一版本号静默免打扰 6 小时。
+
 import Foundation
 import SwiftUI
+import StoreKit
 
+/// App Store 版本检测对比结果模型。
 struct AppUpdateResult: Codable, Equatable {
     let currentVersion: String
     let buildNumber: String
@@ -34,6 +40,7 @@ final class AppUpdateMonitor: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var started = false
 
+    /// 应用首次进入活动场景时启动更新监控：优先尝试展示未处于免打扰期且仍高于当前包版本的本地缓存更新，随后执行一次静默检查并开启后台轮询。
     func start() {
         guard !started else { return }
         started = true
@@ -42,6 +49,7 @@ final class AppUpdateMonitor: ObservableObject {
         startPollLoop()
     }
 
+    /// 应用从后台切回前台活跃态时触发：展示已缓存的新版本提示，若距上次自动检查已满 10 分钟则补发一次检查并重启轮询循环。
     func handleForegroundActive() {
         guard started else {
             start()
@@ -55,11 +63,13 @@ final class AppUpdateMonitor: ObservableObject {
         startPollLoop()
     }
 
+    /// 应用退入后台时立即取消定时轮询任务以节省电量与网络唤醒。
     func handleBackground() {
         pollTask?.cancel()
         pollTask = nil
     }
 
+    /// 关闭当前更新弹窗并将对应目标版本号记入 6 小时免打扰（Snooze）窗口。
     func dismissPrompt() {
         if let version = pendingPrompt?.latestVersion {
             markDismissed(version)
@@ -144,6 +154,7 @@ final class AppUpdateMonitor: ObservableObject {
     }
 }
 
+/// 封装当前包版本信息读取、苹果官方 App Store Lookup 查询与语义化版本号比较的无状态服务。
 enum AppUpdateService {
     static var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.31"
@@ -161,7 +172,11 @@ enum AppUpdateService {
     static func checkAppStoreUpdate() async throws -> AppUpdateResult {
         let current = currentVersion
         let build = buildNumber
-        guard let url = URL(string: "https://itunes.apple.com/lookup?bundleId=\(bundleIdentifier)&country=cn") else {
+        let currentStorefront = await Storefront.current
+        let region: String?
+        if #available(iOS 16.0, *) { region = Locale.current.region?.identifier }
+        else { region = Locale.current.regionCode }
+        guard let url = StorefrontLookup.url(bundleID: bundleIdentifier, storefront: currentStorefront?.countryCode, region: region) else {
             return AppUpdateResult(
                 currentVersion: current,
                 buildNumber: build,
@@ -174,7 +189,8 @@ enum AppUpdateService {
 
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
 
         struct LookupResponse: Decodable {
             struct Item: Decodable {
@@ -193,7 +209,7 @@ enum AppUpdateService {
                 buildNumber: build,
                 latestVersion: current,
                 hasUpdate: false,
-                releaseNotes: "当前通过 TestFlight 分发测试，可在 TestFlight 中获取最新测试版。",
+                releaseNotes: "当前商店未查到此应用。如使用 TestFlight，请到 TestFlight 检查更新。",
                 storeUrl: URL(string: "itms-beta://")
             )
         }
@@ -209,6 +225,7 @@ enum AppUpdateService {
         )
     }
 
+    /// 按点分十进制段位逐级比较两个版本号字符串：`a > b` 返回 `1`，`a < b` 返回 `-1`，相等返回 `0`。
     static func compareVersions(_ a: String, _ b: String) -> Int {
         let pa = a.split(separator: ".").map { Int($0) ?? 0 }
         let pb = b.split(separator: ".").map { Int($0) ?? 0 }

@@ -1,3 +1,15 @@
+/**
+ * @file Settings.module.css.d.ts
+ * @description `Settings.module.css` 的 TypeScript CSS Modules 类型声明文件。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`SettingsDialog.tsx` 与 `ApiKeyField.tsx`。
+ * - 下游依赖：对应同目录下的 `Settings.module.css` 样式表类名映射。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 声明设置弹窗/底部抽屉头部、分组卡片行、内联选择器约束、API Key 掩码与输入框、导入/删除确认弹窗及开关滑块只读类名。
+ */
+/** 全局设置中心 CSS Modules 类名映射表 */
 declare const styles: {
   readonly "dialog": string;
   readonly "dialogMain": string;

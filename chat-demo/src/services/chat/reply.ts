@@ -1,3 +1,21 @@
+/**
+ * @fileoverview 流式回复事件归约器（Reducer）、回复状态结算与 Anthropic 协议上下文消息组装器。
+ *
+ * 模块职责：
+ * - 将统一的 `MessageStreamEvent` 流增量（文本、深度思考、签名、引用、服务端工具块、OpenAI 末帧搜索块与字符偏移引用注释、Token 用量）不可变归约为 `AssistantMessage`；
+ * - 在流正常结束、用户停止或报错时通过 `settleReply` 结算思考结束时间，并按安全协议在 `refusal` 拒答时强制清空已流出的思考与正文；
+ * - 判定回答是否可续写（`canContinueReply`）、是否可进入历史上下文（`isUsableReply`），并组装 Anthropic / DeepSeek 原生协议的 `MessageParam[]`（`toRequestMessages`）。
+ *
+ * 调用链与依赖：
+ * - 上游：`./streamReply.ts`、`./sessionStore.ts`、`./store.ts`、`./compaction.ts`、`./backup.ts`、消息气泡 UI 组件；
+ * - 下游：`../api/usage.js`（`mergeUsage`）、`../api/openaiFiles.js`（`isServerIdUsableForCurrentScope`）、`../api/types.js`。
+ *
+ * 核心约束：
+ * - 历史轮次的 `thinking` 及其签名一律省略不回传，仅续写本轮（`prefix = true`）且开启思考时保留非空思考块；
+ * - 历史联网工具块仅保留具备非空加密 `signature` 的 `read_link` 调用与结果对，其余搜索/打开网页步骤不回传；
+ * - 曾触发零延迟记忆回溯的历史轮次在组装时原样前置 `recalledMemory.blockText`，维持 Append-Only 字节级一致以保护服务端 Prefix Cache。
+ */
+import { mergeUsage } from '../api/usage.js'
 import { isServerIdUsableForCurrentScope } from '../api/openaiFiles.js'
 import type {
   AssistantBlockParam,
@@ -6,6 +24,7 @@ import type {
   MessageStreamEvent,
   OpenAITextAnnotation,
   OutputBlockStart,
+  ServerToolUseBlock,
   TextBlockParam,
   TextCitation,
 } from '../api/types.js'
@@ -24,8 +43,8 @@ import type {
  * 避免把其他渠道的 file-rk-... 误发给 DeepSeek 触发 422 invalid file_id。
  */
 const toFileBlocks = (files: FileAttachment[]): FileBlockParam[] =>
-  files.flatMap(({ serverId, serverIdScope, isImage }) =>
-    serverId && isServerIdUsableForCurrentScope(serverId, serverIdScope)
+  files.flatMap(({ serverId, serverIdScope, expiresAt, isImage }) =>
+    serverId && isServerIdUsableForCurrentScope(serverId, serverIdScope, expiresAt)
       ? [
           {
             type: isImage ? 'image' : 'document',
@@ -69,14 +88,31 @@ const updateBlock = (
   return { ...reply, blocks }
 }
 
+/** 官方 Anthropic `server_tool_use` 流式 `input_json_delta` 的未完成 JSON 片段缓冲（按不可变块实例关联）。 */
+const serverToolInputJsonBuffer = new WeakMap<ServerToolUseBlock, string>()
+
+const snapUtf16CutIndex = (text: string, rawOffset: number): number => {
+  const totalLen = text.length
+  let idx = Math.max(1, Math.min(totalLen, Math.floor(rawOffset)))
+  if (idx < totalLen) {
+    const prev = text.charCodeAt(idx - 1)
+    const curr = text.charCodeAt(idx)
+    if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
+      idx += 1
+    }
+  }
+  return idx
+}
+
 /**
- * OpenAI 末帧收到带字符偏移量（Unicode code point）的 url_citation 注释时，
+ * OpenAI / Gemini 末帧收到带 UTF-16 代码单元偏移量的 url_citation 注释时，
  * 把末尾正文文本块按 end_index 拆分为带 citations 的多个 TextBlock，与 Anthropic 引用块模型完全对齐。
  */
 const applyOpenAITextAnnotations = (
   blocks: ReplyBlock[],
   annotations: OpenAITextAnnotation[],
-  blockIndexes: Map<number, number>
+  blockIndexes: Map<number, number>,
+  priorTextBlocks?: ReadonlySet<ReplyBlock>
 ): ReplyBlock[] => {
   if (annotations.length === 0) {
     return blocks
@@ -88,8 +124,8 @@ const applyOpenAITextAnnotations = (
   if (answerStart >= blocks.length) {
     return blocks
   }
-  const trailingText = blocks
-    .slice(answerStart)
+  const trailingBlocks = blocks.slice(answerStart)
+  const trailingText = trailingBlocks
     .map((block) => (block.type === 'text' ? block.text : ''))
     .join('')
   if (!trailingText) {
@@ -102,18 +138,32 @@ const applyOpenAITextAnnotations = (
   if (!hasExplicitOffsets && /\[\d{1,3}\]/.test(trailingText)) {
     return blocks
   }
-  const codePoints = Array.from(trailingText)
-  const totalLen = codePoints.length
+  const totalLen = trailingText.length
+  // OpenAI / Gemini 的 end_index 相对本次模型请求自身输出的正文起算；
+  // 多段续写时末尾连续文本块可能同时包含前一段已落定正文，必须按前段正文长度累加校正，
+  // 否则第 2 段从 0 开始的偏移会错插进第 1 段正文（FL-54）。
+  let segmentOffset = 0
+  if (priorTextBlocks) {
+    for (const block of trailingBlocks) {
+      if (block.type === 'text' && priorTextBlocks.has(block)) {
+        segmentOffset += block.text.length
+      }
+    }
+  }
+  segmentOffset = Math.min(segmentOffset, totalLen)
 
-  // 按 end_index 分组（无 end_index 的挂到正文末尾）
+  // 按 UTF-16 end_index 分组（无 end_index 的挂到正文末尾，代理对中间自动对齐到完整字符边界）
   const grouped = new Map<number, TextCitation[]>()
   for (const ann of annotations) {
     const url = ann.url.trim()
     if (!url) {
       continue
     }
-    const rawEnd = typeof ann.end_index === 'number' && Number.isFinite(ann.end_index) ? ann.end_index : totalLen
-    const end = Math.max(1, Math.min(totalLen, Math.floor(rawEnd)))
+    const rawEnd =
+      typeof ann.end_index === 'number' && Number.isFinite(ann.end_index)
+        ? Math.max(segmentOffset, Math.min(totalLen, segmentOffset + ann.end_index))
+        : totalLen
+    const end = snapUtf16CutIndex(trailingText, rawEnd)
     const list = grouped.get(end) ?? []
     if (!list.some((item) => item.url === url)) {
       list.push({
@@ -134,7 +184,7 @@ const applyOpenAITextAnnotations = (
   const segmented: ReplyBlock[] = []
   let cursor = 0
   for (const end of cutPoints) {
-    const segment = codePoints.slice(cursor, end).join('')
+    const segment = trailingText.slice(cursor, end)
     segmented.push({
       type: 'text',
       text: segment,
@@ -145,7 +195,7 @@ const applyOpenAITextAnnotations = (
   if (cursor < totalLen) {
     segmented.push({
       type: 'text',
-      text: codePoints.slice(cursor).join(''),
+      text: trailingText.slice(cursor),
       citations: [],
     })
   }
@@ -166,13 +216,14 @@ export const applyEvent = (
   reply: AssistantMessage,
   event: MessageStreamEvent,
   now: number,
-  blockIndexes: Map<number, number>
+  blockIndexes: Map<number, number>,
+  options?: { priorTextBlocks?: ReadonlySet<ReplyBlock> }
 ): AssistantMessage => {
   const next: AssistantMessage =
     reply.status === 'streaming' ? reply : { ...reply, status: 'streaming' }
   switch (event.type) {
     case 'message_start':
-      return { ...next, usage: event.message.usage ?? next.usage }
+      return { ...next, usage: mergeUsage(next.usage, event.message.usage) }
     case 'content_block_start': {
       blockIndexes.delete(event.index)
       const block = toReplyBlock(event.content_block, now)
@@ -201,6 +252,45 @@ export const applyEvent = (
         }
         if (block.type === 'text' && delta.type === 'citations_delta') {
           return { ...block, citations: [...(block.citations ?? []), delta.citation] }
+        }
+        if (block.type === 'server_tool_use' && delta.type === 'input_json_delta') {
+          const combined = (serverToolInputJsonBuffer.get(block) ?? '') + delta.partial_json
+          serverToolInputJsonBuffer.set(block, combined)
+          try {
+            const parsed: unknown = JSON.parse(combined)
+            if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+              const record = parsed as Record<string, unknown>
+              const query =
+                typeof record.query === 'string' && record.query.trim()
+                  ? record.query.trim()
+                  : undefined
+              const queries = Array.isArray(record.queries)
+                ? record.queries
+                    .filter((item): item is string => typeof item === 'string')
+                    .map((item) => item.trim())
+                    .filter(Boolean)
+                : query
+                  ? [query]
+                  : block.input.action === 'search'
+                    ? block.input.queries
+                    : []
+              if (query || queries.length > 0) {
+                const updated: ServerToolUseBlock = {
+                  ...block,
+                  input: {
+                    action: 'search',
+                    ...(query ? { query } : {}),
+                    queries,
+                  },
+                }
+                serverToolInputJsonBuffer.set(updated, combined)
+                return updated
+              }
+            }
+          } catch {
+            // 流式 JSON 尚未闭合，继续累积下一帧 input_json_delta
+          }
+          return block
         }
         return block
       })
@@ -244,7 +334,12 @@ export const applyEvent = (
     case 'openai_text_annotations': {
       return {
         ...next,
-        blocks: applyOpenAITextAnnotations(next.blocks, event.annotations, blockIndexes),
+        blocks: applyOpenAITextAnnotations(
+          next.blocks,
+          event.annotations,
+          blockIndexes,
+          options?.priorTextBlocks
+        ),
       }
     }
     case 'message_delta':
@@ -252,7 +347,7 @@ export const applyEvent = (
         ...next,
         stopReason: event.delta.stop_reason,
         stopDetails: event.delta.stop_details,
-        usage: event.usage ?? next.usage,
+        usage: mergeUsage(next.usage, event.usage),
       }
     default:
       return next
@@ -309,7 +404,8 @@ export const canContinueReply = (reply: AssistantMessage): boolean => {
   }
   return (
     reply.status === 'stopped' ||
-    (reply.status === 'done' && reply.stopReason === 'max_tokens')
+    (reply.status === 'done' &&
+      (reply.stopReason === 'max_tokens' || reply.stopReason === 'pause_turn'))
   )
 }
 
@@ -317,12 +413,12 @@ export const canContinueReply = (reply: AssistantMessage): boolean => {
  * 已结束或停止且有回答文本的回复才放进上下文；被安全拒绝的轮次不回传。
  * 服务端模板提示不进入上下文。
  */
-const isUsableReply = (message: Message): message is AssistantMessage =>
+export const isUsableReply = (message: Message): message is AssistantMessage =>
   message.role === 'assistant' &&
   (message.status === 'done' || message.status === 'stopped') &&
   message.stopReason !== 'refusal' &&
   !message.blocks.some((block) => block.type === 'text' && block.isTemplate) &&
-  getReplyText(message) !== ''
+  getReplyText(message).trim() !== ''
 
 /** 有文件时用内容块数组：先文件后文本，文件按 Files API 的 file_id 引用 */
 const toUserParam = ({ content, files }: UserMessage): MessageParam => {
@@ -407,18 +503,22 @@ const toAssistantParam = (
 }
 
 /** 历史中会进入请求上下文的轮次：提问后紧跟可用回答的才保留 */
-export const getContextRounds = (history: Message[]): [UserMessage, AssistantMessage][] => {
+export const getContextRounds = (history: Message[], includeExcludedFiles = false): [UserMessage, AssistantMessage][] => {
   const rounds: [UserMessage, AssistantMessage][] = []
   for (let i = 0; i + 1 < history.length; i++) {
     const [user, reply] = [history[i], history[i + 1]]
     if (user.role === 'user' && isUsableReply(reply)) {
-      rounds.push([user, reply])
+      const visible = !includeExcludedFiles && user.files.some((file) => file.excludeFromMemory)
+        ? { ...user, files: user.files.filter((file) => !file.excludeFromMemory) }
+        : user
+      rounds.push([visible, reply])
       i++
     }
   }
   return rounds
 }
 
+/** 投影后的历史上下文项：要么是一对由压缩记忆生成的虚拟问答对（可携带保活附件），要么是原始有效问答轮次。 */
 export type RequestHistoryItem =
   | { type: 'compaction'; pair: [MessageParam, MessageParam]; carriedFiles?: FileAttachment[] }
   | { type: 'round'; user: UserMessage; reply: AssistantMessage }

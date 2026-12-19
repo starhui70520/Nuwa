@@ -1,7 +1,12 @@
+/// 模块职责：定义聊天子系统核心持久化与传输数据模型，涵盖 AI 协议与渠道预设、RankChord 账户与额度、附件与输入草稿、结构化回复块（思考/文本/联网搜索/网页抓取）、上下文压缩跨度（CompactionSpan）、Token 用量统计、消息树节点（ChatMessage）及支持多分支版本切换的会话聚合根（ChatSession）。
+/// 调用链与依赖：1:1 对齐 Web/Android 端 `chat/types.ts` 与 `chat/branches.ts`，由 `ChatHistoryPersistence`、`ChatStore`、`AIClient`、`ContextCompaction`、`DeepSeekZipImporter` / `DeepSeekZipExporter` 共同读写，并驱动聊天界面渲染。
+/// 核心约束与不变量：`ChatMessage` 反序列化时必须将遗留的 `.streaming` / `.pending` 状态归一化为 `.stopped` 以防崩溃重启后出现永久旋转假死；`FileAttachment.serverId` 必须与 `serverIdScope` 绑定校验以防跨服务商串发 `file_id`；`MessageTokenUsage.measuredInput` 在合并多轮调用账单时只能取单次请求的真实上下文窗口输入量而不能用累加计费值触发误压缩。
+
 import Foundation
 import SwiftUI
 import UIKit
 
+/// 上游大模型 API 通信协议族。
 enum ApiProtocol: String, Codable, CaseIterable, Identifiable {
     case openai
     case anthropic
@@ -18,6 +23,7 @@ enum ApiProtocol: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 语音识别与朗读引擎选择策略。
 enum SpeechEngineOption: String, Codable, CaseIterable, Identifiable {
     case auto
     case native
@@ -34,6 +40,7 @@ enum SpeechEngineOption: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 应用全局明暗外观偏好设置。
 enum ThemePreference: String, Codable, CaseIterable, Identifiable {
     case system
     case light
@@ -66,6 +73,7 @@ enum ThemePreference: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 用户可配置的视觉特效模式（自动按内存/低电量分流、强制流畅或强制高视效）。
 enum VisualEffectMode: String, Codable, CaseIterable, Identifiable {
     case auto
     case smooth
@@ -82,11 +90,13 @@ enum VisualEffectMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 运行时实际生效的渲染档位（`.smooth` 禁用离屏毛玻璃，`.visual` 启用完整材质/Liquid Glass）。
 enum NuwaVisualTier: Equatable {
     case smooth
     case visual
 }
 
+/// RankChord 账户单笔赠送额度批次明细（含剩余额度、过期时间与适用渠道范围）。
 struct GrantedCreditLot: Codable, Equatable, Identifiable {
     let id: String
     let remainingBalance: String
@@ -94,6 +104,7 @@ struct GrantedCreditLot: Codable, Equatable, Identifiable {
     let channelScope: String
 }
 
+/// RankChord 账户余额快照（汇总总余额、赠送余额、充值余额及日配额/无限额状态）。
 struct AccountBalance: Codable, Equatable {
     let currency: String
     let totalBalance: String
@@ -106,6 +117,7 @@ struct AccountBalance: Codable, Equatable {
     var unlimited: Bool? = nil
 }
 
+/// RankChord 官方平台登录用户资料模型。
 struct RankChordAccountUser: Codable, Equatable {
     let id: String
     var username: String
@@ -150,6 +162,7 @@ struct RankChordAccountUser: Codable, Equatable {
     }
 }
 
+/// 内置模型服务商连接预设（协议类型、默认 Base URL 与推荐模型名）。
 struct ProviderPreset: Identifiable, Hashable {
     let id: String
     let name: String
@@ -198,6 +211,7 @@ struct ProviderPreset: Identifiable, Hashable {
 
 // MARK: - Attachments
 
+/// 消息或草稿关联的单个文件/图片附件元数据。
 struct FileAttachment: Identifiable, Codable, Equatable {
     let id: String
     var serverId: String?
@@ -208,6 +222,8 @@ struct FileAttachment: Identifiable, Codable, Equatable {
     let isImage: Bool
     var mimeType: String
     var localFileName: String?
+    /// Absent on older backups. Current-turn delivery is independent of history consent.
+    var excludeFromMemory: Bool?
 
     init(
         id: String = UUID().uuidString,
@@ -217,7 +233,8 @@ struct FileAttachment: Identifiable, Codable, Equatable {
         size: Int,
         isImage: Bool,
         mimeType: String = "",
-        localFileName: String? = nil
+        localFileName: String? = nil,
+        excludeFromMemory: Bool? = nil
     ) {
         self.id = id
         self.serverId = serverId
@@ -227,15 +244,18 @@ struct FileAttachment: Identifiable, Codable, Equatable {
         self.isImage = isImage
         self.mimeType = mimeType
         self.localFileName = localFileName
+        self.excludeFromMemory = excludeFromMemory
     }
 }
 
+/// 输入栏待发送附件的准备/上传状态。
 enum DraftUploadStatus: Equatable {
     case uploading
     case done
     case failed(String)
 }
 
+/// 输入草稿中的单个附件项，跟踪本地暂存文件元数据、处理状态及系统相册去重标识。
 struct DraftAttachment: Identifiable, Equatable {
     let id: String
     var file: FileAttachment
@@ -243,6 +263,7 @@ struct DraftAttachment: Identifiable, Equatable {
     var sourcePhotoAssetId: String? = nil
 }
 
+/// 单个会话对应的未发送输入草稿（文本 + 附件列表）。
 struct DraftEntry: Equatable {
     var text: String = ""
     var attachments: [DraftAttachment] = []
@@ -250,6 +271,7 @@ struct DraftEntry: Equatable {
 
 // MARK: - Structured Reply Blocks (1:1 chat-demo/src/services/chat/types.ts)
 
+/// 文本片段关联的网页角标引用元数据。
 struct TextCitation: Identifiable, Codable, Equatable {
     var id: String { "\(url)-\(title ?? "")" }
     let url: String
@@ -257,6 +279,7 @@ struct TextCitation: Identifiable, Codable, Equatable {
     let citedText: String?
 }
 
+/// 联网搜索返回的单条网页结果。
 struct WebSearchResultItem: Identifiable, Codable, Equatable {
     var id: String { url }
     let url: String
@@ -267,6 +290,7 @@ struct WebSearchResultItem: Identifiable, Codable, Equatable {
     let pageAge: String?
 }
 
+/// 网页抓取工具（`web_fetch` / `read_link`）返回的正文与元信息。
 struct WebFetchResultInfo: Codable, Equatable {
     let url: String?
     let title: String?
@@ -275,6 +299,7 @@ struct WebFetchResultInfo: Codable, Equatable {
     var documentText: String? = nil
 }
 
+/// 服务端内置工具调用描述（联网搜索、深度搜索、打开页面、页内查找等）。
 struct ServerToolUseInfo: Codable, Equatable {
     let id: String
     let name: String
@@ -285,6 +310,7 @@ struct ServerToolUseInfo: Codable, Equatable {
     let pattern: String?
 }
 
+/// 助手回复的结构化内容块枚举（严格按流式事件到达顺序存储思考链、文本块、服务端工具调用及对应的搜索/抓取结果）。
 enum ReplyBlock: Identifiable, Codable, Equatable {
     case thinking(id: UUID, text: String, signature: String?, startedAt: Date?, endedAt: Date?, elapsedSeconds: Double?)
     case text(id: UUID, text: String, citations: [TextCitation], isTemplate: Bool)
@@ -304,11 +330,13 @@ enum ReplyBlock: Identifiable, Codable, Equatable {
     }
 }
 
+/// 上下文压缩摘要的触发来源（自动阈值压缩或用户手动触发）。
 enum CompactionSource: String, Codable, Equatable {
     case auto
     case manual
 }
 
+/// 覆盖一段连续历史对话轮次 `[startMessageId, endMessageId]` 的上下文压缩摘要跨度（Compaction Span）。
 struct CompactionSpan: Identifiable, Codable, Equatable {
     let id: UUID
     let startMessageId: UUID
@@ -325,20 +353,53 @@ struct CompactionSpan: Identifiable, Codable, Equatable {
     let model: String?
     let createdAt: Date
     var updatedAt: Date
+    var archiveID: String? = nil
+    var archiveCreatedAtMS: Int64? = nil
+    /// 模型给本段文本文档的角色分类。键为附件 id、去重键或文件名。
+    var docTypes: [String: String]? = nil
 }
 
+/// 当轮对话从已被压缩的历史原文中按需精准召回（Recall）的轮次编号、摘要标题与拼接文本块记录。
 struct RecalledMemory: Codable, Equatable {
     let roundNumbers: [Int]
     let spanTitles: [String]
     let blockText: String?
 }
 
+/// 单条助手消息关联的 Token 消耗与上下文窗口测量快照。
 struct MessageTokenUsage: Codable, Equatable {
     var inputTokens: Int?
     var outputTokens: Int?
     var cachedInputTokens: Int? = nil
+    /// 多轮请求合并计费时（如续写或导演多角色调用），记录最后一次实际请求的输入 Token 数以准确评估当前上下文窗口占用。
+    var lastRequestInputTokens: Int? = nil
+    var containsMultipleCalls: Bool? = nil
+    var compactionVersion: Int64? = nil
+
+    /// 用于上下文压缩水位判定的单次真实上下文输入 Token 数（排除多轮累加虚高值）。
+    var measuredInput: Int? {
+        let value = lastRequestInputTokens ?? (containsMultipleCalls == true ? nil : inputTokens)
+        return value.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    /// 合并同一助手气泡内多次子调用（如前缀续写）的计费 Token 总量，同时保留单次窗口测量值 `lastRequestInputTokens`。
+    static func combined(first: Self?, last: Self) -> Self {
+        func sum(_ a: Int?, _ b: Int?) -> Int? {
+            guard a != nil || b != nil else { return nil }
+            return (a ?? 0) + (b ?? 0)
+        }
+        return Self(
+            inputTokens: sum(first?.inputTokens, last.inputTokens),
+            outputTokens: sum(first?.outputTokens, last.outputTokens),
+            cachedInputTokens: sum(first?.cachedInputTokens, last.cachedInputTokens),
+            lastRequestInputTokens: last.measuredInput ?? first?.measuredInput,
+            containsMultipleCalls: true,
+            compactionVersion: last.compactionVersion ?? first?.compactionVersion
+        )
+    }
 }
 
+/// 助手消息生成生命周期状态。
 enum ReplyStatus: String, Codable {
     case pending
     case streaming
@@ -347,12 +408,14 @@ enum ReplyStatus: String, Codable {
     case error
 }
 
+/// 对话消息角色类型。
 enum MessageRole: String, Codable {
     case user
     case assistant
     case system
 }
 
+/// 会话消息树中的单个消息节点，通过 `parentId` 与 `selectedChildId` 支持消息编辑重发与回答重新生成的多分支历史。
 struct ChatMessage: Identifiable, Codable, Equatable {
     let id: UUID
     var parentId: UUID?
@@ -375,6 +438,21 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var billingSource: String?
     var createdAt: Date
     var errorMessage: String?
+    // Only the first message of a branching v3 ZIP entry carries this hint.
+    // Keep it out of the catalog and out of the identity of cloned messages.
+    var archiveEntryDigest: Data? = nil
+
+    /// 复制当前消息并赋予全新的 `UUID`（主动剥离仅用于归档去重的 `archiveEntryDigest`）。
+    func reidentified(as newID: UUID) -> ChatMessage {
+        ChatMessage(
+            id: newID, parentId: parentId, selectedChildId: selectedChildId, role: role,
+            content: content, reasoning: reasoning, thinkingSeconds: thinkingSeconds,
+            files: files, blocks: blocks, status: status, stopReason: stopReason,
+            thinkingEnabled: thinkingEnabled, searchEnabled: searchEnabled, prefixEnabled: prefixEnabled,
+            latestReminder: latestReminder, recalledMemory: recalledMemory, usage: usage, model: model,
+            billingSource: billingSource, createdAt: createdAt, errorMessage: errorMessage
+        )
+    }
 
     var isStreaming: Bool {
         status == .streaming || status == .pending
@@ -416,6 +494,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         return out
     }
 
+    /// 判断该助手消息是否允许发起前缀续写（`prefixEnabled` 开启、未触发拒答或工具调用模板，且处于被手动停止、`max_tokens` 截断或已生成部分正文的报错态）。
     var canContinueReply: Bool {
         guard role == .assistant, prefixEnabled else { return false }
         if stopReason == "refusal" || stopReason == "tool_use" { return false }
@@ -482,7 +561,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, parentId, selectedChildId, role, content, reasoning, thinkingSeconds
         case files, blocks, status, stopReason, thinkingEnabled, searchEnabled, prefixEnabled
-        case latestReminder, recalledMemory, usage, model, billingSource, createdAt, errorMessage
+        case latestReminder, recalledMemory, usage, model, billingSource, createdAt, errorMessage, archiveEntryDigest
     }
 
     init(from decoder: Decoder) throws {
@@ -509,17 +588,22 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         billingSource = try c.decodeIfPresent(String.self, forKey: .billingSource)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        if c.contains(.archiveEntryDigest), let digest = try? c.decode(Data.self, forKey: .archiveEntryDigest), digest.count == 32 {
+            archiveEntryDigest = digest
+        }
     }
 }
 
 // MARK: - Branching Session Model (1:1 chat-demo/src/services/chat/branches.ts)
 
+/// 同一父节点下兄弟分支版本列表及当前选中索引信息（驱动 `< 1/3 >` 分支切换器）。
 struct MessageVersionInfo: Equatable {
     let ids: [UUID]
     let index: Int
     var count: Int { ids.count }
 }
 
+/// 单个完整聊天会话聚合根，维护消息有向树、上下文压缩跨度列表、置顶状态及按需懒加载标记 `hasLoadedMessages`。
 struct ChatSession: Identifiable, Codable, Equatable {
     let id: UUID
     var title: String
@@ -527,7 +611,11 @@ struct ChatSession: Identifiable, Codable, Equatable {
     var messages: [ChatMessage]
     var compactions: [CompactionSpan]?
     var compactionsUpdatedAt: Date?
+    var compactionRetry: CompactionRetryState?
     var autoCompact: Bool?
+    // Preserve backup preferences without turning on local automatic processing.
+    var archiveAutoCompact: Bool?
+    var archiveCompactionsUpdatedAtMS: Int64?
     var createdAt: Date
     var updatedAt: Date
     var isPinned: Bool
@@ -535,15 +623,19 @@ struct ChatSession: Identifiable, Codable, Equatable {
     private(set) var hasLoadedMessages = true
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, rootMessageId, messages, compactions, compactionsUpdatedAt, autoCompact, createdAt, updatedAt, isPinned, pinnedAt
+        case id, title, rootMessageId, messages, compactions, compactionsUpdatedAt, compactionRetry, autoCompact, archiveAutoCompact, archiveCompactionsUpdatedAtMS, createdAt, updatedAt, isPinned, pinnedAt
     }
 
+    /// 生成剥离全部消息体与压缩摘要的轻量级会话目录元数据副本（`hasLoadedMessages = false`），用于低内存列表展示与后台页面卸载。
     var metadataOnly: ChatSession {
         var result = self
         result.messages = []
         result.compactions = nil
         result.compactionsUpdatedAt = nil
+        result.compactionRetry = nil
         result.autoCompact = nil
+        result.archiveAutoCompact = nil
+        result.archiveCompactionsUpdatedAtMS = nil
         result.hasLoadedMessages = false
         return result
     }
@@ -581,7 +673,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
         self.pinnedAt = pinnedAt ?? (isPinned ? updatedAt : nil)
     }
 
-    /// Normalizes a legacy linear message list into a linked tree with rootMessageId / parentId / selectedChildId.
+    /// 将旧版无树指针的线性消息列表规范化为带 `rootMessageId` / `parentId` / `selectedChildId` 的链式树结构，或修复悬空的根指针。
     mutating func ensureTreeNormalized() {
         guard !messages.isEmpty else { return }
         if let root = rootMessageId, messages.contains(where: { $0.id == root }) {
@@ -599,7 +691,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
         }
     }
 
-    /// Returns the currently visible linear branch path (1:1 getVisibleMessages).
+    /// 沿 `rootMessageId` 与每个节点的 `selectedChildId` 遍历提取当前激活分支的可见线性消息序列（通过 `byId.removeValue` 天然防御环路死循环）。
     func visibleMessages() -> [ChatMessage] {
         guard !messages.isEmpty else { return [] }
         guard let root = rootMessageId else {
@@ -624,6 +716,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
         return path.isEmpty ? messages : path
     }
 
+    /// 计算会话树内所有拥有多个兄弟分支的消息对应的版本切换信息映射表。
     func messageVersions() -> [UUID: MessageVersionInfo] {
         var firstChild = [UUID?: UUID](minimumCapacity: messages.count)
         var siblings: [UUID?: [UUID]] = [:]
@@ -644,7 +737,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
         return versions
     }
 
-    /// Appends a new branch under `parentId` and selects it while preserving old branches (1:1 appendBranch).
+    /// 在指定 `parentId` 节点下挂载一组新分支消息并自动将其设为当前激活子分支（若 `parentId` 为空或悬空则挂载为新根分支，杜绝产生不可见孤儿节点）。
     mutating func appendBranch(parentId: UUID?, newMessages: [ChatMessage]) {
         ensureTreeNormalized()
         guard let first = newMessages.first else { return }
@@ -665,7 +758,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
         }
     }
 
-    /// Switches active version among siblings (1:1 selectVersion).
+    /// 在同一父节点的兄弟分支间切换激活版本（根节点切换直接更新 `rootMessageId`，子节点更新父消息的 `selectedChildId`）。
     mutating func selectVersion(messageId: UUID) {
         ensureTreeNormalized()
         guard let target = messages.first(where: { $0.id == messageId }) else { return }
@@ -676,6 +769,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
         }
     }
 
+    /// 基于源会话标题剥离旧分支后缀并生成不与 `existingTitles` 冲突的唯一分支会话标题（如 `标题 · 分支 2`）。
     static func makeUniqueBranchTitle(
         sourceTitle: String,
         existingTitles: Set<String>,
@@ -702,8 +796,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
         return "\(first) \(idx)"
     }
 
-    /// Deep-clones the session as an independent branch with fresh message & compaction span UUIDs.
-    /// Preserves tree topology, compacted memory anchors, and shared local attachment references.
+    /// 将当前会话深拷贝为独立的新分支会话：重新映射所有消息与压缩跨度锚点 `UUID`、保持树拓扑与本地附件引用，并将未完成流式消息收敛为 `.stopped`。
     func clonedAsBranch(
         existingTitles: Set<String>,
         untitledFallback: String,
@@ -720,29 +813,11 @@ struct ChatSession: Identifiable, Codable, Equatable {
             let newParent = msg.parentId.map { idMap[$0] ?? $0 }
             let newSelectedChild = msg.selectedChildId.map { idMap[$0] ?? $0 }
             let normalizedStatus: ReplyStatus = (msg.status == .pending || msg.status == .streaming) ? .stopped : msg.status
-            return ChatMessage(
-                id: newId,
-                parentId: newParent,
-                selectedChildId: newSelectedChild,
-                role: msg.role,
-                content: msg.content,
-                reasoning: msg.reasoning,
-                thinkingSeconds: msg.thinkingSeconds,
-                files: msg.files,
-                blocks: msg.blocks,
-                status: normalizedStatus,
-                stopReason: msg.stopReason,
-                thinkingEnabled: msg.thinkingEnabled,
-                searchEnabled: msg.searchEnabled,
-                prefixEnabled: msg.prefixEnabled,
-                latestReminder: msg.latestReminder,
-                recalledMemory: msg.recalledMemory,
-                usage: msg.usage,
-                model: msg.model,
-                billingSource: msg.billingSource,
-                createdAt: msg.createdAt,
-                errorMessage: msg.errorMessage
-            )
+            var clone = msg.reidentified(as: newId)
+            clone.parentId = newParent
+            clone.selectedChildId = newSelectedChild
+            clone.status = normalizedStatus
+            return clone
         }
 
         var clonedCompactions: [CompactionSpan]? = nil
@@ -766,7 +841,8 @@ struct ChatSession: Identifiable, Codable, Equatable {
                     summaryTokensEstimate: span.summaryTokensEstimate,
                     model: span.model,
                     createdAt: span.createdAt,
-                    updatedAt: span.updatedAt
+                    updatedAt: span.updatedAt,
+                    docTypes: span.docTypes
                 )
             }
             if !remapped.isEmpty {
@@ -798,6 +874,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
     }
 }
 
+/// Nuwa JSON 全量备份归档顶层结构（v2 格式）。
 struct NuwaBackupArchive: Codable {
     var version: Int = 2
     var exportedAt: Date = Date()

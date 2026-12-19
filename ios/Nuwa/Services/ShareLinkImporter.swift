@@ -1,5 +1,13 @@
 import Foundation
 
+/// 模块职责：与 Web 端 `importShareLink.ts` 1:1 对齐，支持解析并导入 DeepSeek 对话公开分享链接（含短 ID、302 重定向链接、HTML 内嵌分享 ID）以及官方数据导出临时 ZIP 下载链接。
+/// 调用链与依赖：上游由设置页/侧边栏“通过链接导入”入口调用；下游依赖 `URLSession`、`DeepSeekZipImporter`、`LockedState`、`ChatSession`、`ChatMessage` 与 `ReplyBlock`。
+/// 核心约束：
+/// 1. 临时文件生命周期：远程下载的归档先移入唯一命名的临时 `.zip`，仅在确认 ZIP 魔数签名并返回 `.archiveFile` 时保留（由调用方后续接管清理），其余分支与异常路径均在 `defer` 中自动清理磁盘文件。
+/// 2. 线程安全日期解析：共享 `ISO8601DateFormatter` 通过 `LockedState` 互斥访问，同时兼容秒级与毫秒级数值时间戳。
+/// 3. 消息拓扑重建：分享消息按数值 `message_id` 升序重建 `UUID` 映射，父节点缺失时按角色交替启发式回连并补齐 `selectedChildId` 链。
+
+/// 链接导入流程的结构化本地化错误枚举。
 enum ShareLinkImportError: LocalizedError {
     case invalidLink
     case expiredLink
@@ -23,20 +31,21 @@ enum ShareLinkImportError: LocalizedError {
     }
 }
 
+/// 链接导入成功后的载荷类型：单条分享对话或待走完整归档导入流程的本地临时 ZIP 文件。
 enum LinkImportPayload {
     case share(ChatSession)
     case archiveFile(URL, fileName: String)
 }
 
-/// 1:1 port of chat-demo/src/services/chat/history/importShareLink.ts (including v0.1.34 DeepSeek export ZIP & redirect links).
+/// DeepSeek 分享链接与数据导出下载链接解析与导入服务。
 enum ShareLinkImporter {
-    private static let dateFormatterLock = NSLock()
-    private static let isoFractionalFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-    private static let isoStandardFormatter = ISO8601DateFormatter()
+    private static let dates = LockedState {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return (fractional: fractional, standard: ISO8601DateFormatter())
+    }
+
+    /// 从用户输入文本或 URL 中提取 DeepSeek 分享 ID（支持 `deepseek.com/a/chat/s/<id>`、`deepseek.com/share/<id>` 或 8~64 位裸 ID）。
     static func extractShareId(from input: String) -> String? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -57,6 +66,7 @@ enum ShareLinkImporter {
         return nil
     }
 
+    /// 从混排分享口令文本中提取首个 `http`/`https` URL 并剥离末尾中英文标点。
     static func extractHttpUrl(from input: String) -> URL? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -73,6 +83,7 @@ enum ShareLinkImporter {
         return URL(string: raw)
     }
 
+    /// 识别输入链接类型并执行导入：直连分享 ID 直接拉取对话 JSON；普通 HTTP 链接下载后自动甄别重定向分享页、ZIP 导出包或小体积网页内嵌分享 ID。
     static func importFromLink(
         input: String,
         onStage: (@MainActor @Sendable (String) -> Void)? = nil
@@ -155,6 +166,7 @@ enum ShareLinkImporter {
         throw ShareLinkImportError.unsupportedContent
     }
 
+    /// 根据输入的分享链接或裸 ID 拉取并构建完整的 `ChatSession`。
     static func fetchSharedSession(input: String) async throws -> ChatSession {
         guard let shareId = extractShareId(from: input) else {
             throw ShareLinkImportError.invalidLink
@@ -362,10 +374,9 @@ enum ShareLinkImporter {
             return Date(timeIntervalSince1970: d > 1e12 ? d / 1000.0 : d)
         }
         if let str = raw as? String {
-            dateFormatterLock.lock()
-            defer { dateFormatterLock.unlock() }
-            if let d = isoFractionalFormatter.date(from: str) { return d }
-            if let d = isoStandardFormatter.date(from: str) { return d }
+            return dates.withLock { pair in
+                pair.fractional.date(from: str) ?? pair.standard.date(from: str)
+            } ?? fallback
         }
         return fallback
     }

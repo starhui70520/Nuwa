@@ -1,3 +1,15 @@
+/**
+ * @file FileCard.tsx
+ * @description 通用文档附件卡片组件（模块职责：统一展示非图片类或无缩略图文件的类型图标、文件名、扩展名与体积，以及上传中/失败重试/移除/打开预览等交互态）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`DraftAttachments.tsx`（草稿待发送附件，传入 `onRemove`/`onRetry`）与 `MessageFile.tsx`（已发送历史消息附件，传入 `onOpen`）。
+ * - 下游依赖：`FileIcon`（按扩展名着色图标）、`formatSize` / `getExtension`（`attachments.ts`）、`useTranslate` 与 `icons`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 交互分流：`status === 'error'` 时点击卡片触发 `onRetry`，`status === 'done'` 时触发 `onOpen`；右上角移除按钮显式调用 `event.stopPropagation()` 防止误触整卡点击。
+ * - 视觉约束：仅在草稿可编辑/可重试态（`onRemove || onRetry`）下为错误文件渲染红色失败边框；历史消息中不可重试的异常附件保持常规边框与状态副标题。
+ */
 import clsx from 'clsx'
 import type { ReactNode } from 'react'
 import { useTranslate } from '../../i18n/index.js'

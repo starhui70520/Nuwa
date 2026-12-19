@@ -1,3 +1,8 @@
+/**
+ * 模块职责：基于纯原生 ArkUI 组件（`Row`/`Column`/`Text`）递归排版块级数学公式（`NativeMathNode`），作为 KaTeX 离屏图片生成前或不支持语法时的零延迟原生展示降级组件。
+ * 调用链与依赖：上游由 `NativeMarkdown.ets` 在渲染块级 `math` 节点且尚无缓存 PNG 图片时挂载；下游仅依赖 `NativeMarkdownMath.ets` 的 `NativeMathNode` 类型。
+ * 核心约束：支持分式分数线动态宽度估算、根号顶线、上下标对齐与超出屏宽时的横向滚动（`ScrollDirection.Horizontal`），并为无障碍阅读器暴露完整原始 LaTeX 源码（`accessibilityText(this.source)`）；当 `expression === null` 时降级为可复制纯文本。
+ */
 import { NativeMathNode } from './NativeMarkdownMath';
 
 function expressionWidth(expression: NativeMathNode, size: number): number {
@@ -92,6 +97,9 @@ struct MathNodeView {
   }
 }
 
+/**
+ * 原生 ArkUI 块级数学公式递归排版组件。
+ */
 @Component
 export struct NativeMathEquation {
   @Prop expression: NativeMathNode | null = null;

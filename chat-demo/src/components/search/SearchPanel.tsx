@@ -1,3 +1,15 @@
+/**
+ * @file SearchPanel.tsx
+ * @description 联网搜索引用与检索结果自适应双态详情面板（模块职责：桌面端作为右侧固定停靠侧栏 `<aside>` 展示，移动端作为带跟手阻尼遮罩与 220ms 退场动画的底部 Portal 抽屉展示 `SourceCard` 列表）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：应用主会话布局层常驻挂载，由 `CitationLink`、`ReplyArea`（搜索步骤与浏览全部）、`AssistantMessage`（底部网页汇总条）通过 `toggleSearchPanel` 驱动开关。
+ * - 下游依赖：`useSearchPanel` / `closeSearchPanel`（`searchPanelState.ts`）、`SourceCard`、`useIsMobile`、`registerModalBackHandler` 与 `IconButton`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 移动端手势协调：顶栏抓手区任意时刻可下拉关闭；列表内容区仅在滚动位于最顶部（`scrollTop <= 2`）时接管单指下拉跟手位移，下拉超过 90px 松手触发 220ms 平滑收起动画，同时背景遮罩透明度随下拉距离线性衰减。
+ * - 返回栈与无障碍：移动端展开期间注册至 `Modal` 全局返回栈（响应 Esc 与物理返回键），抽屉标注 `role="dialog"`、`aria-modal="true"`，标题标注 `role="heading"`。
+ */
 import clsx from 'clsx'
 import { useCallback, useEffect, useRef, useState, type TouchEvent } from 'react'
 import { createPortal } from 'react-dom'
@@ -133,6 +145,12 @@ export const SearchPanel = () => {
     }
   }
 
+  const onTouchCancel = () => {
+    dragStartYRef.current = null
+    setDragging(false)
+    setDragY(0)
+  }
+
   const backdropProgress = dragging ? Math.max(0, 1 - dragY / 320) : 1
 
   return createPortal(
@@ -165,7 +183,7 @@ export const SearchPanel = () => {
           onTouchStart={(event) => onTouchStart(event, false)}
           onTouchMove={onTouchMove}
           onTouchEnd={onTouchEnd}
-          onTouchCancel={onTouchEnd}
+          onTouchCancel={onTouchCancel}
         >
           <div className={styles.grabber} aria-hidden />
           <div className={styles.sheetHeader}>
@@ -189,7 +207,7 @@ export const SearchPanel = () => {
           onTouchStart={(event) => onTouchStart(event, true)}
           onTouchMove={onTouchMove}
           onTouchEnd={onTouchEnd}
-          onTouchCancel={onTouchEnd}
+          onTouchCancel={onTouchCancel}
         >
           {sources.map((source) => (
             <SourceCard key={source.url} source={source} className={styles.item} showIndex />

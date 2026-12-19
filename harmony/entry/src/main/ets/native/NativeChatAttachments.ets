@@ -1,3 +1,14 @@
+/**
+ * 模块职责：HarmonyOS 聊天多模态附件全生命周期管理器（`NativeChatAttachments`），涵盖系统文档选择器/拖拽/剪贴板导入、魔数与分辨率安全嗅探、AVIF 软件首帧预览回退、EXIF 方向校正与大图转码、本地内联文本/DOCX/Gemini 二进制提取以及限流并发 Files API 上传。
+ * 调用链与依赖：
+ * - 上游：由 `pages/NativeChat.ets`、`NativeChatBackup.ets`、`NativeCharacterVision.ets` 及历史归档压缩流程调用；
+ * - 下游：依赖 `@kit.CoreFileKit`（`fileIo`、`fileUri`、`picker`）、`@kit.ImageKit`、`@kit.NetworkKit`、`@kit.ArkData`（`uniformTypeDescriptor`）、`./NativeAvifPreview`、`./NativeBackupFiles`、`./NativeBackupZip`、`./NativeAnthropicApi` 与 `./NativeFeedbackService`。
+ * 核心约束：
+ * 1. 容量与并发硬边界：单会话附件上限 `50` 个（`NATIVE_ATTACHMENT_MAX_COUNT`）；图片与版式文档最大 `64 MiB`，普通 `user_data` 文件 `32 MiB`，RankAI 渠道文件 `50 MiB` 且视觉图片重编码后 `<= 20 MiB`；内联纯文本上限 `200 KiB`（含 NUL 字节即拒），Gemini 内联 PDF/音视频上限 `18 MiB`；
+ * 2. 内存峰值隔离：所有上传前图片解码/旋转/缩放（长边 `<= 4096px`、总像素 `<= 32MP`）通过模块级单槽 `imageConversionQueue` 严格串行化，网络上传通过最大并发 `3`（`MAX_ACTIVE_UPLOADS`）的工作队列限流，且同目标配置的同附件并发 `upload()` 自动复用在途 Promise；
+ * 3. 原子拷贝与并发篡改检测：`copyOriginal` 先写 `.tmp` 并 `fsync` 再 `rename`，拷贝完约定大小后额外试读 1 字节确认源文件在复制期间未发生追加变化；临时 `.tmp`/`.upload` 文件超 10 分钟由 `pruneStaleTemps` 回收。
+ */
+import { resolveNativeAnthropicEndpoint, resolveNativeAnthropicMode, setOfficialAnthropicHeaders } from './NativeAnthropicApi';
 import { common } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { url, util } from '@kit.ArkTS';
@@ -7,12 +18,14 @@ import { image } from '@kit.ImageKit';
 import { http } from '@kit.NetworkKit';
 import { existingNativeAvifPreview, NATIVE_AVIF_PREVIEW_SUFFIX, writeNativeAvifPreview } from './NativeAvifPreview';
 import { ensureBackupSpace, withBackupInput } from './NativeBackupFiles';
-import { NativeChatConfig } from './NativeChatClient';
-import { extractDocxPlainTextFromZipBytes, NativeBackupZipInput } from './NativeBackupZip';
+import type { NativeChatConfig } from './NativeChatClient';
+import { boundedNativeExcerpt } from './NativeDocumentExcerpt';
+import { extractDocxPlainTextFromZipResult, NativeBackupZipInput } from './NativeBackupZip';
 import type { NativeClipboardAttachments } from './NativeAttachmentClipboard';
 import { recordNativeFeedbackLog } from './NativeFeedbackService';
 import { ensureNativeDirectory } from './NativeFileSystem';
 
+/** 聊天消息或草稿中持有的单个本地/远端附件元数据实体。 */
 export interface NativeAttachment {
   id: string;
   name: string;
@@ -25,16 +38,19 @@ export interface NativeAttachment {
   serverBinding?: string;
   archiveId?: string;
   nativeAvifPreview?: boolean;
+  excludeFromMemory?: boolean;
   local: boolean;
 }
 
+/** 服务端返回的用户历史上传文件数量或存储容量超限配额信息。 */
 export interface NativeAttachmentQuota {
   kind: 'count' | 'storage';
   limit: string;
 }
 
-type NativeAttachmentValidationKind = 'format' | 'size' | 'count' | 'unreadable';
+type NativeAttachmentValidationKind = 'format' | 'size' | 'vision' | 'count' | 'unreadable';
 
+/** 附件导入或上传前本地静态校验失败的结构化异常（格式不支持、体积超限、视觉超限、数量超限或文件不可读）。 */
 export class NativeAttachmentValidationError extends Error {
   readonly kind: NativeAttachmentValidationKind;
   readonly limit: number;
@@ -46,6 +62,7 @@ export class NativeAttachmentValidationError extends Error {
   }
 }
 
+/** Files API 网络上传阶段失败的结构化异常（携带是否可重试、HTTP 状态码、内容拒收、配额耗尽与端点不支持标记）。 */
 export class NativeAttachmentUploadError extends Error {
   readonly retryable: boolean;
   readonly status?: number;
@@ -149,14 +166,16 @@ interface AttachmentJob {
 }
 
 const DIRECTORY = 'nuwa-attachments';
-const ACCOUNT_ORIGIN = 'https://api.deepseek.com';
+
 export const NATIVE_ATTACHMENT_MAX_COUNT = 50;
 const MAX_BYTES = 64 * 1024 * 1024;
+const RANKAI_FILE_BYTES = 50 * 1024 * 1024;
+const VISION_IMAGE_BYTES = 20 * 1024 * 1024;
 const IO_CHUNK = 256 * 1024;
 const MAX_ACTIVE_UPLOADS = 3;
 // The decoded RGBA surface can use four bytes per pixel. Convert one image at a time.
 const MAX_UPLOAD_DECODE_PIXELS = 32 * 1024 * 1024;
-const MAX_UPLOAD_DECODE_SIDE = 65536;
+export const MAX_UPLOAD_DECODE_SIDE = 65536;
 const MAX_IMAGE_UPLOAD_DIMENSION = 4096;
 const API_SUPPORTED_UPLOAD_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 const EXIF_ORIENTATIONS = [
@@ -228,8 +247,66 @@ const INLINE_TEXT_EXTS: Set<string> = new Set<string>([
   'gradle', 'properties', 'r', 'lua', 'pl', 'scala', 'groovy',
 ]);
 
+/** 判断附件文件名与体积是否满足纯文本内联注入条件（`<= 200 KiB` 且扩展名在代码/文档白名单内）。 */
 export function canInlineNativeTextFile(name: string, size: number): boolean {
   return size > 0 && size <= MAX_NATIVE_INLINE_TEXT_BYTES && INLINE_TEXT_EXTS.has(extension(name));
+}
+
+/** 附件文本提取结果；`complete` 仅在原件全文都在读取预算内且未被截断时为 true。 */
+export interface NativeDocumentTextReadResult {
+  text: string | null;
+  complete: boolean;
+  contentVersion?: string;
+}
+
+/** 标准 Anthropic 兼容代理图片/PDF Base64 内联的请求总字节上限。 */
+export const MAX_NATIVE_ANTHROPIC_INLINE_BYTES: number = 18 * 1024 * 1024;
+/** 标准 Anthropic 兼容代理纯文本内联的累计字节预算。 */
+export const MAX_NATIVE_ANTHROPIC_INLINE_TEXT_BYTES: number = 1_500_000;
+
+/**
+ * 从随机访问字节源提取附件文本并返回完整性标记：
+ * 支持 `<= 12 MiB` 的 `.docx` XML 提取以及普通文本文件的整文件读取/首尾窗口拼接截断（遇到二进制 NUL 字节立即返回 `null`）。
+ */
+export async function readNativeDocumentTextResult(input: NativeBackupZipInput, item: NativeAttachment,
+  maxChars: number = 6_000): Promise<NativeDocumentTextReadResult> {
+  const empty: NativeDocumentTextReadResult = { text: null, complete: false };
+  const size = input.size;
+  if (item.excludeFromMemory || item.isImage || size <= 0 || (item.size > 0 && size !== item.size) ||
+    !Number.isSafeInteger(maxChars) || maxChars <= 0) return empty;
+  if (extension(item.name) === 'docx') {
+    if (size > 12 * 1024 * 1024) return empty;
+    const extracted = await extractDocxPlainTextFromZipResult(await input.read(0, size), maxChars);
+    return { text: extracted.text, complete: extracted.complete && !!extracted.text };
+  }
+  const cap = Math.min(MAX_NATIVE_INLINE_TEXT_BYTES, Math.max(4_096, maxChars * 4));
+  if (size > cap && !canInlineNativeTextFile(item.name, Math.min(size, MAX_NATIVE_INLINE_TEXT_BYTES))) return empty;
+  const split = size > cap;
+  const headSize = split ? Math.floor(cap * 0.6) : size;
+  const headBytes = await input.read(0, headSize);
+  if (headBytes.length !== headSize || headBytes.includes(0)) return empty;
+  const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+  const head = decoder.decodeToString(headBytes).replace(/\uFFFD+$/, '');
+  if (!split) {
+    const trimmed = head.trim();
+    const text = boundedNativeExcerpt(trimmed, maxChars);
+    return { text: text || null, complete: !!text && trimmed.length <= Math.floor(maxChars) };
+  }
+  const tailSize = cap - headSize;
+  const tailBytes = await input.read(size - tailSize, tailSize);
+  if (tailBytes.length !== tailSize || tailBytes.includes(0)) return empty;
+  const tail = decoder.decodeToString(tailBytes).replace(/^\uFFFD+/, '');
+  if (!head.trim() && !tail.trim()) return empty;
+  const text = boundedNativeExcerpt((head + '\n…[中间部分已省略]…\n' + tail).trim(), maxChars);
+  return { text: text || null, complete: false };
+}
+
+/**
+ * 从随机访问字节源提取附件的受限纯文本摘要（供历史归档记忆压缩使用，返回字符串的兼容入口）。
+ */
+export async function readNativeDocumentText(input: NativeBackupZipInput, item: NativeAttachment,
+  maxChars: number = 6_000): Promise<string | null> {
+  return (await readNativeDocumentTextResult(input, item, maxChars)).text;
 }
 
 function isOpenAIFilesUnsupportedHttp(status: number, rawBody: string): boolean {
@@ -247,15 +324,28 @@ function extension(name: string): string {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
 }
 
-function directory(context: common.UIAbilityContext): string {
+/** 返回应用沙箱 `filesDir/nuwa-attachments` 附件私有存储目录路径。 */
+export function chatAttachmentDirectory(context: common.UIAbilityContext): string {
   return context.filesDir + '/' + DIRECTORY;
 }
 
+/** 校验附件 `id` 为合法 UUID 并拼接沙箱内物理文件路径。 */
 function attachmentPath(context: common.UIAbilityContext, item: NativeAttachment): string {
   if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(item.id)) {
     throw new Error('附件标识无效。');
   }
-  return directory(context) + '/' + item.id;
+  return chatAttachmentDirectory(context) + '/' + item.id;
+}
+
+/** 读取本地非图片附件的真实字节数（针对旧版元数据 `size === 0` 的历史记录回退执行沙箱内 `stat`）。 */
+export async function nativeLocalDocumentSize(context: common.UIAbilityContext, item: NativeAttachment): Promise<number> {
+  if (!item.local || item.isImage || item.size !== 0) return item.size;
+  try {
+    const stat = await fileIo.stat(attachmentPath(context, item));
+    return stat.isFile() && Number.isSafeInteger(stat.size) && stat.size > 0 ? stat.size : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function beginsWith(data: Uint8Array, prefix: number[]): boolean {
@@ -288,6 +378,7 @@ function sniffMime(data: Uint8Array): string {
   return '';
 }
 
+/** 基于文件前 16 字节魔数嗅探真实图片 MIME 类型（覆盖 JPEG/PNG/GIF/WebP/BMP/TIFF/AVIF）。 */
 export function attachmentUploadImageMime(header: Uint8Array): string {
   return sniffMime(header.subarray(0, 16));
 }
@@ -340,6 +431,7 @@ function safeWebP(data: Uint8Array, view: DataView): boolean {
     safeDimensions(view.getUint16(26, true) & 0x3fff, view.getUint16(28, true) & 0x3fff);
 }
 
+/** 解析 JPEG/PNG/GIF/WebP 头部帧尺寸并校验在预览安全阈值（单边 `<= 8192`、总像素 `<= 16MP`）内，返回安全光栅 MIME。 */
 export function attachmentRasterMime(data: Uint8Array): string {
   const mime = sniffMime(data.subarray(0, 16));
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -358,10 +450,14 @@ export function attachmentRasterMime(data: Uint8Array): string {
   }
 }
 
+/** 判断给定 MIME 是否属于聊天归档支持缩略图预览的光栅/扩展图像格式。 */
 export function isArchiveRasterPreviewMime(mime: string): boolean {
   return ARCHIVE_PREVIEW_MIMES.includes(mime);
 }
 
+/**
+ * 结合头部字节与系统 `ImageSource` 硬件解码探针判断本地图像文件是否可由系统 `Image` 组件直接安全渲染（针对部分设备仅支持 AVIF 元数据读取却无像素解码器的情况试解 1x1 像素验证）。
+ */
 export async function fileAttachmentRasterMime(path: string, header: Uint8Array): Promise<string> {
   const raster = attachmentRasterMime(header);
   if (raster) return raster;
@@ -432,16 +528,45 @@ function extensionMime(ext: string): string {
   }
 }
 
+/** 根据文件名扩展名推导标准 MIME 类型（内置常见图像/PDF 映射并回退查询系统 UTD 类型库）。 */
 export function attachmentMime(name: string): string {
   return extensionMime(extension(name));
 }
 
+/** 根据是否为图片及是否为版式文档（PDF/Office）计算 Files API 上传所需的 `purpose` 字段。 */
 export function attachmentPurpose(name: string, isImage: boolean): string | null {
   return isImage ? null : (LAYOUT_TYPES.has(extension(name)) ? 'rich_layout_recognition' : 'user_data');
 }
 
+/** 判断当前会话配置是否直连 RankAI 官方网关（适用 50MiB 文件与 20MiB 视觉图片专属阈值）。 */
+export function usesRankAIFileLimit(config?: NativeChatConfig): boolean {
+  if (!config || config.accountToken || config.protocol === 'gemini') return false;
+  try {
+    const endpoint = url.URL.parseURL(config.baseUrl.trim());
+    return endpoint.origin.toLowerCase() === 'https://api.rankai.rankchord.com' &&
+      !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash;
+  } catch {
+    return false;
+  }
+}
+
+/** 计算指定附件在当前渠道配置下允许的最大原始字节数。 */
+export function nativeAttachmentByteLimit(name: string, isImage: boolean, config?: NativeChatConfig): number {
+  if (isImage) return MAX_BYTES;
+  if (usesRankAIFileLimit(config)) return RANKAI_FILE_BYTES;
+  return attachmentPurpose(name, false) === 'user_data' ? MAX_BYTES / 2 : MAX_BYTES;
+}
+
+/** 校验附件字节大小非空且未超出对应渠道与用途的体积上限，违例时抛出 `NativeAttachmentValidationError`。 */
+export function validateNativeAttachmentBytes(name: string, isImage: boolean, size: number, config?: NativeChatConfig): void {
+  if (!Number.isSafeInteger(size) || size <= 0) throw new NativeAttachmentValidationError('unreadable');
+  const limit = nativeAttachmentByteLimit(name, isImage, config);
+  if (size > limit) throw new NativeAttachmentValidationError('size', limit / (1024 * 1024));
+}
+
 const MAX_NATIVE_GEMINI_INLINE_BINARY_BYTES = 18 * 1024 * 1024;
 
+/** 判断非图片附件是否支持以 Base64 `inlineData` 直接内联发送至 Gemini（仅限 `<= 18 MiB` 的 PDF、音频与视频）。 */
 export function canInlineNativeGeminiBinaryFile(mimeType: string, size: number): boolean {
   if (size <= 0 || size > MAX_NATIVE_GEMINI_INLINE_BINARY_BYTES) {
     return false;
@@ -450,11 +575,39 @@ export function canInlineNativeGeminiBinaryFile(mimeType: string, size: number):
   return lower === 'application/pdf' || lower.startsWith('audio/') || lower.startsWith('video/');
 }
 
-function filesEndpoint(config: NativeChatConfig): string {
+/** 判断非图片附件是否为可按 Anthropic 标准 `document` Base64 块内联的 PDF（以 MIME 或扩展名识别）。 */
+export function isNativeAnthropicPdfAttachment(name: string, mimeType?: string): boolean {
+  return (mimeType ?? '').trim().toLowerCase() === 'application/pdf' || extension(name) === 'pdf';
+}
+
+/**
+ * 判断附件是否可由标准 Anthropic 兼容代理直接内联：图片与 PDF 走 Base64 内容块，白名单纯文本/代码走内联文本；
+ * 单文件体积超过 18 MiB 的二进制或超过 200 KiB 的文本不在此列，需由 Files API 或明确错误处理。
+ */
+export function canInlineNativeStandardAnthropicFile(name: string, isImage: boolean, mimeType: string,
+  size: number): boolean {
+  if (!Number.isSafeInteger(size) || size <= 0) return false;
+  if (isImage) return size <= MAX_NATIVE_ANTHROPIC_INLINE_BYTES;
+  if (isNativeAnthropicPdfAttachment(name, mimeType)) return size <= MAX_NATIVE_ANTHROPIC_INLINE_BYTES;
+  return canInlineNativeTextFile(name, size);
+}
+
+/** 按 Base64 DataURL 的实际载荷长度计算解码后的原始字节数（用于内联请求总预算计量）。 */
+export function nativeDataUrlByteLength(dataUrl: string): number {
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) return 0;
+  const payload = dataUrl.slice(comma + 1).trim();
+  if (!payload) return 0;
+  const padding = payload.endsWith('==') ? 2 : payload.endsWith('=') ? 1 : 0;
+  const bytes = Math.floor(payload.length * 3 / 4) - padding;
+  return bytes > 0 ? bytes : 0;
+}
+
+/** 根据当前模型渠道配置推导对应的 Files API 上传端点 URL（强制 HTTPS 且不含查询串或锚点）。 */
+export function nativeFilesEndpoint(config: NativeChatConfig): string {
   if (config.accountToken?.trim()) {
-    return ACCOUNT_ORIGIN + '/anthropic/v1/files';
+    return resolveNativeAnthropicEndpoint(config.baseUrl, 'files', config.accountToken, config.authMode);
   }
-  const isOpenAI = config.protocol === 'openai' || !config.protocol;
   let resolved: url.URL;
   try {
     resolved = url.URL.parseURL(config.baseUrl.trim());
@@ -465,19 +618,22 @@ function filesEndpoint(config: NativeChatConfig): string {
     resolved.hash || resolved.search) {
     throw new Error('附件服务地址必须使用 HTTPS 且不包含凭据、查询或片段。');
   }
+  if (config.protocol === 'anthropic') {
+    return resolveNativeAnthropicEndpoint(config.baseUrl, 'files', config.accountToken, config.authMode);
+  }
   const trimmedPath = resolved.pathname.replace(/\/+$/, '');
-  if (isOpenAI) {
-    if (trimmedPath.endsWith('/chat/completions')) {
-      resolved.pathname = trimmedPath.slice(0, -'/chat/completions'.length) + '/files';
-    } else if (!trimmedPath) {
-      resolved.pathname = '/v1/files';
-    } else if (!trimmedPath.endsWith('/files')) {
-      resolved.pathname = trimmedPath + '/files';
-    }
+  if (config.protocol === 'gemini') {
+    const basePath = trimmedPath.replace(/\/(?:anthropic(?:\/v1(?:\/(?:messages|files))?)?|v1)$/i, '');
+    resolved.pathname = basePath + '/anthropic/v1/files';
     return resolved.href;
   }
-  const basePath = trimmedPath.replace(/\/(?:anthropic(?:\/v1(?:\/(?:messages|files))?)?|v1)$/i, '');
-  resolved.pathname = basePath + '/anthropic/v1/files';
+  if (trimmedPath.endsWith('/chat/completions')) {
+    resolved.pathname = trimmedPath.slice(0, -'/chat/completions'.length) + '/files';
+  } else if (!trimmedPath) {
+    resolved.pathname = '/v1/files';
+  } else if (!trimmedPath.endsWith('/files')) {
+    resolved.pathname = trimmedPath + '/files';
+  }
   return resolved.href;
 }
 
@@ -544,19 +700,23 @@ function queueImageConversion(file: UploadFile, transfer: AttachmentTransfer): P
   const conversion = imageConversionQueue.then(async (): Promise<UploadFile> => {
     rejectCanceled(transfer);
     const cached = file.mimeType === 'image/avif' ? existingNativeAvifPreview(file.localPath) : '';
-    const converted = await convertImage(file, cached || file.localPath);
+    // Preserve the original. RankAI expands the processed image for vision and
+    // has a separate limit from the file picker and regular document uploads.
+    const repack = usesRankAIFileLimit(transfer.config) && (await fileIo.stat(file.localPath)).size > VISION_IMAGE_BYTES;
+    const converted = await convertImage(file, cached || file.localPath, repack);
     if (converted.temporary || cached || file.mimeType !== 'image/avif') return converted;
     rejectCanceled(transfer);
     const preview = file.localPath + NATIVE_AVIF_PREVIEW_SUFFIX;
     if (!await writeNativeAvifPreview(file.localPath, preview)) return file;
     rejectCanceled(transfer);
-    return convertImage(file, preview);
+    return convertImage(file, preview, repack);
   });
   imageConversionQueue = conversion.then((): void => {}, (): void => {});
   return conversion;
 }
 
-async function uploadOrientation(source: image.ImageSource, mimeType: string): Promise<number> {
+/** 读取图像源的 EXIF / TIFF 方向标签（返回值 `1..8`，缺省或不支持时回退为 `1`）。 */
+export async function uploadOrientation(source: image.ImageSource, mimeType: string): Promise<number> {
   if (mimeType === 'image/tiff') {
     try {
       const metadata = await source.readImageMetadata(['TiffOrientation']);
@@ -583,7 +743,8 @@ async function uploadOrientation(source: image.ImageSource, mimeType: string): P
   return 1;
 }
 
-async function orientUploadPixels(pixels: image.PixelMap, original: image.Size, orientation: number): Promise<void> {
+/** 按 EXIF 方向标签对可编辑 `PixelMap` 原地执行镜像翻转与顺时针旋转校正（若解码器已自动交换宽高则跳过防二次旋转）。 */
+export async function orientUploadPixels(pixels: image.PixelMap, original: image.Size, orientation: number): Promise<void> {
   const rotation = EXIF_ROTATIONS[orientation] ?? 0;
   if ((rotation === 90 || rotation === 270) && original.width !== original.height) {
     const decoded = (await pixels.getImageInfo()).size;
@@ -595,7 +756,7 @@ async function orientUploadPixels(pixels: image.PixelMap, original: image.Size, 
   if (rotation) await pixels.rotate(rotation);
 }
 
-async function convertImage(file: UploadFile, sourcePath: string): Promise<UploadFile> {
+async function convertImage(file: UploadFile, sourcePath: string, repack: boolean): Promise<UploadFile> {
   const path = file.localPath + '.' + util.generateRandomUUID(true) + '.upload';
   let source: image.ImageSource | undefined;
   let pixels: image.PixelMap | undefined;
@@ -609,7 +770,7 @@ async function convertImage(file: UploadFile, sourcePath: string): Promise<Uploa
     }
     const formatSupported = API_SUPPORTED_UPLOAD_IMAGE_MIMES.includes(file.mimeType);
     const needsResize = size.width > MAX_IMAGE_UPLOAD_DIMENSION || size.height > MAX_IMAGE_UPLOAD_DIMENSION;
-    if (formatSupported && !needsResize) {
+    if (formatSupported && !needsResize && !repack) {
       return file;
     }
     const scale = needsResize ? MAX_IMAGE_UPLOAD_DIMENSION / Math.max(size.width, size.height) : 1;
@@ -650,32 +811,39 @@ async function convertImage(file: UploadFile, sourcePath: string): Promise<Uploa
   }
 }
 
+/**
+ * 聊天附件存储、预览、内联编码与并发上传调度管理器。
+ */
 export class NativeChatAttachments {
   private readonly transfers: Map<string, AttachmentTransfer> = new Map<string, AttachmentTransfer>();
   private readonly jobs: AttachmentJob[] = [];
   private active = 0;
 
-  async pick(context: common.UIAbilityContext, existingCount: number): Promise<NativeAttachment[]> {
+  /** 拉起系统文档选择器（限制剩余可选数量）并将用户所选文件原子导入应用附件目录。 */
+  async pick(context: common.UIAbilityContext, existingCount: number, config?: NativeChatConfig): Promise<NativeAttachment[]> {
     if (existingCount >= NATIVE_ATTACHMENT_MAX_COUNT) {
       throw new NativeAttachmentValidationError('count', NATIVE_ATTACHMENT_MAX_COUNT);
     }
     const options = new picker.DocumentSelectOptions();
     options.maxSelectNumber = NATIVE_ATTACHMENT_MAX_COUNT - existingCount;
     const uris = await new picker.DocumentViewPicker(context).select(options);
-    return this.importUris(context, uris, existingCount);
+    return this.importUris(context, uris, existingCount, config);
   }
 
-  async importUris(context: common.UIAbilityContext, uris: string[], existingCount: number): Promise<NativeAttachment[]> {
-    return this.importAttachments(context, uris, [], existingCount);
+  /** 批量将外部文件 URI 列表（如拖拽、系统分享或相机照片）导入为本地附件，任一失败时全量回滚清理已拷贝项。 */
+  async importUris(context: common.UIAbilityContext, uris: string[], existingCount: number,
+    config?: NativeChatConfig): Promise<NativeAttachment[]> {
+    return this.importAttachments(context, uris, [], existingCount, config);
   }
 
+  /** 将系统剪贴板提取出的文件 URI 与内存 `PixelMap` 位图统一导入为本地附件。 */
   async importClipboard(context: common.UIAbilityContext, clipboard: NativeClipboardAttachments,
-    existingCount: number): Promise<NativeAttachment[]> {
-    return this.importAttachments(context, clipboard.uris, clipboard.pixelMaps, existingCount);
+    existingCount: number, config?: NativeChatConfig): Promise<NativeAttachment[]> {
+    return this.importAttachments(context, clipboard.uris, clipboard.pixelMaps, existingCount, config);
   }
 
   private async importAttachments(context: common.UIAbilityContext, uris: string[], pixelMaps: image.PixelMap[],
-    existingCount: number): Promise<NativeAttachment[]> {
+    existingCount: number, config?: NativeChatConfig): Promise<NativeAttachment[]> {
     const count = uris.length + pixelMaps.length;
     if (count + existingCount > NATIVE_ATTACHMENT_MAX_COUNT) {
       throw new NativeAttachmentValidationError('count', NATIVE_ATTACHMENT_MAX_COUNT);
@@ -683,11 +851,11 @@ export class NativeChatAttachments {
     if (count === 0) {
       return [];
     }
-    await ensureNativeDirectory(directory(context));
+    await ensureNativeDirectory(chatAttachmentDirectory(context));
     const attachments: NativeAttachment[] = [];
     try {
       for (const uri of uris) {
-        attachments.push(await this.saveSelected(context, uri));
+        attachments.push(await this.saveSelected(context, uri, config));
       }
       for (const bitmap of pixelMaps) {
         attachments.push(await this.saveClipboardImage(context, bitmap));
@@ -724,7 +892,7 @@ export class NativeChatAttachments {
     }
   }
 
-  private async saveSelected(context: common.UIAbilityContext, uri: string): Promise<NativeAttachment> {
+  private async saveSelected(context: common.UIAbilityContext, uri: string, config?: NativeChatConfig): Promise<NativeAttachment> {
     const source = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
     try {
       const name = source.name;
@@ -745,10 +913,7 @@ export class NativeChatAttachments {
       const mimeType = sniffed || extensionMime(ext);
       const isImage = mimeType.startsWith('image/');
       const purpose = attachmentPurpose(name, isImage);
-      const limit = purpose === 'user_data' ? MAX_BYTES / 2 : MAX_BYTES;
-      if (stat.size > limit) {
-        throw new NativeAttachmentValidationError('size', limit / (1024 * 1024));
-      }
+      validateNativeAttachmentBytes(name, isImage, stat.size, config);
       const attachment: NativeAttachment = {
         id: util.generateRandomUUID(true), name: name, size: stat.size, isImage: isImage, mimeType: mimeType,
         purpose: purpose, createdAt: Date.now(), serverId: null, local: true,
@@ -790,6 +955,7 @@ export class NativeChatAttachments {
     return preview ? fileUri.getUriFromPath(preview) : '';
   }
 
+  /** 从备份归档流式恢复附件原件至本地附件目录（支持可选 CRC32 完整性校验与空间预检）。 */
   async storeOriginal(context: common.UIAbilityContext, item: NativeAttachment, source: NativeBackupZipInput,
     mimeType: string, expectedChecksum?: number): Promise<NativeAttachment> {
     if (!Number.isSafeInteger(source.size) || source.size <= 0) {
@@ -799,6 +965,7 @@ export class NativeChatAttachments {
     const stored: NativeAttachment = {
       id: util.generateRandomUUID(true),
       archiveId: item.archiveId ?? item.id,
+      excludeFromMemory: item.excludeFromMemory,
       name: item.name,
       size: source.size,
       isImage: item.isImage,
@@ -809,7 +976,7 @@ export class NativeChatAttachments {
       local: true,
     };
     const crc = expectedChecksum === undefined ? undefined : await zlib.createChecksum();
-    await ensureNativeDirectory(directory(context));
+    await ensureNativeDirectory(chatAttachmentDirectory(context));
     const path = attachmentPath(context, stored);
     const tempPath = `${path}.tmp`;
     const target = await fileIo.open(tempPath, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
@@ -820,14 +987,14 @@ export class NativeChatAttachments {
           const length = Math.min(IO_CHUNK, source.size - offset);
           const chunk = await source.read(offset, length);
           if (chunk.byteLength !== length) {
-            throw new Error('图片原件读取未完成。');
+            throw new Error('附件原件读取未完成。');
           }
           const bytes = chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + length) as ArrayBuffer;
           if (crc) checksum = (await crc.crc32(checksum, bytes)) >>> 0;
           await writeChunk(target.fd, bytes);
         }
         if (expectedChecksum !== undefined && checksum !== expectedChecksum) {
-          throw new Error('图片原件校验失败。');
+          throw new Error('附件原件校验失败。');
         }
         await fileIo.fsync(target.fd);
       } finally {
@@ -842,8 +1009,9 @@ export class NativeChatAttachments {
     return stored;
   }
 
+  /** 扫描附件目录并清理超过 10 分钟未完成的残留 `.tmp` 与 `.upload` 临时文件。 */
   async pruneStaleTemps(context: common.UIAbilityContext): Promise<void> {
-    const dir = directory(context);
+    const dir = chatAttachmentDirectory(context);
     const names = await fileIo.listFile(dir).catch((): string[] => []);
     const cutoff = Date.now() - 10 * 60 * 1000;
     for (const name of names) {
@@ -860,6 +1028,7 @@ export class NativeChatAttachments {
     }
   }
 
+  /** 分块读取本地附件的完整原始字节数组（校验磁盘实际大小与元数据一致且不超过 64MiB）。 */
   async readOriginal(context: common.UIAbilityContext, item: NativeAttachment): Promise<Uint8Array | null> {
     if (!item.local) {
       return null;
@@ -886,6 +1055,7 @@ export class NativeChatAttachments {
     }
   }
 
+  /** 将满足内联白名单的纯文本附件读取并包裹为 `<attached_file name="...">...</attached_file>` XML 文本块。 */
   async readInlineText(context: common.UIAbilityContext, item: NativeAttachment): Promise<string | null> {
     if (!item.local || item.isImage || !canInlineNativeTextFile(item.name, item.size)) {
       return null;
@@ -911,72 +1081,77 @@ export class NativeChatAttachments {
     }
   }
 
+  /** 获取本地附件在磁盘上的内容版本标识（`local:<size>:<mtime>`）；文件不可读或缺少有效 mtime 时返回空串。 */
+  async localAttachmentContentVersion(context: common.UIAbilityContext, item: NativeAttachment): Promise<string> {
+    if (!item.local) return '';
+    try {
+      const stat = await fileIo.stat(attachmentPath(context, item));
+      if (!Number.isSafeInteger(stat.size) || stat.size <= 0) return '';
+      if (typeof stat.mtime === 'number' && Number.isFinite(stat.mtime)) {
+        return `local:${stat.size}:${stat.mtime}`;
+      }
+      return '';
+    } catch {
+      return '';
+    }
+  }
+
+  /** 为对话记忆压缩提取本地文档附件文本并返回完整性标记（尊重 `excludeFromMemory` 排除开关）。 */
+  async readTextForCompactionDetailed(
+    context: common.UIAbilityContext,
+    item: NativeAttachment,
+    maxChars: number = 6_000
+  ): Promise<NativeDocumentTextReadResult> {
+    const empty: NativeDocumentTextReadResult = { text: null, complete: false };
+    if (!item.local || item.isImage || item.excludeFromMemory || !Number.isSafeInteger(maxChars) || maxChars <= 0) {
+      return empty;
+    }
+    try {
+      const path = attachmentPath(context, item);
+      let version = '';
+      const stat = await fileIo.stat(path);
+      if (Number.isSafeInteger(stat.size) && stat.size > 0 &&
+        typeof stat.mtime === 'number' && Number.isFinite(stat.mtime)) {
+        version = `local:${stat.size}:${stat.mtime}`;
+      }
+      const result = await withBackupInput<NativeDocumentTextReadResult>(path,
+        (input: NativeBackupZipInput): Promise<NativeDocumentTextReadResult> =>
+          readNativeDocumentTextResult(input, item, maxChars));
+      if (version && result.text !== null) result.contentVersion = version;
+      return result;
+    } catch {
+      return empty;
+    }
+  }
+
+  /** 为对话记忆压缩提取本地文档附件的有界纯文本摘要（返回字符串的兼容入口）。 */
   async readTextForCompaction(
     context: common.UIAbilityContext,
     item: NativeAttachment,
     maxChars: number = 6_000
   ): Promise<string | null> {
-    if (!item.local || item.isImage || maxChars <= 0 || item.size <= 0) {
+    return (await this.readTextForCompactionDetailed(context, item, maxChars)).text;
+  }
+
+  /** 将本地 PDF 原始字节编码为 `data:application/pdf;base64,...`，供标准 Anthropic 兼容代理 `document` 内联块使用。 */
+  async encodeStandardAnthropicPdfDataUrl(context: common.UIAbilityContext,
+    item: NativeAttachment): Promise<string | null> {
+    if (!item.local || item.isImage || item.size <= 0 ||
+      item.size > MAX_NATIVE_ANTHROPIC_INLINE_BYTES ||
+      !isNativeAnthropicPdfAttachment(item.name, item.mimeType)) {
       return null;
     }
-    const dot = item.name.lastIndexOf('.');
-    const ext = dot >= 0 && dot < item.name.length - 1 ? item.name.slice(dot + 1).toLowerCase() : '';
     try {
-      if (ext === 'docx') {
-        if (item.size > 12 * 1024 * 1024) return null;
-        const zipBytes = await this.readOriginal(context, item);
-        if (!zipBytes || zipBytes.length === 0) return null;
-        return await extractDocxPlainTextFromZipBytes(zipBytes, maxChars);
-      }
-      const byteCap = Math.min(64 * 1024, Math.max(4_096, maxChars * 4));
-      const file = await fileIo.open(attachmentPath(context, item), fileIo.OpenMode.READ_ONLY);
-      try {
-        const statSize = (await fileIo.stat(file.fd)).size;
-        if (statSize <= 0) return null;
-        const probeLen = Math.min(statSize, 4_096);
-        const probeBuf = new ArrayBuffer(probeLen);
-        const probeRead = await fileIo.read(file.fd, probeBuf, { offset: 0, length: probeLen });
-        if (probeRead <= 0) return null;
-        const probeView = new Uint8Array(probeBuf, 0, probeRead);
-        for (let i = 0; i < probeView.length; i++) {
-          if (probeView[i] === 0) return null;
-        }
-        const isKnownText = canInlineNativeTextFile(item.name, Math.min(statSize, MAX_NATIVE_INLINE_TEXT_BYTES));
-        if (!isKnownText && statSize > byteCap) return null;
-
-        const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-        let rawText = '';
-        if (statSize <= byteCap) {
-          const fullBuf = new ArrayBuffer(statSize);
-          let off = 0;
-          while (off < statSize) {
-            const n = await fileIo.read(file.fd, fullBuf, { offset: off, length: statSize - off });
-            if (n <= 0) break;
-            off += n;
-          }
-          rawText = decoder.decodeToString(new Uint8Array(fullBuf, 0, off));
-        } else {
-          const headLen = Math.floor((byteCap * 7) / 10);
-          const tailLen = byteCap - headLen;
-          const headBuf = new ArrayBuffer(headLen);
-          const headRead = await fileIo.read(file.fd, headBuf, { offset: 0, length: headLen });
-          const tailBuf = new ArrayBuffer(tailLen);
-          const tailRead = await fileIo.read(file.fd, tailBuf, { offset: Math.max(0, statSize - tailLen), length: tailLen });
-          const headStr = decoder.decodeToString(new Uint8Array(headBuf, 0, Math.max(0, headRead)));
-          const tailStr = decoder.decodeToString(new Uint8Array(tailBuf, 0, Math.max(0, tailRead)));
-          rawText = `${headStr}\n...[中间内容已省略，原文件共 ${Math.round(statSize / 1024)}KB]...\n${tailStr}`;
-        }
-        const trimmed = rawText.trim();
-        if (!trimmed) return null;
-        return trimmed.length <= maxChars ? trimmed : `${trimmed.slice(0, maxChars)}\n...[已截断]`;
-      } finally {
-        await fileIo.close(file.fd).catch(() => {});
-      }
+      const bytes = await this.readOriginal(context, item);
+      if (!bytes || bytes.length === 0 || bytes.length > MAX_NATIVE_ANTHROPIC_INLINE_BYTES) return null;
+      const encoded = new util.Base64Helper().encodeToStringSync(bytes);
+      return 'data:application/pdf;base64,' + encoded;
     } catch {
       return null;
     }
   }
 
+  /** 将不超过 18MiB 的本地 PDF/音频/视频附件编码为 Base64 DataURL（供 Gemini 多模态内联传输）。 */
   async encodeBinaryDataUrl(context: common.UIAbilityContext, item: NativeAttachment): Promise<string | null> {
     const mime = item.mimeType || attachmentMime(item.name);
     if (!item.local || item.isImage || !canInlineNativeGeminiBinaryFile(mime, item.size)) {
@@ -994,13 +1169,14 @@ export class NativeChatAttachments {
     }
   }
 
-  async encodeImageDataUrl(context: common.UIAbilityContext, item: NativeAttachment): Promise<string | null> {
+  /** 经单槽图像转换队列将本地图片校正旋转/缩放（`<= 20 MiB`）后编码为 Base64 DataURL（供无 Files API 的多模态端点内联发送）。 */
+  async encodeImageDataUrl(context: common.UIAbilityContext, item: NativeAttachment,
+    config?: NativeChatConfig): Promise<string | null> {
     if (!item.local || !item.isImage) {
       return null;
     }
-    const maxInlineBytes = 20 * 1024 * 1024;
     const dummyConfig: NativeChatConfig = { baseUrl: '', apiKey: '', model: '' };
-    const transfer: AttachmentTransfer = { config: dummyConfig, canceled: false };
+    const transfer: AttachmentTransfer = { config: config ?? dummyConfig, canceled: false };
     let file: UploadFile = {
       localPath: attachmentPath(context, item),
       mimeType: item.mimeType || 'image/jpeg',
@@ -1012,7 +1188,7 @@ export class NativeChatAttachments {
       const handle = await fileIo.open(file.localPath, fileIo.OpenMode.READ_ONLY);
       try {
         const size = (await fileIo.stat(handle.fd)).size;
-        if (size <= 0 || size > maxInlineBytes) {
+        if (size <= 0 || size > VISION_IMAGE_BYTES) {
           return null;
         }
         const bytes = new Uint8Array(size);
@@ -1041,6 +1217,7 @@ export class NativeChatAttachments {
     }
   }
 
+  /** 取消在途上传并删除本地附件原件及其关联的 `.avif-preview.png` 预览图。 */
   async remove(context: common.UIAbilityContext, item: NativeAttachment): Promise<void> {
     this.cancelUpload(item.id);
     if (item.local) {
@@ -1053,9 +1230,15 @@ export class NativeChatAttachments {
     }
   }
 
+  /** 将本地附件投递至最大 3 并发的上传队列上传至目标渠道 Files API（相同目标的在途任务自动复用）。 */
   upload(context: common.UIAbilityContext, config: NativeChatConfig, item: NativeAttachment): Promise<string> {
     if (!item.local) {
       return Promise.reject(new NativeAttachmentUploadError('找不到附件原件。', false));
+    }
+    try {
+      validateNativeAttachmentBytes(item.name, item.isImage, item.size, config);
+    } catch (error) {
+      return Promise.reject(error as Error);
     }
     const previous = this.transfers.get(item.id);
     if (previous?.result && !previous.canceled && sameDestination(previous.config, config)) {
@@ -1084,6 +1267,7 @@ export class NativeChatAttachments {
     return result;
   }
 
+  /** 中止指定附件 ID 的在途网络上传请求并标记任务已取消。 */
   cancelUpload(id: string): void {
     const transfer = this.transfers.get(id);
     if (transfer) {
@@ -1119,7 +1303,7 @@ export class NativeChatAttachments {
     if (/[\r\n]/.test(account || apiKey)) {
       throw new NativeAttachmentUploadError('凭据不能包含换行。', false);
     }
-    const endpoint = filesEndpoint(config);
+    const endpoint = nativeFilesEndpoint(config);
     let file: UploadFile = {
       localPath: attachmentPath(context, item),
       mimeType: item.mimeType || BINARY_MIME,
@@ -1131,9 +1315,20 @@ export class NativeChatAttachments {
     }
     try {
       rejectCanceled(transfer);
+      const actual = (await fileIo.stat(file.localPath)).size;
+      validateNativeAttachmentBytes(item.name, item.isImage, actual, config);
+      if (item.isImage && usesRankAIFileLimit(config) && actual > VISION_IMAGE_BYTES) {
+        throw new NativeAttachmentValidationError('vision', VISION_IMAGE_BYTES / (1024 * 1024));
+      }
+      if (!file.temporary && actual !== item.size) throw new NativeAttachmentValidationError('unreadable');
+      rejectCanceled(transfer);
       const fields: http.MultiFormData[] = [];
       // OpenAI / DeepSeek Files API 要求 purpose 必填且必须排在 file 之前（图片用 user_data）
-      const effectivePurpose = isOpenAI ? (item.purpose ?? 'user_data') : item.purpose;
+      const anthropicMode = !account && config.protocol === 'anthropic'
+        ? resolveNativeAnthropicMode(config.baseUrl, config.accountToken, config.authMode) : '';
+      const official = anthropicMode === 'official';
+      const standardProxy = anthropicMode === 'standard_proxy';
+      const effectivePurpose = official ? null : isOpenAI ? (item.purpose ?? 'user_data') : item.purpose;
       if (effectivePurpose) {
         fields.push({ name: 'purpose', contentType: 'text/plain', data: effectivePurpose });
       }
@@ -1147,6 +1342,8 @@ export class NativeChatAttachments {
         header['anthropic-beta'] = 'files-api-2025-04-14';
         if (account) {
           header['x-dsh-auth-token'] = account;
+        } else if (official || standardProxy) {
+          setOfficialAnthropicHeaders(header, apiKey);
         } else {
           header['x-api-key'] = apiKey;
         }
@@ -1163,14 +1360,16 @@ export class NativeChatAttachments {
       if (status < 200 || status >= 300) {
         const rawBody = typeof response.result === 'string' ? response.result : '';
         const serverMessage = extractUploadErrorMessage(rawBody);
-        const endpointUnsupported = isOpenAI && isOpenAIFilesUnsupportedHttp(status, rawBody);
+        const endpointUnsupported = (isOpenAI || standardProxy) && isOpenAIFilesUnsupportedHttp(status, rawBody);
         const contentRejected = status === 400 && !!rawBody && rejectedAttachmentContents(rawBody);
         const quota = status === 400 && rawBody ? attachmentQuota(rawBody) : undefined;
         const detail = endpointUnsupported
-          ? '当前接口暂不支持文件上传解析，请使用支持 Files API 的接口（如 DeepSeek 官方 / RankAI）或切换为 Anthropic 兼容协议'
+          ? (standardProxy ? '当前 Anthropic 兼容接口不支持文件上传，仅支持图片、PDF 及 200KB 以内的纯文本/代码文件' :
+            '当前接口暂不支持文件上传解析，请使用支持 Files API 的接口（如 DeepSeek 官方 / RankAI）或切换为 Anthropic 兼容协议')
           : formatUploadHttpError(status, serverMessage, contentRejected, quota);
         void recordNativeFeedbackLog(context, 'error', 'api.upload',
-          'POST /files -> HTTP ' + status.toString(), serverMessage || rawBody.slice(0, 400));
+          'POST /files -> HTTP ' + status.toString(),
+          endpointUnsupported ? 'unsupported' : contentRejected ? 'rejected' : quota ? 'quota' : 'http');
         throw new NativeAttachmentUploadError(detail,
           !endpointUnsupported && (status === 429 || status >= 500),
           status >= 100 && status <= 599 ? status : undefined,
@@ -1182,16 +1381,15 @@ export class NativeChatAttachments {
       } catch {
         throw new NativeAttachmentUploadError('附件服务返回的响应格式无效。', !isOpenAI, undefined, false, undefined, isOpenAI);
       }
-      if (typeof payload?.id !== 'string' || !payload.id) {
+      if (typeof payload?.id !== 'string' || !payload.id.trim()) {
         throw new NativeAttachmentUploadError('附件服务未返回文件 ID。', !isOpenAI, undefined, false, undefined, isOpenAI);
       }
-      return payload.id;
+      return payload.id.trim();
     } catch (error) {
       rejectCanceled(transfer);
       if (!(error instanceof NativeAttachmentUploadError)) {
-        const errMsg = error instanceof Error ? error.message : String(error);
-        void recordNativeFeedbackLog(context, 'error', 'api.upload',
-          'POST /files failed (' + file.name + ')', errMsg);
+        void recordNativeFeedbackLog(context, 'error', 'api.upload', 'POST /files failed',
+          error instanceof NativeAttachmentValidationError ? error.kind : 'transport');
       }
       throw error as Error;
     } finally {

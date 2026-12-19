@@ -1,7 +1,21 @@
+/**
+ * @file MessageList.tsx
+ * @description 会话消息流双向分批虚拟窗口与智能吸底滚动容器（模块职责：承载活动会话的可见分支消息序列、内联记忆压缩条与底部输入区插槽，管理流式自动贴底、向上/向下增量分页补偿、分支切换视口锚定及顶栏一键回顶/回底协调）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`SessionView.tsx`（传入当前 `session`、`streaming` 状态、底部 `ChatInput` 页脚及供顶栏消费的 `scrollToTopRef`）。
+ * - 下游依赖：`getVisibleMessages` / `buildMessageVersions`（分支解析）、`resolveActiveCompactions`（记忆压缩区间匹配）、`UserMessage`、`AssistantMessage`、`CompactionCard` 与 `ScrollToBottomContext`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 性能分页窗口：常规设备按每批 40 条（低性能设备 20 条）做窗口裁剪；顶部 prepend 更早消息后在 `useLayoutEffect` 中按 `scrollHeight` 增量补偿 `scrollTop`，双击顶栏跳顶则直接切换为 `anchor: 'top'` 首屏窗口，杜绝超长对话一次性挂载上千 DOM 节点导致主线程冻结。
+ * - 智能吸底（Sticky Scroll）：距底部小于 40px 时自动开启跟随，仅在用户主动上滑（`el.scrollTop < scrollTopRef.current`）时解除跟随；`ResizeObserver` 同时监听内容列与视口层以适配软键盘弹起与输入框增高。
+ * - 跨断点滚动层切换：桌面端在 `.container` 滚动、移动端在 `.scroll` 内层滚动，断点切换时自动迁移 `scrollTop` 保持阅读位置。
+ */
 import clsx from 'clsx'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isLowPerfDevice } from '../../app/devicePerf.js'
 import { useIsMobile } from '../../app/viewport.js'
+import { useTranslate } from '../../i18n/index.js'
 import {
   buildMessageVersions,
   getVisibleMessages,
@@ -37,9 +51,12 @@ import styles from './MessageList.module.css'
 const STICKY_THRESHOLD = 40
 /** 超长对话分批渲染，低性能设备缩减首屏与增量窗口降低 DOM 挂载开销与内存占用 */
 const getVisibleBatchCount = () => (isLowPerfDevice() ? 20 : 40)
+/** 滚动距顶/距底小于该像素阈值时自动触发上一批/下一批历史消息增量加载 */
 const LOAD_MORE_THRESHOLD = 260
+/** 无多分支版本时的静态空版本对象（复用引用避免破坏子组件 `memo`） */
 const EMPTY_VERSIONS: MessageVersions = { ids: [], index: -1 }
 
+/** 会话消息流主列表组件 */
 export const MessageList = ({
   session,
   streaming,
@@ -51,6 +68,7 @@ export const MessageList = ({
   footer: React.ReactNode
   scrollToTopRef?: React.MutableRefObject<(() => void) | null>
 }) => {
+  const t = useTranslate()
   const isMobile = useIsMobile()
   const scrollRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
@@ -352,7 +370,7 @@ export const MessageList = ({
                   className={styles.loadMoreButton}
                   onClick={loadOlderMessages}
                 >
-                  加载更早消息（还有 {hiddenAboveCount} 条）
+                  {t('messageLoadOlder', { count: hiddenAboveCount })}
                 </button>
               </div>
             ) : null}
@@ -396,14 +414,14 @@ export const MessageList = ({
                   className={styles.loadMoreButton}
                   onClick={loadNewerMessages}
                 >
-                  加载后续消息（还有 {hiddenBelowCount} 条）
+                  {t('messageLoadNewer', { count: hiddenBelowCount })}
                 </button>
                 <button
                   type="button"
                   className={clsx(styles.loadMoreButton, styles.loadMorePrimary)}
                   onClick={jumpToLatest}
                 >
-                  回到底部
+                  {t('messageJumpToLatest')}
                 </button>
               </div>
             ) : null}

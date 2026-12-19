@@ -14,8 +14,23 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * 角色创作核心领域服务（`CharacterCreationService`）与工坊编码器（`StudioPackageCodec`）测试套件。
+ *
+ * - 模块职责：全面验证导演 `<call_character>` 指令提取、流式标签隐藏与幻觉抢答截断、演员名称/别称匹配、
+ *   世界书三级可见性（信息迷雾）、双轨记忆提取与槽位覆盖门禁（`MemorySlotPolicy`）、1v1 活人感与自动让路（Auto-Yield）提示词路由、
+ *   类微信/LINE 流式分气泡引擎，以及 Nuwa 项目包与 SillyTavern 世界书的导入导出互操作。
+ * - 调用链与依赖：支撑 `ChatViewModel`、`DirectorReply`、`CastTurnRunner` 与角色聊天 UI（`CharacterMessageRows`）。
+ * - 核心约束：
+ *   1. 导演流式输出期间隐藏任何部分或完整的 `<call_character` 标签，但保留普通数学小于号（如 `a < b`）；一旦闭合调用标签后飘出导演代答正文，立即触发 `shouldCutoverToCharacterExecution`。
+ *   2. 世界书严格执行 `ALL_CHARACTERS` / `SPECIFIC_CHARACTERS` / `DIRECTOR_ONLY` 信息迷雾边界，防止剧透底牌泄露给子智能体。
+ *   3. 记忆系统实行双轨门禁：无槽位的不可变「事件」记忆严禁被短摘要覆盖磨损，而带 `slotKey` 的可变状态（称呼、暗号、关系阶段）原地更新且永不锁定 `isPinned=true`，机械循环计数槽位自动丢弃。
+ */
 class CharacterCreationServiceTest {
 
+    /**
+     * 验证 `extractCharacterCalls` 能准确分离导演开场旁白（`preText`）并提取多个角色的 `<knowledge>` 与 `<prompt>` 调用指令。
+     */
     @Test
     fun extractCharacterCalls_parsesMultiCharacterDirectivesAndPreText() {
         val raw = """
@@ -39,6 +54,9 @@ class CharacterCreationServiceTest {
         assertEquals("苏晚晴", calls[1].characterName)
     }
 
+    /**
+     * 验证 `visibleDirectorStreamPrefix` 在实时流式输出中隐藏半截 `<` / `<call_char` 及完整调用块，同时保留正文中合法的 `a < b` 比较表达式。
+     */
     @Test
     fun visibleDirectorStreamPrefix_hidesPartialAndCompleteCallTagsDuringLiveStreaming() {
         assertEquals("风雪渐急。", CharacterCreationService.visibleDirectorStreamPrefix("风雪渐急。<call_char"))
@@ -51,6 +69,9 @@ class CharacterCreationServiceTest {
         assertEquals("战力评估 a < b 成立", CharacterCreationService.visibleDirectorStreamPrefix("战力评估 a < b 成立"))
     }
 
+    /**
+     * 验证 `shouldCutoverToCharacterExecution` 在第二个 `<call_char` 正在生成时继续等待，而在闭合标签后出现导演越权替角色抢答的散文时立即切入角色执行。
+     */
     @Test
     fun shouldCutoverToCharacterExecution_waitsForSecondCallTagAndCutsHallucinatedProse() {
         val firstClosedStartingSecond = """
@@ -66,6 +87,9 @@ class CharacterCreationServiceTest {
         assertTrue(CharacterCreationService.shouldCutoverToCharacterExecution(driftedIntoHallucinatedReply))
     }
 
+    /**
+     * 验证 `matchCharacterInCast` 支持精确角色名、直角引号包裹的别称匹配，并对不在阵容中的路人返回 `null`。
+     */
     @Test
     fun matchCharacterInCast_matchesExactNameAliasAndQuotes() {
         val cast = listOf(
@@ -92,6 +116,9 @@ class CharacterCreationServiceTest {
         assertNull(CharacterCreationService.matchCharacterInCast("无名路人", cast))
     }
 
+    /**
+     * 验证 `WorldbookEntry.isVisibleToCharacter` 严格执行公开设定、指定角色专属机密与仅导演可见底牌之间的信息迷雾隔离。
+     */
     @Test
     fun worldbookVisibilityScope_enforcesInformationFogBetweenDirectorAndCharacters() {
         val publicLore = WorldbookEntry(
@@ -130,6 +157,9 @@ class CharacterCreationServiceTest {
         assertFalse(directorOnly.isVisibleToCharacter("c_su"))
     }
 
+    /**
+     * 验证 `parseExtractedMemoriesJson` 支持剥离 Markdown `json` 代码围栏、解析关键词与置顶标记，并过滤已存在的重复记忆内容。
+     */
     @Test
     fun parseExtractedMemoriesJson_parsesFencedJsonAndDeduplicates() {
         val rawJson = """
@@ -154,6 +184,35 @@ class CharacterCreationServiceTest {
         assertEquals("s_123", parsed[0].sourceSessionId)
     }
 
+    /**
+     * 验证记忆增量更新强制要求归属角色一致、槽位语义匹配（如「昵称」归一化匹配「专属称呼」）且底层记忆快照未被用户并发手动修改（`MemorySlotPolicy.canApplyExtractedMemories`）。
+     */
+    @Test
+    fun extractedUpdatesRequireConsistentOwnerSlotAndUnchangedSnapshot() {
+        val state = CharacterMemoryEntry(id = "one", characterId = "c", category = "状态", slotKey = "专属称呼", content = "旧的称呼")
+        val preference = CharacterMemoryEntry(id = "two", characterId = "c", category = "偏好", content = "喜欢蓝色")
+        val memories = listOf(state, preference)
+        val card = com.rankchord.nuwa.nativeapp.model.CharacterCard(id = "c", name = "test", persona = "", memories = memories)
+        fun parse(index: Int, slot: String) = CharacterCreationService.parseMemoryMutationsJson(
+            """[{"action":"update","replace_index":$index,"slot_key":"$slot","category":"状态","content":"新的称呼"}]""",
+            card.id, memories, "chat",
+        )
+        assertTrue(parse(2, "专属称呼").isEmpty())
+        assertTrue(parse(2, "新槽位").isEmpty())
+        assertTrue(parse(1, "当前联络暗号").isEmpty())
+        val valid = parse(1, "昵称")
+        assertEquals(state.id, valid.single().id)
+        fun accepts(entries: List<CharacterMemoryEntry>, change: CharacterMemoryEntry) =
+            MemorySlotPolicy.canApplyExtractedMemories(card, entries, listOf(change))
+        assertTrue(accepts(memories, valid.single()))
+        assertFalse(accepts(memories, valid.single().copy(id = preference.id)))
+        assertFalse(accepts(memories, valid.single().copy(characterId = "other")))
+        assertFalse(accepts(listOf(state.copy(content = "手动修改"), preference), valid.single()))
+    }
+
+    /**
+     * 验证 `parseMemoryMutationsJson` 对 `update` 动作保留原记忆 ID 与 `createdAt` 原地更新过时关系，并对 `add` 动作创建分类新记忆。
+     */
     @Test
     fun parseMemoryMutationsJson_updatesOutdatedMemoryInPlaceAndCategorizesNewOnes() {
         val existing = listOf(
@@ -193,6 +252,9 @@ class CharacterCreationServiceTest {
         assertFalse(mutations[1].isPinned)
     }
 
+    /**
+     * 验证双轨记忆门禁拦截针对不可变「事件」记忆的摘要覆盖磨损，将可变槽位（联络暗号、昵称、恋爱阶段）归一化覆盖且强制置 `isPinned=false`，同时丢弃机械背诵进度计数槽位。
+     */
     @Test
     fun parseMemoryMutationsJson_blocksImmutableEventErosionAndOverwritesMutableSlotKey() {
         val existing = listOf(
@@ -260,6 +322,10 @@ class CharacterCreationServiceTest {
         assertFalse(compMuts[1].isPinned)
     }
 
+    /**
+     * 验证 `buildCharacterSystemPrompt` 的四路提示词自适应机制：
+     * 1v1 普通闲聊默认启用微信/LINE 短句多气泡活人感；角色卡或用户消息含显式篇幅/动作描写要求时静默让路（零冲突）；群像子智能体调用切换为小说演绎口吻。
+     */
     @Test
     fun buildCharacterSystemPrompt_defaultsToLiveChatWithAutoYieldAndNovelActingInCreation() {
         val plainCard = CharacterCard(
@@ -323,6 +389,10 @@ class CharacterCreationServiceTest {
         assertFalse(creationPrompt.contains("日常活人微信/LINE发消息口吻"))
     }
 
+    /**
+     * 验证 `splitStreamingCharacterBubbles` 与 `splitCharacterChatBubbles` 的类即时通讯体验：
+     * 空流等待显示输入指示器、已完成首句立即弹出而次句隐藏在打字指示器后、超 85 字长段实时流式展示不卡顿，且围栏代码块内部绝不被跨气泡切碎。
+     */
     @Test
     fun splitCharacterChatBubbles_andStreamingStaging_workLikeLineMessenger() {
         // Thinking / waiting with empty answer -> shows ONLY typing indicator
@@ -367,6 +437,9 @@ class CharacterCreationServiceTest {
         assertEquals("直接跑就行。", codeBubbles[2])
     }
 
+    /**
+     * 验证 `StudioPackageCodec` 对多角色+信息迷雾世界书企划包的无损 JSON 往返，以及对 SillyTavern World Info（`constant`/`order`/`disable`）词条的兼容导入。
+     */
     @Test
     fun studioPackageCodec_roundTripsSyntheticProjectPackageAndImportsSillyTavernLorebook() {
         val groupId = "grp_codec_test"

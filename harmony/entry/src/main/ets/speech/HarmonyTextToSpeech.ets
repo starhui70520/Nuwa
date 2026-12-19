@@ -1,3 +1,13 @@
+/**
+ * 模块职责：HarmonyOS 文本转语音（TTS）统一朗读控制器，融合系统原生 `CoreSpeechKit`（支持后台引擎、男女音色发现与离线普通话兜底）与云端流式 PCM 合成播放，并联动系统 `AVSession` 媒体中心实时同步分句字幕。
+ * 调用链与依赖：
+ * - 上游：由 `NativeChat.ets` 消息朗读按钮触发 `speak()` / `stop()` / `destroy()`；
+ * - 下游：协调 `@kit.CoreSpeechKit`（`textToSpeech`）、`./HarmonyCloudSpeech`、`./HarmonySpeechPcm`、`./HarmonySpeechSession`、`./HarmonySpeechLines` 与 `./HarmonySpeechOptions`。
+ * 核心约束：
+ * 1. 分段与代理对保护：绑定 `context` 时按自然播控短句（`<= 56` 字符）切分以便每句同步 `AVSession` 标题，无 `context` 时按 `1800` 字符（避开高低代理对中间）分块送入系统引擎；
+ * 2. 原生音色与后台降级链：优先尝试 `isBackStage: true` 后台引擎，失败回退前台引擎；英语男声（`tide`）仅在 `listVoices` 确认为 `INSTALLED` 时启用，否则依次降级至内置英语女声（`person: 8`）乃至支持中英混读的离线普通话女声（`person: 0`）；
+ * 3. 自动模式云端兜底：原生引擎未开始播报前若初始化或朗读失败，且存在可用 `cloudRoute` 时自动无缝切换至 `startCloud()` 流式 PCM 播放。
+ */
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { textToSpeech } from '@kit.CoreSpeechKit';
@@ -15,6 +25,7 @@ const PLAYBACK_COMPLETE = 1;
 const CAPTION_INTERVAL_MS = 450;
 const DEFAULT_ENGLISH_PERSON = 8;
 
+/** 单次文本朗读任务的运行时分块队列、当前引擎句柄与字幕定时器状态。 */
 interface Playback {
   id: string;
   text: string;
@@ -31,6 +42,7 @@ interface Playback {
   captionTimer?: number;
 }
 
+/** 按 1800 字符上限切分无媒体会话模式下的长文本（确保不在 UTF-16 高代理项后截断）。 */
 function splitText(text: string): string[] {
   const chunks: string[] = [];
   let offset = 0;
@@ -49,6 +61,9 @@ function splitText(text: string): string[] {
   return chunks;
 }
 
+/**
+ * 跨原生引擎与云端流式合成的文本朗读编排器，通过 `emit(id, state, code?)` 回调通知 `playing` / `done` / `error`。
+ */
 export class HarmonyTextToSpeech {
   private readonly emit: (id: string, state: string, code?: HarmonySpeechError) => void;
   private readonly requestPrefix: string = util.generateRandomUUID(true).replace(/-/g, '');
@@ -66,6 +81,7 @@ export class HarmonyTextToSpeech {
     this.emit = emit;
   }
 
+  /** 停止在途朗读，清洗 Markdown 标记并按配置路由至云端流式合成或系统原生分块朗读。 */
   speak(id: string, text: string, locale: string, options?: HarmonySpeechOptions, context?: common.UIAbilityContext): void {
     this.stop();
     const cleaned = stripHarmonySpeechMarkdown(text);
@@ -82,13 +98,19 @@ export class HarmonyTextToSpeech {
       started: false, context, cloudRoute: cloudRoute,
     };
     this.active = playback;
-    if (mode === 'cloud' && cloudRoute) {
+    if (mode === 'cloud') {
+      if (!cloudRoute) {
+        this.active = undefined;
+        this.emit(id, 'error', 'key-required');
+        return;
+      }
       void this.startCloud(playback);
     } else {
       this.playNext();
     }
   }
 
+  /** 停止指定（或当前活跃）朗读会话，清理字幕定时器、`AVSession`、云端连接、PCM 渲染器或系统 TTS 队列。 */
   stop(id?: string): void {
     const playback = this.active;
     if (!playback || (id !== undefined && playback.id !== id)) {
@@ -108,11 +130,13 @@ export class HarmonyTextToSpeech {
     }
   }
 
+  /** 停止播放并彻底销毁缓存的系统 `TextToSpeechEngine` 实例（页面卸载时调用）。 */
   destroy(): void {
     this.stop();
     this.disposeEngine();
   }
 
+  /** 创建系统 TTS 引擎（请求后台模式失败时自动降级为标准前台引擎）。 */
   private async createEngine(language: string, person: number, background: boolean): Promise<textToSpeech.TextToSpeechEngine> {
     if (background) {
       try {
@@ -124,6 +148,7 @@ export class HarmonyTextToSpeech {
     return textToSpeech.createEngine({ language, person, online: 1 });
   }
 
+  /** 异步发现音色、创建系统 TTS 引擎并绑定分块续播监听器，失败时触发多级音色回退或云端兜底。 */
   private async initialize(playback: Playback): Promise<void> {
     this.initializing = true;
     let engine: textToSpeech.TextToSpeechEngine | undefined;
@@ -201,7 +226,7 @@ export class HarmonyTextToSpeech {
     }
   }
 
-  /** Resolve a male English timbre only when the platform reports it as installed. */
+  /** 查询平台已安装（`INSTALLED`）的英语男声音色 `person` 编号，不可用时回退内置英语女声（`8`）。 */
   private async installedEnglishMalePerson(): Promise<number> {
     try {
       const voices = await textToSpeech.listVoices({
@@ -223,6 +248,7 @@ export class HarmonyTextToSpeech {
     return DEFAULT_ENGLISH_PERSON;
   }
 
+  /** 推进系统原生 TTS 播放队列：若语种/音色/后台属性变化则重建引擎，所有分块播完后触发 `done`。 */
   private playNext(): void {
     const playback = this.active;
     if (!playback || playback.cloud || this.initializing) {
@@ -277,6 +303,7 @@ export class HarmonyTextToSpeech {
     }
   }
 
+  /** 启动云端 TTS 流式合成与 24kHz PCM 实时回放，并按 450ms 周期根据播放进度推进系统媒体中心字幕。 */
   private async startCloud(playback: Playback): Promise<void> {
     const route = playback.cloudRoute;
     if (!route || !canIUse('SystemCapability.Multimedia.Audio.Renderer')) {

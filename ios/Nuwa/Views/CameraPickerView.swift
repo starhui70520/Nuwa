@@ -1,7 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// Native iOS camera capture sheet wrapping `UIImagePickerController` (`.camera`).
+/// 模块职责：将系统 `UIImagePickerController`（`.camera` 拍照模式）桥接为 SwiftUI 模态视图，并在后台线程按设备内存等级对拍摄原图进行等比降采样与 JPEG 编码。
+/// 调用链与依赖：上游由 `ChatComposerView` / `InlineCameraTrayView` 全屏相机拍照入口展示；下游依赖 `ChatMemoryBudget`、`AttachmentStore.maxImageDimension` 与 `NuwaLegacyPickedImage`。
+/// 核心约束：拍照完成后立即关闭模态控制器，将大图缩放与 JPEG 压缩放入 `Task.detached` + `autoreleasepool` 中执行（低内存受限设备最大边长限制为 3072px，常规设备遵循 `AttachmentStore.maxImageDimension`），编码完成后切回 `MainActor` 回调结果，避免阻塞 UI 动画或触发瞬时内存峰值崩溃。
 struct CameraPickerView: UIViewControllerRepresentable {
     let onCapture: (NuwaLegacyPickedImage) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -18,6 +20,7 @@ struct CameraPickerView: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
 
+    /// 处理系统相机取消与拍摄完成回调，负责后台图像尺寸规整与主线程投递的协调器。
     final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
         let parent: CameraPickerView
 

@@ -1,8 +1,34 @@
+/**
+ * 模块职责：渲染面向终端用户的 Nuwa 客户端官方下载与特性展示中心（响应 `/nuwa` 与 `/download` 路由），支持访问者系统自动识别高亮、Android / HarmonyOS 直装包一键下载与手机扫码下载弹窗、HarmonyOS / iOS 商店安全跳转、六大产品特性图文灯箱及历史版本更新日志展开。
+ * 调用链与依赖：依赖 `qrcode.react`（`QRCodeSVG`）与 `src/utils.ts`（`detectClientOS`、`formatBytes`、`formatDate`、`getPlatformLabel`、`safeStoreLink`）；由 `App.tsx` 传入 `usePublicData().builds` 数据渲染。
+ * 核心约束：
+ *   1. 下载链接与二维码同源兜底：当后端未下发公网 `downloadBaseUrl` 时，直链使用同源相对路径 `/api/releases/:id/download`，而供手机外部相机扫描的二维码通过 `window.location.origin` 补全为完整绝对 URL。
+ *   2. 跨平台同版本号去重展示：同一平台与 `version` 若存在多次构建记录，历史更新日志按 `(platform, version)` 聚合且优先保留 `isLatest === true` 的条目，默认折叠仅展示最近 3 个版本。
+ *   3. 商店外链二次消毒：`StoreCard` 与鸿蒙商店入口再次调用 `safeStoreLink(url)` 过滤非 HTTP(S) 或含凭据的异常链接，校验不通过时自动退化为直装包或禁用态“准备中”按钮。
+ */
 import { useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import type { HarmonyConfig, IosConfig, PublicReleasesResponse, ReleaseItem } from '../types';
-import { detectClientOS, formatBytes, formatDate } from '../utils';
+import type { PublicReleasesResponse, ReleaseItem } from '../types';
+import { detectClientOS, formatBytes, formatDate, getPlatformLabel, safeStoreLink } from '../utils';
 
+/** 按 `(platform, version)` 聚合公开构建列表（涵盖 Android 与 HarmonyOS），同平台同版本号优先保留 `isLatest === true` 的记录 */
+export function dedupePublicReleases(releases: ReleaseItem[]): ReleaseItem[] {
+  return Array.from(
+    releases
+      .filter((r) => r.platform === 'android' || r.platform === 'harmony')
+      .reduce((map, item) => {
+        const key = `${item.platform}:${item.version}`;
+        const existing = map.get(key);
+        if (!existing || item.isLatest) {
+          map.set(key, item);
+        }
+        return map;
+      }, new Map<string, ReleaseItem>())
+      .values()
+  );
+}
+
+/** Nuwa 客户端公开下载门户组件属性 */
 interface PublicPortalProps {
   data: PublicReleasesResponse | null;
   loading: boolean;
@@ -11,6 +37,7 @@ interface PublicPortalProps {
   onOpenAdmin: () => void;
 }
 
+/** Nuwa 核心功能图文展示行配置 */
 interface FeatureRow {
   eyebrow: string;
   title: string;
@@ -18,6 +45,7 @@ interface FeatureRow {
   image: string;
 }
 
+/** Nuwa 六大核心产品价值与客户端实机截图配置 */
 const NUWA_FEATURES: FeatureRow[] = [
   {
     eyebrow: '01 · 自由选择',
@@ -63,6 +91,7 @@ const NUWA_FEATURES: FeatureRow[] = [
   }
 ];
 
+/** Nuwa 客户端官方下载页主组件 */
 export function PublicPortal({
   data,
   loading,
@@ -85,18 +114,12 @@ export function PublicPortal({
   };
 
   const androidLatest = data?.latest.android ?? null;
-  const androidReleases = (data?.releases ?? []).filter((r) => r.platform === 'android');
-  const dedupedReleases = Array.from(
-    androidReleases
-      .reduce((map, item) => {
-        const existing = map.get(item.version);
-        if (!existing || item.isLatest) {
-          map.set(item.version, item);
-        }
-        return map;
-      }, new Map<string, ReleaseItem>())
-      .values()
-  );
+  const harmonyLatest = data?.latest.harmony ?? null;
+  const heroRelease =
+    detectedOS === 'harmony' && harmonyLatest ? harmonyLatest : androidLatest ?? harmonyLatest;
+  const harmonyStoreHref =
+    data?.harmony?.status === 'appgallery' ? safeStoreLink(data.harmony.url || '') : '';
+  const dedupedReleases = dedupePublicReleases(data?.releases ?? []);
   const visibleReleases = showAllReleases ? dedupedReleases : dedupedReleases.slice(0, 3);
 
   return (
@@ -121,12 +144,14 @@ export function PublicPortal({
           </p>
 
           <div className="mt-[28px] flex flex-wrap justify-center gap-[10px]">
-            {androidLatest ? (
+            {heroRelease ? (
               <a
-                href={getDownloadHref(androidLatest.id)}
+                href={getDownloadHref(heroRelease.id)}
                 className="rc-pill-dark min-w-[174px]"
               >
-                <span>下载 Android 版 v{androidLatest.version}</span>
+                <span>
+                  下载 {getPlatformLabel(heroRelease.platform)} 版 v{heroRelease.version}
+                </span>
                 <span aria-hidden="true">↓</span>
               </a>
             ) : (
@@ -240,27 +265,102 @@ export function PublicPortal({
               </div>
             </article>
 
-            {/* HarmonyOS — Store Redirect */}
-            <StoreCard
-              title="HarmonyOS 鸿蒙版"
-              storeName="华为应用市场"
-              recommended={detectedOS === 'harmony'}
-              loading={loading}
-              isReady={Boolean(
-                data?.harmony && data.harmony.status === 'appgallery' && data.harmony.url
-              )}
-              badge={
-                data?.harmony?.status === 'appgallery' && data?.harmony?.url
-                  ? '华为应用市场'
-                  : '即将上架'
-              }
-              note={
-                data?.harmony?.note || '鸿蒙版正在上架审核中，即将登陆华为应用市场。'
-              }
-              url={data?.harmony?.url || ''}
-              actionText="前往华为应用市场"
-              disabledText="即将上架华为应用市场"
-            />
+            {/* HarmonyOS — Direct Package & AppGallery Store Redirect */}
+            {harmonyLatest ? (
+              <article
+                className={`rounded-[18px] border bg-white p-[28px] flex flex-col justify-between ${
+                  detectedOS === 'harmony' ? 'border-[#18181b]' : 'border-[#e8e8e8]'
+                }`}
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="rc-tag">
+                      {harmonyStoreHref ? '华为应用市场 · 直装包' : '官网直装包'}
+                    </span>
+                    {detectedOS === 'harmony' && <span className="rc-tag-dark">当前设备</span>}
+                  </div>
+
+                  <h3 className="mt-5 text-[24px] font-medium text-[#18181b]">HarmonyOS 鸿蒙版</h3>
+                  <p className="mt-2.5 text-[14px] leading-[1.7] text-[#5d6168]">
+                    {harmonyStoreHref && data?.harmony?.note
+                      ? data.harmony.note
+                      : '官方安装包直接下载安装，支持 HarmonyOS 手机与平板设备。'}
+                  </p>
+
+                  <div className="mt-6 border-t border-[#e8e8e8] pt-4 space-y-2 text-[13px]">
+                    {loading ? (
+                      <p className="text-[#686d74]">正在获取最新版本…</p>
+                    ) : (
+                      <>
+                        <div className="flex justify-between">
+                          <span className="text-[#686d74]">最新版本</span>
+                          <span className="text-[#18181b] font-medium">
+                            v{harmonyLatest.version}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[#686d74]">安装包大小</span>
+                          <span className="text-[#18181b]">
+                            {formatBytes(harmonyLatest.fileSize)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[#686d74]">更新时间</span>
+                          <span className="text-[#18181b]">
+                            {formatDate(harmonyLatest.createdAt).split(' ')[0]}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-7 space-y-2.5">
+                  <div className="flex items-center gap-2.5">
+                    <a
+                      href={getDownloadHref(harmonyLatest.id)}
+                      className="rc-pill-dark flex-1"
+                    >
+                      <span>下载安装包</span>
+                      <span aria-hidden="true">↓</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setQrRelease(harmonyLatest)}
+                      className="rc-pill-soft"
+                    >
+                      扫码
+                    </button>
+                  </div>
+                  {harmonyStoreHref && (
+                    <a
+                      href={harmonyStoreHref}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="rc-pill-outline w-full"
+                    >
+                      <span>前往华为应用市场</span>
+                      <span aria-hidden="true">↗</span>
+                    </a>
+                  )}
+                </div>
+              </article>
+            ) : (
+              <StoreCard
+                title="HarmonyOS 鸿蒙版"
+                storeName="华为应用市场"
+                recommended={detectedOS === 'harmony'}
+                loading={loading}
+                isReady={Boolean(harmonyStoreHref)}
+                badge={harmonyStoreHref ? '华为应用市场' : '即将上架'}
+                note={
+                  data?.harmony?.note || '鸿蒙版正在上架审核中，即将登陆华为应用市场。'
+                }
+                url={data?.harmony?.url || ''}
+                actionText="前往华为应用市场"
+                disabledText="即将上架华为应用市场"
+              />
+            )}
 
             {/* iOS — Store Redirect */}
             <StoreCard
@@ -357,8 +457,8 @@ export function PublicPortal({
         </div>
       </section>
 
-      {/* Consumer-friendly Changelog (Only shown when Android builds exist) */}
-      {androidReleases.length > 0 && (
+      {/* Consumer-friendly Changelog (Shown when Android or HarmonyOS builds exist) */}
+      {dedupedReleases.length > 0 && (
         <section
           id="releases"
           className="border-t border-[#e8e8e8] py-[88px] max-[680px]:py-[64px]"
@@ -370,7 +470,7 @@ export function PublicPortal({
                 更新日志
               </h2>
               <p className="mt-4 text-[14px] leading-[1.7] text-[#686d74]">
-                查看 Android 官方安装包的历史更新内容与下载。
+                查看 Android 与 HarmonyOS 官方安装包的历史更新内容与下载。
               </p>
             </div>
 
@@ -386,6 +486,7 @@ export function PublicPortal({
                         <h3 className="text-[22px] font-medium text-[#18181b] m-0">
                           v{item.version}
                         </h3>
+                        <span className="rc-tag">{getPlatformLabel(item.platform)}</span>
                         {item.isLatest && <span className="rc-tag-dark">最新版</span>}
                       </div>
                       <time className="text-[13px] text-[#686d74]">
@@ -470,7 +571,7 @@ export function PublicPortal({
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-[20px] font-medium text-[#18181b]">
-              扫码下载 Android 版
+              扫码下载 {getPlatformLabel(qrRelease.platform)} 版
             </h3>
             <p className="mt-1.5 text-[13px] text-[#5d6168]">
               使用手机相机或浏览器扫码即可下载 v{qrRelease.version}
@@ -494,6 +595,7 @@ export function PublicPortal({
   );
 }
 
+/** 外部应用商店渠道卡片（HarmonyOS 华为应用市场 / iOS App Store & TestFlight）组件属性 */
 interface StoreCardProps {
   title: string;
   storeName: string;
@@ -507,6 +609,7 @@ interface StoreCardProps {
   disabledText: string;
 }
 
+/** 渲染带当前设备高亮、上架状态展示与安全外链校验的应用商店跳转卡片 */
 function StoreCard({
   title,
   storeName,
@@ -519,6 +622,8 @@ function StoreCard({
   actionText,
   disabledText
 }: StoreCardProps) {
+  const href = safeStoreLink(url);
+  const ready = isReady && !!href;
   return (
     <article
       className={`rounded-[18px] border bg-white p-[28px] flex flex-col justify-between ${
@@ -543,15 +648,15 @@ function StoreCard({
           </div>
           <div className="flex justify-between">
             <span className="text-[#686d74]">上架状态</span>
-            <span className="text-[#686d74]">{isReady ? '已上架' : '准备中'}</span>
+            <span className="text-[#686d74]">{ready ? '已上架' : '准备中'}</span>
           </div>
         </div>
       </div>
 
       <div className="mt-7">
-        {isReady && url ? (
+        {ready ? (
           <a
-            href={url}
+            href={href}
             target="_blank"
             rel="noreferrer"
             className="rc-pill-dark w-full"

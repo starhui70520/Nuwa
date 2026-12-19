@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.service
 
+import kotlinx.coroutines.async
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
@@ -13,8 +14,22 @@ import org.junit.Test
 import java.io.File
 import java.io.FileOutputStream
 
+/**
+ * 上下文智能整理、零延迟本地记忆召回与多格式归档编解码综合测试套件（`ContextAndArchiveTest`）。
+ *
+ * - 模块职责：端到端验证 `ContextCompaction`（中文长篇 Token 校准、零延迟关键词历史召回、跨会话接力提示词、渐进式自动压缩、开篇锚点保留、无换行长段召回、规则附件去重携带、增量防抖与 1M 模式迟滞释放）
+ *   以及 `DeepSeekArchiveCodec`（v3 ZIP 往返、受保护合并四规则、分享链接 Schema、取消快速中止、魔数嗅探与中段截断 ZIP 抢救）。
+ * - 调用链与依赖：横跨 `ContextCompaction`、`AttachmentStore`、`DeepSeekArchiveCodec` 与上拉新建会话阻尼物理参数校验。
+ * - 核心约束：
+ *   1. 中文 Token 估算确保 2 万字不误触 31K 的 1M 扩容阈值，5 万字以上准确触发；12,000 字粘贴长查询的本地召回采样保持有界耗时。
+ *   2. 跨多段摘要始终保留第 1 段开篇人设锚点（`sp1`）及最近两段摘要；单换行或零换行 3,000 字长段召回必须围绕命中关键词居中截取而不丢尾部伏笔。
+ *   3. 已压缩历史携带规则文档上限 4 个、图片上限 6 张（过滤 > 80KB 纯文本参考小说并对同 SHA-256 前缀去重留新），且追加未压缩尾部轮次绝不改变既有摘要块的携带附件（保护服务端 Prefix Cache）。
+ */
 class ContextAndArchiveTest {
 
+    /**
+     * 验证创作场景检测、中文 2 万字与 5.1 万字 Token 阈值校准、摘要区间解析、零延迟本地伏笔召回及新会话交接提示词生成。
+     */
     @Test
     fun contextCompaction_detectsCreativeSceneEstimatesTokensAndRecallsHistory() {
         val u1 = ChatMessage(id = "u1", role = "user", content = "第一章：主角在长安城的古玩摊上买下了一块刻着「青鸾印」的残玉。")
@@ -70,6 +85,9 @@ class ContextAndArchiveTest {
         assertTrue(handoff.contains("【近期对话衔接】"))
     }
 
+    /**
+     * 验证 `VisualEffectMode` 键值解析容错，以及 12,000 字超长粘贴提问尾部包含关键词时仍能有界采样并精准召回早期轮次。
+     */
     @Test
     fun visualEffectModeAndRecallSamplingCap_parseCleanlyAndBoundLongQueries() {
         assertEquals(VisualEffectMode.AUTO, VisualEffectMode.fromKey("auto"))
@@ -105,6 +123,9 @@ class ContextAndArchiveTest {
         assertEquals(listOf(1), recalled!!.roundNumbers)
     }
 
+    /**
+     * 验证渐进式自动压缩（40 轮仅折叠前 25 轮）、开篇人设槽位提示词与增量变更提示词切换、单换行深层段落伏笔召回，以及超过 3 段摘要时保留开篇首段锚点（`sp1 + sp4 + sp5`）。
+     */
     @Test
     fun compactionFidelity_preservesOpeningPersonaPromptSingleNewlineRecallProgressiveAutoAndOpeningAnchor() {
         // 1. Conversation starts with 4 general Q&A rounds, then shifts to creative roleplay with single-newline paragraphs
@@ -170,6 +191,10 @@ class ContextAndArchiveTest {
         assertEquals(listOf("sp1", "sp4", "sp5"), retained.map { it.id })
     }
 
+    /**
+     * 验证纯对话中段从开篇「剧情记忆」继承 `CREATIVE` 场景、34 轮自动压缩避免留下孤立 1 轮（取 24 轮而非 25 轮）、
+     * `splitCompactionTarget` 标题与前情传递、3,000 字零换行文本居中召回与重复召回抑制、Emoji 估算确定性，以及底部上拉新建对话粘滞阻尼曲线。
+     */
     @Test
     fun exhaustiveBoundaries_creativeInheritanceOrphanAvoidanceWallOfTextRecallAndPullUpDampingCurve() {
         // A. Creative inheritance Direction B: dialogue-only middle chapters inherit creative scene from active "剧情记忆" span
@@ -219,7 +244,7 @@ class ContextAndArchiveTest {
         assertEquals("第 1–12 轮剧情记忆", splitPair!!.first.title)
         assertEquals("第 13–24 轮剧情记忆", splitPair.second.title)
         assertEquals(1, splitPair.first.previousSummaries.size)
-        assertTrue(splitPair.second.previousSummaries.isEmpty())
+        assertEquals(splitPair.first.previousSummaries, splitPair.second.previousSummaries)
 
         // D. Zero-newline 3,000-char wall-of-text paragraph recall + empty-blockText dedup safety
         val wallPrefix = "漫长无换行的背景铺垫文字，讲述山川地理与市井风貌，没有任何换行符。".repeat(70) // ~2,100 chars
@@ -300,6 +325,9 @@ class ContextAndArchiveTest {
         assertTrue("Visual bounce ($vis260) must stay tightly damped below 56dp", vis260 in 24f..45f)
     }
 
+    /**
+     * 验证 `DeepSeekArchiveCodec` v3 ZIP 导出导入往返，以及受保护合并规则（完全相同跳过、严格超前增量更新、双向分歧自动分叉 `N分支·` 与 `D分支·`）。
+     */
     @Test
     fun deepSeekArchiveCodec_exportImportRoundTripAndProtectedMergeRules() {
         val u1 = ChatMessage(id = "u1", role = "user", content = "第一轮问题")
@@ -360,6 +388,9 @@ class ContextAndArchiveTest {
         }
     }
 
+    /**
+     * 验证分享接口 Schema 解析兼容 `id: null` + 数值 `message_id`、纯文件开场首轮、`THINK` 耗时片段与悬空 `parent_id` 归一化挂接。
+     */
     @Test
     fun sharePayloadSchema_handlesMessageIdOnlyNullIdAndFileOnlyOpeningTurn() {
         val shareBizJson = """
@@ -432,6 +463,26 @@ class ContextAndArchiveTest {
         assertEquals("第一章：江雾锁寒津。", vis[3].fullTextContent)
     }
 
+    /**
+     * 验证协程已取消时调用 `detectArchiveSessionsCount` 会在打开磁盘文件前立即响应取消退出。
+     */
+    @Test
+    fun cancelledArchivePreviewStopsBeforeOpeningTheFile() = kotlinx.coroutines.runBlocking {
+        var returned = false
+        val preview = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+            DeepSeekArchiveCodec.detectArchiveSessionsCount(java.io.File("cancelled.nuwa"))
+            returned = true
+        }
+        preview.join()
+        assertTrue(preview.isCancelled)
+        assertTrue(!returned)
+    }
+
+    /**
+     * 验证归档魔数嗅探与容错抢救全面支持 `.nuwa` / 伪 `.zip` BOM JSON、GZIP 包裹 JSON、0 字节/过期 HTML/接口报错 JSON/RAR/7z 友好诊断报错、
+     * 超 64KB 尾部垃圾覆盖 ZIP、512 字节前导头 ZIP 以及 Deflate 中段截断的 `conversations.json` 抢救。
+     */
     @Test
     fun archiveMagicSniffing_handlesNuwaExtensionlessBomGzipTrailingJunkPreambleAndTruncatedConversations() {
         val dir = kotlin.io.path.createTempDirectory("nuwa_archive_fix_").toFile()
@@ -448,7 +499,7 @@ class ContextAndArchiveTest {
             assertEquals(DetectedArchiveFormat.JSON, DeepSeekArchiveCodec.probeArchiveFile(nuwaFile).format)
             assertEquals(25, DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(nuwaFile).sessions.size)
             assertEquals(25, DeepSeekArchiveCodec.importFromAnyLocalFileDetailed(mangledFile).sessions.size)
-            assertEquals(25, DeepSeekArchiveCodec.detectArchiveSessionsCount(nuwaFile).first)
+            assertEquals(25, kotlinx.coroutines.runBlocking { DeepSeekArchiveCodec.detectArchiveSessionsCount(nuwaFile).first })
 
             // 2. GZIP-wrapped JSON backup (.json.gz renamed to .zip) auto-decompresses cleanly!
             val gzFile = File(dir, "deepseek_export.zip")
@@ -530,6 +581,10 @@ class ContextAndArchiveTest {
         }
     }
 
+    /**
+     * 验证 `.docx` 流式 XML 文本与实体转义提取、压缩后规则附件保留与哈希去重（剔除 >80KB 参考小说并保持 Prefix Cache 不可变）、
+     * 已有摘要下未压缩轮次不足 10 轮时的增量自动压缩防抖，以及携带大体积 PDF 时保持 1M 长上下文模式不提前释放。
+     */
     @Test
     fun compactionAttachmentRetention_docxExtraction_incrementalAutoTrigger_and1MRelease() {
         val dir = kotlin.io.path.createTempDirectory("nuwa_compaction_rules_").toFile()

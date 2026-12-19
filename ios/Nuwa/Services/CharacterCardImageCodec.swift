@@ -1,3 +1,7 @@
+/// 模块职责：实现跨标准角色卡编解码器（SillyTavern / Chub / Character Card Spec V1 / V2 / V3），支持 O(1) 额外内存开销的 PNG 文本块扫描（`tEXt` / `zTXt` / `iTXt`，跳过 `IDAT` 像素块）、`.charx`（ZIP V3）解包、内嵌世界书（`character_book`）提取及 AI 视觉识图回退提示词与结果解析。
+/// 调用链与依赖：由 `CharacterCardSource` 与 `CharacterCreationService.extractCharacterCardFromImage` 调用，输出 `ImportedCharacterDraft` 及 `WorldbookEntry` 数组供 `CharacterCardImporter` 与 `CharacterStudioStore` 入库。
+/// 核心约束与不变量：PNG 块扫描严禁解码图像位图，且单个元数据块解压后严格限制 ≤4 MiB（`maxMetadataChunkBytes`）以防 Zip Bomb；同一 PNG 同时存在 `ccv3` 与 `chara` 块时优先采纳 V3；Apple `COMPRESSION_ZLIB` 仅接受原始 Deflate 流（RFC 1951），解压 PNG `zTXt`/`iTXt`（RFC 1950）前必须校验并剥离 2 字节（含 `FDICT` 时 6 字节）zlib 头部。
+
 import Compression
 import Foundation
 
@@ -20,6 +24,7 @@ enum CharacterCardImageCodec {
         "科幻", "奇幻", "玄幻", "恋爱", "乙女", "女性向", "男性向", "全年龄", "清水", "english", "chinese",
     ]
 
+    /// 校验字节流前 8 字节是否为合法 PNG 文件魔数签名。
     static func isPngBytes(_ data: Data) -> Bool {
         guard data.count >= pngSignature.count else { return false }
         return data.withUnsafeBytes { raw in
@@ -31,6 +36,7 @@ enum CharacterCardImageCodec {
         }
     }
 
+    /// 校验字节流前 4 字节是否为合法本地文件头或空归档 EOCD 的 PKZIP 魔数签名。
     static func isZipBytes(_ data: Data) -> Bool {
         guard data.count >= 4 else { return false }
         return data[data.startIndex] == 0x50
@@ -104,6 +110,7 @@ enum CharacterCardImageCodec {
         return nil
     }
 
+    /// 从完整 PNG 字节流中直接提取角色卡草稿并将原始 PNG 字节保留为待归一化头像源。
     static func parsePngCardBytes(_ pngData: Data) -> ImportedCharacterDraft? {
         guard isPngBytes(pngData),
               let (rawJson, isCcv3) = extractPngCardJson(from: pngData),
@@ -154,6 +161,7 @@ enum CharacterCardImageCodec {
         return draft
     }
 
+    /// 解析兼容 SillyTavern V1 / V2 / V3 及 Nuwa 原生格式的角色卡 JSON 字符串，拼装结构化人设段落、清洗 `{{char}}` / `{{original}}` 占位符并提取内嵌世界书。
     static func parseCharacterCardJson(
         _ rawJson: String,
         fromPng: Bool = false,
@@ -270,6 +278,7 @@ enum CharacterCardImageCodec {
         )
     }
 
+    /// 从大模型视觉识图输出文本中剥离代码围栏、定位最外层 JSON 对象并映射为 `.aiVision` 来源的角色卡草稿（遇到 `{"unreadable":true}` 返回 `nil`）。
     static func parseAiVisionCardJson(_ rawOutput: String) -> ImportedCharacterDraft? {
         let cleaned = stripMarkdownCodeFence(rawOutput)
         guard let first = cleaned.firstIndex(of: "{"),
@@ -323,6 +332,7 @@ enum CharacterCardImageCodec {
         )
     }
 
+    /// 构造用于从人设长图/截图中无幻觉提取角色姓名、别名、完整设定与开场白的系统提示词与用户指令。
     static func buildVisionExtractionPrompts() -> (system: String, user: String) {
         let system = """
         你是一位专业的角色卡文字整理助手。用户上传了一张包含角色设定信息的图片（可能是人设表截图、小红书/微博分享图、文档截图或聊天记录）。
@@ -422,6 +432,7 @@ enum CharacterCardImageCodec {
         return json.hasPrefix("{") ? json : nil
     }
 
+    /// 使用 Apple `Compression` 框架执行严格限制最大输出字节数（`maxBytes`）的流式 zlib / raw-deflate 解压，防御恶意压缩炸弹撑爆内存。
     static func inflateZlibBounded(_ compressed: Data, windowBits: Int32, maxBytes: Int) -> Data? {
         guard !compressed.isEmpty, maxBytes > 0 else { return nil }
         // Apple Compression's `COMPRESSION_ZLIB` operates on raw deflate (RFC 1951).
@@ -587,6 +598,7 @@ enum CharacterCardImageCodec {
 
     // MARK: - Embedded Character Book & String Helpers
 
+    /// 解析角色卡 JSON 内嵌的 `character_book.entries`（兼容数组或键值字典两种酒馆格式）并转换为标准 `WorldbookEntry` 列表。
     private static func parseEmbeddedCharacterBook(_ rawEntries: Any, now: Int64) -> [WorldbookEntry] {
         var items: [[String: Any]] = []
         if let arr = rawEntries as? [Any] {

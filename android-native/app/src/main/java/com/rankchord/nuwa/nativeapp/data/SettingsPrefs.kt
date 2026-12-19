@@ -1,9 +1,6 @@
 package com.rankchord.nuwa.nativeapp.data
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
 import com.rankchord.nuwa.nativeapp.model.AccountBalance
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
@@ -11,7 +8,6 @@ import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.GrantedCreditLot
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
-import com.rankchord.nuwa.nativeapp.model.RankChordAccountUser
 import com.rankchord.nuwa.nativeapp.model.SpeechEngine
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.TtsVoice
@@ -20,146 +16,57 @@ import com.rankchord.nuwa.nativeapp.model.UserLocation
 import com.rankchord.nuwa.nativeapp.model.VisualEffectMode
 import org.json.JSONArray
 import org.json.JSONObject
-import java.security.KeyStore
 import java.util.UUID
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
-private object NuwaSecretVault {
-    private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
-    private const val KEY_ALIAS = "nuwa_native_master_aes_v1"
-    private const val PREFIX = "enc:v1:"
-    private const val GCM_TAG_BITS = 128
-
-    @Volatile
-    private var cachedKey: SecretKey? = null
-
-    @Synchronized
-    private fun getOrCreateSecretKey(): SecretKey? {
-        cachedKey?.let { return it }
-        val resolved = runCatching {
-            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-            val existing = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
-            if (existing != null) return@runCatching existing.secretKey
-
-            val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-            val spec = KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-            keyGen.init(spec)
-            keyGen.generateKey()
-        }.getOrNull()
-        if (resolved != null) cachedKey = resolved
-        return resolved
-    }
-
-    fun encrypt(plainText: String): String {
-        if (plainText.isEmpty()) return ""
-        if (plainText.startsWith(PREFIX)) return plainText
-        val key = getOrCreateSecretKey() ?: return plainText
-        return runCatching {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val iv = cipher.iv
-            val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
-            val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
-            val ctB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
-            "$PREFIX$ivB64:$ctB64"
-        }.getOrDefault(plainText)
-    }
-
-    fun decrypt(stored: String): Pair<String, Boolean> {
-        if (stored.isEmpty()) return "" to false
-        if (!stored.startsWith(PREFIX)) {
-            // Legacy plaintext secret -> return value and flag for transparent upgrade encryption
-            return stored to true
-        }
-        val payload = stored.removePrefix(PREFIX)
-        val sep = payload.indexOf(':')
-        if (sep <= 0) return "" to false
-        val key = getOrCreateSecretKey() ?: return "" to false
-        return runCatching {
-            val iv = Base64.decode(payload.substring(0, sep), Base64.NO_WRAP)
-            val cipherBytes = Base64.decode(payload.substring(sep + 1), Base64.NO_WRAP)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-            String(cipher.doFinal(cipherBytes), Charsets.UTF_8) to false
-        }.onFailure { err ->
-            android.util.Log.w("NuwaSecretVault", "AES-GCM decrypt failed (keystore mismatch or corrupted ciphertext): ${err.javaClass.simpleName}")
-        }.getOrDefault("" to false)
-    }
-}
-
+/**
+ * 模块职责：应用全局设置与账号状态的本地持久化门面，统一编排普通偏好表（`nuwa_native_settings_v2`）与加密凭据库（`nuwa_native_secrets_v2`）。
+ * 调用链与依赖：被 `ChatViewModel` 与旧版 WebView 无损迁移器调用，内部委托 [AccountPreferences] 与 [AccountProfileCodec] 保证账号路由和密钥的一致性。
+ * 核心约束：
+ * 1. `load()` 与 `save()` 均通过 `@Synchronized` 串行化；仅当当前生效路由确实持有合法认证凭据时才恢复 `cachedBalance`，避免展示已退登旧账号的残留余额。
+ * 2. 旧版 WebView 数据迁移完成标记（[commitLegacyFlags]）必须使用同步 `commit()` 并在失败时回滚进程内 `SharedPreferences` 缓存且抛出 `IOException`，绝不允许出现“磁盘未落盘但内存误以为已迁移完成”的状态分裂。
+ */
 class SettingsPrefs(context: Context) {
-    private data class SecretSnapshot(
-        val apiKey: String,
-        val dshToken: String,
-        val rcAccessToken: String,
-        val rcRefreshToken: String,
-        val rcRankaiApiKey: String,
+    private val prefs = context.applicationContext.getSharedPreferences("nuwa_native_settings_v2", Context.MODE_PRIVATE)
+    private val accounts = AccountPreferences(
+        prefs, context.applicationContext.getSharedPreferences("nuwa_native_secrets_v2", Context.MODE_PRIVATE),
     )
 
-    private val prefs = context.applicationContext.getSharedPreferences("nuwa_native_settings_v2", Context.MODE_PRIVATE)
-    private val secrets = context.applicationContext.getSharedPreferences("nuwa_native_secrets_v2", Context.MODE_PRIVATE)
-    @Volatile
-    private var lastSavedSecrets: SecretSnapshot? = null
-
+    /** 线程安全地读取并组装完整的 [AppSettings] 快照，必要时初始化持久化设备标识 `rcDeviceId`。 */
+    @Synchronized
     fun load(): AppSettings {
-        var deviceId = prefs.getString("nuwa.rcDeviceId", "").orEmpty()
+        val profile = accounts.source()
+        val storedDeviceId = profile.getString("nuwa.rcDeviceId", "").orEmpty()
+        var deviceId = storedDeviceId.ifBlank { prefs.getString("nuwa.rcDeviceId", "").orEmpty() }
         if (deviceId.isBlank()) {
             deviceId = UUID.randomUUID().toString().lowercase()
-            prefs.edit().putString("nuwa.rcDeviceId", deviceId).apply()
+        }
+        if (storedDeviceId.isBlank()) {
+            accounts.persistDeviceId(deviceId)
         }
 
-        var needsSecretMigration = false
-        fun readSecret(key: String): String {
-            val raw = secrets.getString(key, "").orEmpty()
-            val (plain, wasLegacyPlain) = NuwaSecretVault.decrypt(raw)
-            if (wasLegacyPlain && plain.isNotEmpty()) needsSecretMigration = true
-            return plain
-        }
-
-        val apiKey = readSecret("nuwa_api_key")
-        val dshToken = readSecret("nuwa_dsh_token")
-        val rcAccessToken = readSecret("nuwa_rc_access_token")
-        val rcRefreshToken = readSecret("nuwa_rc_refresh_token")
-        val rcRankaiApiKey = readSecret("nuwa_rc_rankai_api_key")
-        lastSavedSecrets = SecretSnapshot(
-            apiKey = apiKey,
-            dshToken = dshToken,
-            rcAccessToken = rcAccessToken,
-            rcRefreshToken = rcRefreshToken,
-            rcRankaiApiKey = rcRankaiApiKey,
-        )
-        if (needsSecretMigration) {
-            secrets.edit()
-                .putString("nuwa_api_key", NuwaSecretVault.encrypt(apiKey))
-                .putString("nuwa_dsh_token", NuwaSecretVault.encrypt(dshToken))
-                .putString("nuwa_rc_access_token", NuwaSecretVault.encrypt(rcAccessToken))
-                .putString("nuwa_rc_refresh_token", NuwaSecretVault.encrypt(rcRefreshToken))
-                .putString("nuwa_rc_rankai_api_key", NuwaSecretVault.encrypt(rcRankaiApiKey))
-                .apply()
-        }
-        val rcUser = decodeUser(prefs.getString("nuwa.rcUser", null))
+        val values = accounts.load()
+        val apiKey = values.getValue("nuwa_api_key")
+        val dshToken = values.getValue("nuwa_dsh_token")
+        val rcAccessToken = values.getValue("nuwa_rc_access_token")
+        val rcRefreshToken = values.getValue("nuwa_rc_refresh_token")
+        val rcRankaiApiKey = values.getValue("nuwa_rc_rankai_api_key")
+        val rcUser = AccountProfileCodec.decodeUser(profile.getString("nuwa.rcUser", null))
         val isRcSignedIn = (rcRefreshToken.isNotBlank() || rcAccessToken.isNotBlank()) && !rcUser?.id.isNullOrBlank()
 
-        val storedAuthModeRaw = prefs.getString("nuwa.authMode", null)
-        val storedAuthMode = storedAuthModeRaw?.let { AuthMode.fromKey(it) }
-        val resolvedAuthMode = when {
-            storedAuthMode == AuthMode.RANKAI_FREE && isRcSignedIn -> AuthMode.RANKAI_FREE
-            storedAuthMode == AuthMode.DEEPSEEK_ACCOUNT && dshToken.isNotBlank() -> AuthMode.DEEPSEEK_ACCOUNT
-            storedAuthMode == AuthMode.API_KEY && apiKey.isNotBlank() -> AuthMode.API_KEY
-            storedAuthMode == AuthMode.RANKAI_FREE && !isRcSignedIn -> AuthMode.RANKAI_FREE // preserves legacy upgrade prompt
-            isRcSignedIn -> AuthMode.RANKAI_FREE
-            dshToken.isNotBlank() -> AuthMode.DEEPSEEK_ACCOUNT
-            else -> AuthMode.API_KEY
+        val storedAuthModeRaw = profile.getString("nuwa.authMode", null)
+        // A stored selection remains authoritative even if its token expired or was removed.
+        // Only pre-selector profiles have to infer their original route.
+        val resolvedAuthMode = AuthMode.restore(
+            storedAuthModeRaw,
+            rank = rcUser != null || accounts.hasMaterial(AuthMode.RANKAI_FREE),
+            deepSeek = accounts.hasMaterial(AuthMode.DEEPSEEK_ACCOUNT),
+            custom = accounts.hasMaterial(AuthMode.API_KEY),
+        )
+        val authenticated = when (resolvedAuthMode) {
+            AuthMode.RANKAI_FREE -> isRcSignedIn && rcRankaiApiKey.isNotBlank()
+            AuthMode.DEEPSEEK_ACCOUNT -> dshToken.isNotBlank()
+            AuthMode.API_KEY -> apiKey.isNotBlank()
+            AuthMode.UNSELECTED -> false
         }
 
         val fontSize = prefs.getFloat("nuwa.chatFontSize", 16f).coerceIn(12f, 22f)
@@ -168,19 +75,19 @@ class SettingsPrefs(context: Context) {
             authMode = resolvedAuthMode,
             apiKey = apiKey,
             dshToken = dshToken,
-            dshAccountLabel = prefs.getString("nuwa.dshAccountLabel", "").orEmpty(),
+            dshAccountLabel = profile.getString("nuwa.dshAccountLabel", "").orEmpty(),
             rcAccessToken = rcAccessToken,
             rcRefreshToken = rcRefreshToken,
-            rcAccessExpiresAtSec = prefs.getLong("nuwa.rcAccessExpiresAt", 0L),
-            rcSessionId = prefs.getString("nuwa.rcSessionId", "").orEmpty(),
+            rcAccessExpiresAtSec = profile.getLong("nuwa.rcAccessExpiresAt", 0L),
+            rcSessionId = profile.getString("nuwa.rcSessionId", "").orEmpty(),
             rcUser = rcUser,
             rcRankaiApiKey = rcRankaiApiKey,
-            rcRankaiKeyId = prefs.getString("nuwa.rcRankaiKeyId", "").orEmpty(),
-            rcDailyQuotaMode = prefs.getString("nuwa.rcDailyQuotaMode", "unlimited").orEmpty().ifBlank { "unlimited" },
+            rcRankaiKeyId = profile.getString("nuwa.rcRankaiKeyId", "").orEmpty(),
+            rcDailyQuotaMode = profile.getString("nuwa.rcDailyQuotaMode", "unlimited").orEmpty().ifBlank { "unlimited" },
             rcDeviceId = deviceId,
-            apiProtocol = ApiProtocol.fromKey(prefs.getString("nuwa.apiProtocol", ApiProtocol.ANTHROPIC.key)),
-            apiBaseUrl = prefs.getString("nuwa.apiBaseUrl", NuwaDefaults.DEEPSEEK_ORIGIN).orEmpty(),
-            apiModel = prefs.getString("nuwa.apiModel", NuwaDefaults.DEFAULT_ANTHROPIC_MODEL).orEmpty(),
+            apiProtocol = ApiProtocol.fromKey(profile.getString("nuwa.apiProtocol", ApiProtocol.ANTHROPIC.key)),
+            apiBaseUrl = profile.getString("nuwa.apiBaseUrl", NuwaDefaults.DEEPSEEK_ORIGIN).orEmpty(),
+            apiModel = profile.getString("nuwa.apiModel", NuwaDefaults.DEFAULT_ANTHROPIC_MODEL).orEmpty(),
             systemPrompt = prefs.getString("nuwa.systemPrompt", "").orEmpty(),
             migrationPromptHandled = prefs.getBoolean("nuwa.migrationPromptHandled", false),
             oneClickMigrationUsed = prefs.getBoolean("nuwa.oneClickMigrationUsed", false),
@@ -191,6 +98,8 @@ class SettingsPrefs(context: Context) {
             speechEngine = SpeechEngine.fromKey(prefs.getString("nuwa.speechEngine", SpeechEngine.AUTO.key)),
             hapticFeedbackEnabled = prefs.getBoolean("nuwa.hapticFeedbackEnabled", false),
             autoCompactEnabled = prefs.getBoolean("nuwa.autoCompactEnabled", false),
+            sponsoredSummaryScope = profile.getString("nuwa.sponsoredSummaryScope", null).orEmpty(),
+            characterExtractionScope = profile.getString("nuwa.characterExtractionScope", null).orEmpty(),
             location = decodeLocation(prefs.getString("nuwa.location", null)),
             locale = AppLocale.fromKey(prefs.getString("nuwa.locale", AppLocale.ZH_CN.key)),
             themeMode = ThemeMode.fromKey(prefs.getString("nuwa.themePreference", ThemeMode.SYSTEM.key)),
@@ -201,44 +110,23 @@ class SettingsPrefs(context: Context) {
             useClassicTextViewForThemeFont = prefs.getBoolean("nuwa.useClassicTextViewV2", false),
             alwaysExpandThinking = prefs.getBoolean("nuwa.alwaysExpandThinking", false),
             pullUpNewChatEnabled = prefs.getBoolean("nuwa.pullUpNewChatEnabled", true),
-            cachedBalance = decodeBalance(prefs.getString("nuwa.cachedBalance", null)),
-            legacyFreeNoticeDismissed = prefs.getBoolean("nuwa.legacyFreeNoticeDismissed", false),
-        )
+            // A stale ordinary mirror may still hold the previous account’s balance.
+            cachedBalance = if (authenticated) decodeBalance(profile.getString("nuwa.cachedBalance", null)) else null,
+            legacyFreeNoticeDismissed = profile.getBoolean("nuwa.legacyFreeNoticeDismissed", false),
+        ).also(accounts::loaded)
     }
 
-    fun save(settings: AppSettings, sync: Boolean = false) {
-        val nextSecrets = SecretSnapshot(
-            apiKey = settings.apiKey,
-            dshToken = settings.dshToken,
-            rcAccessToken = settings.rcAccessToken,
-            rcRefreshToken = settings.rcRefreshToken,
-            rcRankaiApiKey = settings.rcRankaiApiKey,
-        )
-        // Skip 5x Android Keystore TEE AES-GCM IPC + synchronous disk fsync when credentials did not change.
-        if (sync || nextSecrets != lastSavedSecrets) {
-            val secretEditor = secrets.edit()
-                .putString("nuwa_api_key", NuwaSecretVault.encrypt(settings.apiKey))
-                .putString("nuwa_dsh_token", NuwaSecretVault.encrypt(settings.dshToken))
-                .putString("nuwa_rc_access_token", NuwaSecretVault.encrypt(settings.rcAccessToken))
-                .putString("nuwa_rc_refresh_token", NuwaSecretVault.encrypt(settings.rcRefreshToken))
-                .putString("nuwa_rc_rankai_api_key", NuwaSecretVault.encrypt(settings.rcRankaiApiKey))
-            // Secrets always commit synchronously so crash/kill immediately after login or key edit never loses credentials.
-            secretEditor.commit()
-            lastSavedSecrets = nextSecrets
-        }
+    /** Never restore a signed-out account from a legacy web sandbox on a migration retry. */
+    @Synchronized
+    fun hasNativeAccountProfile(): Boolean = accounts.hasSavedCredentialsOrSelection()
 
+    /**
+     * 持久化 [AppSettings]：先通过 [AccountPreferences.save] 原子提交密钥与路由元数据，再将界面偏好写入普通偏好表。
+     * @param sync 为 `true` 时对普通偏好表也执行同步 `commit()`；@param clear 显式指定需要清空密文的退登鉴权通道。
+     */
+    @Synchronized
+    fun save(settings: AppSettings, sync: Boolean = false, clear: Set<AuthMode> = emptySet()): Boolean {
         val prefsEditor = prefs.edit()
-            .putString("nuwa.authMode", settings.authMode.key)
-            .putString("nuwa.dshAccountLabel", settings.dshAccountLabel)
-            .putLong("nuwa.rcAccessExpiresAt", settings.rcAccessExpiresAtSec)
-            .putString("nuwa.rcSessionId", settings.rcSessionId)
-            .putString("nuwa.rcUser", encodeUser(settings.rcUser))
-            .putString("nuwa.rcRankaiKeyId", settings.rcRankaiKeyId)
-            .putString("nuwa.rcDailyQuotaMode", settings.rcDailyQuotaMode)
-            .putString("nuwa.rcDeviceId", settings.rcDeviceId)
-            .putString("nuwa.apiProtocol", settings.apiProtocol.key)
-            .putString("nuwa.apiBaseUrl", settings.apiBaseUrl)
-            .putString("nuwa.apiModel", settings.apiModel)
             .putString("nuwa.systemPrompt", settings.systemPrompt)
             .putBoolean("nuwa.migrationPromptHandled", settings.migrationPromptHandled)
             .putBoolean("nuwa.oneClickMigrationUsed", settings.oneClickMigrationUsed)
@@ -260,22 +148,27 @@ class SettingsPrefs(context: Context) {
             .putBoolean("nuwa.alwaysExpandThinking", settings.alwaysExpandThinking)
             .putBoolean("nuwa.pullUpNewChatEnabled", settings.pullUpNewChatEnabled)
             .putString("nuwa.cachedBalance", encodeBalance(settings.cachedBalance))
-            .putBoolean("nuwa.legacyFreeNoticeDismissed", settings.legacyFreeNoticeDismissed)
-        if (sync) prefsEditor.commit() else prefsEditor.apply()
+        if (!accounts.save(settings, prefsEditor, clear)) return false
+        if (sync) return prefsEditor.commit()
+        prefsEditor.apply()
+        return true
     }
 
+    /** 读取指定用户上次触发 RankAI 每日签到赠金的北京时间日期字符串（`yyyy-MM-dd`）。 */
     fun getLastCheckinDate(userId: String): String =
         prefs.getString("rankai_checkin_$userId", "").orEmpty()
 
+    /** 记录指定用户已完成 RankAI 每日签到的北京时间日期字符串。 */
     fun setLastCheckinDate(userId: String, beijingDay: String) {
         prefs.edit().putString("rankai_checkin_$userId", beijingDay).apply()
     }
 
+    /** 加载曾被上游渠道明确拒收的历史损坏/不支持图片附件 ID 黑名单。 */
     fun loadRejectedHistoryImageIds(): List<String> {
         val raw = prefs.getString("nuwa_rejected_history_images", null) ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
-            List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+            List(arr.length()) { arr.optNullableString(it).orEmpty() }.filter { it.isNotBlank() }
         }.getOrDefault(emptyList())
     }
 
@@ -298,74 +191,36 @@ class SettingsPrefs(context: Context) {
             .apply()
     }
 
-    fun isLegacyWebViewMigrated(): Boolean =
-        prefs.getBoolean("nuwa.legacyWebViewMigratedV1", false)
+    fun isLegacyWebViewMigrated(): Boolean = prefs.getBoolean(LEGACY_DONE, false)
+    fun isLegacyWebViewOriginMigrated(): Boolean = prefs.getBoolean(LEGACY_ORIGIN, false)
+    fun isLegacyVaultMigrated(): Boolean = prefs.getBoolean(LEGACY_VAULT, false)
 
-    fun setLegacyWebViewMigrated(done: Boolean) {
-        prefs.edit().putBoolean("nuwa.legacyWebViewMigratedV1", done).commit()
-    }
+    fun setLegacyWebViewMigrated(done: Boolean) = commitLegacyFlags(mapOf(LEGACY_DONE to done))
+    fun setLegacyWebViewOriginMigrated(done: Boolean) = commitLegacyFlags(mapOf(LEGACY_ORIGIN to done))
+    fun setLegacyVaultMigrated(done: Boolean) = commitLegacyFlags(mapOf(LEGACY_VAULT to done))
 
-    fun isLegacyWebViewOriginMigrated(): Boolean =
-        prefs.getBoolean("nuwa.legacyWebViewOriginMigratedV1", false)
+    fun setAllLegacyMigrationFlags(done: Boolean) =
+        commitLegacyFlags(mapOf(LEGACY_ORIGIN to done, LEGACY_VAULT to done, LEGACY_DONE to done))
 
-    fun setLegacyWebViewOriginMigrated(done: Boolean) {
-        prefs.edit().putBoolean("nuwa.legacyWebViewOriginMigratedV1", done).commit()
-    }
-
-    fun isLegacyVaultMigrated(): Boolean =
-        prefs.getBoolean("nuwa.legacyVaultMigratedV1", false)
-
-    fun setLegacyVaultMigrated(done: Boolean) {
-        prefs.edit().putBoolean("nuwa.legacyVaultMigratedV1", done).commit()
+    /** 同步提交旧版 WebView 升级迁移阶段标记；磁盘 `commit()` 失败时原地回滚内存键值并抛出 `IOException`。 */
+    @Synchronized
+    private fun commitLegacyFlags(flags: Map<String, Boolean>) {
+        val previous = flags.keys.associateWith { prefs.getBoolean(it, false) }
+        val editor = prefs.edit()
+        flags.forEach { (key, value) -> editor.putBoolean(key, value) }
+        if (!editor.commit()) {
+            // A failed SharedPreferences commit can still have changed the process-local view.
+            val undo = prefs.edit()
+            previous.forEach { (key, value) -> undo.putBoolean(key, value) }
+            undo.apply()
+            throw java.io.IOException("无法保存迁移进度")
+        }
     }
 
     companion object {
-        fun encodeUser(u: RankChordAccountUser?): String? {
-            if (u == null) return null
-            return JSONObject().apply {
-                put("id", u.id)
-                put("username", u.username)
-                put("can_change_username", u.canChangeUsername)
-                put("nickname", u.nickname)
-                if (u.avatarUrl != null) put("avatar_url", u.avatarUrl)
-                put("primary_email", u.primaryEmail)
-                if (u.gender != null) put("gender", u.gender)
-                if (u.genderCustom != null) put("gender_custom", u.genderCustom)
-                if (u.birthday != null) put("birthday", u.birthday)
-                put("has_password", u.hasPassword)
-                put("mfa_enabled", u.mfaEnabled)
-                put("mfa_email_enabled", u.mfaEmailEnabled)
-                put("totp_enabled", u.totpEnabled)
-                put("status", u.status)
-                if (u.createdAt != null) put("created_at", u.createdAt)
-            }.toString()
-        }
-
-        fun decodeUser(raw: String?): RankChordAccountUser? {
-            if (raw.isNullOrBlank()) return null
-            return runCatching {
-                val o = JSONObject(raw)
-                val id = o.optString("id", "").trim()
-                if (id.isEmpty()) return null
-                RankChordAccountUser(
-                    id = id,
-                    username = o.optString("username", ""),
-                    canChangeUsername = o.optBoolean("can_change_username", false),
-                    nickname = o.optString("nickname", ""),
-                    avatarUrl = o.optNullable("avatar_url"),
-                    primaryEmail = o.optString("primary_email", ""),
-                    gender = o.optNullable("gender"),
-                    genderCustom = o.optNullable("gender_custom"),
-                    birthday = o.optNullable("birthday"),
-                    hasPassword = o.optBoolean("has_password", false),
-                    mfaEnabled = o.optBoolean("mfa_enabled", false),
-                    mfaEmailEnabled = o.optBoolean("mfa_email_enabled", false),
-                    totpEnabled = o.optBoolean("totp_enabled", false),
-                    status = o.optString("status", "active"),
-                    createdAt = o.optNullable("created_at"),
-                )
-            }.getOrNull()
-        }
+        private const val LEGACY_DONE = "nuwa.legacyWebViewMigratedV1"
+        private const val LEGACY_ORIGIN = "nuwa.legacyWebViewOriginMigratedV1"
+        private const val LEGACY_VAULT = "nuwa.legacyVaultMigratedV1"
 
         private fun encodeLocation(loc: UserLocation?): String? {
             if (loc == null) return null
@@ -380,7 +235,7 @@ class SettingsPrefs(context: Context) {
             if (raw.isNullOrBlank()) return null
             return runCatching {
                 val o = JSONObject(raw)
-                val region = o.optString("region", "").trim()
+                val region = o.optNullable("region")?.trim().orEmpty()
                 if (region.isEmpty()) return null
                 UserLocation(
                     region = region,
@@ -418,7 +273,7 @@ class SettingsPrefs(context: Context) {
             if (raw.isNullOrBlank()) return null
             return runCatching {
                 val o = JSONObject(raw)
-                val formatted = o.optString("formatted", "")
+                val formatted = o.optNullable("formatted").orEmpty()
                 if (formatted.isEmpty()) return null
                 val lotsArr = o.optJSONArray("grantedLots") ?: JSONArray()
                 val lots = ArrayList<GrantedCreditLot>(lotsArr.length())
@@ -426,16 +281,16 @@ class SettingsPrefs(context: Context) {
                     val lo = lotsArr.optJSONObject(i) ?: continue
                     lots.add(
                         GrantedCreditLot(
-                            id = lo.optString("id", ""),
-                            remainingBalance = lo.optString("remainingBalance", "0"),
+                            id = lo.optNullable("id").orEmpty(),
+                            remainingBalance = lo.optNullable("remainingBalance") ?: "0",
                             expiresAt = lo.optNullable("expiresAt"),
-                            channelScope = lo.optString("channelScope", ""),
+                            channelScope = lo.optNullable("channelScope").orEmpty(),
                         )
                     )
                 }
                 AccountBalance(
-                    currency = o.optString("currency", "CNY"),
-                    totalBalance = o.optString("totalBalance", "0"),
+                    currency = o.optNullable("currency") ?: "CNY",
+                    totalBalance = o.optNullable("totalBalance") ?: "0",
                     formatted = formatted,
                     isAvailable = o.optBoolean("isAvailable", true),
                     grantedBalance = o.optNullable("grantedBalance"),
@@ -446,8 +301,5 @@ class SettingsPrefs(context: Context) {
                 )
             }.getOrNull()
         }
-
-        private fun JSONObject.optNullable(key: String): String? =
-            if (!has(key) || isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
     }
 }

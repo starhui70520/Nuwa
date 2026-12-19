@@ -1,3 +1,10 @@
+/**
+ * 模块职责：HarmonyOS 生产级 `.ets` 单特性性能与功能回归压力测试套件，使用 `@rspack/core`（`builtin:swc-loader`）将真实 ArkTS 核心模块即时打包为 Node 24 ESM 模块并校验 P50/P95/P99 延迟红线。
+ * 调用链与依赖：在 Node 24+ 下直接执行（`runSuite()`），复用 `chat-demo/node_modules/@rspack/core` 编译 `ets/native/` 下的上下文统计、工具时间线、错误映射、流式 Markdown O(tail) 切分、归档嗅探抢救、规则文件保留与角色工作室双轨记忆/迷雾检索模块，输出 `harmony-perf-report.json` 及可选 GitHub Actions Step Summary。
+ * 核心约束：
+ * 1. 所有临时 Rspack 垫片（`@kit.*` 与 `libnuwa_avif.so` 代理桩）和编译产物必须置于 `harmony/.cache/perf-stress-test/run-*` 并在 `finally` 中递归清理。
+ * 2. 各项压测严格执行硬性延迟预算断言（如 1000 轮上下文统计 P99 < 25ms、多工具 SSE 解析 P99 < 15ms、流式 Markdown 增量尾部切分 P99 < 1ms、203 条世界书三层迷雾检索 P99 < 10ms）。
+ */
 import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -16,12 +23,14 @@ const cacheRoot = join(harmonyDir, '.cache', 'perf-stress-test')
 const require = createRequire(join(chatDemoDir, 'package.json'))
 const { rspack } = require('@rspack/core')
 
+/** 计算已升序排列的毫秒耗时样本数组在分位点 `p`（`0..1`）处的延迟值。 */
 function percentileMs(sortedMs, p) {
   if (!sortedMs.length) return 0
   const idx = Math.min(sortedMs.length - 1, Math.max(0, Math.floor((sortedMs.length - 1) * p)))
   return sortedMs[idx]
 }
 
+/** 在临时目录生成 HarmonyOS `@kit.*` 运行时垫片并通过 Rspack 将目标 `.ets` 生产源码打包加载为 Node ESM 模块。 */
 async function bundleHarmonyModules(tempDir) {
   const shimDir = join(tempDir, 'shims')
   await mkdir(shimDir, { recursive: true })
@@ -254,11 +263,13 @@ async function bundleHarmonyModules(tempDir) {
 }
 
 const results = []
+/** 记录单项性能压测指标并打印标准化 `[PERF][HarmonyOS]` 控制台日志。 */
 function record(name, detail, passed = true, metrics = {}) {
   results.push({ name, detail, passed, metrics })
   console.log(`[PERF][HarmonyOS][${name}] ${detail}`)
 }
 
+/** 串行执行全部 8 组 HarmonyOS 核心子系统性能基准与功能一致性断言，写出 JSON 报告并清理临时构建目录。 */
 async function runSuite() {
   await mkdir(cacheRoot, { recursive: true })
   const tempDir = await mkdtemp(join(cacheRoot, 'run-'))
@@ -501,10 +512,10 @@ async function runSuite() {
     // 5. Fix #6: Always-Expand Thinking Wiring & 100k State Evaluations
     // -----------------------------------------------------------------------
     {
-      // Verify full HarmonyOS alwaysExpandThinking wiring across all 4 files (Classic UI is Android-only)
+      // Verify the current alwaysExpandThinking persistence, panel and page wiring (Classic UI is Android-only).
+      // Legacy preferences now import raw keys through Preferences.has/put rather than copying a settings snapshot.
       const checks = [
-        [join(nativeDir, 'NativeSettings.ets'), ["alwaysExpandThinking: boolean", "store.put('alwaysExpandThinking', settings.alwaysExpandThinking)"]],
-        [join(nativeDir, 'NativeLegacyPreferences.ets'), ['alwaysExpandThinking: current.alwaysExpandThinking']],
+        [join(nativeDir, 'NativeSettings.ets'), ["alwaysExpandThinking: boolean", "const alwaysExpandThinking = await store.get('alwaysExpandThinking', false) === true", "store.put('alwaysExpandThinking', settings.alwaysExpandThinking)"]],
         [join(nativeDir, 'NativeToolTimelinePanel.ets'), ['@Prop alwaysExpandThinking: boolean = false', 'if (this.alwaysExpandThinking) return \'expanded\'']],
         [join(pagesDir, 'NativeChat.ets'), ["this.label('思考过程全程展开', 'Always expand thinking')", 'alwaysExpandThinking: this.settings.alwaysExpandThinking']],
       ]
@@ -528,7 +539,7 @@ async function runSuite() {
       assert.ok(evalMs < 150, `100k alwaysExpandThinking evaluations must stay <150ms (was ${evalMs.toFixed(2)}ms)`)
       record(
         'Fix#6 AlwaysExpandThinking',
-        `4-file wiring verified + 100,000 mode evaluations in ${evalMs.toFixed(2)}ms (acc=${acc})`,
+        `Settings persistence, timeline panel and page wiring verified + 100,000 mode evaluations in ${evalMs.toFixed(2)}ms (acc=${acc})`,
         true,
         { evaluations: 100000, elapsedMs: Number(evalMs.toFixed(2)) },
       )
@@ -743,7 +754,7 @@ async function runSuite() {
         },
         new Map([['doc-1', extractedDocx]]),
       )
-      assert.ok(prompt.includes('### 0. 硬性格式、篇幅与写作约束'))
+      assert.ok(prompt.includes('### 0. 明确约束与创作意图'))
       assert.ok(prompt.includes('规则一：每轮必须包含环境描写 & 心理细节'))
 
       // Perf stress: 500x 200-round projection + 200x 600KB Word XML early-exit extraction

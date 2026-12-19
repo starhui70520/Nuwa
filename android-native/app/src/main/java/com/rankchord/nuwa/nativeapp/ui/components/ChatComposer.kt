@@ -125,17 +125,37 @@ import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactileClickable
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactilePress
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.sin
 
+/**
+ * 模块职责：聊天主界面底部悬浮多功能输入栏组件（Floating Multimodal & Hold-to-Talk Chat Composer）。
+ *
+ * 状态流与事件调用链：
+ * - 上游状态源：仅订阅隔离的高频 `ChatViewModel.composerDraft`、`speechState` 与必要的布尔控制开关，使打字与语音电平刷新完全与上方消息列表解耦。
+ * - 核心交互链路：
+ *   1. 多行文本输入与草稿附件横滑条（支持上传中遮罩、失败点击重试、右上角移除）；
+ *   2. 深度思考（DeepThink）与联网搜索（Smart Search）开关胶囊（角色单聊等受控模式下可隐藏）；
+ *   3. 三重语音输入入口：右侧声波按钮短按（< 185ms）收起键盘切入独立“按住说话”长条模式；声波按钮长按（>= 185ms）或未聚焦空输入框稳按（>= 340ms）直接唤起底部极光录音浮层，上滑超过 62dp 切换取消发送，松手自动转写并提交；
+ *   4. 可展开 24dp 附件抽屉（Android 13/14 分级媒体权限引导 + 最近 16 张相册缩略图快选 + 相机/相册/文件三联磁贴）与内嵌实时相机托盘 [InlineCameraTray] 联动。
+ *
+ * UI线程、手势冲突与重组性能约束：
+ * - 软键盘（IME）弹出时自动互斥收起附件抽屉并将内嵌相机中未提交的冻结样张安全转入草稿；系统返回收起软键盘时自动清理输入框焦点。
+ * - 右侧“语音/键盘切换”与“发送/停止”双按钮置于弹性宽度变形槽（`clusterWidth` 弹簧动画），保证左侧胶囊窄屏横滑而不挤压右侧圆形按钮尺寸。
+ * - 录音极光浮层激活期间通过 `graphicsLayer { alpha = composerAlpha }` 平滑隐去输入栏，保持手势协程存活而不销毁组合节点（否则 `pointerInput` 取消将提前中断按住说话）。
+ */
 @Composable
 fun ChatComposer(
+    showModelControls: Boolean = true,
     text: String,
     attachments: List<DraftAttachment>,
     thinkingEnabled: Boolean,
     searchEnabled: Boolean,
     isAttachmentPanelOpen: Boolean,
     isInlineCameraOpen: Boolean = false,
+    sessionKey: String? = null,
+    pendingReads: Int = 0,
     locale: AppLocale,
     hasActiveCredential: Boolean = true,
     canSend: Boolean,
@@ -150,7 +170,7 @@ fun ChatComposer(
     onToggleSearch: () -> Unit,
     onToggleAttachmentPanel: (Boolean) -> Unit,
     onToggleInlineCamera: (Boolean) -> Unit = {},
-    onPickInlineCameraBytes: (ByteArray, String) -> Unit = { _, _ -> },
+    onPickInlineCameraBytes: (ByteArray, String) -> Boolean = { _, _ -> true },
     onStartHoldVoice: () -> Boolean = { false },
     onHoldCancelChange: (Boolean) -> Unit = {},
     onReleaseHoldVoice: () -> Unit = {},
@@ -175,7 +195,7 @@ fun ChatComposer(
     var requestedPermOnce by remember { mutableStateOf(false) }
     var permReloadTick by remember { mutableStateOf(0) }
     var pendingCapturedPhoto by remember { mutableStateOf<InlineCapturedPhotoData?>(null) }
-    var autoSendExpectedCount by remember { mutableStateOf<Int?>(null) }
+    var autoSendTicket by remember { mutableStateOf<Triple<String?, Int, Boolean>?>(null) }
     var isTextFieldFocused by remember { mutableStateOf(false) }
     var isHoldBarMode by remember { mutableStateOf(false) }
     var requestKeyboardAfterExitHoldBar by remember { mutableStateOf(false) }
@@ -210,8 +230,14 @@ fun ChatComposer(
     fun commitCapturedPhoto(captured: InlineCapturedPhotoData, autoSend: Boolean) {
         pendingCapturedPhoto = null
         onToggleInlineCamera(false)
-        autoSendExpectedCount = if (autoSend) attachments.size + 1 else null
-        onPickInlineCameraBytes(captured.jpegBytes, captured.fileName)
+        val expected = attachments.size + 1
+        val accepted = onPickInlineCameraBytes(captured.jpegBytes, captured.fileName)
+        autoSendTicket = if (autoSend && accepted) Triple(sessionKey, expected, pendingReads > 0) else null
+    }
+
+    LaunchedEffect(sessionKey) {
+        autoSendTicket = null
+        pendingCapturedPhoto = null
     }
 
     LaunchedEffect(isInlineCameraOpen) {
@@ -224,18 +250,34 @@ fun ChatComposer(
         }
     }
 
-    LaunchedEffect(canSend, attachments, isGenerating, autoSendExpectedCount) {
-        val expected = autoSendExpectedCount ?: return@LaunchedEffect
-        if (isGenerating || attachments.any { it.status == DraftAttachmentStatus.FAILED }) {
-            autoSendExpectedCount = null
+    LaunchedEffect(sessionKey, canSend, attachments, pendingReads, isGenerating, autoSendTicket) {
+        val ticket = autoSendTicket ?: return@LaunchedEffect
+        val (ticketSessionKey, expectedCount, sawReadStart) = ticket
+        if (ticketSessionKey != sessionKey || isGenerating || attachments.any { it.status == DraftAttachmentStatus.FAILED }) {
+            autoSendTicket = null
             return@LaunchedEffect
         }
-        if (attachments.size >= expected && canSend) {
-            autoSendExpectedCount = null
+        if (attachments.size >= expectedCount && canSend) {
+            autoSendTicket = null
             focusManager.clearFocus(force = true)
             keyboard?.hide()
             onToggleAttachmentPanel(false)
             onSend()
+            return@LaunchedEffect
+        }
+        if (pendingReads > 0 && !sawReadStart) {
+            autoSendTicket = Triple(ticketSessionKey, expectedCount, true)
+            return@LaunchedEffect
+        }
+        if (pendingReads == 0 && attachments.size < expectedCount) {
+            if (sawReadStart) {
+                autoSendTicket = null
+            } else {
+                // Allow StateFlow.collectAsState() one settle window to deliver pendingReads/attachments;
+                // if IO already aborted before emitting pendingReads > 0, disarm cleanly.
+                delay(250L)
+                autoSendTicket = null
+            }
         }
     }
 
@@ -360,629 +402,85 @@ fun ChatComposer(
 
                 // Row 2: Dedicated "按住说话" bar mode OR inline spectrum OR multiline text input
                 if (isHoldBarMode) {
-                    var holdBarPressing by remember { mutableStateOf(false) }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .background(if (holdBarPressing) palette.controlFill else Color.Transparent)
-                            .pointerInput(isGenerating, cancelThresholdPx, hapticEnabled) {
-                                if (isGenerating) return@pointerInput
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    val downPos = down.position
-                                    if (speechStateUpdated.value.isTranscribing) return@awaitEachGesture
-                                    holdBarPressing = true
-                                    if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
-                                    if (isInlineCameraOpen) {
-                                        val captured = pendingCapturedPhoto
-                                        if (captured != null) {
-                                            commitCapturedPhoto(captured, autoSend = false)
-                                        } else {
-                                            onToggleInlineCamera(false)
-                                        }
-                                    }
-                                    if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    val started = onStartHoldVoiceState.value()
-                                    if (!started) {
-                                        holdBarPressing = false
-                                        return@awaitEachGesture
-                                    }
-
-                                    var lastCancel = false
-                                    var released = false
-                                    try {
-                                        while (true) {
-                                            val ev = awaitPointerEvent()
-                                            val ch = ev.changes.firstOrNull { it.id == down.id }
-                                            if (ch == null || !ch.pressed) {
-                                                released = true
-                                                holdBarPressing = false
-                                                onReleaseHoldVoiceState.value()
-                                                break
-                                            }
-                                            val dy = ch.position.y - downPos.y
-                                            val cancelNow = dy < -cancelThresholdPx
-                                            if (cancelNow != lastCancel) {
-                                                lastCancel = cancelNow
-                                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                onHoldCancelChangeState.value(cancelNow)
-                                            }
-                                            ch.consume()
-                                        }
-                                    } finally {
-                                        holdBarPressing = false
-                                        if (!released) {
-                                            onReleaseHoldVoiceState.value()
-                                        }
-                                    }
-                                }
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = if (locale == AppLocale.EN_US) "Hold to Talk" else "按住说话",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (isGenerating) palette.labelTertiary else palette.labelPrimary,
-                        )
-                    }
-                    // Crisp edge-to-edge hairline divider matching DeepSeek Hold-to-Talk bar mode
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(0.6.dp)
-                            .background(palette.controlBorder),
+                    ChatComposerHoldBar(
+                        locale = locale,
+                        isGenerating = isGenerating,
+                        hapticEnabled = hapticEnabled,
+                        cancelThresholdPx = cancelThresholdPx,
+                        isAttachmentPanelOpen = isAttachmentPanelOpen,
+                        isInlineCameraOpen = isInlineCameraOpen,
+                        pendingCapturedPhoto = pendingCapturedPhoto,
+                        speechStateUpdated = speechStateUpdated,
+                        onStartHoldVoiceState = onStartHoldVoiceState,
+                        onHoldCancelChangeState = onHoldCancelChangeState,
+                        onReleaseHoldVoiceState = onReleaseHoldVoiceState,
+                        onToggleAttachmentPanel = onToggleAttachmentPanel,
+                        onToggleInlineCamera = onToggleInlineCamera,
+                        onCommitCapturedPhoto = { commitCapturedPhoto(it, autoSend = false) },
                     )
                 } else {
-                    val enableInputHoldToTalk = !isTextFieldFocused && text.isEmpty() && !isGenerating &&
-                        !speechState.isRecording && !speechState.isTranscribing
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(
-                                start = if (classicUi) 16.dp else 14.dp,
-                                end = if (classicUi) 12.dp else 14.dp,
-                                top = if (classicUi) 12.dp else 14.dp,
-                            ),
-                    ) {
-                        BasicTextField(
-                            value = text,
-                            onValueChange = {
-                                if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
-                                onTextChange(it)
-                            },
-                            maxLines = 6,
-                            textStyle = TextStyle(
-                                color = palette.labelPrimary,
-                                fontSize = 16.sp,
-                                lineHeight = if (classicUi) 24.sp else 23.sp,
-                                fontFamily = NuwaSystemThemeFonts.regular,
-                            ),
-                            cursorBrush = SolidColor(palette.brand),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = if (classicUi) 42.dp else 36.dp)
-                                .padding(horizontal = if (classicUi) 0.dp else 2.dp, vertical = if (classicUi) 0.dp else 2.dp)
-                                .focusRequester(textFieldFocusRequester)
-                                .onFocusChanged { focusState ->
-                                    isTextFieldFocused = focusState.isFocused
-                                    if (focusState.isFocused) {
-                                        if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
-                                        if (isInlineCameraOpen) {
-                                            val captured = pendingCapturedPhoto
-                                            if (captured != null) {
-                                                commitCapturedPhoto(captured, autoSend = false)
-                                            } else {
-                                                onToggleInlineCamera(false)
-                                            }
-                                        }
-                                    }
-                                },
-                            decorationBox = { inner ->
-                                Box(contentAlignment = Alignment.TopStart) {
-                                    if (text.isEmpty()) {
-                                        Text(
-                                            text = if (classicUi) {
-                                                if (locale == AppLocale.EN_US) "Send a message or speak" else "发消息或语音输入"
-                                            } else {
-                                                L10n.t("placeholder", locale)
-                                            },
-                                            fontSize = 16.sp,
-                                            lineHeight = if (classicUi) 24.sp else 23.sp,
-                                            color = if (classicUi) {
-                                                palette.labelCaption
-                                            } else {
-                                                palette.labelTertiary.copy(alpha = if (palette.isDark) 0.80f else 0.72f)
-                                            },
-                                        )
-                                    }
-                                    inner()
-                                }
-                            },
-                        )
-
-                        if (enableInputHoldToTalk || isHoldOverlayVisible) {
-                            Box(
-                                modifier = Modifier
-                                    .matchParentSize()
-                                    .pointerInput(cancelThresholdPx, hapticEnabled) {
-                                        val touchSlop = viewConfiguration.touchSlop
-                                        val tapFocusSlopSq = (touchSlop * 1.5f) * (touchSlop * 1.5f)
-                                        awaitEachGesture {
-                                            val down = awaitFirstDown(requireUnconsumed = false)
-                                            val downPos = down.position
-                                            var movedPastHoldSlop = false
-                                            var movedPastTapSlop = false
-                                            val releasedEarly = withTimeoutOrNull(340L) {
-                                                while (true) {
-                                                    val ev = awaitPointerEvent()
-                                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
-                                                    if (!ch.pressed) return@withTimeoutOrNull true
-                                                    val dx = ch.position.x - downPos.x
-                                                    val dy = ch.position.y - downPos.y
-                                                    val distSq = dx * dx + dy * dy
-                                                    if (distSq > tapFocusSlopSq) {
-                                                        movedPastTapSlop = true
-                                                        movedPastHoldSlop = true
-                                                        return@withTimeoutOrNull true
-                                                    } else if (distSq > touchSlop * touchSlop) {
-                                                        movedPastHoldSlop = true
-                                                    }
-                                                }
-                                                @Suppress("UNREACHABLE_CODE")
-                                                false
-                                            }
-
-                                            if (releasedEarly == true || movedPastHoldSlop) {
-                                                if (!movedPastTapSlop && !speechStateUpdated.value.isHoldToTalk) {
-                                                    textFieldFocusRequester.requestFocus()
-                                                    keyboard?.show()
-                                                }
-                                                return@awaitEachGesture
-                                            }
-
-                                            // Held >= 340ms with steady thumb -> trigger Hold-to-Talk ("按住说话")
-                                            if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
-                                            if (isInlineCameraOpen) {
-                                                val captured = pendingCapturedPhoto
-                                                if (captured != null) {
-                                                    commitCapturedPhoto(captured, autoSend = false)
-                                                } else {
-                                                    onToggleInlineCamera(false)
-                                                }
-                                            }
-                                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            val started = onStartHoldVoiceState.value()
-                                            if (!started) return@awaitEachGesture
-
-                                            var lastCancel = false
-                                            var released = false
-                                            try {
-                                                while (true) {
-                                                    val ev = awaitPointerEvent()
-                                                    val ch = ev.changes.firstOrNull { it.id == down.id }
-                                                    if (ch == null || !ch.pressed) {
-                                                        released = true
-                                                        onReleaseHoldVoiceState.value()
-                                                        break
-                                                    }
-                                                    val dy = ch.position.y - downPos.y
-                                                    val cancelNow = dy < -cancelThresholdPx
-                                                    if (cancelNow != lastCancel) {
-                                                        lastCancel = cancelNow
-                                                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        onHoldCancelChangeState.value(cancelNow)
-                                                    }
-                                                    ch.consume()
-                                                }
-                                            } finally {
-                                                if (!released) {
-                                                    onReleaseHoldVoiceState.value()
-                                                }
-                                            }
-                                        }
-                                    },
-                            )
-                        }
-                    }
+                    ChatComposerTextInput(
+                        text = text,
+                        locale = locale,
+                        classicUi = classicUi,
+                        isGenerating = isGenerating,
+                        speechState = speechState,
+                        isTextFieldFocused = isTextFieldFocused,
+                        isHoldOverlayVisible = isHoldOverlayVisible,
+                        hapticEnabled = hapticEnabled,
+                        cancelThresholdPx = cancelThresholdPx,
+                        isAttachmentPanelOpen = isAttachmentPanelOpen,
+                        isInlineCameraOpen = isInlineCameraOpen,
+                        pendingCapturedPhoto = pendingCapturedPhoto,
+                        textFieldFocusRequester = textFieldFocusRequester,
+                        speechStateUpdated = speechStateUpdated,
+                        onStartHoldVoiceState = onStartHoldVoiceState,
+                        onHoldCancelChangeState = onHoldCancelChangeState,
+                        onReleaseHoldVoiceState = onReleaseHoldVoiceState,
+                        onFocusChanged = { isTextFieldFocused = it },
+                        onTextChange = onTextChange,
+                        onToggleAttachmentPanel = onToggleAttachmentPanel,
+                        onToggleInlineCamera = onToggleInlineCamera,
+                        onCommitCapturedPhoto = { commitCapturedPhoto(it, autoSend = false) },
+                    )
                 }
 
                 // Row 3: Bottom control bar — Classic v0.1.39 uses 34dp toggles (10dp gap) & 34dp right buttons (6dp gap)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(
-                            start = 12.dp,
-                            end = 12.dp,
-                            top = if (classicUi || isHoldBarMode) 10.dp else 8.dp,
-                            bottom = 12.dp,
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    // Left toggle pills: DeepThink & Smart Search (flex container so right circular buttons NEVER squish!)
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (classicUi) 10.dp else 8.dp),
-                    ) {
-                        ComposerTogglePill(
-                            label = L10n.t("thinking", locale),
-                            iconKind = ComposerPillIconKind.DEEP_THINK,
-                            selected = thinkingEnabled,
-                            onClick = {
-                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onToggleThinking()
-                            },
-                        )
-                        ComposerTogglePill(
-                            label = L10n.t("search", locale),
-                            iconKind = ComposerPillIconKind.SMART_SEARCH,
-                            selected = searchEnabled,
-                            onClick = {
-                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onToggleSearch()
-                            },
-                        )
-                    }
-
-                    // Right action cluster (Modern: 30dp w/ 10dp gap; Classic v0.1.39: 34dp w/ 6dp gap + exact SVG icons)
-                    val actionBtnSize = if (classicUi) 34.dp else 30.dp
-                    val actionBtnGap = if (classicUi) 6.dp else 10.dp
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(actionBtnGap),
-                    ) {
-                        val isBusySpeech = speechState.isRecording || speechState.isTranscribing
-                        val hasText = text.trim().isNotEmpty()
-                        val hasAttachmentOrPhoto = attachments.isNotEmpty() || pendingCapturedPhoto != null
-
-                        val showVoiceOrKeyboardBtn = isHoldBarMode || isGenerating || isBusySpeech || !hasText
-                        val showSendOrStopBtn = isGenerating || (!isHoldBarMode && hasText) || hasAttachmentOrPhoto
-
-                        // 1. Circled Attachment (⊕) button
-                        Box(
-                            modifier = Modifier
-                                .requiredSize(actionBtnSize)
-                                .clip(CircleShape)
-                                .nuwaTactileClickable(enabled = !isBusySpeech, pressedScale = 0.88f) {
-                                    if (isInlineCameraOpen) {
-                                        val captured = pendingCapturedPhoto
-                                        if (captured != null) {
-                                            commitCapturedPhoto(captured, autoSend = false)
-                                        } else {
-                                            onToggleInlineCamera(false)
-                                        }
-                                        onToggleAttachmentPanel(true)
-                                    } else {
-                                        onToggleAttachmentPanel(!isAttachmentPanelOpen)
-                                    }
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            val plusTint = when {
-                                isBusySpeech -> palette.labelTertiary
-                                isAttachmentPanelOpen -> palette.brandText
-                                else -> palette.labelPrimary
-                            }
-                            if (classicUi) {
-                                Icon(
-                                    imageVector = ClassicWebViewIcons.PlusCircleOutline22,
-                                    contentDescription = L10n.t("uploadFile", locale),
-                                    tint = plusTint,
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .rotate(plusRotation),
-                                )
-                            } else {
-                                NuwaCircledPlusIcon(
-                                    tint = plusTint,
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .rotate(plusRotation),
-                                )
-                            }
-                        }
-
-                        // 2 & 3. Unified Morphing Action Slot
-                        val clusterWidth by animateDpAsState(
-                            targetValue = if (showVoiceOrKeyboardBtn && showSendOrStopBtn) {
-                                actionBtnSize * 2 + actionBtnGap
-                            } else {
-                                actionBtnSize
-                            },
-                            animationSpec = spring(
-                                dampingRatio = 0.84f,
-                                stiffness = 520f,
-                            ),
-                            label = "actionClusterWidth",
-                        )
-                        val voiceScale by animateFloatAsState(
-                            targetValue = if (showVoiceOrKeyboardBtn) 1f else 0.56f,
-                            animationSpec = if (showVoiceOrKeyboardBtn) {
-                                spring(dampingRatio = 0.72f, stiffness = 620f)
-                            } else {
-                                tween(durationMillis = 120)
-                            },
-                            label = "voiceBtnScale",
-                        )
-                        val voiceAlpha by animateFloatAsState(
-                            targetValue = if (showVoiceOrKeyboardBtn) 1f else 0f,
-                            animationSpec = tween(durationMillis = if (showVoiceOrKeyboardBtn) 150 else 100),
-                            label = "voiceBtnAlpha",
-                        )
-                        val sendScale by animateFloatAsState(
-                            targetValue = if (showSendOrStopBtn) 1f else 0.56f,
-                            animationSpec = if (showSendOrStopBtn) {
-                                spring(dampingRatio = 0.72f, stiffness = 620f)
-                            } else {
-                                tween(durationMillis = 120)
-                            },
-                            label = "sendBtnScale",
-                        )
-                        val sendAlpha by animateFloatAsState(
-                            targetValue = if (showSendOrStopBtn) 1f else 0f,
-                            animationSpec = tween(durationMillis = if (showSendOrStopBtn) 150 else 100),
-                            label = "sendBtnAlpha",
-                        )
-
-                        Box(
-                            modifier = Modifier
-                                .width(clusterWidth)
-                                .height(actionBtnSize),
-                        ) {
-                            // Voice / Keyboard button — anchored CenterStart
-                            if (showVoiceOrKeyboardBtn || voiceAlpha > 0.02f) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.CenterStart)
-                                        .zIndex(if (showVoiceOrKeyboardBtn) 1f else 0f)
-                                        .requiredSize(actionBtnSize)
-                                        .graphicsLayer {
-                                            scaleX = voiceScale
-                                            scaleY = voiceScale
-                                            alpha = voiceAlpha
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    AnimatedContent(
-                                        targetState = isHoldBarMode,
-                                        transitionSpec = {
-                                            (scaleIn(initialScale = 0.72f, animationSpec = spring(dampingRatio = 0.76f, stiffness = 620f)) +
-                                                fadeIn(tween(140))) togetherWith
-                                                (scaleOut(targetScale = 0.72f, animationSpec = tween(100)) + fadeOut(tween(100)))
-                                        },
-                                        label = "voiceKeyboardMorph",
-                                    ) { holdBar ->
-                                        if (holdBar) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .requiredSize(actionBtnSize)
-                                                    .clip(CircleShape)
-                                                    .nuwaTactileClickable(enabled = showVoiceOrKeyboardBtn, pressedScale = 0.88f) {
-                                                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        isHoldBarMode = false
-                                                        requestKeyboardAfterExitHoldBar = true
-                                                    },
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                NuwaCircledKeyboardIcon(
-                                                    tint = palette.labelPrimary,
-                                                    modifier = Modifier.size(if (classicUi) 22.dp else 30.dp),
-                                                )
-                                            }
-                                        } else {
-                                            Box(
-                                                modifier = Modifier
-                                                    .requiredSize(actionBtnSize)
-                                                    .nuwaTactilePress(enabled = showVoiceOrKeyboardBtn && !isBusySpeech, pressedScale = 0.88f)
-                                                    .clip(CircleShape)
-                                                    .then(
-                                                        if (showVoiceOrKeyboardBtn) {
-                                                            Modifier.pointerInput(isGenerating, cancelThresholdPx, hapticEnabled) {
-                                                                val touchSlop = viewConfiguration.touchSlop
-                                                                awaitEachGesture {
-                                                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                                                    val curSpeech = speechStateUpdated.value
-                                                                    if (curSpeech.isRecording || curSpeech.isTranscribing) return@awaitEachGesture
-
-                                                                    val downPos = down.position
-                                                                    var canceledByMove = false
-                                                                    val releasedEarly = withTimeoutOrNull(185L) {
-                                                                        while (true) {
-                                                                            val ev = awaitPointerEvent()
-                                                                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
-                                                                            if (!ch.pressed) return@withTimeoutOrNull true
-                                                                            val dx = ch.position.x - downPos.x
-                                                                            val dy = ch.position.y - downPos.y
-                                                                            if (dx * dx + dy * dy > touchSlop * touchSlop * 4f) {
-                                                                                canceledByMove = true
-                                                                                return@withTimeoutOrNull true
-                                                                            }
-                                                                        }
-                                                                        @Suppress("UNREACHABLE_CODE")
-                                                                        false
-                                                                    }
-
-                                                                    if (releasedEarly == true) {
-                                                                        // Single-tap (< 185ms): collapse keyboard and switch to "按住说话" bar mode!
-                                                                        if (!canceledByMove) {
-                                                                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                            focusManager.clearFocus(force = true)
-                                                                            keyboard?.hide()
-                                                                            if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
-                                                                            if (isInlineCameraOpen) {
-                                                                                val captured = pendingCapturedPhoto
-                                                                                if (captured != null) {
-                                                                                    commitCapturedPhoto(captured, autoSend = false)
-                                                                                } else {
-                                                                                    onToggleInlineCamera(false)
-                                                                                }
-                                                                            }
-                                                                            isHoldBarMode = true
-                                                                        }
-                                                                        return@awaitEachGesture
-                                                                    }
-
-                                                                    if (isGenerating) return@awaitEachGesture
-
-                                                                    // Long-press (>= 185ms): enter Hold-to-Talk blue aurora, release immediately sends!
-                                                                    focusManager.clearFocus(force = true)
-                                                                    keyboard?.hide()
-                                                                    if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
-                                                                    if (isInlineCameraOpen) {
-                                                                        val captured = pendingCapturedPhoto
-                                                                        if (captured != null) {
-                                                                            commitCapturedPhoto(captured, autoSend = false)
-                                                                        } else {
-                                                                            onToggleInlineCamera(false)
-                                                                        }
-                                                                    }
-                                                                    if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                                    val started = onStartHoldVoiceState.value()
-                                                                    if (!started) return@awaitEachGesture
-
-                                                                    var lastCancel = false
-                                                                    var released = false
-                                                                    try {
-                                                                        while (true) {
-                                                                            val ev = awaitPointerEvent()
-                                                                            val ch = ev.changes.firstOrNull { it.id == down.id }
-                                                                            if (ch == null || !ch.pressed) {
-                                                                                released = true
-                                                                                onReleaseHoldVoiceState.value()
-                                                                                break
-                                                                            }
-                                                                            val dy = ch.position.y - downPos.y
-                                                                            val cancelNow = dy < -cancelThresholdPx
-                                                                            if (cancelNow != lastCancel) {
-                                                                                lastCancel = cancelNow
-                                                                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                                onHoldCancelChangeState.value(cancelNow)
-                                                                            }
-                                                                            ch.consume()
-                                                                        }
-                                                                    } finally {
-                                                                        if (!released) {
-                                                                            onReleaseHoldVoiceState.value()
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        } else {
-                                                            Modifier
-                                                        }
-                                                    ),
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                if (classicUi) {
-                                                    Icon(
-                                                        imageVector = ClassicWebViewIcons.VoiceWaveCircle22,
-                                                        contentDescription = "语音输入",
-                                                        tint = if (isGenerating) palette.labelSecondary else palette.labelPrimary,
-                                                        modifier = Modifier.size(22.dp),
-                                                    )
-                                                } else {
-                                                    NuwaCircledVoiceWaveIcon(
-                                                        tint = if (isGenerating) palette.labelSecondary else palette.labelPrimary,
-                                                        modifier = Modifier.size(30.dp),
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Send (↑) / Stop (■) button — anchored CenterEnd
-                            if (showSendOrStopBtn || sendAlpha > 0.02f) {
-                                val sendEnabled = showSendOrStopBtn && (isGenerating || (effectiveCanSend && !isBusySpeech))
-                                val sendBg by animateColorAsState(
-                                    targetValue = if (isGenerating || (effectiveCanSend && !isBusySpeech)) palette.brand else palette.brand.copy(alpha = 0.35f),
-                                    animationSpec = tween(180),
-                                    label = "sendBtnBg",
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.CenterEnd)
-                                        .zIndex(if (showSendOrStopBtn) 1f else 0f)
-                                        .requiredSize(actionBtnSize)
-                                        .graphicsLayer {
-                                            scaleX = sendScale
-                                            scaleY = sendScale
-                                            alpha = sendAlpha
-                                            translationY = (1f - sendScale).coerceAtLeast(0f) * 3.dp.toPx()
-                                        }
-                                        .nuwaTactilePress(enabled = sendEnabled, pressedScale = 0.88f)
-                                        .clip(CircleShape)
-                                        .background(sendBg)
-                                        .then(
-                                            if (showSendOrStopBtn) {
-                                                Modifier.clickable(enabled = sendEnabled) {
-                                                    if (isGenerating) {
-                                                        onStop()
-                                                    } else {
-                                                        focusManager.clearFocus(force = true)
-                                                        keyboard?.hide()
-                                                        onToggleAttachmentPanel(false)
-                                                        val captured = pendingCapturedPhoto
-                                                        if (captured != null) {
-                                                            commitCapturedPhoto(captured, autoSend = true)
-                                                        } else {
-                                                            onToggleInlineCamera(false)
-                                                            onSend()
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                Modifier
-                                            }
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    AnimatedContent(
-                                        targetState = isGenerating,
-                                        transitionSpec = {
-                                            (scaleIn(initialScale = 0.65f, animationSpec = spring(dampingRatio = 0.76f, stiffness = 620f)) +
-                                                fadeIn(tween(130))) togetherWith
-                                                (scaleOut(targetScale = 0.65f, animationSpec = tween(90)) + fadeOut(tween(90)))
-                                        },
-                                        label = "sendStopIconMorph",
-                                    ) { generating ->
-                                        if (generating) {
-                                            if (classicUi) {
-                                                Icon(
-                                                    imageVector = ClassicWebViewIcons.StopFill16,
-                                                    contentDescription = "停止生成",
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(15.dp),
-                                                )
-                                            } else {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(10.5.dp)
-                                                        .clip(RoundedCornerShape(2.5.dp))
-                                                        .background(Color.White),
-                                                )
-                                            }
-                                        } else {
-                                            Icon(
-                                                imageVector = if (classicUi) ClassicWebViewIcons.ArrowUpBold16 else Icons.Rounded.ArrowUpward,
-                                                contentDescription = "发送",
-                                                tint = Color.White,
-                                                modifier = Modifier.size(if (classicUi) 16.dp else 16.5.dp),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                ChatComposerControlBar(
+                    showModelControls = showModelControls,
+                    text = text,
+                    attachments = attachments,
+                    thinkingEnabled = thinkingEnabled,
+                    searchEnabled = searchEnabled,
+                    isAttachmentPanelOpen = isAttachmentPanelOpen,
+                    isInlineCameraOpen = isInlineCameraOpen,
+                    isHoldBarMode = isHoldBarMode,
+                    locale = locale,
+                    classicUi = classicUi,
+                    effectiveCanSend = effectiveCanSend,
+                    isGenerating = isGenerating,
+                    speechState = speechState,
+                    hapticEnabled = hapticEnabled,
+                    cancelThresholdPx = cancelThresholdPx,
+                    plusRotation = plusRotation,
+                    pendingCapturedPhoto = pendingCapturedPhoto,
+                    speechStateUpdated = speechStateUpdated,
+                    onStartHoldVoiceState = onStartHoldVoiceState,
+                    onHoldCancelChangeState = onHoldCancelChangeState,
+                    onReleaseHoldVoiceState = onReleaseHoldVoiceState,
+                    onToggleThinking = onToggleThinking,
+                    onToggleSearch = onToggleSearch,
+                    onToggleAttachmentPanel = onToggleAttachmentPanel,
+                    onToggleInlineCamera = onToggleInlineCamera,
+                    onEnterHoldBarMode = { isHoldBarMode = true },
+                    onExitHoldBarMode = {
+                        isHoldBarMode = false
+                        requestKeyboardAfterExitHoldBar = true
+                    },
+                    onCommitCapturedPhoto = { captured, autoSend -> commitCapturedPhoto(captured, autoSend) },
+                    onSend = onSend,
+                    onStop = onStop,
+                )
             }
 
             // Inline Docked 28dp Rounded Live Camera & Photo Review Card
@@ -1017,122 +515,870 @@ fun ChatComposer(
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut(),
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .nuwaGlassSurface(palette, shape = RoundedCornerShape(24.dp), elevation = 8.dp)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    if (!hasPhotoPermission) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(palette.controlFill)
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PhotoLibrary,
-                                contentDescription = null,
-                                tint = palette.labelSecondary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = "开启相册权限，快速发送最近照片",
-                                fontSize = 13.sp,
-                                color = palette.labelSecondary,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .nuwaPillSurface(palette, selected = true)
-                                    .clickable {
-                                        photoPermLauncher.launch(requiredGalleryPermissions())
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 5.dp),
-                            ) {
-                                Text("授权", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                ChatComposerAttachmentDrawer(
+                    hasPhotoPermission = hasPhotoPermission,
+                    loadingPhotos = loadingPhotos,
+                    recentPhotos = recentPhotos,
+                    attachments = attachments,
+                    attachmentStore = attachmentStore,
+                    locale = locale,
+                    classicUi = classicUi,
+                    onRequestPhotoPermission = {
+                        photoPermLauncher.launch(requiredGalleryPermissions())
+                    },
+                    onPickRecentPhoto = onPickRecentPhoto,
+                    onOpenInlineCamera = {
+                        onToggleAttachmentPanel(false)
+                        onToggleInlineCamera(true)
+                    },
+                    onPickGallery = onPickGallery,
+                    onPickFiles = onPickFiles,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatComposerHoldBar(
+    locale: AppLocale,
+    isGenerating: Boolean,
+    hapticEnabled: Boolean,
+    cancelThresholdPx: Float,
+    isAttachmentPanelOpen: Boolean,
+    isInlineCameraOpen: Boolean,
+    pendingCapturedPhoto: InlineCapturedPhotoData?,
+    speechStateUpdated: androidx.compose.runtime.State<SpeechUiState>,
+    onStartHoldVoiceState: androidx.compose.runtime.State<() -> Boolean>,
+    onHoldCancelChangeState: androidx.compose.runtime.State<(Boolean) -> Unit>,
+    onReleaseHoldVoiceState: androidx.compose.runtime.State<() -> Unit>,
+    onToggleAttachmentPanel: (Boolean) -> Unit,
+    onToggleInlineCamera: (Boolean) -> Unit,
+    onCommitCapturedPhoto: (InlineCapturedPhotoData) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val haptics = LocalHapticFeedback.current
+    var holdBarPressing by remember { mutableStateOf(false) }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .background(if (holdBarPressing) palette.controlFill else Color.Transparent)
+            .pointerInput(isGenerating, cancelThresholdPx, hapticEnabled) {
+                if (isGenerating) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    if (speechStateUpdated.value.isTranscribing) return@awaitEachGesture
+                    holdBarPressing = true
+                    if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                    if (isInlineCameraOpen) {
+                        val captured = pendingCapturedPhoto
+                        if (captured != null) {
+                            onCommitCapturedPhoto(captured)
+                        } else {
+                            onToggleInlineCamera(false)
+                        }
+                    }
+                    if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    val started = onStartHoldVoiceState.value()
+                    if (!started) {
+                        holdBarPressing = false
+                        return@awaitEachGesture
+                    }
+                    down.consume()
+
+                    var lastCancel = false
+                    var released = false
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val ch = ev.changes.firstOrNull { it.id == down.id }
+                            if (ch == null || !ch.pressed) {
+                                ch?.consume()
+                                released = true
+                                holdBarPressing = false
+                                onReleaseHoldVoiceState.value()
+                                break
                             }
-                            Box(
-                                modifier = Modifier
-                                    .nuwaPillSurface(palette)
-                                    .clickable {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            )
-                                        }
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                            ) {
-                                Text("设置", fontSize = 12.5.sp, color = palette.labelSecondary)
+                            val dy = ch.position.y - downPos.y
+                            val cancelNow = dy < -cancelThresholdPx
+                            if (cancelNow != lastCancel) {
+                                lastCancel = cancelNow
+                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onHoldCancelChangeState.value(cancelNow)
+                            }
+                            ch.consume()
+                        }
+                    } finally {
+                        holdBarPressing = false
+                        if (!released) {
+                            onReleaseHoldVoiceState.value()
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (locale == AppLocale.EN_US) "Hold to Talk" else "按住说话",
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (isGenerating) palette.labelTertiary else palette.labelPrimary,
+        )
+    }
+    // Crisp edge-to-edge hairline divider matching DeepSeek Hold-to-Talk bar mode
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(0.6.dp)
+            .background(palette.controlBorder),
+    )
+}
+
+@Composable
+private fun ChatComposerTextInput(
+    text: String,
+    locale: AppLocale,
+    classicUi: Boolean,
+    isGenerating: Boolean,
+    speechState: SpeechUiState,
+    isTextFieldFocused: Boolean,
+    isHoldOverlayVisible: Boolean,
+    hapticEnabled: Boolean,
+    cancelThresholdPx: Float,
+    isAttachmentPanelOpen: Boolean,
+    isInlineCameraOpen: Boolean,
+    pendingCapturedPhoto: InlineCapturedPhotoData?,
+    textFieldFocusRequester: FocusRequester,
+    speechStateUpdated: androidx.compose.runtime.State<SpeechUiState>,
+    onStartHoldVoiceState: androidx.compose.runtime.State<() -> Boolean>,
+    onHoldCancelChangeState: androidx.compose.runtime.State<(Boolean) -> Unit>,
+    onReleaseHoldVoiceState: androidx.compose.runtime.State<() -> Unit>,
+    onFocusChanged: (Boolean) -> Unit,
+    onTextChange: (String) -> Unit,
+    onToggleAttachmentPanel: (Boolean) -> Unit,
+    onToggleInlineCamera: (Boolean) -> Unit,
+    onCommitCapturedPhoto: (InlineCapturedPhotoData) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val haptics = LocalHapticFeedback.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val enableInputHoldToTalk = !isTextFieldFocused && text.isEmpty() && !isGenerating &&
+        !speechState.isRecording && !speechState.isTranscribing
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+                start = if (classicUi) 16.dp else 14.dp,
+                end = if (classicUi) 12.dp else 14.dp,
+                top = if (classicUi) 12.dp else 14.dp,
+            ),
+    ) {
+        BasicTextField(
+            value = text,
+            onValueChange = {
+                if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                onTextChange(it)
+            },
+            maxLines = 6,
+            textStyle = TextStyle(
+                color = palette.labelPrimary,
+                fontSize = 16.sp,
+                lineHeight = if (classicUi) 24.sp else 23.sp,
+                fontFamily = NuwaSystemThemeFonts.regular,
+            ),
+            cursorBrush = SolidColor(palette.brand),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = if (classicUi) 42.dp else 36.dp)
+                .padding(horizontal = if (classicUi) 0.dp else 2.dp, vertical = if (classicUi) 0.dp else 2.dp)
+                .focusRequester(textFieldFocusRequester)
+                .onFocusChanged { focusState ->
+                    onFocusChanged(focusState.isFocused)
+                    if (focusState.isFocused) {
+                        if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                        if (isInlineCameraOpen) {
+                            val captured = pendingCapturedPhoto
+                            if (captured != null) {
+                                onCommitCapturedPhoto(captured)
+                            } else {
+                                onToggleInlineCamera(false)
                             }
                         }
-                    } else if (loadingPhotos || recentPhotos.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (loadingPhotos && recentPhotos.isEmpty()) {
-                                repeat(4) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(72.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(palette.controlFill)
+                    }
+                },
+            decorationBox = { inner ->
+                Box(contentAlignment = Alignment.TopStart) {
+                    if (text.isEmpty()) {
+                        Text(
+                            text = if (classicUi) {
+                                if (locale == AppLocale.EN_US) "Send a message or speak" else "发消息或语音输入"
+                            } else {
+                                L10n.t("placeholder", locale)
+                            },
+                            fontSize = 16.sp,
+                            lineHeight = if (classicUi) 24.sp else 23.sp,
+                            color = if (classicUi) {
+                                palette.labelCaption
+                            } else {
+                                palette.labelTertiary.copy(alpha = if (palette.isDark) 0.80f else 0.72f)
+                            },
+                        )
+                    }
+                    inner()
+                }
+            },
+        )
+
+        if (enableInputHoldToTalk || isHoldOverlayVisible) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .pointerInput(cancelThresholdPx, hapticEnabled) {
+                        val touchSlop = viewConfiguration.touchSlop
+                        val tapFocusSlopSq = (touchSlop * 1.5f) * (touchSlop * 1.5f)
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val downPos = down.position
+                            var movedPastHoldSlop = false
+                            var movedPastTapSlop = false
+                            val releasedEarly = withTimeoutOrNull(340L) {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
+                                    if (!ch.pressed) return@withTimeoutOrNull true
+                                    val dx = ch.position.x - downPos.x
+                                    val dy = ch.position.y - downPos.y
+                                    val distSq = dx * dx + dy * dy
+                                    if (distSq > tapFocusSlopSq) {
+                                        movedPastTapSlop = true
+                                        movedPastHoldSlop = true
+                                        return@withTimeoutOrNull true
+                                    } else if (distSq > touchSlop * touchSlop) {
+                                        movedPastHoldSlop = true
+                                    }
+                                }
+                                @Suppress("UNREACHABLE_CODE")
+                                false
+                            }
+
+                            if (releasedEarly == true || movedPastHoldSlop) {
+                                if (!movedPastTapSlop && !speechStateUpdated.value.isHoldToTalk) {
+                                    textFieldFocusRequester.requestFocus()
+                                    keyboard?.show()
+                                }
+                                return@awaitEachGesture
+                            }
+
+                            // Held >= 340ms with steady thumb -> trigger Hold-to-Talk ("按住说话")
+                            if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                            if (isInlineCameraOpen) {
+                                val captured = pendingCapturedPhoto
+                                if (captured != null) {
+                                    onCommitCapturedPhoto(captured)
+                                } else {
+                                    onToggleInlineCamera(false)
+                                }
+                            }
+                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            val started = onStartHoldVoiceState.value()
+                            if (!started) return@awaitEachGesture
+
+                            var lastCancel = false
+                            var released = false
+                            try {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val ch = ev.changes.firstOrNull { it.id == down.id }
+                                    if (ch == null || !ch.pressed) {
+                                        ch?.consume()
+                                        released = true
+                                        onReleaseHoldVoiceState.value()
+                                        break
+                                    }
+                                    val dy = ch.position.y - downPos.y
+                                    val cancelNow = dy < -cancelThresholdPx
+                                    if (cancelNow != lastCancel) {
+                                        lastCancel = cancelNow
+                                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onHoldCancelChangeState.value(cancelNow)
+                                    }
+                                    ch.consume()
+                                }
+                            } finally {
+                                if (!released) {
+                                    onReleaseHoldVoiceState.value()
+                                }
+                            }
+                        }
+                    },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatComposerControlBar(
+    showModelControls: Boolean,
+    text: String,
+    attachments: List<DraftAttachment>,
+    thinkingEnabled: Boolean,
+    searchEnabled: Boolean,
+    isAttachmentPanelOpen: Boolean,
+    isInlineCameraOpen: Boolean,
+    isHoldBarMode: Boolean,
+    locale: AppLocale,
+    classicUi: Boolean,
+    effectiveCanSend: Boolean,
+    isGenerating: Boolean,
+    speechState: SpeechUiState,
+    hapticEnabled: Boolean,
+    cancelThresholdPx: Float,
+    plusRotation: Float,
+    pendingCapturedPhoto: InlineCapturedPhotoData?,
+    speechStateUpdated: androidx.compose.runtime.State<SpeechUiState>,
+    onStartHoldVoiceState: androidx.compose.runtime.State<() -> Boolean>,
+    onHoldCancelChangeState: androidx.compose.runtime.State<(Boolean) -> Unit>,
+    onReleaseHoldVoiceState: androidx.compose.runtime.State<() -> Unit>,
+    onToggleThinking: () -> Unit,
+    onToggleSearch: () -> Unit,
+    onToggleAttachmentPanel: (Boolean) -> Unit,
+    onToggleInlineCamera: (Boolean) -> Unit,
+    onEnterHoldBarMode: () -> Unit,
+    onExitHoldBarMode: () -> Unit,
+    onCommitCapturedPhoto: (InlineCapturedPhotoData, Boolean) -> Unit,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val focusManager = LocalFocusManager.current
+    val haptics = LocalHapticFeedback.current
+    val keyboard = LocalSoftwareKeyboardController.current
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+                start = 12.dp,
+                end = 12.dp,
+                top = if (classicUi || isHoldBarMode) 10.dp else 8.dp,
+                bottom = 12.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Left toggle pills: DeepThink & Smart Search (flex container so right circular buttons NEVER squish!)
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (classicUi) 10.dp else 8.dp),
+        ) {
+            if (showModelControls) {
+                ComposerTogglePill(
+                    label = L10n.t("thinking", locale),
+                    iconKind = ComposerPillIconKind.DEEP_THINK,
+                    selected = thinkingEnabled,
+                    onClick = {
+                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleThinking()
+                    },
+                )
+                ComposerTogglePill(
+                    label = L10n.t("search", locale),
+                    iconKind = ComposerPillIconKind.SMART_SEARCH,
+                    selected = searchEnabled,
+                    onClick = {
+                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleSearch()
+                    },
+                )
+            }
+        }
+
+        // Right action cluster (Modern: 30dp w/ 10dp gap; Classic v0.1.39: 34dp w/ 6dp gap + exact SVG icons)
+        val actionBtnSize = if (classicUi) 34.dp else 30.dp
+        val actionBtnGap = if (classicUi) 6.dp else 10.dp
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(actionBtnGap),
+        ) {
+            val isBusySpeech = speechState.isRecording || speechState.isTranscribing
+            val hasText = text.trim().isNotEmpty()
+            val hasAttachmentOrPhoto = attachments.isNotEmpty() || pendingCapturedPhoto != null
+
+            val showVoiceOrKeyboardBtn = isHoldBarMode || isGenerating || isBusySpeech || !hasText
+            val showSendOrStopBtn = isGenerating || (!isHoldBarMode && hasText) || hasAttachmentOrPhoto
+
+            // 1. Circled Attachment (⊕) button
+            Box(
+                modifier = Modifier
+                    .requiredSize(actionBtnSize)
+                    .clip(CircleShape)
+                    .nuwaTactileClickable(enabled = !isBusySpeech, pressedScale = 0.88f) {
+                        if (isInlineCameraOpen) {
+                            val captured = pendingCapturedPhoto
+                            if (captured != null) {
+                                onCommitCapturedPhoto(captured, false)
+                            } else {
+                                onToggleInlineCamera(false)
+                            }
+                            onToggleAttachmentPanel(true)
+                        } else {
+                            onToggleAttachmentPanel(!isAttachmentPanelOpen)
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                val plusTint = when {
+                    isBusySpeech -> palette.labelTertiary
+                    isAttachmentPanelOpen -> palette.brandText
+                    else -> palette.labelPrimary
+                }
+                if (classicUi) {
+                    Icon(
+                        imageVector = ClassicWebViewIcons.PlusCircleOutline22,
+                        contentDescription = L10n.t("uploadFile", locale),
+                        tint = plusTint,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .rotate(plusRotation),
+                    )
+                } else {
+                    NuwaCircledPlusIcon(
+                        tint = plusTint,
+                        modifier = Modifier
+                            .size(30.dp)
+                            .rotate(plusRotation),
+                    )
+                }
+            }
+
+            // 2 & 3. Unified Morphing Action Slot
+            val clusterWidth by animateDpAsState(
+                targetValue = if (showVoiceOrKeyboardBtn && showSendOrStopBtn) {
+                    actionBtnSize * 2 + actionBtnGap
+                } else {
+                    actionBtnSize
+                },
+                animationSpec = spring(
+                    dampingRatio = 0.84f,
+                    stiffness = 520f,
+                ),
+                label = "actionClusterWidth",
+            )
+            val voiceScale by animateFloatAsState(
+                targetValue = if (showVoiceOrKeyboardBtn) 1f else 0.56f,
+                animationSpec = if (showVoiceOrKeyboardBtn) {
+                    spring(dampingRatio = 0.72f, stiffness = 620f)
+                } else {
+                    tween(durationMillis = 120)
+                },
+                label = "voiceBtnScale",
+            )
+            val voiceAlpha by animateFloatAsState(
+                targetValue = if (showVoiceOrKeyboardBtn) 1f else 0f,
+                animationSpec = tween(durationMillis = if (showVoiceOrKeyboardBtn) 150 else 100),
+                label = "voiceBtnAlpha",
+            )
+            val sendScale by animateFloatAsState(
+                targetValue = if (showSendOrStopBtn) 1f else 0.56f,
+                animationSpec = if (showSendOrStopBtn) {
+                    spring(dampingRatio = 0.72f, stiffness = 620f)
+                } else {
+                    tween(durationMillis = 120)
+                },
+                label = "sendBtnScale",
+            )
+            val sendAlpha by animateFloatAsState(
+                targetValue = if (showSendOrStopBtn) 1f else 0f,
+                animationSpec = tween(durationMillis = if (showSendOrStopBtn) 150 else 100),
+                label = "sendBtnAlpha",
+            )
+
+            Box(
+                modifier = Modifier
+                    .width(clusterWidth)
+                    .height(actionBtnSize),
+            ) {
+                // Voice / Keyboard button — anchored CenterStart
+                if (showVoiceOrKeyboardBtn || voiceAlpha > 0.02f) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .zIndex(if (showVoiceOrKeyboardBtn) 1f else 0f)
+                            .requiredSize(actionBtnSize)
+                            .graphicsLayer {
+                                scaleX = voiceScale
+                                scaleY = voiceScale
+                                alpha = voiceAlpha
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AnimatedContent(
+                            targetState = isHoldBarMode,
+                            transitionSpec = {
+                                (scaleIn(initialScale = 0.72f, animationSpec = spring(dampingRatio = 0.76f, stiffness = 620f)) +
+                                    fadeIn(tween(140))) togetherWith
+                                    (scaleOut(targetScale = 0.72f, animationSpec = tween(100)) + fadeOut(tween(100)))
+                            },
+                            label = "voiceKeyboardMorph",
+                        ) { holdBar ->
+                            if (holdBar) {
+                                Box(
+                                    modifier = Modifier
+                                        .requiredSize(actionBtnSize)
+                                        .clip(CircleShape)
+                                        .nuwaTactileClickable(enabled = showVoiceOrKeyboardBtn, pressedScale = 0.88f) {
+                                            if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onExitHoldBarMode()
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    NuwaCircledKeyboardIcon(
+                                        tint = palette.labelPrimary,
+                                        modifier = Modifier.size(if (classicUi) 22.dp else 30.dp),
                                     )
                                 }
                             } else {
-                                val selectedPhotoIds = remember(attachments) {
-                                    attachments.mapNotNull { it.sourcePhotoId }.toSet()
-                                }
-                                for (photo in recentPhotos) {
-                                    RecentPhotoTile(
-                                        item = photo,
-                                        selected = photo.id in selectedPhotoIds,
-                                        attachmentStore = attachmentStore,
-                                        onClick = { onPickRecentPhoto(photo) },
-                                    )
+                                Box(
+                                    modifier = Modifier
+                                        .requiredSize(actionBtnSize)
+                                        .nuwaTactilePress(enabled = showVoiceOrKeyboardBtn && !isBusySpeech, pressedScale = 0.88f)
+                                        .clip(CircleShape)
+                                        .then(
+                                            if (showVoiceOrKeyboardBtn) {
+                                                Modifier.pointerInput(isGenerating, cancelThresholdPx, hapticEnabled) {
+                                                    val touchSlop = viewConfiguration.touchSlop
+                                                    awaitEachGesture {
+                                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                                        val curSpeech = speechStateUpdated.value
+                                                        if (curSpeech.isRecording || curSpeech.isTranscribing) return@awaitEachGesture
+
+                                                        val downPos = down.position
+                                                        var canceledByMove = false
+                                                        val releasedEarly = withTimeoutOrNull(185L) {
+                                                            while (true) {
+                                                                val ev = awaitPointerEvent()
+                                                                val ch = ev.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
+                                                                if (!ch.pressed) return@withTimeoutOrNull true
+                                                                val dx = ch.position.x - downPos.x
+                                                                val dy = ch.position.y - downPos.y
+                                                                if (dx * dx + dy * dy > touchSlop * touchSlop * 4f) {
+                                                                    canceledByMove = true
+                                                                    return@withTimeoutOrNull true
+                                                                }
+                                                            }
+                                                            @Suppress("UNREACHABLE_CODE")
+                                                            false
+                                                        }
+
+                                                        if (releasedEarly == true) {
+                                                            // Single-tap (< 185ms): collapse keyboard and switch to "按住说话" bar mode!
+                                                            if (!canceledByMove) {
+                                                                if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                focusManager.clearFocus(force = true)
+                                                                keyboard?.hide()
+                                                                if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                                                                if (isInlineCameraOpen) {
+                                                                    val captured = pendingCapturedPhoto
+                                                                    if (captured != null) {
+                                                                        onCommitCapturedPhoto(captured, false)
+                                                                    } else {
+                                                                        onToggleInlineCamera(false)
+                                                                    }
+                                                                }
+                                                                onEnterHoldBarMode()
+                                                            }
+                                                            return@awaitEachGesture
+                                                        }
+
+                                                        if (isGenerating) return@awaitEachGesture
+
+                                                        // Long-press (>= 185ms): enter Hold-to-Talk blue aurora, release immediately sends!
+                                                        focusManager.clearFocus(force = true)
+                                                        keyboard?.hide()
+                                                        if (isAttachmentPanelOpen) onToggleAttachmentPanel(false)
+                                                        if (isInlineCameraOpen) {
+                                                            val captured = pendingCapturedPhoto
+                                                            if (captured != null) {
+                                                                onCommitCapturedPhoto(captured, false)
+                                                            } else {
+                                                                onToggleInlineCamera(false)
+                                                            }
+                                                        }
+                                                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        val started = onStartHoldVoiceState.value()
+                                                        if (!started) return@awaitEachGesture
+
+                                                        var lastCancel = false
+                                                        var released = false
+                                                        try {
+                                                            while (true) {
+                                                                val ev = awaitPointerEvent()
+                                                                val ch = ev.changes.firstOrNull { it.id == down.id }
+                                                                if (ch == null || !ch.pressed) {
+                                                                    ch?.consume()
+                                                                    released = true
+                                                                    onReleaseHoldVoiceState.value()
+                                                                    break
+                                                                }
+                                                                val dy = ch.position.y - downPos.y
+                                                                val cancelNow = dy < -cancelThresholdPx
+                                                                if (cancelNow != lastCancel) {
+                                                                    lastCancel = cancelNow
+                                                                    if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                    onHoldCancelChangeState.value(cancelNow)
+                                                                }
+                                                                ch.consume()
+                                                            }
+                                                        } finally {
+                                                            if (!released) {
+                                                                onReleaseHoldVoiceState.value()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                Modifier
+                                            }
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (classicUi) {
+                                        Icon(
+                                            imageVector = ClassicWebViewIcons.VoiceWaveCircle22,
+                                            contentDescription = "语音输入",
+                                            tint = if (isGenerating) palette.labelSecondary else palette.labelPrimary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    } else {
+                                        NuwaCircledVoiceWaveIcon(
+                                            tint = if (isGenerating) palette.labelSecondary else palette.labelPrimary,
+                                            modifier = Modifier.size(30.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
+                }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                // Send (↑) / Stop (■) button — anchored CenterEnd
+                if (showSendOrStopBtn || sendAlpha > 0.02f) {
+                    val sendEnabled = showSendOrStopBtn && (isGenerating || (effectiveCanSend && !isBusySpeech))
+                    val sendBg by animateColorAsState(
+                        targetValue = if (isGenerating || (effectiveCanSend && !isBusySpeech)) palette.brand else palette.brand.copy(alpha = 0.35f),
+                        animationSpec = tween(180),
+                        label = "sendBtnBg",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .zIndex(if (showSendOrStopBtn) 1f else 0f)
+                            .requiredSize(actionBtnSize)
+                            .graphicsLayer {
+                                scaleX = sendScale
+                                scaleY = sendScale
+                                alpha = sendAlpha
+                                translationY = (1f - sendScale).coerceAtLeast(0f) * 3.dp.toPx()
+                            }
+                            .nuwaTactilePress(enabled = sendEnabled, pressedScale = 0.88f)
+                            .clip(CircleShape)
+                            .background(sendBg)
+                            .then(
+                                if (showSendOrStopBtn) {
+                                    Modifier.clickable(enabled = sendEnabled) {
+                                        if (isGenerating) {
+                                            onStop()
+                                        } else {
+                                            focusManager.clearFocus(force = true)
+                                            keyboard?.hide()
+                                            onToggleAttachmentPanel(false)
+                                            val captured = pendingCapturedPhoto
+                                            if (captured != null) {
+                                                onCommitCapturedPhoto(captured, true)
+                                            } else {
+                                                onToggleInlineCamera(false)
+                                                onSend()
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            ),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        AttachmentActionTile(
-                            label = L10n.t("uploadCamera", locale),
-                            icon = if (classicUi) ClassicWebViewIcons.CameraOutline22 else Icons.Rounded.CameraAlt,
-                            onClick = {
-                                onToggleAttachmentPanel(false)
-                                onToggleInlineCamera(true)
+                        AnimatedContent(
+                            targetState = isGenerating,
+                            transitionSpec = {
+                                (scaleIn(initialScale = 0.65f, animationSpec = spring(dampingRatio = 0.76f, stiffness = 620f)) +
+                                    fadeIn(tween(130))) togetherWith
+                                    (scaleOut(targetScale = 0.65f, animationSpec = tween(90)) + fadeOut(tween(90)))
                             },
-                            modifier = Modifier.weight(1f),
+                            label = "sendStopIconMorph",
+                        ) { generating ->
+                            if (generating) {
+                                if (classicUi) {
+                                    Icon(
+                                        imageVector = ClassicWebViewIcons.StopFill16,
+                                        contentDescription = "停止生成",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.5.dp)
+                                            .clip(RoundedCornerShape(2.5.dp))
+                                            .background(Color.White),
+                                    )
+                                }
+                            } else {
+                                Icon(
+                                    imageVector = if (classicUi) ClassicWebViewIcons.ArrowUpBold16 else Icons.Rounded.ArrowUpward,
+                                    contentDescription = "发送",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(if (classicUi) 16.dp else 16.5.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatComposerAttachmentDrawer(
+    hasPhotoPermission: Boolean,
+    loadingPhotos: Boolean,
+    recentPhotos: List<RecentPhotoItem>,
+    attachments: List<DraftAttachment>,
+    attachmentStore: AttachmentStore,
+    locale: AppLocale,
+    classicUi: Boolean,
+    onRequestPhotoPermission: () -> Unit,
+    onPickRecentPhoto: (RecentPhotoItem) -> Unit,
+    onOpenInlineCamera: () -> Unit,
+    onPickGallery: () -> Unit,
+    onPickFiles: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val context = LocalContext.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .nuwaGlassSurface(palette, shape = RoundedCornerShape(24.dp), elevation = 8.dp)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (!hasPhotoPermission) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.controlFill)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PhotoLibrary,
+                    contentDescription = null,
+                    tint = palette.labelSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "开启相册权限，快速发送最近照片",
+                    fontSize = 13.sp,
+                    color = palette.labelSecondary,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                )
+                Box(
+                    modifier = Modifier
+                        .nuwaPillSurface(palette, selected = true)
+                        .clickable(onClick = onRequestPhotoPermission)
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                ) {
+                    Text("授权", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                }
+                Box(
+                    modifier = Modifier
+                        .nuwaPillSurface(palette)
+                        .clickable {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text("设置", fontSize = 12.5.sp, color = palette.labelSecondary)
+                }
+            }
+        } else if (loadingPhotos || recentPhotos.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (loadingPhotos && recentPhotos.isEmpty()) {
+                    repeat(4) {
+                        Box(
+                            modifier = Modifier
+                                .size(72.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.controlFill)
                         )
-                        AttachmentActionTile(
-                            label = L10n.t("uploadGallery", locale),
-                            icon = if (classicUi) ClassicWebViewIcons.ImageOutline22 else Icons.Rounded.PhotoLibrary,
-                            onClick = onPickGallery,
-                            modifier = Modifier.weight(1f),
-                        )
-                        AttachmentActionTile(
-                            label = L10n.t("uploadDocument", locale),
-                            icon = if (classicUi) ClassicWebViewIcons.PaperclipOutline22 else Icons.Rounded.AttachFile,
-                            onClick = onPickFiles,
-                            modifier = Modifier.weight(1f),
+                    }
+                } else {
+                    val selectedPhotoIds = remember(attachments) {
+                        attachments.mapNotNull { it.sourcePhotoId }.toSet()
+                    }
+                    for (photo in recentPhotos) {
+                        RecentPhotoTile(
+                            item = photo,
+                            selected = photo.id in selectedPhotoIds,
+                            attachmentStore = attachmentStore,
+                            onClick = { onPickRecentPhoto(photo) },
                         )
                     }
                 }
             }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            AttachmentActionTile(
+                label = L10n.t("uploadCamera", locale),
+                icon = if (classicUi) ClassicWebViewIcons.CameraOutline22 else Icons.Rounded.CameraAlt,
+                onClick = onOpenInlineCamera,
+                modifier = Modifier.weight(1f),
+            )
+            AttachmentActionTile(
+                label = L10n.t("uploadGallery", locale),
+                icon = if (classicUi) ClassicWebViewIcons.ImageOutline22 else Icons.Rounded.PhotoLibrary,
+                onClick = onPickGallery,
+                modifier = Modifier.weight(1f),
+            )
+            AttachmentActionTile(
+                label = L10n.t("uploadDocument", locale),
+                icon = if (classicUi) ClassicWebViewIcons.PaperclipOutline22 else Icons.Rounded.AttachFile,
+                onClick = onPickFiles,
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }
@@ -1142,6 +1388,7 @@ private enum class ComposerPillIconKind {
     SMART_SEARCH,
 }
 
+/** 输入栏底部左侧功能开关胶囊（深度思考 / 联网搜索），自动适配现代毛玻璃与经典 v0.1 边框着色。 */
 @Composable
 private fun ComposerTogglePill(
     label: String,
@@ -1292,6 +1539,7 @@ private fun hasGalleryReadPermission(context: Context): Boolean = when {
     }
 }
 
+/** 草稿附件横滑卡片：图片异步加载 160px 缩略图，文档展示文件名与体积，叠加上传进度环或红色失败重试遮罩。 */
 @Composable
 private fun DraftAttachmentChip(
     item: DraftAttachment,
@@ -1387,6 +1635,7 @@ private fun DraftAttachmentChip(
     }
 }
 
+/** 附件抽屉顶部最近相册 72dp 缩略图快选瓦片（带右上角勾选徽标与弹簧按压反馈）。 */
 @Composable
 private fun RecentPhotoTile(
     item: RecentPhotoItem,
@@ -1434,6 +1683,7 @@ private fun RecentPhotoTile(
     }
 }
 
+/** 附件抽屉底部“拍照 / 相册 / 文件”等宽操作磁贴。 */
 @Composable
 private fun AttachmentActionTile(
     label: String,

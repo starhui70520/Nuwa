@@ -9,6 +9,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -64,8 +65,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -91,6 +92,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rankchord.nuwa.nativeapp.data.HistorySearchNotice
 import com.rankchord.nuwa.nativeapp.data.SearchHit
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
@@ -98,6 +100,7 @@ import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
 import com.rankchord.nuwa.nativeapp.model.CreationGroup
 import com.rankchord.nuwa.nativeapp.model.CreationStudioUiState
+import com.rankchord.nuwa.nativeapp.model.ProjectHistoryWindow
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
 import com.rankchord.nuwa.nativeapp.ui.screens.CharacterAvatarBadge
@@ -107,159 +110,45 @@ import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
-import java.util.Calendar
+import com.rankchord.nuwa.nativeapp.viewmodel.DrawerRow
+import com.rankchord.nuwa.nativeapp.viewmodel.DrawerRowsSnapshot
+import com.rankchord.nuwa.nativeapp.viewmodel.HistoryPaging
+
+/**
+ * 模块职责：左侧滑出式历史会话、角色单聊与创作项目三合一侧边栏组件（Unified Characters, Projects & Chats Sidebar Drawer）。
+ *
+ * 状态流与事件调用链：
+ * - 上游状态源：订阅 `ChatViewModel.drawerState`（预构建快照、分页游标、全文检索命中摘要）与 `creationStudioState`（角色卡、创作项目分组、有界项目历史窗口）。
+ * - 三段式导航结构：
+ *   1. 角色区（Characters）：展示独立单聊角色卡（默认折叠展示前 3 位），长按弹出角色配置/角色中心/级联删除菜单；
+ *   2. 项目区（Projects）：可折叠创作分组目录（最多并发维持 `ProjectHistoryWindow.MAX_EXPANDED` 个展开窗口并各自独立双向分页），支持新建导演会话与管理世界书；
+ *   3. 聊天区（Chats / Search Results）：普通历史对话列表（默认折叠展示前 5 条，展开后支持双向数据库分页）、FTS 全文搜索关键词高亮片段预览及跨分页批量多选（置顶/导出/删除）。
+ *
+ * UI线程、手势与重组性能约束：
+ * - 列表顶部边缘分隔线与底部羽化遮罩读取的滚动偏移封装在 `derivedStateOf` 内并下沉至 [DrawerListEdges]，确保快速滑动列表时外层抽屉零重组。
+ * - 底部账户资料与余额入口栏将 `navigationBarsPadding()` 包裹在不透明背景色内部，防止任何系统字号缩放比例下滚动列表项透出到底部状态栏下方。
+ * - 多选状态 `selected` 以 `Map<SessionId, IsPinned>` 跨页驻留，使用户翻页勾选不同分页的会话后仍能准确计算“全部取消置顶 / 批量置顶”语义。
+ */
 
 private val SessionRowShape = RoundedCornerShape(16.dp)
 private val ActionButtonShape = RoundedCornerShape(10.dp)
 private val AccountRowShape = RoundedCornerShape(14.dp)
 private val MultiSelectGlyphShape = RoundedCornerShape(8.dp)
 
-@Immutable
-sealed class DrawerRow {
-    abstract val key: String
-    abstract val contentType: String
-
-    @Immutable
-    data class Header(
-        override val key: String,
-        val label: String,
-        val isFirstGroup: Boolean,
-    ) : DrawerRow() {
-        override val contentType: String get() = "drawer_header"
-    }
-
-    @Immutable
-    data class Session(
-        val summary: SessionSummary,
-    ) : DrawerRow() {
-        override val key: String get() = summary.id
-        override val contentType: String get() = "drawer_session"
-    }
-}
-
-@Immutable
-data class DrawerRowsSnapshot(
-    val rows: List<DrawerRow> = emptyList(),
-    val visibleSessionCount: Int = 0,
-    val version: Long = 0L,
-) {
-    companion object {
-        val EMPTY = DrawerRowsSnapshot()
-    }
-}
-
-/**
- * O(N) zero-`SimpleDateFormat` recency bucketer with O(1)-amortized monotonic month tracking
- * (1:1 parity with iOS `SessionListStore`). Groups 2,000+ historical sessions in <0.3ms
- * with zero per-item `Date` / `SimpleDateFormat` / `Calendar` allocations.
- */
-fun buildDrawerRowsSnapshot(
-    sessions: List<SessionSummary>,
-    locale: AppLocale,
-    nowMs: Long = System.currentTimeMillis(),
-    version: Long = 0L,
-): DrawerRowsSnapshot {
-    if (sessions.isEmpty()) return DrawerRowsSnapshot(emptyList(), 0, version)
-
-    val pinned = ArrayList<SessionSummary>()
-    val today = ArrayList<SessionSummary>()
-    val yesterday = ArrayList<SessionSummary>()
-    val last7 = ArrayList<SessionSummary>()
-    val last30 = ArrayList<SessionSummary>()
-    val byMonth = LinkedHashMap<String, ArrayList<SessionSummary>>()
-
-    val cal = Calendar.getInstance()
-    cal.timeInMillis = nowMs
-    cal.set(Calendar.HOUR_OF_DAY, 0)
-    cal.set(Calendar.MINUTE, 0)
-    cal.set(Calendar.SECOND, 0)
-    cal.set(Calendar.MILLISECOND, 0)
-    val startOfToday = cal.timeInMillis
-    cal.add(Calendar.DAY_OF_MONTH, -1)
-    val startOfYesterday = cal.timeInMillis
-    cal.timeInMillis = startOfToday
-    cal.add(Calendar.DAY_OF_MONTH, -7)
-    val startOf7Days = cal.timeInMillis
-    cal.timeInMillis = startOfToday
-    cal.add(Calendar.DAY_OF_MONTH, -30)
-    val startOf30Days = cal.timeInMillis
-
-    // Monotonic month window cache: sorted descending catalogs hit the same [mStart, mEnd) ~99% of the time.
-    var cachedMonthStart = Long.MAX_VALUE
-    var cachedMonthEnd = Long.MIN_VALUE
-    var cachedMonthList: ArrayList<SessionSummary>? = null
-
-    for (s in sessions) {
-        val ts = s.updatedAt
-        when {
-            s.isPinned -> pinned.add(s)
-            ts >= startOfToday -> today.add(s)
-            ts >= startOfYesterday -> yesterday.add(s)
-            ts >= startOf7Days -> last7.add(s)
-            ts >= startOf30Days -> last30.add(s)
-            else -> {
-                if (ts in cachedMonthStart until cachedMonthEnd && cachedMonthList != null) {
-                    cachedMonthList.add(s)
-                } else {
-                    cal.timeInMillis = ts
-                    val year = cal.get(Calendar.YEAR)
-                    val month1 = cal.get(Calendar.MONTH) + 1
-                    cal.set(Calendar.DAY_OF_MONTH, 1)
-                    cal.set(Calendar.HOUR_OF_DAY, 0)
-                    cal.set(Calendar.MINUTE, 0)
-                    cal.set(Calendar.SECOND, 0)
-                    cal.set(Calendar.MILLISECOND, 0)
-                    val mStart = cal.timeInMillis
-                    cal.add(Calendar.MONTH, 1)
-                    val mEnd = cal.timeInMillis
-                    val ym = if (month1 < 10) "$year-0$month1" else "$year-$month1"
-                    val list = byMonth.getOrPut(ym) { ArrayList() }
-                    list.add(s)
-                    cachedMonthStart = mStart
-                    cachedMonthEnd = mEnd
-                    cachedMonthList = list
-                }
-            }
-        }
-    }
-
-    val isEn = locale == AppLocale.EN_US
-    val rows = ArrayList<DrawerRow>(sessions.size + byMonth.size + 6)
-    var firstGroupEmitted = false
-
-    fun appendGroup(key: String, label: String, items: List<SessionSummary>) {
-        if (items.isEmpty()) return
-        rows.add(DrawerRow.Header(key = "hdr_$key", label = label, isFirstGroup = !firstGroupEmitted))
-        firstGroupEmitted = true
-        for (item in items) {
-            rows.add(DrawerRow.Session(item))
-        }
-    }
-
-    appendGroup("pinned", if (isEn) "Pinned" else "置顶", pinned)
-    appendGroup("today", if (isEn) "Today" else "今天", today)
-    appendGroup("yesterday", if (isEn) "Yesterday" else "昨天", yesterday)
-    appendGroup("7d", if (isEn) "Last 7 Days" else "7 天内", last7)
-    appendGroup("30d", if (isEn) "Last 30 Days" else "30 天内", last30)
-    for ((ym, list) in byMonth) {
-        appendGroup("m_$ym", ym, list)
-    }
-
-    return DrawerRowsSnapshot(
-        rows = rows,
-        visibleSessionCount = sessions.size,
-        version = version,
-    )
-}
-
+/** 侧边栏主视图组件：承载全局搜索框、角色/项目/普通会话三级列表、多选操作栏与底部个人账户栏。 */
 @Composable
 fun SessionDrawer(
     snapshot: DrawerRowsSnapshot,
+    paging: HistoryPaging = HistoryPaging(),
+    onPage: (Boolean?) -> Unit = {},
+    onShowProjects: (Set<String>) -> Unit = {},
+    onProjectPage: (String, Boolean?) -> Unit = { _, _ -> },
     totalSessionCount: Int,
     activeSessionId: String?,
     searchQuery: String,
     isSearching: Boolean,
     searchHitsBySessionId: Map<String, SearchHit> = emptyMap(),
+    searchNotice: HistorySearchNotice? = null,
     settings: AppSettings,
     studioState: CreationStudioUiState = CreationStudioUiState(),
     onSearchChange: (String) -> Unit,
@@ -292,7 +181,12 @@ fun SessionDrawer(
     val locale = settings.locale
     val listState = rememberLazyListState()
     var multiSelectMode by remember { mutableStateOf(false) }
-    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // Keep selection metadata when its rows have scrolled out of the database page.
+    var selected by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    val selectedIds = selected.keys
+    LaunchedEffect(paging.positionVersion) {
+        if (paging.positionVersion > 0L) listState.scrollToItem(0)
+    }
     var menuSessionId by remember { mutableStateOf<String?>(null) }
     var menuCharacterId by remember { mutableStateOf<String?>(null) }
     var menuGroupId by remember { mutableStateOf<String?>(null) }
@@ -302,13 +196,18 @@ fun SessionDrawer(
     var deleteConfirmGroup by remember { mutableStateOf<CreationGroup?>(null) }
     var charactersExpanded by remember { mutableStateOf(false) }
     var chatsExpanded by remember { mutableStateOf(false) }
-    var expandedGroupIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var expandedGroupIds by remember { mutableStateOf(studioState.projectWindows.keys.toSet()) }
     val untitledLabel = remember(locale) { L10n.t("untitledChat", locale) }
 
-    LaunchedEffect(studioState.creationGroups.size) {
-        if (expandedGroupIds.isEmpty() && studioState.creationGroups.isNotEmpty()) {
-            expandedGroupIds = setOf(studioState.creationGroups.first().id)
-        }
+    LaunchedEffect(studioState.creationGroups) {
+        val available = studioState.creationGroups.mapTo(hashSetOf()) { it.id }
+        val expanded = expandedGroupIds.intersect(available)
+        expandedGroupIds = if (expanded.isEmpty() && studioState.creationGroups.isNotEmpty()) {
+            setOf(studioState.creationGroups.first().id)
+        } else expanded
+    }
+    LaunchedEffect(expandedGroupIds) {
+        onShowProjects(expandedGroupIds)
     }
 
     val trimmedQuery = searchQuery.trim()
@@ -317,32 +216,17 @@ fun SessionDrawer(
     val allSummaries = remember(snapshot.version, snapshot.rows) {
         snapshot.rows.mapNotNull { (it as? DrawerRow.Session)?.summary }
     }
-    val summaryById = remember(allSummaries) { allSummaries.associateBy { it.id } }
 
     val activeBinding = remember(activeSessionId, studioState.bindingsBySessionId, studioState.pendingNewSessionBinding) {
         studioState.activeBinding(activeSessionId)
     }
 
     val filteredCharacters = remember(studioState.characters, trimmedQuery) {
-        if (trimmedQuery.isEmpty()) studioState.characters
-        else studioState.characters.filter { c ->
-            c.name.contains(trimmedQuery, ignoreCase = true) ||
-                c.aliases.any { it.contains(trimmedQuery, ignoreCase = true) } ||
-                c.combinedPersona.contains(trimmedQuery, ignoreCase = true) ||
-                c.openingGreeting.contains(trimmedQuery, ignoreCase = true) ||
-                c.memories.any { m ->
-                    m.content.contains(trimmedQuery, ignoreCase = true) ||
-                        m.keywords.any { it.contains(trimmedQuery, ignoreCase = true) }
-                }
-        }
+        filterDrawerCharacters(studioState.characters, trimmedQuery)
     }
 
     val filteredGroups = remember(studioState.creationGroups, trimmedQuery) {
-        if (trimmedQuery.isEmpty()) studioState.creationGroups
-        else studioState.creationGroups.filter { g ->
-            g.name.contains(trimmedQuery, ignoreCase = true) ||
-                g.description.contains(trimmedQuery, ignoreCase = true)
-        }
+        filterDrawerGroups(studioState.creationGroups, trimmedQuery)
     }
 
     val allBoundSessionIds = remember(studioState.bindingsBySessionId) {
@@ -350,7 +234,7 @@ fun SessionDrawer(
     }
 
     val ordinarySummaries = remember(allSummaries, allBoundSessionIds, isSearchMode) {
-        if (isSearchMode) allSummaries
+        if (isSearchMode || allBoundSessionIds.isEmpty()) allSummaries
         else allSummaries.filter { it.id !in allBoundSessionIds }
     }
 
@@ -372,267 +256,42 @@ fun SessionDrawer(
         }
     }
 
+    val exitMultiSelect: () -> Unit = {
+        multiSelectMode = false
+        selected = emptyMap()
+    }
+
     Column(
         modifier = modifier
             .fillMaxHeight()
             .background(palette.sidebarFill)
             .statusBarsPadding(),
     ) {
-        // Top Search Capsule OR Multi-select header (restored to original Nuwa top bar)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(top = 10.dp, bottom = 12.dp),
-        ) {
-            if (multiSelectMode) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = if (locale == AppLocale.EN_US) "${selectedIds.size} selected" else "已选择 ${selectedIds.size} 个对话",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.labelPrimary,
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
-                            .clickable {
-                                multiSelectMode = false
-                                selectedIds = emptySet()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            if (classicUi) ClassicWebViewIcons.CloseOutline16 else Icons.Rounded.Close,
-                            contentDescription = "退出多选",
-                            tint = palette.labelPrimary,
-                            modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
-                        )
-                    }
-                }
-            } else {
-                val searchFocusRequester = remember { FocusRequester() }
-                val searchBorderColor = if (classicUi) {
-                    if (palette.isDark) Color(0x14FFFFFF) else Color(0x0D000000)
-                } else {
-                    palette.controlBorder
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .clip(CircleShape)
-                        .background(palette.sidebarSearchFill)
-                        .border(if (classicUi) 1.dp else 0.75.dp, searchBorderColor, CircleShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { searchFocusRequester.requestFocus() },
-                        )
-                        .padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        if (classicUi) ClassicWebViewIcons.SearchOutline16 else Icons.Rounded.Search,
-                        contentDescription = null,
-                        tint = palette.labelTertiary,
-                        modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
-                    )
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = onSearchChange,
-                        singleLine = true,
-                        textStyle = TextStyle(color = palette.labelPrimary, fontSize = 15.sp),
-                        cursorBrush = SolidColor(palette.brand),
-                        modifier = Modifier
-                            .weight(1f)
-                            .focusRequester(searchFocusRequester),
-                        decorationBox = { inner ->
-                            if (searchQuery.isEmpty()) {
-                                Text(L10n.t("searchPlaceholder", locale), fontSize = 15.sp, color = palette.labelTertiary)
-                            }
-                            inner()
-                        },
-                    )
-                    if (searchQuery.isNotEmpty()) {
-                        Icon(
-                            imageVector = if (classicUi) ClassicWebViewIcons.CloseFill14 else Icons.Rounded.Close,
-                            contentDescription = "清空搜索",
-                            tint = palette.labelTertiary,
-                            modifier = Modifier
-                                .size(if (classicUi) 15.dp else 17.dp)
-                                .clickable { onSearchChange("") },
-                        )
-                    }
-                }
-            }
+        DrawerHeader(
+            multiSelectMode = multiSelectMode,
+            selectedCount = selectedIds.size,
+            searchQuery = searchQuery,
+            locale = locale,
+            palette = palette,
+            classicUi = classicUi,
+            onSearchChange = onSearchChange,
+            onExitMultiSelect = exitMultiSelect,
+        )
+
+        if (!multiSelectMode && isSearchMode && searchNotice != null) {
+            DrawerSearchNotice(
+                searchNotice = searchNotice,
+                resultCount = if (searchNotice == HistorySearchNotice.RESULT_LIMIT) searchHitsBySessionId.size else 0,
+                locale = locale,
+                palette = palette,
+            )
         }
 
-        // Session List OR Empty States (Classic v0.1.39 uses clean flex column; Modern uses overlaid gradient transition)
-        val footerContent: @Composable () -> Unit = {
-            if (multiSelectMode) {
-                val allSelectedPinned = remember(selectedIds, snapshot.version) {
-                    if (selectedIds.isEmpty()) {
-                        false
-                    } else {
-                        var matched = 0
-                        var allPinned = true
-                        for (r in snapshot.rows) {
-                            if (r is DrawerRow.Session && r.summary.id in selectedIds) {
-                                matched += 1
-                                if (!r.summary.isPinned) {
-                                    allPinned = false
-                                    break
-                                }
-                                if (matched == selectedIds.size) break
-                            }
-                        }
-                        matched > 0 && allPinned
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 44.dp)
-                            .clip(ActionButtonShape)
-                            .clickable(enabled = selectedIds.isNotEmpty()) {
-                                onBatchSetPinned(selectedIds, !allSelectedPinned)
-                                multiSelectMode = false
-                                selectedIds = emptySet()
-                            }
-                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = L10n.t(if (allSelectedPinned) "unpin" else "pin", locale),
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
-                        )
-                    }
-                    Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 44.dp)
-                            .clip(ActionButtonShape)
-                            .clickable(enabled = selectedIds.isNotEmpty()) {
-                                val ids = selectedIds
-                                multiSelectMode = false
-                                selectedIds = emptySet()
-                                onBatchExport(ids)
-                            }
-                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "导出",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
-                        )
-                    }
-                    Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 44.dp)
-                            .clip(ActionButtonShape)
-                            .clickable(enabled = selectedIds.isNotEmpty()) { deleteConfirmBatch = true }
-                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = L10n.t("delete", locale),
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.error,
-                        )
-                    }
-                }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = if (classicUi) 48.dp else 50.dp)
-                        .clip(AccountRowShape)
-                        .clickable(onClick = onOpenSettings)
-                        .padding(horizontal = 4.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    RankChordAvatarImage(
-                        urlString = if (settings.isUsingRankAIFree) settings.rcUser?.avatarUrl else null,
-                        size = if (classicUi) 32.dp else 34.dp,
-                        useDeepSeekDefault = settings.isUsingDeepSeekAccount,
-                    )
-                    Text(
-                        text = settings.profileDisplayName,
-                        fontSize = if (classicUi) 15.sp else 15.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.labelPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    val balText = settings.visibleBalanceText
-                    if (balText != null) {
-                        val isLow = settings.cachedBalance?.isLow == true
-                        val balTint = when {
-                            isLow -> palette.error
-                            classicUi -> if (palette.isDark) Color(0xFF85A5FF) else Color(0xFF4D6BFE)
-                            else -> palette.brandText
-                        }
-                        val balBg = when {
-                            isLow -> palette.error.copy(alpha = 0.14f)
-                            classicUi -> Color(0xFF4D6BFE).copy(alpha = if (palette.isDark) 0.18f else 0.10f)
-                            else -> palette.brand.copy(alpha = 0.14f)
-                        }
-                        Text(
-                            text = balText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = balTint,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(balBg)
-                                .clickable(onClick = onOpenBalance)
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-                    Icon(
-                        if (classicUi) ClassicWebViewIcons.EllipsisOutline16 else Icons.Rounded.MoreHoriz,
-                        contentDescription = "设置",
-                        tint = palette.labelTertiary,
-                        modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
-                    )
-                }
-            }
-        }
-
-        val showTopEdgeDivider by remember {
+        // Keep reads of the scroll flags local to DrawerListEdges.
+        val showTopEdgeDivider = remember {
             derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 4 }
         }
-        val showBottomEdgeFade by remember {
+        val showBottomEdgeFade = remember {
             derivedStateOf { listState.canScrollForward }
         }
 
@@ -749,7 +408,10 @@ fun SessionDrawer(
                                     showMenu = menuGroupId == group.id,
                                     palette = palette,
                                     onClick = {
-                                        expandedGroupIds = if (isOpen) expandedGroupIds - group.id else expandedGroupIds + group.id
+                                        expandedGroupIds = if (isOpen) expandedGroupIds - group.id else {
+                                            (expandedGroupIds + group.id).toList()
+                                                .takeLast(ProjectHistoryWindow.MAX_EXPANDED).toSet()
+                                        }
                                     },
                                     onOpenMenu = { menuGroupId = group.id },
                                     onDismissMenu = { if (menuGroupId == group.id) menuGroupId = null },
@@ -773,16 +435,17 @@ fun SessionDrawer(
                             }
 
                             if (isOpen && !isSearchMode) {
-                                val groupSessions = studioState.bindingsBySessionId.values
-                                    .filter { it.groupId == group.id }
-                                    .mapNotNull { b -> summaryById[b.sessionId]?.let { it to b } }
-                                    .sortedByDescending { it.first.updatedAt }
-
+                                val window = studioState.projectWindows[group.id]
+                                if (window == null || window.loading || window.failed || window.older || window.newer) {
+                                    item(key = "proj_${group.id}_nav", contentType = "project_nav") {
+                                        ProjectNavigation(window, locale) { onProjectPage(group.id, it) }
+                                    }
+                                }
                                 items(
-                                    items = groupSessions,
-                                    key = { "proj_${group.id}_s_${it.first.id}" },
+                                    items = window?.rows.orEmpty(),
+                                    key = { "proj_${group.id}_s_${it.id}" },
                                     contentType = { "drawer_session" },
-                                ) { (summary, _) ->
+                                ) { summary ->
                                     DrawerSessionRow(
                                         summary = summary,
                                         untitledLabel = untitledLabel,
@@ -809,6 +472,11 @@ fun SessionDrawer(
                                     )
                                 }
 
+                                if (window != null && (window.older || window.newer)) {
+                                    item(key = "proj_${group.id}_bottom", contentType = "project_nav") {
+                                        ProjectNavigation(window, locale) { onProjectPage(group.id, it) }
+                                    }
+                                }
                                 item(key = "proj_${group.id}_actions", contentType = "flat_proj_actions") {
                                     Row(
                                         modifier = Modifier
@@ -855,10 +523,19 @@ fun SessionDrawer(
                         )
                     }
 
+                    val showPaging = !isSearchMode && (paging.newer || paging.older) &&
+                        (paging.newer || chatsExpanded || multiSelectMode || ordinarySummaries.size <= maxCollapsedChats)
+                    if (showPaging) {
+                        item(key = "__chats_pages_top__", contentType = "history_nav") {
+                            HistoryNavigation(paging, locale, onPage)
+                        }
+                    }
                     if (visibleChats.isEmpty()) {
                         item(key = "__chats_empty__", contentType = "empty_state") {
                             Text(
-                                text = if (isSearchMode) L10n.t("emptySearch", locale)
+                                text = if (isSearchMode && searchNotice != null) {
+                                    if (locale == AppLocale.EN_US) "No matches so far" else "暂未找到匹配的会话"
+                                } else if (isSearchMode) L10n.t("emptySearch", locale)
                                 else if (locale == AppLocale.EN_US) "No chats yet — tap to start" else "暂无聊天记录，点击开始聊天",
                                 fontSize = 14.sp,
                                 color = palette.labelTertiary,
@@ -902,7 +579,8 @@ fun SessionDrawer(
                                 classicUi = classicUi,
                                 onClick = {
                                     if (multiSelectMode) {
-                                        selectedIds = if (isChecked) selectedIds - summary.id else selectedIds + summary.id
+                                        selected = if (isChecked) selected - summary.id
+                                        else selected + (summary.id to summary.isPinned)
                                     } else {
                                         onSelectSession(
                                             summary.id,
@@ -913,11 +591,11 @@ fun SessionDrawer(
                                 onOpenMenu = { if (!multiSelectMode) menuSessionId = summary.id },
                                 onDismissMenu = { if (menuSessionId == summary.id) menuSessionId = null },
                                 onTogglePin = { menuSessionId = null; onTogglePin(summary.id) },
-                                onBranchSession = { menuSessionId = null; onBranchSession(summary.id) },
+                                onBranchSession = if (charMeta.first) null else ({ menuSessionId = null; onBranchSession(summary.id) }),
                                 onStartMultiSelect = {
                                     menuSessionId = null
                                     multiSelectMode = true
-                                    selectedIds = setOf(summary.id)
+                                    selected = mapOf(summary.id to summary.isPinned)
                                 },
                                 onRequestRename = { menuSessionId = null; onRequestRename(summary) },
                                 onExportSession = { menuSessionId = null; onExportSession(summary) },
@@ -941,57 +619,20 @@ fun SessionDrawer(
                             }
                         }
                     }
+                    if (showPaging && visibleChats.size > maxCollapsedChats) {
+                        item(key = "__chats_pages_bottom__", contentType = "history_nav") {
+                            HistoryNavigation(paging, locale, onPage)
+                        }
+                    }
                     }
                 }
 
-                if (showTopEdgeDivider) {
-                    if (classicUi) {
-                        Column(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
-                            HorizontalDivider(thickness = 0.6.dp, color = palette.rowDivider)
-                            val classicTopFade = remember(palette.sidebarFill) {
-                                Brush.verticalGradient(
-                                    0.0f to palette.sidebarFill.copy(alpha = 0.85f),
-                                    1.0f to Color.Transparent,
-                                )
-                            }
-                            Box(modifier = Modifier.fillMaxWidth().height(8.dp).background(classicTopFade))
-                        }
-                    } else {
-                        val topFadeBrush = remember(palette.sidebarFill) {
-                            Brush.verticalGradient(
-                                0.0f to palette.sidebarFill,
-                                0.45f to palette.sidebarFill.copy(alpha = 0.65f),
-                                1.0f to Color.Transparent,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .fillMaxWidth()
-                                .height(16.dp)
-                                .background(topFadeBrush),
-                        )
-                    }
-                }
-
-                // Soft bottom melt lip sits STRICTLY ABOVE the solid footer (zero overlap with user info!)
-                if (!classicUi && showBottomEdgeFade) {
-                    val bottomFadeBrush = remember(palette.sidebarFill) {
-                        Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            0.42f to palette.sidebarFill.copy(alpha = 0.55f),
-                            0.82f to palette.sidebarFill.copy(alpha = 0.92f),
-                            1.0f to palette.sidebarFill,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height(24.dp)
-                            .background(bottomFadeBrush),
-                    )
-                }
+                DrawerListEdges(
+                    showTopEdgeDivider = showTopEdgeDivider,
+                    showBottomEdgeFade = showBottomEdgeFade,
+                    classicUi = classicUi,
+                    palette = palette,
+                )
             }
         }
 
@@ -1012,95 +653,513 @@ fun SessionDrawer(
                     .padding(horizontal = 16.dp)
                     .padding(top = if (classicUi) 10.dp else 6.dp, bottom = 10.dp),
             ) {
-                footerContent()
+                if (multiSelectMode) {
+                    DrawerSelectionActions(
+                        selected = selected,
+                        locale = locale,
+                        palette = palette,
+                        onBatchSetPinned = onBatchSetPinned,
+                        onBatchExport = onBatchExport,
+                        onRequestDelete = { deleteConfirmBatch = true },
+                        onExitMultiSelect = exitMultiSelect,
+                    )
+                } else {
+                    DrawerAccountRow(
+                        settings = settings,
+                        palette = palette,
+                        classicUi = classicUi,
+                        onOpenSettings = onOpenSettings,
+                        onOpenBalance = onOpenBalance,
+                    )
+                }
             }
         }
     }
 
     deleteConfirmSingle?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleteConfirmSingle = null },
-            title = { NuwaProvideFontScale { Text("永久删除对话") } },
-            text = { NuwaProvideFontScale { Text("删除后，该对话将不可恢复。确认删除吗？") } },
-            confirmButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = {
-                        onDeleteSession(target.id)
-                        deleteConfirmSingle = null
-                    }) { Text("删除", color = palette.error) }
-                }
-            },
-            dismissButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = { deleteConfirmSingle = null }) { Text("取消") }
-                }
+        DrawerDeleteDialog(
+            title = "永久删除对话",
+            message = "删除后，该对话将不可恢复。确认删除吗？",
+            errorColor = palette.error,
+            onDismiss = { deleteConfirmSingle = null },
+            onConfirm = {
+                onDeleteSession(target.id)
+                deleteConfirmSingle = null
             },
         )
     }
 
     if (deleteConfirmBatch) {
-        AlertDialog(
-            onDismissRequest = { deleteConfirmBatch = false },
-            title = { NuwaProvideFontScale { Text("删除选中的 ${selectedIds.size} 个对话") } },
-            text = { NuwaProvideFontScale { Text("删除后将无法恢复，确认继续吗？") } },
-            confirmButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = {
-                        onBatchDelete(selectedIds)
-                        selectedIds = emptySet()
-                        multiSelectMode = false
-                        deleteConfirmBatch = false
-                    }) { Text("删除", color = palette.error) }
-                }
-            },
-            dismissButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = { deleteConfirmBatch = false }) { Text("取消") }
-                }
+        DrawerDeleteDialog(
+            title = "删除选中的 ${selectedIds.size} 个对话",
+            message = "删除后将无法恢复，确认继续吗？",
+            errorColor = palette.error,
+            onDismiss = { deleteConfirmBatch = false },
+            onConfirm = {
+                onBatchDelete(selectedIds)
+                selected = emptyMap()
+                multiSelectMode = false
+                deleteConfirmBatch = false
             },
         )
     }
 
     deleteConfirmCharacter?.let { card ->
-        AlertDialog(
-            onDismissRequest = { deleteConfirmCharacter = null },
-            title = { NuwaProvideFontScale { Text("删除角色「${card.name}」") } },
-            text = { NuwaProvideFontScale { Text("确定删除该角色卡及其全部角色记忆？此操作不可撤销。") } },
-            confirmButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = {
-                        onDeleteCharacter(card.id)
-                        deleteConfirmCharacter = null
-                    }) { Text("删除", color = palette.error) }
-                }
-            },
-            dismissButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = { deleteConfirmCharacter = null }) { Text("取消") }
-                }
+        DrawerDeleteDialog(
+            title = "删除角色「${card.name}」",
+            message = "将删除此角色卡、全部角色记忆和专属单聊记录。项目对话会保留。此操作不可撤销。",
+            errorColor = palette.error,
+            onDismiss = { deleteConfirmCharacter = null },
+            onConfirm = {
+                onDeleteCharacter(card.id)
+                deleteConfirmCharacter = null
             },
         )
     }
 
     deleteConfirmGroup?.let { grp ->
-        AlertDialog(
-            onDismissRequest = { deleteConfirmGroup = null },
-            title = { NuwaProvideFontScale { Text("删除项目「${grp.name}」") } },
-            text = { NuwaProvideFontScale { Text("确定删除该项目及其全部世界书词条？已有对话不会被删除。") } },
-            confirmButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = {
-                        onDeleteCreationGroup(grp.id)
-                        deleteConfirmGroup = null
-                    }) { Text("删除", color = palette.error) }
-                }
-            },
-            dismissButton = {
-                NuwaProvideFontScale {
-                    TextButton(onClick = { deleteConfirmGroup = null }) { Text("取消") }
-                }
+        DrawerDeleteDialog(
+            title = "删除项目「${grp.name}」",
+            message = "确定删除该项目及其全部世界书词条？已有对话不会被删除。",
+            errorColor = palette.error,
+            onDismiss = { deleteConfirmGroup = null },
+            onConfirm = {
+                onDeleteCreationGroup(grp.id)
+                deleteConfirmGroup = null
             },
         )
+    }
+}
+
+private fun filterDrawerCharacters(characters: List<CharacterCard>, trimmedQuery: String): List<CharacterCard> =
+    if (trimmedQuery.isEmpty()) characters
+    else characters.filter { c ->
+        c.name.contains(trimmedQuery, ignoreCase = true) ||
+            c.aliases.any { it.contains(trimmedQuery, ignoreCase = true) } ||
+            c.combinedPersona.contains(trimmedQuery, ignoreCase = true) ||
+            c.openingGreeting.contains(trimmedQuery, ignoreCase = true) ||
+            c.memories.any { m ->
+                m.content.contains(trimmedQuery, ignoreCase = true) ||
+                    m.keywords.any { it.contains(trimmedQuery, ignoreCase = true) }
+            }
+    }
+
+private fun filterDrawerGroups(groups: List<CreationGroup>, trimmedQuery: String): List<CreationGroup> =
+    if (trimmedQuery.isEmpty()) groups
+    else groups.filter { g ->
+        g.name.contains(trimmedQuery, ignoreCase = true) ||
+            g.description.contains(trimmedQuery, ignoreCase = true)
+    }
+
+/** 侧边栏顶部栏：普通态渲染圆形胶囊搜索框（支持一键清空），多选态切换为已选计数与退出多选按钮。 */
+@Composable
+private fun DrawerHeader(
+    multiSelectMode: Boolean,
+    selectedCount: Int,
+    searchQuery: String,
+    locale: AppLocale,
+    palette: NuwaPalette,
+    classicUi: Boolean,
+    onSearchChange: (String) -> Unit,
+    onExitMultiSelect: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(top = 10.dp, bottom = 12.dp),
+    ) {
+        if (multiSelectMode) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = if (locale == AppLocale.EN_US) "$selectedCount selected" else "已选择 $selectedCount 个对话",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.labelPrimary,
+                )
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
+                        .clickable(onClick = onExitMultiSelect),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        if (classicUi) ClassicWebViewIcons.CloseOutline16 else Icons.Rounded.Close,
+                        contentDescription = "退出多选",
+                        tint = palette.labelPrimary,
+                        modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
+                    )
+                }
+            }
+        } else {
+            val searchFocusRequester = remember { FocusRequester() }
+            val searchBorderColor = if (classicUi) {
+                if (palette.isDark) Color(0x14FFFFFF) else Color(0x0D000000)
+            } else {
+                palette.controlBorder
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .clip(CircleShape)
+                    .background(palette.sidebarSearchFill)
+                    .border(if (classicUi) 1.dp else 0.75.dp, searchBorderColor, CircleShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = { searchFocusRequester.requestFocus() },
+                    )
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    if (classicUi) ClassicWebViewIcons.SearchOutline16 else Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = palette.labelTertiary,
+                    modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
+                )
+                BasicTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchChange,
+                    singleLine = true,
+                    textStyle = TextStyle(color = palette.labelPrimary, fontSize = 15.sp),
+                    cursorBrush = SolidColor(palette.brand),
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(searchFocusRequester),
+                    decorationBox = { inner ->
+                        if (searchQuery.isEmpty()) {
+                            Text(L10n.t("searchPlaceholder", locale), fontSize = 15.sp, color = palette.labelTertiary)
+                        }
+                        inner()
+                    },
+                )
+                if (searchQuery.isNotEmpty()) {
+                    Icon(
+                        imageVector = if (classicUi) ClassicWebViewIcons.CloseFill14 else Icons.Rounded.Close,
+                        contentDescription = "清空搜索",
+                        tint = palette.labelTertiary,
+                        modifier = Modifier
+                            .size(if (classicUi) 15.dp else 17.dp)
+                            .clickable { onSearchChange("") },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerSearchNotice(
+    searchNotice: HistorySearchNotice,
+    resultCount: Int,
+    locale: AppLocale,
+    palette: NuwaPalette,
+) {
+    val english = locale == AppLocale.EN_US
+    val notice = when (searchNotice) {
+        HistorySearchNotice.INDEX_PENDING -> if (english) "Some messages are not indexed yet."
+            else "部分消息尚未建好索引，搜索结果可能不全"
+        HistorySearchNotice.INDEX_UNAVAILABLE -> if (english) "Message search is limited. Try again later."
+            else "正文搜索暂时受限，请稍后重试"
+        HistorySearchNotice.RESULT_LIMIT -> {
+            if (english) "Showing up to $resultCount chats. Add a keyword to narrow the results."
+            else "最多显示 $resultCount 个会话，添加关键词可缩小范围"
+        }
+    }
+    Text(
+        text = notice,
+        color = palette.labelSecondary,
+        fontSize = 12.sp,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
+    )
+}
+
+/** 侧边栏列表上下滚动边缘装饰层：按需渲染顶部分隔渐变与底部柔和消隐唇边（读取局部 `State<Boolean>` 隔离重组）。 */
+@Composable
+private fun BoxScope.DrawerListEdges(
+    showTopEdgeDivider: State<Boolean>,
+    showBottomEdgeFade: State<Boolean>,
+    classicUi: Boolean,
+    palette: NuwaPalette,
+) {
+    if (showTopEdgeDivider.value) {
+        if (classicUi) {
+            Column(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+                HorizontalDivider(thickness = 0.6.dp, color = palette.rowDivider)
+                val classicTopFade = remember(palette.sidebarFill) {
+                    Brush.verticalGradient(
+                        0.0f to palette.sidebarFill.copy(alpha = 0.85f),
+                        1.0f to Color.Transparent,
+                    )
+                }
+                Box(modifier = Modifier.fillMaxWidth().height(8.dp).background(classicTopFade))
+            }
+        } else {
+            val topFadeBrush = remember(palette.sidebarFill) {
+                Brush.verticalGradient(
+                    0.0f to palette.sidebarFill,
+                    0.45f to palette.sidebarFill.copy(alpha = 0.65f),
+                    1.0f to Color.Transparent,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(16.dp)
+                    .background(topFadeBrush),
+            )
+        }
+    }
+
+    // Soft bottom melt lip sits STRICTLY ABOVE the solid footer (zero overlap with user info!)
+    if (!classicUi && showBottomEdgeFade.value) {
+        val bottomFadeBrush = remember(palette.sidebarFill) {
+            Brush.verticalGradient(
+                0.0f to Color.Transparent,
+                0.42f to palette.sidebarFill.copy(alpha = 0.55f),
+                0.82f to palette.sidebarFill.copy(alpha = 0.92f),
+                1.0f to palette.sidebarFill,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(24.dp)
+                .background(bottomFadeBrush),
+        )
+    }
+}
+
+/** 多选模式底部三联批量操作栏（批量置顶或取消置顶 / 批量导出 / 批量删除）。 */
+@Composable
+private fun DrawerSelectionActions(
+    selected: Map<String, Boolean>,
+    locale: AppLocale,
+    palette: NuwaPalette,
+    onBatchSetPinned: (Set<String>, Boolean) -> Unit,
+    onBatchExport: (Set<String>) -> Unit,
+    onRequestDelete: () -> Unit,
+    onExitMultiSelect: () -> Unit,
+) {
+    val selectedIds = selected.keys
+    val allSelectedPinned = selected.isNotEmpty() && selected.values.all { it }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 44.dp)
+                .clip(ActionButtonShape)
+                .clickable(enabled = selectedIds.isNotEmpty()) {
+                    onBatchSetPinned(selectedIds, !allSelectedPinned)
+                    onExitMultiSelect()
+                }
+                .padding(horizontal = 4.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = L10n.t(if (allSelectedPinned) "unpin" else "pin", locale),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
+            )
+        }
+        Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 44.dp)
+                .clip(ActionButtonShape)
+                .clickable(enabled = selectedIds.isNotEmpty()) {
+                    onExitMultiSelect()
+                    onBatchExport(selectedIds)
+                }
+                .padding(horizontal = 4.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "导出",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.labelPrimary,
+            )
+        }
+        Box(modifier = Modifier.width(0.75.dp).height(18.dp).background(palette.controlBorder))
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 44.dp)
+                .clip(ActionButtonShape)
+                .clickable(enabled = selectedIds.isNotEmpty(), onClick = onRequestDelete)
+                .padding(horizontal = 4.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = L10n.t("delete", locale),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = if (selectedIds.isEmpty()) palette.labelTertiary else palette.error,
+            )
+        }
+    }
+}
+
+/** 侧边栏底部常驻个人资料、实时余额胶囊（低余额标红警示，点击直达账单页）与设置入口行。 */
+@Composable
+private fun DrawerAccountRow(
+    settings: AppSettings,
+    palette: NuwaPalette,
+    classicUi: Boolean,
+    onOpenSettings: () -> Unit,
+    onOpenBalance: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = if (classicUi) 48.dp else 50.dp)
+            .clip(AccountRowShape)
+            .clickable(onClick = onOpenSettings)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        RankChordAvatarImage(
+            urlString = if (settings.isUsingRankAIFree) settings.rcUser?.avatarUrl else null,
+            size = if (classicUi) 32.dp else 34.dp,
+            useDeepSeekDefault = settings.isUsingDeepSeekAccount,
+        )
+        Text(
+            text = settings.profileDisplayName,
+            fontSize = if (classicUi) 15.sp else 15.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = palette.labelPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        val balText = settings.visibleBalanceText
+        if (balText != null) {
+            val isLow = settings.cachedBalance?.isLow == true
+            val balTint = when {
+                isLow -> palette.error
+                classicUi -> if (palette.isDark) Color(0xFF85A5FF) else Color(0xFF4D6BFE)
+                else -> palette.brandText
+            }
+            val balBg = when {
+                isLow -> palette.error.copy(alpha = 0.14f)
+                classicUi -> Color(0xFF4D6BFE).copy(alpha = if (palette.isDark) 0.18f else 0.10f)
+                else -> palette.brand.copy(alpha = 0.14f)
+            }
+            Text(
+                text = balText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = balTint,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(balBg)
+                    .clickable(onClick = onOpenBalance)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        }
+        Icon(
+            if (classicUi) ClassicWebViewIcons.EllipsisOutline16 else Icons.Rounded.MoreHoriz,
+            contentDescription = "设置",
+            tint = palette.labelTertiary,
+            modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
+        )
+    }
+}
+
+@Composable
+private fun DrawerDeleteDialog(
+    title: String,
+    message: String,
+    errorColor: Color,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { NuwaProvideFontScale { Text(title) } },
+        text = { NuwaProvideFontScale { Text(message) } },
+        confirmButton = {
+            NuwaProvideFontScale {
+                TextButton(onClick = onConfirm) { Text("删除", color = errorColor) }
+            }
+        },
+        dismissButton = {
+            NuwaProvideFontScale {
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        },
+    )
+}
+
+@Composable
+private fun ProjectNavigation(window: ProjectHistoryWindow?, locale: AppLocale, onPage: (Boolean?) -> Unit) {
+    val english = locale == AppLocale.EN_US
+    if (window == null || window.failed || (window.loading && window.rows.isEmpty())) {
+        val failed = window?.failed == true
+        Text(
+            text = if (failed) {
+                if (english) "Retry loading project chats" else "点此重新加载项目对话"
+            } else if (english) "Loading chats…" else "正在加载项目对话…",
+            fontSize = 13.sp,
+            color = LocalNuwaPalette.current.labelSecondary,
+            modifier = Modifier.clickable(enabled = failed) { onPage(null) }
+                .padding(horizontal = 30.dp, vertical = 8.dp),
+        )
+    } else {
+        HistoryNavigation(HistoryPaging(newer = window.newer, older = window.older, loading = window.loading), locale, onPage)
+    }
+}
+
+@Composable
+private fun HistoryNavigation(paging: HistoryPaging, locale: AppLocale, onPage: (Boolean?) -> Unit) {
+    val palette = LocalNuwaPalette.current
+    val english = locale == AppLocale.EN_US
+    Row(modifier = Modifier.fillMaxWidth()) {
+        @Composable
+        fun Link(label: String, older: Boolean?) {
+            Text(
+                text = label,
+                fontSize = 14.sp,
+                color = if (paging.loading) palette.labelTertiary else palette.brandText,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = !paging.loading) { onPage(older) }
+                    .padding(vertical = 14.dp),
+            )
+        }
+        if (paging.newer) {
+            Link(if (english) "Latest" else "返回最新", null)
+            Link(if (english) "Previous" else "上一页", false)
+        }
+        if (paging.older) Link(if (english) "Next" else "下一页", true)
     }
 }
 
@@ -1144,6 +1203,7 @@ private fun FlatDrawerSectionHeader(
     }
 }
 
+/** 侧边栏角色单聊条目行：点击进入该角色的唯一持久化单聊，长按唤起角色设定与删除上下文菜单。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FlatCharacterDrawerRow(
@@ -1254,6 +1314,7 @@ private fun FlatCharacterDrawerRow(
     }
 }
 
+/** 侧边栏创作项目文件夹行：点击展开/折叠该项目专属历史分页窗口，长按唤起新建项目会话、世界书管理与删除菜单。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FlatProjectDrawerRow(
@@ -1347,6 +1408,10 @@ private fun FlatProjectDrawerRow(
     }
 }
 
+/**
+ * 侧边栏单条历史会话行组件：
+ * 支持置顶图钉、搜索命中标题/正文片段品牌色高亮、多选勾选框，以及长按唤起的二级上下文菜单（置顶、重命名、克隆分支、分享、导出、多选、删除）。
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DrawerSessionRow(
@@ -1367,7 +1432,7 @@ private fun DrawerSessionRow(
     onOpenMenu: () -> Unit,
     onDismissMenu: () -> Unit,
     onTogglePin: () -> Unit,
-    onBranchSession: () -> Unit,
+    onBranchSession: (() -> Unit)?,
     onStartMultiSelect: (() -> Unit)?,
     onRequestRename: () -> Unit,
     onExportSession: () -> Unit,
@@ -1460,11 +1525,14 @@ private fun DrawerSessionRow(
             val titleColor = if (isActive && !multiSelectMode) activeLabelColor else palette.labelPrimary
             val titleFontSize = if (indented) 14.sp else 15.sp
             if (searchHit != null && searchHit.matchedTitle && searchHit.highlightEnd > searchHit.highlightStart) {
-                val annotatedTitle = remember(rawTitle, searchHit, palette.brandText, titleColor) {
+                val annotatedTitle = remember(titlePrefix, rawTitle, searchHit, palette.brandText, titleColor) {
                     val s = searchHit.snippetText
                     val hs = searchHit.highlightStart.coerceIn(0, s.length)
                     val he = searchHit.highlightEnd.coerceIn(hs, s.length)
                     buildAnnotatedString {
+                        if (titlePrefix.isNotEmpty() && !s.startsWith(titlePrefix)) {
+                            append(titlePrefix)
+                        }
                         append(s.substring(0, hs))
                         withStyle(SpanStyle(color = palette.brandText, fontWeight = FontWeight.SemiBold)) {
                             append(s.substring(hs, he))
@@ -1598,13 +1666,15 @@ private fun DrawerSessionRow(
                         thickness = 0.5.dp,
                         color = palette.rowDivider,
                     )
-                    MinimalContextMenuRow(
-                        label = L10n.t("branchSession", locale),
-                        trailingIcon = Icons.AutoMirrored.Rounded.CallSplit,
-                        textColor = palette.labelPrimary,
-                        iconTint = palette.labelSecondary,
-                        onClick = onBranchSession,
-                    )
+                    if (onBranchSession != null) {
+                        MinimalContextMenuRow(
+                            label = L10n.t("branchSession", locale),
+                            trailingIcon = Icons.AutoMirrored.Rounded.CallSplit,
+                            textColor = palette.labelPrimary,
+                            iconTint = palette.labelSecondary,
+                            onClick = onBranchSession,
+                        )
+                    }
                     MinimalContextMenuRow(
                         label = if (locale == AppLocale.EN_US) "Share chat" else "分享对话",
                         trailingIcon = Icons.Outlined.Share,

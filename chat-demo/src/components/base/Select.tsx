@@ -1,3 +1,15 @@
+/**
+ * @file Select.tsx
+ * @description 泛型下拉单选框组件（模块职责：支持胶囊形 `pill` 与无边框内联 `inline` 两种触发器形态，并在 `document.body` Portal 中渲染带滚动上限的选项列表）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`SettingsDialog`（语言、主题外观、字体大小、朗读音色、API 模型等配置项）、`OnboardingScreen` 等表单控件。
+ * - 下游依赖：`useAnchoredPosition` / `useDismiss`（`anchored.ts`）与 `icons`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - `useDismiss` 开启 `captureEscape: true`，在捕获阶段拦截 `Escape` 并停止传播，防止嵌套在 `Modal` 内打开下拉框时按 Esc 误把父级弹窗一并关闭。
+ * - 触发按钮声明 `aria-haspopup="listbox"` 与 `aria-expanded`，弹出层声明 `role="listbox"` / `role="option"` 与 `aria-selected`，并透传多语种 `lang` 属性保障字形渲染准确。
+ */
 import clsx from 'clsx'
 import { useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -5,6 +17,7 @@ import { useAnchoredPosition, useDismiss } from './anchored.js'
 import { IconCheckOutline16, IconChevronDownOutline14, IconSelectorUpDown14 } from './icons.js'
 import styles from './Select.module.css'
 
+/** 下拉选择器选项数据结构（支持泛型字符串枚举值与独立 `lang` 语言标记） */
 export type SelectOption<T extends string> = { value: T; label: string; lang?: string }
 
 /**

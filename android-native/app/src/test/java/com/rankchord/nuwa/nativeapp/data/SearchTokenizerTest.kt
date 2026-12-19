@@ -12,8 +12,16 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * 全文检索分词器（[SearchTokenizer]）中日韩二元召回、零解码 JSON 提取性能与时间线居中窗口计算单元测试。
+ *
+ * - **模块职责**：验证重叠 CJK 2-gram + 词尾单字前缀索引对 1 字/2 字/多字混合查询的 100% 召回率、二次精确子句核验对跨距二元假阳性（`"林黛...黛玉"`）的 100% 剔除、1,500 轮巨型连载会话（3,000 条消息）原始 JSON 零对象分配定点提取性能（<50ms），以及 `computeHistoryWindow` 跳转至 3,000 条消息中段时的 O(1) 居中切片边界。
+ * - **调用链与依赖**：由 JUnit4 运行；覆盖 [SearchTokenizer]、[ChatDatabase.encodeSession] 与 UI 层的 `computeHistoryWindow`。
+ * - **核心约束**：`extractSnippet` 返回的 `[highlightStart, highlightEnd)` 切片必须与命中关键词逐字重合；零解码提取器必须同时囊括目标消息的正文与 `reasoning` 思考字段。
+ */
 class SearchTokenizerTest {
 
+    /** 验证重叠 CJK 二元分词与句末尾字发射能同时支持单字前缀（`婚*`）、双字精确词（`退婚`）及全半角英文前缀混合查询。 */
     @Test
     fun cjkBigramAndTailChar_gives100PercentRecallFor1Char2CharAndNCharQueries() {
         val tokens = SearchTokenizer.tokenizeForIndex("林辰决定退婚，转身离开萧家大厅。DeepSeek-V3!")
@@ -41,6 +49,7 @@ class SearchTokenizerTest {
         assertEquals("deepseek*", qFullWidth.ftsMatchExpr)
     }
 
+    /** 验证 `matchesAllClauses` 与 `extractSnippet` 能彻底剔除同时包含 `"林黛"` 与 `"黛玉"` 但不连续的假阳性文本，并对真实 `"林黛玉"` 给出精确高亮下标。 */
     @Test
     fun exactPostVerification_eliminatesBigramFalsePositives() {
         val q = SearchTokenizer.parseQuery("林黛玉")!!
@@ -57,6 +66,7 @@ class SearchTokenizerTest {
         assertEquals("林黛玉", snip!!.text.substring(snip.highlightStart, snip.highlightEnd))
     }
 
+    /** 验证在 1,500 轮（3,000 条消息）大体积 JSON 字符串上不经完整反序列化即可在毫秒级提取第 84 轮带转义引号的正文与思考内容并生成高亮摘要。 */
     @Test
     fun zeroDecodeRawJsonExtractor_handles1500RoundMegaNovelUnder5ms() {
         val rounds = 1_500
@@ -103,6 +113,7 @@ class SearchTokenizerTest {
         println("[SEARCH-UNIT] 1500-round (${rawJson.length / 1024}KB) zero-decode extract=${"%.2f".format(elapsedMs)}ms")
     }
 
+    /** 验证 `computeHistoryWindow` 在 3,000 条总消息中指定自定义跳转窗口 `[148, 188)` 时准确计算前后隐藏消息条数（`hiddenBefore=148, hiddenAfter=2812`）。 */
     @Test
     fun centeredHistoryWindow_jumpsO1IntoMiddleOf3000Messages() {
         val range = computeHistoryWindow(

@@ -1,8 +1,26 @@
+/**
+ * @fileoverview 本地会话对象（`Session`）到标准导出归档结构（`SessionFile` / `SessionIndexEntry`）的序列化转换器。
+ *
+ * 模块职责：
+ * - 将本地树状分支消息按拓扑父节点优先顺序迭代重编号为 `1..n`（严格满足 `parent_id < id`），避免深层单链触发调用栈溢出；
+ * - 将提问附件、正文、深度思考块、联网搜索/打开网页/页内查找/阅读链接工具块以及错误/安全拒答提示转换为标准归档 `Fragment`；
+ * - 在完整备份（`fullBackup = true`）模式下同步导出非破坏性压缩记忆元数据。
+ *
+ * 调用链与依赖：
+ * - 上游：`./exportArchive.ts`（导出 ZIP 时逐会话转换生成 JSON 与索引项）；
+ * - 下游：`../branches.js`、`../describe.js`、`./errors.js`、`./memory.js`、`./paths.js`、`./format.js`。
+ *
+ * 核心约束：
+ * - 本轮含 `server_tool_use` 联网调用的回答在导出正文时须剥离模型残留的 `[citation:N]` 内联标记；
+ * - 错误或 `refusal` 拒答说明以 `TEMPLATE_RESPONSE` 写出，再次导入后不混入模型历史上下文，且已有模板块时不重复追加。
+ */
 import type { ServerToolUseBlock } from '../../api/types.js'
 import { getVisibleMessages, normalizeSession } from '../branches.js'
 import { describeReply } from '../describe.js'
 import type { AssistantMessage, Message, ReplyBlock, Session, UserMessage } from '../types.js'
 import { fail } from './errors.js'
+import { archiveMemory } from './memory.js'
+import { isSessionId } from './paths.js'
 import type {
   ChatMessage,
   ChatMessageStatus,
@@ -12,7 +30,7 @@ import type {
   SessionIndexEntry,
 } from './format.js'
 
-/** 返回图片原件在 ZIP 里的条目名；无原件或非图片附件返回 null，仅导出元数据。 */
+/** 返回原件在 ZIP 里的条目名，未纳入本次导出的原件返回 null。 */
 export type ExportImage = (file: { id: string; name: string; isImage: boolean }) => string | null
 
 const iso = (ms: number) => new Date(ms).toISOString()
@@ -34,6 +52,7 @@ const userFragments = (message: UserMessage, exportImage: ExportImage): Fragment
       inserted_at: iso(message.createdAt),
       export_path: exportImage({ id: file.id, name: file.name, isImage }),
       is_image: isImage,
+      ...(file.excludeFromMemory ? { nuwa_exclude_from_memory: true } : {}),
       width: null,
       height: null,
     }
@@ -187,7 +206,7 @@ const replyStatus = ({ status, stopReason }: AssistantMessage): ChatMessageStatu
   }
   switch (status) {
     case 'done':
-      return stopReason === 'max_tokens' ? 'INCOMPLETE' : 'FINISHED'
+      return stopReason === 'max_tokens' || stopReason === 'pause_turn' ? 'INCOMPLETE' : 'FINISHED'
     case 'stopped':
       return 'INCOMPLETE'
     case 'error':
@@ -211,22 +230,39 @@ const numberMessages = (messages: Message[]) => {
   const byId = new Map(messages.map((message) => [message.id, message]))
   const ids = new Map<string, number>()
   const ordered: Message[] = []
-  const visit = (message: Message, depth: number) => {
-    if (ids.has(message.id)) {
-      return
-    }
-    if (message.parentId) {
-      const parent = byId.get(message.parentId)
-      // 父节点缺失或成环时数据已损坏。
-      visit(parent && depth < messages.length ? parent : fail('backupInvalidBranches'), depth + 1)
-    }
-    ids.set(message.id, ordered.push(message))
+  if (byId.size !== messages.length || byId.has('')) {
+    fail('backupInvalidBranches')
   }
-  messages.forEach((message) => visit(message, 0))
+  // Imported messages can arrive in reverse order. A long single branch should
+  // not depend on the browser recursion limit or silently collapse duplicate IDs.
+  const pending: Message[] = []
+  const visiting = new Set<string>()
+  for (const message of messages) {
+    let current: Message | undefined = message
+    while (current && !ids.has(current.id)) {
+      if (visiting.has(current.id)) {
+        fail('backupInvalidBranches')
+      }
+      visiting.add(current.id)
+      pending.push(current)
+      current = current.parentId
+        ? (byId.get(current.parentId) ?? fail('backupInvalidBranches'))
+        : undefined
+    }
+    while (pending.length) {
+      const next = pending.pop() ?? fail('backupInvalidBranches')
+      ids.set(next.id, ordered.push(next))
+      visiting.delete(next.id)
+    }
+  }
   return { ordered, ids }
 }
 
-export const toSessionFile = (original: Session, exportImage: ExportImage): SessionFile => {
+/** 将本地 `Session` 转换为符合归档规范的 `SessionFile` 对象；`fullBackup` 为真时附带本机压缩记忆扩展字段。 */
+export const toSessionFile = (original: Session, exportImage: ExportImage, fullBackup = false): SessionFile => {
+  if (!isSessionId(original.id)) {
+    fail('backupIncomplete')
+  }
   const session = normalizeSession(original)
   const { ordered, ids } = numberMessages(session.messages)
   const id = (message: Message) => ids.get(message.id) ?? fail('backupInvalidBranches')
@@ -259,19 +295,23 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
   return {
     id: session.id,
     title: session.title || null,
-    pinned: false,
+    pinned: session.pinnedAt !== undefined,
+    ...(session.pinnedAt !== undefined ? { pinned_at: iso(session.pinnedAt) } : {}),
     // 格式要求非空；空会话没有消息可指向，写 0。
     current_message_id: current ? id(current) : 0,
     inserted_at: iso(session.createdAt),
     updated_at: iso(session.updatedAt),
+    ...(fullBackup ? archiveMemory(session, ids) : {}),
     messages,
   }
 }
 
+/** 从已转换的 `SessionFile` 提取生成 `chat_session_index.json` 所需的轻量级索引条目。 */
 export const toIndexEntry = (file: SessionFile): SessionIndexEntry => ({
   id: file.id,
   title: file.title,
-  pinned: false,
+  pinned: file.pinned,
+  ...(file.pinned_at ? { pinned_at: file.pinned_at } : {}),
   message_count: file.messages.length,
   inserted_at: file.inserted_at,
   updated_at: file.updated_at,

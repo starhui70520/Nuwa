@@ -1,11 +1,24 @@
+/**
+ * @file AssistantMessage.tsx
+ * @description AI 助手单条回复综合视图组件（模块职责：编排跨轮记忆召回徽标、深度思考与联网搜索工具时间线 `ReplyArea`、主回复 Markdown 正文、上下文自动压缩状态、错误与安全拒答提示、历史图片省略恢复入口、搜索网页汇总胶囊及底部版本分支/复制/朗读/计费/重试/续写操作栏）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`MessageList.tsx`（遍历可见消息流中的 `role === 'assistant'` 节点）。
+ * - 下游依赖：`useReplyView`、`ReplyArea`、`Markdown`、`BranchSwitcher`、`CopyButton`、`ReadAloudButton`、`ReplyBillingButton`、`toggleSearchPanel`、`describeReply` 与 `useChatStore`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 安全拒答协议（`stopReason === 'refusal'`）：按协议丢弃已流式下发的思考链与半截正文，仅展示合规模板答复，并禁用重新生成与朗读入口。
+ * - 外链预热优化：流式完成后在非低性能设备上调用 `prewarmExternalUrls` 预热前 4 条引用来源域名连接，降低用户点击角标时的首屏打开延迟。
+ * - 最新一条回复（`isLast`）常显底部操作栏；长回复因长度截断且满足 `canContinueReply` 时额外提供「继续生成」按钮。
+ */
 import { useTranslate } from '../../i18n/index.js'
 import clsx from 'clsx'
 import { memo, useEffect } from 'react'
 import { isLowPerfDevice } from '../../app/devicePerf.js'
 import { IconRefreshOutline16, IconWarningOutline16 } from '../base/icons.js'
 import { describeReply } from '../../services/chat/describe.js'
-import { canContinueReply } from '../../services/chat/reply.js'
-import { continueReply, regenerateReply, useChatStore } from '../../services/chat/store.js'
+import { canContinueReply, isUsableReply } from '../../services/chat/reply.js'
+import { continueReply, regenerateReply, restoreExcludedImages, useChatStore } from '../../services/chat/store.js'
 import { prewarmExternalUrls } from '../../services/externalLink.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
 import type { AssistantMessage as AssistantMessageType } from '../../services/chat/types.js'
@@ -27,8 +40,10 @@ import {
 } from './BranchSwitcher.js'
 import styles from './AssistantMessage.module.css'
 
+/** DeepSeek 开放平台余额充值跳转地址（余额不足错误提示条快捷入口） */
 const TOP_UP_URL = 'https://platform.deepseek.com/top_up'
 
+/** AI 助手消息卡片组件 */
 export const AssistantMessage = memo(function AssistantMessage({
   sessionId,
   message,
@@ -60,6 +75,9 @@ export const AssistantMessage = memo(function AssistantMessage({
   const copyText = responseText || notice?.text
   const compactProgress = useChatStore((state) =>
     streaming ? state.compacting[sessionId] : undefined
+  )
+  const hasExcludedImages = useChatStore((state) =>
+    Boolean(message.omittedHistoryFiles && state.sessionCache[sessionId]?.excludedHistoryImages?.length)
   )
   const compactingBeforeReply = Boolean(compactProgress) && !answer
   const waiting =
@@ -163,6 +181,26 @@ export const AssistantMessage = memo(function AssistantMessage({
                   {t('topUp')}
                 </a>
               </>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
+      {!streaming && !isUsableReply(message) ? (
+        <div className={styles.notice}>{t('replyNotReplayed')}</div>
+      ) : null}
+      {!streaming && message.omittedHistoryFiles ? (
+        <div className={styles.notice}>
+          <span>
+            {t('historyFilesOmitted', { count: message.omittedHistoryFiles })}
+            {hasExcludedImages ? (
+              <button
+                type="button"
+                className={styles.noticeAction}
+                disabled={busy}
+                onClick={() => restoreExcludedImages(sessionId)}
+              >
+                {t('restoreExcludedImages')}
+              </button>
             ) : null}
           </span>
         </div>

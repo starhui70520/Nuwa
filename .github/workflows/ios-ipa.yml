@@ -1,3 +1,13 @@
+# ==============================================================================
+# 工作流职责：原生 iOS 模拟器回归验证、未签名 IPA 产物构建、App Store 隔离签名、TestFlight 上传与外部测试组自动提审流水线。
+# 触发条件：
+#   - `push`：`main` 分支（自动上传 TestFlight 内部构建，若完全未配置签名密钥则仅保留未签名产物优雅跳过）与 `v*` 标签（上传 TestFlight、分发外部测试组并挂载未签名 IPA 至 GitHub Release）
+#   - `workflow_dispatch`：支持开关 `upload_testflight`、`distribute_external` 以及自定义 `external_group` 与 `whats_new`
+# 阶段流程与密钥隔离：
+#   - `build-ipa`（只读权限，零 Secrets）：解析版本号与 `ios-release-policy.mjs` 分发门禁 -> XcodeGen 生成工程 -> 新建干净模拟器运行 `ios-simulator-tests.sh` -> 编译打包未签名 Release IPA 产物。
+#   - `testflight`：严格要求 7 项苹果签名与 App Store Connect API 密钥齐全（仅 `main` 分支 `push` 全空时允许跳过）-> `sign-ios-archive.py` 临时钥匙串归档与深度验签 -> `upload-ios-testflight.sh` 上传 -> `distribute-testflight-external.mjs` 绑定外部组并提交 Beta 审核。
+#   - `attach-unsigned-ipa`（`contents: write`）：仅在 `v*` 标签且 TestFlight 上传成功后，将明确标记未签名的 IPA 附加至 GitHub Release。
+# ==============================================================================
 name: Build Native iOS IPA & TestFlight
 
 on:
@@ -7,6 +17,12 @@ on:
       - 'ios/**'
       - '.github/workflows/ios-ipa.yml'
       - '.github/scripts/distribute-testflight-external.mjs'
+      - '.github/scripts/resolve-release-version.mjs'
+      - '.github/scripts/ios-release-policy.mjs'
+      - '.github/scripts/prepare-ios-project.sh'
+      - '.github/scripts/sign-ios-archive.py'
+      - '.github/scripts/upload-ios-testflight.sh'
+      - 'scripts/ci/ios-simulator-tests.sh'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -33,293 +49,170 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ios-ipa-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+env:
+  IOS_RELEASE_RUNNER: ${{ vars.IOS_RELEASE_RUNNER || 'xcode-27' }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build-ipa:
-    runs-on: xcode-27
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    # Keep the original xcode-27 runner unless the repository opts into another image.
+    runs-on: ${{ vars.IOS_RELEASE_RUNNER || 'xcode-27' }}
     timeout-minutes: 35
-
+    outputs:
+      name: ${{ steps.version.outputs.name }}
+      build: ${{ steps.version.outputs.build }}
+      upload: ${{ steps.policy.outputs.upload }}
+      external: ${{ steps.policy.outputs.external }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install XcodeGen & generate Nuwa.xcodeproj
-        working-directory: ios
-        run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
-          fi
-          xcodegen generate
-
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Resolve app version
         id: version
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF#refs/tags/v}"
-          else
-            VER=$(node -p "require('./chat-demo/package.json').version")
-          fi
-          echo "name=${VER}" >> "$GITHUB_OUTPUT"
-          echo "build=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+        run: node .github/scripts/resolve-release-version.mjs
 
-      - name: Check signing configuration
-        id: signing
-        shell: bash
+      - name: Resolve TestFlight publication settings
+        id: policy
         env:
-          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
-          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
-          IOS_APPSTORE_PROFILE_BASE64: ${{ secrets.IOS_APPSTORE_PROFILE_BASE64 }}
-          IOS_SHARE_EXTENSION_PROFILE_BASE64: ${{ secrets.IOS_SHARE_EXTENSION_PROFILE_BASE64 }}
-          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
-          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
-          APPSTORE_API_KEY_P8_BASE64: ${{ secrets.APPSTORE_API_KEY_P8_BASE64 }}
-        run: |
-          if [ -n "$IOS_DIST_CERT_P12_BASE64" ] && [ -n "$IOS_APPSTORE_PROFILE_BASE64" ] && [ -n "$IOS_SHARE_EXTENSION_PROFILE_BASE64" ]; then
-            echo "can_sign=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "can_sign=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -n "$APPSTORE_API_KEY_ID" ] && [ -n "$APPSTORE_API_ISSUER_ID" ] && [ -n "$APPSTORE_API_KEY_P8_BASE64" ]; then
-            echo "can_upload=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "can_upload=false" >> "$GITHUB_OUTPUT"
-          fi
+          UPLOAD_TESTFLIGHT: ${{ inputs.upload_testflight }}
+          DISTRIBUTE_EXTERNAL: ${{ inputs.distribute_external }}
+        run: node .github/scripts/ios-release-policy.mjs
 
-      - name: Run iOS durability unit tests on Simulator
+      - name: Generate Xcode project
+        run: bash .github/scripts/prepare-ios-project.sh
+
+      - name: Run iOS regression tests on a fresh Simulator
+        env:
+          RUN_MODE: ios-regression
+        run: bash scripts/ci/ios-simulator-tests.sh
+
+      - name: Build and package unsigned Release IPA
         working-directory: ios
+        env:
+          APP_VERSION: ${{ steps.version.outputs.name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build }}
         run: |
-          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
-          import json, sys
-          data = json.load(sys.stdin)
-          for runtime, devs in sorted(data.get('devices', {}).items(), reverse=True):
-              if 'iOS' not in runtime: continue
-              for d in devs:
-                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
-                      print(d['udid'])
-                      sys.exit(0)
-          ")
-          if [ -z "$SIM_ID" ]; then
-            echo "No available iPhone Simulator found"
-            exit 1
-          fi
-          echo "Running NuwaTests on Simulator UDID=$SIM_ID"
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/nuwa-unsigned.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
           xcodebuild \
-            -project Nuwa.xcodeproj \
-            -scheme NuwaTests \
-            -configuration Debug \
-            -destination "id=${SIM_ID}" \
-            -derivedDataPath build/sim-tests \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            test
+            -project Nuwa.xcodeproj -scheme Nuwa -configuration Release \
+            -sdk iphoneos -derivedDataPath "$work/derived" \
+            MARKETING_VERSION="$APP_VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          mkdir "$work/Payload"
+          cp -R "$work/derived/Build/Products/Release-iphoneos/Nuwa.app" "$work/Payload/Nuwa.app"
+          cd "$work"
+          zip -qry unsigned.ipa Payload
+          mv unsigned.ipa "$RUNNER_TEMP/Nuwa-v$APP_VERSION-unsigned.ipa"
 
-      - name: Build unsigned native iOS app
-        working-directory: ios
-        run: |
-          xcodebuild \
-            -project Nuwa.xcodeproj \
-            -scheme Nuwa \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build/ios \
-            MARKETING_VERSION="${{ steps.version.outputs.name }}" \
-            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
-
-      - name: Package unsigned IPA
-        working-directory: ios
-        run: |
-          APP_PATH="build/ios/Build/Products/Release-iphoneos/Nuwa.app"
-          if [ ! -d "${APP_PATH}" ]; then
-            echo "Nuwa.app not found at ${APP_PATH}"
-            exit 1
-          fi
-          rm -rf build/Payload
-          mkdir -p build/Payload
-          cp -R "${APP_PATH}" build/Payload/Nuwa.app
-          cd build
-          zip -qry "${GITHUB_WORKSPACE}/Nuwa-v${{ steps.version.outputs.name }}-unsigned.ipa" Payload
-
-      - name: Upload Unsigned IPA Artifact
+      - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: Nuwa-iOS-v${{ steps.version.outputs.name }}-unsigned
-          path: Nuwa-*-unsigned.ipa
+          path: ${{ runner.temp }}/Nuwa-v${{ steps.version.outputs.name }}-unsigned.ipa
           if-no-files-found: error
 
-      - name: Attach Unsigned IPA to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: Nuwa-*-unsigned.ipa
+  testflight:
+    needs: build-ipa
+    if: >-
+      needs.build-ipa.outputs.upload == 'true' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.upload_testflight == true))
+    runs-on: ${{ vars.IOS_RELEASE_RUNNER || 'xcode-27' }}
+    timeout-minutes: 55
+    outputs:
+      uploaded: ${{ steps.upload.outcome }}
+    env:
+      APP_VERSION: ${{ needs.build-ipa.outputs.name }}
+      BUILD_NUMBER: ${{ needs.build-ipa.outputs.build }}
+    steps:
+      - name: Require complete signing and upload configuration
+        id: config
+        env:
+          CERT: ${{ secrets.IOS_DIST_CERT_P12_BASE64 != '' }}
+          PASSWORD_SET: ${{ secrets.IOS_DIST_CERT_PASSWORD != '' }}
+          PROFILE: ${{ secrets.IOS_APPSTORE_PROFILE_BASE64 != '' }}
+          SHARE_PROFILE: ${{ secrets.IOS_SHARE_EXTENSION_PROFILE_BASE64 != '' }}
+          KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID != '' }}
+          ISSUER: ${{ secrets.APPSTORE_API_ISSUER_ID != '' }}
+          API_KEY: ${{ secrets.APPSTORE_API_KEY_P8_BASE64 != '' }}
+        run: |
+          set -euo pipefail
+          flags=("$CERT" "$PASSWORD_SET" "$PROFILE" "$SHARE_PROFILE" "$KEY_ID" "$ISSUER" "$API_KEY")
+          provided=0
+          for flag in "${flags[@]}"; do
+            if [[ "$flag" == true ]]; then provided=$((provided + 1)); fi
+          done
+          if [[ "$provided" -eq "${#flags[@]}" ]]; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          elif [[ "$provided" -eq 0 && "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            echo '::notice::No TestFlight configuration. Only the unsigned CI artifact was built.'
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+          else
+            echo '::error::A complete set of signing and upload settings is required for TestFlight.'
+            exit 1
+          fi
 
-      - name: Install Apple Distribution certificate & provisioning profile
-        if: steps.signing.outputs.can_sign == 'true'
-        id: apple_cert
-        shell: bash
+      - uses: actions/checkout@v4
+        if: steps.config.outputs.ready == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: steps.config.outputs.ready == 'true'
+        with:
+          node-version: 24
+
+      - name: Generate Xcode project
+        if: steps.config.outputs.ready == 'true'
+        run: bash .github/scripts/prepare-ios-project.sh
+
+      - name: Archive, sign and verify App Store IPA
+        id: archive
+        if: steps.config.outputs.ready == 'true'
         env:
           IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
           IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
           IOS_APPSTORE_PROFILE_BASE64: ${{ secrets.IOS_APPSTORE_PROFILE_BASE64 }}
           IOS_SHARE_EXTENSION_PROFILE_BASE64: ${{ secrets.IOS_SHARE_EXTENSION_PROFILE_BASE64 }}
-        run: |
-          KEYCHAIN_PATH="${RUNNER_TEMP}/app-signing.keychain-db"
-          KEYCHAIN_PASS="ci-temp-keychain-pass"
-          CERT_PATH="${RUNNER_TEMP}/dist.p12"
-          PROFILE_PATH="${RUNNER_TEMP}/appstore.mobileprovision"
-          PROFILE_PLIST="${RUNNER_TEMP}/profile.plist"
-          SHARE_PROFILE_PATH="${RUNNER_TEMP}/share_appstore.mobileprovision"
-          SHARE_PROFILE_PLIST="${RUNNER_TEMP}/share_profile.plist"
+        run: python3 .github/scripts/sign-ios-archive.py
 
-          echo "$IOS_DIST_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
-          echo "$IOS_APPSTORE_PROFILE_BASE64" | base64 --decode > "$PROFILE_PATH"
-          echo "$IOS_SHARE_EXTENSION_PROFILE_BASE64" | base64 --decode > "$SHARE_PROFILE_PATH"
-
-          security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
-          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$PROFILE_PLIST")
-          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$PROFILE_PLIST")
-          TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$PROFILE_PLIST")
-          APP_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$PROFILE_PLIST")
-          BUNDLE_ID="${APP_ID#${TEAM_ID}.}"
-
-          security cms -D -i "$SHARE_PROFILE_PATH" > "$SHARE_PROFILE_PLIST"
-          SHARE_PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$SHARE_PROFILE_PLIST")
-          SHARE_PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$SHARE_PROFILE_PLIST")
-          SHARE_APP_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$SHARE_PROFILE_PLIST")
-          SHARE_BUNDLE_ID="${SHARE_APP_ID#${TEAM_ID}.}"
-
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          cp "$PROFILE_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"${PROFILE_UUID}.mobileprovision"
-          cp "$SHARE_PROFILE_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"${SHARE_PROFILE_UUID}.mobileprovision"
-
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$IOS_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-
-          echo "profile_uuid=${PROFILE_UUID}" >> "$GITHUB_OUTPUT"
-          echo "profile_name=${PROFILE_NAME}" >> "$GITHUB_OUTPUT"
-          echo "team_id=${TEAM_ID}" >> "$GITHUB_OUTPUT"
-          echo "bundle_id=${BUNDLE_ID}" >> "$GITHUB_OUTPUT"
-          echo "share_profile_name=${SHARE_PROFILE_NAME}" >> "$GITHUB_OUTPUT"
-          echo "share_bundle_id=${SHARE_BUNDLE_ID}" >> "$GITHUB_OUTPUT"
-
-      - name: Archive & export signed App Store IPA
-        if: steps.signing.outputs.can_sign == 'true'
-        working-directory: ios
-        shell: bash
-        env:
-          TEAM_ID: ${{ steps.apple_cert.outputs.team_id }}
-          PROFILE_NAME: ${{ steps.apple_cert.outputs.profile_name }}
-          BUNDLE_ID: ${{ steps.apple_cert.outputs.bundle_id }}
-          SHARE_PROFILE_NAME: ${{ steps.apple_cert.outputs.share_profile_name }}
-          SHARE_BUNDLE_ID: ${{ steps.apple_cert.outputs.share_bundle_id }}
-        run: |
-          xcodebuild \
-            -project Nuwa.xcodeproj \
-            -scheme Nuwa \
-            -configuration Release \
-            -sdk iphoneos \
-            -archivePath build/Nuwa.xcarchive \
-            MARKETING_VERSION="${{ steps.version.outputs.name }}" \
-            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
-            CODE_SIGN_STYLE=Manual \
-            DEVELOPMENT_TEAM="$TEAM_ID" \
-            CODE_SIGN_IDENTITY="Apple Distribution" \
-            NUWA_APP_BUNDLE_ID="$BUNDLE_ID" \
-            NUWA_APP_PROFILE="$PROFILE_NAME" \
-            NUWA_SHARE_BUNDLE_ID="$SHARE_BUNDLE_ID" \
-            NUWA_SHARE_PROFILE="$SHARE_PROFILE_NAME" \
-            archive
-
-          cat > build/ExportOptions.plist <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>method</key>
-            <string>app-store-connect</string>
-            <key>signingStyle</key>
-            <string>manual</string>
-            <key>teamID</key>
-            <string>${TEAM_ID}</string>
-            <key>provisioningProfiles</key>
-            <dict>
-              <key>${BUNDLE_ID}</key>
-              <string>${PROFILE_NAME}</string>
-              <key>${SHARE_BUNDLE_ID}</key>
-              <string>${SHARE_PROFILE_NAME}</string>
-            </dict>
-            <key>uploadSymbols</key>
-            <true/>
-          </dict>
-          </plist>
-          EOF
-
-          xcodebuild -exportArchive \
-            -archivePath build/Nuwa.xcarchive \
-            -exportOptionsPlist build/ExportOptions.plist \
-            -exportPath build/export
-
-          IPA_FILE=$(find build/export -name "*.ipa" | head -n 1)
-          if [ -z "$IPA_FILE" ]; then
-            echo "Exported IPA not found"
-            exit 1
-          fi
-          cp "$IPA_FILE" "${GITHUB_WORKSPACE}/Nuwa-v${{ steps.version.outputs.name }}-appstore.ipa"
-
-      - name: Upload to TestFlight (App Store Connect)
-        if: |
-          steps.signing.outputs.can_sign == 'true' &&
-          steps.signing.outputs.can_upload == 'true' &&
-          (github.event_name != 'workflow_dispatch' || inputs.upload_testflight != false)
-        shell: bash
+      - name: Upload verified IPA to TestFlight
+        id: upload
+        if: steps.archive.outcome == 'success'
+        timeout-minutes: 10
         env:
           APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
           APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
           APPSTORE_API_KEY_P8_BASE64: ${{ secrets.APPSTORE_API_KEY_P8_BASE64 }}
-        run: |
-          mkdir -p ~/.appstoreconnect/private_keys
-          echo "$APPSTORE_API_KEY_P8_BASE64" | base64 --decode > ~/.appstoreconnect/private_keys/AuthKey_${APPSTORE_API_KEY_ID}.p8
-          xcrun altool --upload-app \
-            --type ios \
-            --file "${GITHUB_WORKSPACE}/Nuwa-v${{ steps.version.outputs.name }}-appstore.ipa" \
-            --apiKey "$APPSTORE_API_KEY_ID" \
-            --apiIssuer "$APPSTORE_API_ISSUER_ID"
+        run: bash .github/scripts/upload-ios-testflight.sh
 
-      - name: Distribute to External TestFlight & submit Beta Review
-        if: |
-          steps.signing.outputs.can_sign == 'true' &&
-          steps.signing.outputs.can_upload == 'true' &&
-          (
-            startsWith(github.ref, 'refs/tags/v') ||
-            (github.event_name == 'workflow_dispatch' && inputs.upload_testflight != false && inputs.distribute_external == true)
-          )
-        shell: bash
+      - name: Distribute to external TestFlight groups and submit for Beta Review
+        if: steps.upload.outcome == 'success' && needs.build-ipa.outputs.external == 'true'
+        timeout-minutes: 20
         env:
           APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
           APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
-          BUNDLE_ID: ${{ steps.apple_cert.outputs.bundle_id }}
-          APP_VERSION: ${{ steps.version.outputs.name }}
-          BUILD_NUMBER: ${{ steps.version.outputs.build }}
+          APPSTORE_API_KEY_P8_BASE64: ${{ secrets.APPSTORE_API_KEY_P8_BASE64 }}
+          APPSTORE_API_KEY_P8_PATH: ''
+          BUNDLE_ID: ${{ steps.archive.outputs.bundle_id }}
           TESTFLIGHT_EXTERNAL_GROUP: ${{ inputs.external_group || vars.TESTFLIGHT_EXTERNAL_GROUP || '' }}
           INPUT_WHATS_NEW: ${{ inputs.whats_new || '' }}
         run: |
+          set -euo pipefail
           WHATS_NEW="${INPUT_WHATS_NEW}"
           if [ -z "${WHATS_NEW}" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
@@ -335,13 +228,23 @@ jobs:
             WHATS_NEW=$(git log -1 --pretty=%B | sed -e 's/[[:space:]]*$//')
           fi
           export TESTFLIGHT_WHATS_NEW="${WHATS_NEW}"
-          export APPSTORE_API_KEY_P8_PATH="${HOME}/.appstoreconnect/private_keys/AuthKey_${APPSTORE_API_KEY_ID}.p8"
           node .github/scripts/distribute-testflight-external.mjs
 
-      - name: Clean up signing keychain and keys
-        if: always()
-        shell: bash
-        run: |
-          security delete-keychain "${RUNNER_TEMP}/app-signing.keychain-db" 2>/dev/null || true
-          rm -rf ~/.appstoreconnect/private_keys
-          rm -f "${RUNNER_TEMP}/dist.p12" "${RUNNER_TEMP}/appstore.mobileprovision" "${RUNNER_TEMP}/profile.plist" "${RUNNER_TEMP}/share_appstore.mobileprovision" "${RUNNER_TEMP}/share_profile.plist"
+  attach-unsigned-ipa:
+    needs: [build-ipa, testflight]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.testflight.outputs.uploaded == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nuwa-iOS-v${{ needs.build-ipa.outputs.name }}-unsigned
+          path: ${{ runner.temp }}
+      - name: Attach explicitly unsigned Release IPA
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: ${{ runner.temp }}/Nuwa-v${{ needs.build-ipa.outputs.name }}-unsigned.ipa

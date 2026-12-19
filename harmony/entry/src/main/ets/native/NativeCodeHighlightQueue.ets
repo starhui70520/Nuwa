@@ -1,17 +1,28 @@
+/**
+ * 模块职责：管理 HarmonyOS 代码语法高亮的后台 Worker 串行调度队列、LRU 内存预算缓存与超时熔断生命周期。
+ * 调用链与依赖：上游由 `NativeHighlightedCode.ets` 发起高亮请求，以及在系统低内存回调时调用 `clearNativeCodeHighlightCache`；下游通过 `@kit.ArkTS` `worker.ThreadWorker` 驱动 `entry/ets/workers/NativeCodeHighlightWorker.ets`，并依赖 `NativeDevicePerf.ets` 识别低性能设备调整配额。
+ * 核心约束：
+ * 1. 单线程队列与背压：全局最多保持 1 个活跃 Worker，待处理队列上限 `MAX_QUEUE = 24`，超出时直接降级返回 `null`（纯文本展示）。
+ * 2. 输入与输出校验：拒绝长度 > 32768 或 `text`/`plaintext` 代码块；严格校验 Worker 返回的 JSON 区间单调递增且完整覆盖 `source.length`，颜色与样式标志位合法。
+ * 3. 超时与空闲回收：单任务超时 2500ms 立即终止异常 Worker 并将当前任务缓存为 `null` 防止反复卡死；空闲 45s（低配设备 20s）自动销毁 Worker 线程回收内存。
+ */
 import { MessageEvents, worker } from '@kit.ArkTS';
 import { isHarmonyLowPerfDevice } from './NativeDevicePerf';
 
+/** 主线程发送给代码高亮 Worker 的序列化请求载荷。 */
 export interface NativeCodeHighlightRequest {
   id: number;
   language: string;
   source: string;
 }
 
+/** 代码高亮 Worker 返回给主线程的响应载荷（`payload` 为 `NativeCodeHighlightRun[]` 的 JSON 字符串）。 */
 export interface NativeCodeHighlightReply {
   id: number;
   payload: string;
 }
 
+/** 单个连续语法着色片段：包含结束字符偏移及浅色/深色主题下的十六进制颜色与字形标志位（bit0 粗体，bit1 斜体）。 */
 export interface NativeCodeHighlightRun {
   end: number;
   lightColor: string;
@@ -51,6 +62,9 @@ let cost = 0;
 let jobTimer = -1;
 let idleTimer = -1;
 
+/**
+ * 生成无歧义的代码高亮缓存键（包含语言名长度前缀，避免语言名与源码拼接碰撞）。
+ */
 export function nativeCodeHighlightKey(language: string, source: string): string {
   return language.length.toString() + ':' + language + source;
 }
@@ -168,6 +182,12 @@ function drain(): void {
   }
 }
 
+/**
+ * 异步请求对给定语言与源码进行语法高亮分词；命中缓存或同键并发任务时直接复用，超限或失败时安全降级返回 `null`。
+ * @param language 代码块声明的语言标识
+ * @param source 代码块原始文本
+ * @returns 覆盖全文的语法着色片段数组，或无需/无法高亮时返回 `null`
+ */
 export function requestNativeCodeHighlight(language: string, source: string): Promise<NativeCodeHighlightRun[] | null> {
   if (!source || source.length > MAX_SOURCE || language.length > 48 || language === 'text' || language === 'plaintext') {
     return Promise.resolve(null);

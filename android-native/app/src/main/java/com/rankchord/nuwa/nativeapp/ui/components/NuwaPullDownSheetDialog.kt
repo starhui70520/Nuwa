@@ -64,15 +64,18 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
- * Reusable iOS-grade full-height bottom sheet drawer with stationary screen-space pull-to-dismiss.
+ * 模块职责：iOS 级静止屏幕坐标系跟手下拉关闭全高半屏抽屉容器（Stationary Screen-Space Pull-Down Bottom Sheet Dialog）。
  *
- * Architecture:
- * - Outer stationary `Box` (OUTSIDE `graphicsLayer { translationY }`) tracks 120Hz finger deltas &
- *   `VelocityTracker` in pure screen coordinates — eliminating Compose's moving-container coordinate
- *   oscillation and velocity loss.
- * - Top grabber & header bar ALWAYS pull down 1:1 regardless of inner scroll offset.
- * - Scrollable body enforces a crisp two-stage 16dp top detent so scrolling long forms back to top
- *   never accidentally dismisses, while a deliberate pull/flick at scroll top closes in one swipe.
+ * 状态流与事件调用链：
+ * - 上游调用方：`SettingsSheet`、`CharacterCreationSheets`、`ContextMemorySheet`、`RankAIBalanceScreen` 等大型全高设置与工坊抽屉。
+ * - 下游依赖：结合外部传入的列表像素滚动偏移 `scrollPositionPxProvider` 与 [NuwaGesturePhysics.shouldSheetDismiss] 裁决松手回弹或关闭动画。
+ *
+ * UI线程、手势阻尼与重组性能约束：
+ * - 核心坐标防抖：外层手势监听 `Box` 位于 `graphicsLayer { translationY }` **外部**，始终在静止的屏幕绝对坐标系中采样 120Hz 触控位移与 `VelocityTracker`，
+ *   彻底根除在随手指移动的子容器内采样导致的坐标正负震荡与离手速度丢失问题。
+ * - 双区差异化接管：顶部抓手与标题栏（挂载 `headerDragModifier` 在 `PointerEventPass.Initial` 标记 `startedInHeader`）无视正文滚动位置随时 1:1 跟手下拉；
+ *   可滚动正文区实施 16dp 二段吸顶闩锁（`detentLatchPx`），确保长表单从下方滑回顶部时稳稳停住不误关，而在顶部静止下拉时一滑即关。
+ * - 拖拽期间通过 `CoroutineStart.UNDISPATCHED` 直接 `snapTo` 驱动 `graphicsLayer` 位移与遮罩透明度，仅触发绘制阶段而不引起内容子树重组。
  */
 @Composable
 fun NuwaPullDownSheetDialog(
@@ -222,14 +225,9 @@ fun NuwaPullDownSheetDialog(
                                 var anchorY = downPos.y
                                 var anchorProgress = sheetDismissProgress.value
 
-                                if (!closing && sheetDismissProgress.value > 0.01f) {
-                                    sheetAnimJob?.cancel()
-                                    dragCaptured = true
-                                    anchorY = downPos.y
-                                    anchorProgress = sheetDismissProgress.value
-                                }
-
-                                var lastChange: PointerInputChange? = null
+                                // Entrance and snap-back use the same offset as dragging. A tap must
+                            // not capture their in-flight progress or trigger dismissal on pointer up.
+                            var lastChange: PointerInputChange? = null
                                 while (true) {
                                     val ev = awaitPointerEvent(PointerEventPass.Initial)
                                     val ch = ev.changes.firstOrNull { it.id == pointerId }
@@ -288,7 +286,7 @@ fun NuwaPullDownSheetDialog(
                                 }
 
                                 val cur = sheetDismissProgress.value
-                                if ((dragCaptured || cur > 0.001f) && !closing) {
+                                if (dragCaptured && !closing) {
                                     lastChange?.consume()
                                     val vy = track.velocityTracker.calculateVelocity().y
                                     val vNorm = (vy / fullHeightPx).coerceIn(-16f, 16f)

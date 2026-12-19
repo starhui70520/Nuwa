@@ -82,6 +82,12 @@
   gap: 12px;
 }
 
+.savedProvider {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .pillButton {
   display: inline-flex;
   align-items: center;

@@ -1,3 +1,12 @@
+/**
+ * 模块职责：渲染“问题反馈与诊断日志上报”卡片组件，支持问题分类选择、脱敏诊断信息实时预览、一键提交获取记录码及官方 QQ 群跳转/群号复制兜底。
+ * 调用链与依赖：
+ * - 上游由设置页或帮助反馈入口挂载 `NativeFeedbackReport`；
+ * - 下游依赖 `NativeFeedbackService.ets`（设备环境采集、脱敏日志读取与 HTTP 上报）、`@kit.BasicServicesKit`（系统剪贴板）、`NativeLocation.ets` 与 `NativeSettings.ets`。
+ * 核心约束：
+ * 1. 用户知情同意：允许用户随时取消勾选 `includeLogs`（仅提交纯文本描述，不附带设备信息与日志），并提供 JSON 诊断预览框。
+ * 2. 定时器防泄漏：组件卸载（`aboutToDisappear`）时强制清理复制状态回置定时器（`copyTimer` / `qqTimer`）；调起手机 QQ 协议失败时自动降级为复制群号提示。
+ */
 import { common } from '@kit.AbilityKit';
 import { LengthMetrics } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
@@ -17,6 +26,9 @@ const FEEDBACK_QQ_GROUP = '4502059';
 const FEEDBACK_QQ_GROUP_URI =
   `mqqapi://card/show_pslcard?src_type=internal&version=1&uin=${FEEDBACK_QQ_GROUP}&card_type=group&source=qrcode`;
 
+/**
+ * 原生问题反馈与脱敏诊断日志上报表单组件。
+ */
 @Component
 export struct NativeFeedbackReport {
   @Prop fontScale: number = 1;

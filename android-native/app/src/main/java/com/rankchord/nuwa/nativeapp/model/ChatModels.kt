@@ -2,7 +2,21 @@ package com.rankchord.nuwa.nativeapp.model
 
 import androidx.compose.runtime.Immutable
 import java.util.UUID
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+/**
+ * 模块职责：对话核心领域模型与全局配置模型定义，涵盖多语言/主题/视效/鉴权/API 协议枚举、预设渠道、
+ * 结构化回复块（[ReplyBlock]）、文件附件、上下文压缩区间（[CompactionSpan]）、树状分支消息（[ChatMessage]）、
+ * 会话实体（[ChatSession] / [SessionSummary]）、RankChord 账户余额及全局设置（[AppSettings]）。
+ * 调用链与依赖：作为全工程最底层的纯数据契约层，被 `data/`、`network/`、`service/`、`viewmodel/` 与 `ui/` 全链路依赖；
+ * 仅依赖 Compose `@Immutable` 注解与 OkHttp `HttpUrl` 解析工具。
+ * 核心约束：
+ * 1. 所有参与 Compose 状态流的对象均须保持不可变（`@Immutable`），修改必须通过 `copy` 产生新快照。
+ * 2. [ChatSession] 采用 `(parentId, selectedChildId)` 有向树结构表达重新生成与编辑分支，`visibleMessages()` 以 O(N) 预索引遍历避免 2,000+ 条长篇小说会话退化为 O(N^2)。
+ * 3. `retryOriginal` 仅驻留内存：在角色重试未正常完成前，任何落盘快照（`durableSnapshot()`）必须保留旧回复，防止半截流覆盖原正文。
+ */
+
+/** 应用界面语言枚举（简体中文 / 美式英语）。 */
 enum class AppLocale(val key: String, val label: String) {
     ZH_CN("zh-CN", "简体中文"),
     EN_US("en-US", "English");
@@ -12,6 +26,7 @@ enum class AppLocale(val key: String, val label: String) {
     }
 }
 
+/** 明暗主题偏好模式（跟随系统 / 浅色 / 深色）。 */
 enum class ThemeMode(val key: String, val zhLabel: String, val enLabel: String) {
     SYSTEM("system", "跟随系统", "System"),
     LIGHT("light", "浅色", "Light"),
@@ -24,6 +39,7 @@ enum class ThemeMode(val key: String, val zhLabel: String, val enLabel: String) 
     }
 }
 
+/** 界面视觉代际风格（现代新版 / 经典 v0.1 旧版）。 */
 enum class UiStyle(val key: String, val zhLabel: String, val enLabel: String) {
     MODERN("modern", "最新版", "Latest"),
     CLASSIC("classic", "经典旧版 (v0.1)", "Classic (v0.1)");
@@ -35,6 +51,7 @@ enum class UiStyle(val key: String, val zhLabel: String, val enLabel: String) {
     }
 }
 
+/** 动效与视效档位设置（自动感知内存与省电状态 / 强制流畅 / 完整视效）。 */
 enum class VisualEffectMode(val key: String) {
     AUTO("auto"),
     SMOOTH("smooth"),
@@ -51,21 +68,32 @@ enum class VisualEffectMode(val key: String) {
     }
 }
 
+/** 经运行时设备内存与省电模式折算后的实际渲染等级。 */
 enum class NuwaVisualTier {
     SMOOTH,
     VISUAL,
 }
 
+/** 账号与模型鉴权路由模式。 */
 enum class AuthMode(val key: String) {
     DEEPSEEK_ACCOUNT("deepseek-account"),
     RANKAI_FREE("rankai-free"),
-    API_KEY("api-key");
+    API_KEY("api-key"),
+    UNSELECTED("unselected");
 
     companion object {
-        fun fromKey(key: String?): AuthMode = entries.firstOrNull { it.key == key } ?: API_KEY
+        /** Keep an explicit choice even when locked. Infer a pre-selector profile only if unique. */
+        fun restore(raw: String?, rank: Boolean, deepSeek: Boolean, custom: Boolean): AuthMode {
+            if (raw != null) return entries.firstOrNull { it.key == raw } ?: UNSELECTED
+            val candidates = listOfNotNull(
+                RANKAI_FREE.takeIf { rank }, DEEPSEEK_ACCOUNT.takeIf { deepSeek }, API_KEY.takeIf { custom },
+            )
+            return if (candidates.isEmpty()) API_KEY else candidates.singleOrNull() ?: UNSELECTED
+        }
     }
 }
 
+/** 上游大模型接口线协议家族（OpenAI 兼容 / Anthropic 兼容 / Google Gemini 原生）。 */
 enum class ApiProtocol(val key: String, val zhLabel: String, val enLabel: String) {
     OPENAI("openai", "OpenAI 兼容", "OpenAI Compatible"),
     ANTHROPIC("anthropic", "Anthropic 兼容", "Anthropic Compatible"),
@@ -78,6 +106,7 @@ enum class ApiProtocol(val key: String, val zhLabel: String, val enLabel: String
     }
 }
 
+/** 语音识别（ASR）引擎路由策略。 */
 enum class SpeechEngine(val key: String, val zhLabel: String, val enLabel: String) {
     AUTO("auto", "自动", "Auto"),
     NATIVE("native", "设备原生", "Device Native"),
@@ -90,6 +119,7 @@ enum class SpeechEngine(val key: String, val zhLabel: String, val enLabel: Strin
     }
 }
 
+/** 朗读（TTS）音色偏好枚举。 */
 enum class TtsVoice(val key: String, val zhLabel: String, val enLabel: String) {
     STELLA("stella", "海星（女声）", "Stella (Female)"),
     TIDE("tide", "暗潮（男声）", "Tide (Male)");
@@ -101,6 +131,7 @@ enum class TtsVoice(val key: String, val zhLabel: String, val enLabel: String) {
     }
 }
 
+/** 助手消息生成生命周期状态；持久化落盘时所有 `isLive == true` 状态均自动收敛为 [STOPPED]。 */
 enum class ReplyStatus(val key: String) {
     PENDING("pending"),
     STREAMING("streaming"),
@@ -115,6 +146,7 @@ enum class ReplyStatus(val key: String) {
     }
 }
 
+/** 上下文记忆压缩触发来源（自动发送前整理 / 用户手动点击整理）。 */
 enum class CompactionSource(val key: String) {
     AUTO("auto"),
     MANUAL("manual");
@@ -124,6 +156,7 @@ enum class CompactionSource(val key: String) {
     }
 }
 
+/** 自定义 API 渠道快速预设配置项。 */
 data class ProviderPreset(
     val id: String,
     val label: String,
@@ -142,6 +175,7 @@ data class ProviderPreset(
     }
 }
 
+/** 全局默认网关端点、默认模型标识、默认系统提示词与合规外链常量表。 */
 object NuwaDefaults {
     const val DEEPSEEK_ORIGIN = "https://api.deepseek.com"
     const val RANKAI_ORIGIN = "https://api.rankai.rankchord.com"
@@ -169,6 +203,7 @@ object NuwaDefaults {
     val FONT_SIZE_OPTIONS = listOf(12f, 14f, 16f, 18f, 20f, 22f)
 }
 
+/** 用户手动选择的地理位置信息，用于注入时间与地域上下文提醒（`latest_reminder`）。 */
 @Immutable
 data class UserLocation(
     val region: String,
@@ -176,6 +211,7 @@ data class UserLocation(
     val city: String? = null,
 )
 
+/** 正文结构化网页引用角标元数据。 */
 @Immutable
 data class TextCitation(
     val url: String,
@@ -183,6 +219,7 @@ data class TextCitation(
     val citedText: String? = null,
 )
 
+/** 联网搜索工具返回的单个网页结果条目。 */
 @Immutable
 data class WebSearchResultItem(
     val url: String,
@@ -193,6 +230,7 @@ data class WebSearchResultItem(
     val pageAge: String? = null,
 )
 
+/** 网页抓取/阅读链接工具返回的单页正文与状态信息。 */
 @Immutable
 data class WebFetchResultInfo(
     val url: String? = null,
@@ -202,6 +240,7 @@ data class WebFetchResultInfo(
     val documentText: String? = null,
 )
 
+/** 服务端内置工具调用描述（搜索、深度搜索、打开网页、页内查找、阅读链接）。 */
 @Immutable
 data class ServerToolUseInfo(
     val id: String,
@@ -213,6 +252,10 @@ data class ServerToolUseInfo(
     val pattern: String? = null,
 )
 
+/**
+ * 助手消息结构化内容块代数数据类型，统一承载思考链（[Thinking]）、正文（[Text]）、
+ * 服务端工具请求（[ServerToolUse]）与搜索/抓取结果（[WebSearchResult] / [WebFetchResult]）。
+ */
 @Immutable
 sealed class ReplyBlock {
     abstract val id: String
@@ -260,6 +303,10 @@ sealed class ReplyBlock {
     ) : ReplyBlock()
 }
 
+/**
+ * 消息绑定的文件或图片附件元数据。
+ * `serverId` 与 `serverIdScope` 共同构成渠道隔离指纹，防止跨账号或跨协议误传远端文件引用。
+ */
 @Immutable
 data class FileAttachment(
     val id: String = UUID.randomUUID().toString(),
@@ -270,10 +317,14 @@ data class FileAttachment(
     val isImage: Boolean,
     val mimeType: String,
     val localFileName: String? = null,
+    // Local preference for summary projection only. It never removes a message or its original.
+    val excludeFromMemory: Boolean = false,
 )
 
+/** 输入框待发送草稿附件的上传状态。 */
 enum class DraftAttachmentStatus { UPLOADING, READY, FAILED }
 
+/** 输入框待发送草稿附件包装模型，记录上传进度与历史共享引用标记。 */
 @Immutable
 data class DraftAttachment(
     val id: String,
@@ -281,8 +332,11 @@ data class DraftAttachment(
     val status: DraftAttachmentStatus = DraftAttachmentStatus.READY,
     val errorMessage: String? = null,
     val sourcePhotoId: Long? = null,
+    /** Failed message history can still reference the uploaded object. Removing its draft must not delete it. */
+    val sharedWithHistory: Boolean = false,
 )
 
+/** 当轮对话从已压缩历史区间中按需回溯召回的原文轮次记录。 */
 @Immutable
 data class RecalledMemory(
     val roundNumbers: List<Int>,
@@ -290,13 +344,24 @@ data class RecalledMemory(
     val blockText: String? = null,
 )
 
+/** 单条助手回复的服务端 Token 用量统计，区分累计计费输入与最后一次调用的实际上下文窗口输入。 */
 @Immutable
 data class MessageTokenUsage(
     val inputTokens: Int? = null,
     val outputTokens: Int? = null,
     val cachedInputTokens: Int? = null,
-)
+    // Billing can span multiple calls. Only the last call represents a context window.
+    val contextInputTokens: Int? = null,
+    val contextVersion: Long? = null,
+) {
+    val measuredInput: Int? get() =
+        if (contextVersion == null) contextInputTokens ?: inputTokens else contextInputTokens
+}
 
+/**
+ * 上下文记忆压缩区间模型，覆盖 `[startMessageId, endMessageId]` 闭区间内的历史问答轮次。
+ * 支持用户手动编辑摘要或标记 `disabled = true` 无损还原原文进入上下文。
+ */
 @Immutable
 data class CompactionSpan(
     val id: String = UUID.randomUUID().toString(),
@@ -314,8 +379,13 @@ data class CompactionSpan(
     val model: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
+    val docTypes: Map<String, String>? = null,
 )
 
+/**
+ * 单条聊天消息不可变实体，支持通过 `parentId` / `selectedChildId` 构建多版本分支树。
+ * 当 `blocks` 非空时，正文与思考内容优先从结构化块按需聚合，落盘时自动省略冗余顶层字段以节省约 50% 空间。
+ */
 @Immutable
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
@@ -424,6 +494,7 @@ data class ChatMessage(
     val hasTemplateBlock: Boolean
         get() = blocks.any { it is ReplyBlock.Text && it.isTemplate }
 
+    /** 判断该助手回复是否满足前缀续写（Continue Generation）条件：须支持前缀、非拒答/工具中断且不含工具或模板块。 */
     val canContinueReply: Boolean
         get() {
             if (role != "assistant" || !prefixEnabled) return false
@@ -441,6 +512,7 @@ data class ChatMessage(
         }
 }
 
+/** 同一父节点下多版本兄弟消息的切换导航信息（如 `2 / 3` 版本指示器）。 */
 @Immutable
 data class MessageVersionInfo(
     val ids: List<String>,
@@ -480,6 +552,10 @@ data class SessionSummary(
     )
 }
 
+/**
+ * 完整会话实体，聚合标题、置顶状态、完整消息分支树、上下文压缩区间及内存态角色重试快照。
+ * 当 `hasLoadedMessages == false` 时仅代表目录元数据壳，绝不可覆盖数据库中已有的完整消息体。
+ */
 @Immutable
 data class ChatSession(
     val id: String = UUID.randomUUID().toString(),
@@ -494,7 +570,43 @@ data class ChatSession(
     val isPinned: Boolean = false,
     val pinnedAt: Long? = null,
     val hasLoadedMessages: Boolean = true,
+    // In-memory only. Until a character retry finishes, every durable snapshot keeps the old answer.
+    val retryOriginal: ChatMessage? = null,
 ) {
+    /** 开启角色回复原地重试：将旧回复暂存至内存态 [retryOriginal]，确保重试完成前任何落盘均保留原回复。 */
+    fun beginCharacterRetry(target: ChatMessage, draft: ChatMessage): ChatSession {
+        require(retryOriginal == null && target.role == "assistant" && !target.status.isLive)
+        require(draft.status.isLive && draft.role == "assistant" && target == visibleMessages().lastOrNull())
+        val next = draft.copy(id = target.id, parentId = target.parentId, selectedChildId = target.selectedChildId)
+        return copy(messages = messages.map { if (it.id == target.id) next else it }, retryOriginal = target)
+    }
+
+    /** 生成用于持久化落盘的安全快照：若存在未决的角色重试，则自动回滚为重试前的原始回复。 */
+    fun durableSnapshot(): ChatSession {
+        val old = retryOriginal ?: return this
+        return copy(messages = messages.map { if (it.id == old.id) old else it }, retryOriginal = null)
+    }
+
+    /** 结算角色重试结果：若新回复完整结束则正式提交并使覆盖该尾消息的旧压缩摘要失效，否则回退至旧回复。 */
+    fun resolveCharacterRetry(): ChatSession {
+        val old = retryOriginal ?: return this
+        val reply = messages.firstOrNull { it.id == old.id } ?: return durableSnapshot()
+        if (reply.status.isLive) return this
+        if (reply.status != ReplyStatus.DONE || reply.fullTextContent.isBlank() || reply.hasTemplateBlock ||
+            reply.stopReason !in setOf("end_turn", "stop_sequence", "stop")
+        ) return durableSnapshot()
+        // A retry is only permitted on the last answer. A summary ending there is now stale.
+        val stale = compactions?.any { it.endMessageId == old.id && it.disabled != true } == true
+        val now = System.currentTimeMillis()
+        return copy(
+            retryOriginal = null,
+            compactions = if (stale) compactions?.map {
+                if (it.endMessageId == old.id && it.disabled != true) it.copy(disabled = true, updatedAt = now) else it
+            } else compactions,
+            compactionsUpdatedAt = if (stale) now else compactionsUpdatedAt,
+        )
+    }
+
     fun toSummary(): SessionSummary = SessionSummary(
         id = id,
         title = title,
@@ -507,6 +619,7 @@ data class ChatSession(
 
     fun metadataOnly(): ChatSession = copy(
         messages = emptyList(),
+        retryOriginal = null,
         compactions = null,
         compactionsUpdatedAt = null,
         hasLoadedMessages = false,
@@ -521,6 +634,7 @@ data class ChatSession(
         autoCompact = meta.autoCompact ?: autoCompact,
     )
 
+    /** 修复或补齐旧版线性消息列表的树指针与 `rootMessageId`，保证树遍历入口合法。 */
     fun normalizedTree(): ChatSession {
         if (messages.isEmpty()) return copy(rootMessageId = null)
         val byId = HashMap<String, Int>(messages.size * 2)
@@ -545,6 +659,7 @@ data class ChatSession(
         return copy(rootMessageId = linked.first().id, messages = linked)
     }
 
+    /** 沿 `rootMessageId -> selectedChildId` 预索引链以 O(N) 时间提取当前激活分支的可见消息序列。 */
     fun visibleMessages(): List<ChatMessage> {
         if (messages.isEmpty()) return emptyList()
         val norm = normalizedTree()
@@ -575,6 +690,7 @@ data class ChatSession(
         return if (out.isEmpty()) norm.messages else out
     }
 
+    /** 计算树中所有拥有 2 个及以上兄弟分支的消息版本切换映射表。 */
     fun messageVersions(): Map<String, MessageVersionInfo> {
         if (messages.size < 2) return emptyMap()
         val norm = normalizedTree()
@@ -595,6 +711,7 @@ data class ChatSession(
         return result
     }
 
+    /** 在指定父节点 [parentId] 下挂载新消息链并将父节点的激活子指针切换到新分支首节点。 */
     fun appendBranch(parentId: String?, newMessages: List<ChatMessage>): ChatSession {
         if (newMessages.isEmpty()) return this
         val norm = normalizedTree()
@@ -621,6 +738,7 @@ data class ChatSession(
         return norm.copy(rootMessageId = nextRoot, messages = mutable)
     }
 
+    /** 切换指定消息 [messageId] 为其父节点的当前激活分支版本。 */
     fun selectVersion(messageId: String): ChatSession {
         val norm = normalizedTree()
         val target = norm.messages.firstOrNull { it.id == messageId } ?: return this
@@ -637,6 +755,7 @@ data class ChatSession(
         return norm.copy(messages = mutable)
     }
 
+    /** 深拷贝当前会话全部消息树与有效压缩区间，重映射全部 UUID 并生成不重名的独立分支会话。 */
     fun clonedAsBranch(
         existingTitles: Set<String>,
         untitledFallback: String = "新对话",
@@ -684,6 +803,7 @@ data class ChatSession(
 
 private val BRANCH_SUFFIX_REGEX = Regex("\\s*·\\s*(?:分支|Branch)(?:\\s+\\d+)?$", RegexOption.IGNORE_CASE)
 
+/** 生成不与 [existingTitles] 冲突的分支会话标题（形如 `原名 · 分支`、`原名 · 分支 2`）。 */
 fun makeUniqueBranchTitle(
     sourceTitle: String,
     existingTitles: Set<String>,
@@ -701,6 +821,7 @@ fun makeUniqueBranchTitle(
     return "$first $idx"
 }
 
+/** RankChord 统一通行证用户资料模型。 */
 @Immutable
 data class RankChordAccountUser(
     val id: String,
@@ -723,6 +844,7 @@ data class RankChordAccountUser(
         get() = nickname.ifBlank { username.ifBlank { primaryEmail.ifBlank { "RankChord 用户" } } }
 }
 
+/** 账户获赠额度批次明细（含剩余金额、过期时间与渠道使用范围）。 */
 @Immutable
 data class GrantedCreditLot(
     val id: String,
@@ -731,6 +853,7 @@ data class GrantedCreditLot(
     val channelScope: String = "",
 )
 
+/** 渠道账户余额汇总快照（兼容 DeepSeek、RankAI、OpenRouter、SiliconFlow 等余额格式）。 */
 @Immutable
 data class AccountBalance(
     val currency: String,
@@ -750,6 +873,7 @@ data class AccountBalance(
         }
 }
 
+/** 历史归档批量导入合并结果统计（新增、更新、跳过、分支数及推荐聚焦会话 ID）。 */
 data class SessionImportOutcome(
     val addedCount: Int,
     val updatedCount: Int,
@@ -760,22 +884,29 @@ data class SessionImportOutcome(
     val totalChanged: Int get() = addedCount + updatedCount + branchedCount
 }
 
+/** 历史归档导入进度状态模型。 */
 data class ImportProgress(
     val stage: String, // "reading" | "saving" | "importing"
     val sessionCount: Int = 0,
     val attachmentCount: Int = 0,
 )
 
+/** 外部应用通过 `ACTION_VIEW` / `ACTION_SEND` 传入的文件待确认请求模型。 */
 data class IncomingFileRequest(
-    val uriString: String,
     val fileName: String,
     val fileSize: Long,
     val mimeType: String,
-    val detectedBackupSessions: Int? = null,
-    val detectedZipEntryCount: Int? = null,
-    val localTempPath: String? = null,
-)
+    val requestId: String = UUID.randomUUID().toString(),
+) {
+    val archiveCandidate: Boolean
+        get() = fileName.substringAfterLast('.', "").lowercase() in setOf("zip", "json", "nuwa") ||
+            mimeType.contains("zip", true) || mimeType.contains("json", true)
+}
 
+/**
+ * 客户端全局配置与账号凭据运行时聚合快照。
+ * 统一封装生效协议（[effectiveProtocol]）、生效端点（[effectiveBaseUrl]）、生效密钥（[effectiveSecret]）及思考模型自动路由逻辑。
+ */
 @Immutable
 data class AppSettings(
     val authMode: AuthMode = AuthMode.API_KEY,
@@ -816,6 +947,8 @@ data class AppSettings(
     val pullUpNewChatEnabled: Boolean = true,
     val cachedBalance: AccountBalance? = null,
     val legacyFreeNoticeDismissed: Boolean = false,
+    val sponsoredSummaryScope: String = "",
+    val characterExtractionScope: String = "",
 ) {
     val isClassicUi: Boolean
         get() = uiStyle == UiStyle.CLASSIC
@@ -833,7 +966,7 @@ data class AppSettings(
         get() = authMode == AuthMode.RANKAI_FREE && isRankChordSignedIn
 
     val hasActiveCredential: Boolean
-        get() = isUsingRankAIFree || isUsingDeepSeekAccount || apiKey.isNotBlank()
+        get() = isUsingRankAIFree || isUsingDeepSeekAccount || (authMode == AuthMode.API_KEY && apiKey.isNotBlank())
 
     val shouldShowLegacyFreeUpgrade: Boolean
         get() = authMode == AuthMode.RANKAI_FREE && !isRankChordSignedIn && !legacyFreeNoticeDismissed
@@ -859,19 +992,21 @@ data class AppSettings(
         }
 
     val effectiveSecret: String
-        get() = when {
-            isUsingDeepSeekAccount -> dshToken.trim()
-            isUsingRankAIFree -> rcRankaiApiKey.trim().ifEmpty { NuwaDefaults.RANKAI_FALLBACK_KEY }
-            else -> apiKey.trim()
+        get() = when (authMode) {
+            AuthMode.DEEPSEEK_ACCOUNT -> dshToken.trim()
+            AuthMode.RANKAI_FREE -> if (hasPersonalRankAIKey) rcRankaiApiKey.trim() else ""
+            AuthMode.API_KEY -> apiKey.trim()
+            AuthMode.UNSELECTED -> ""
         }
 
+    /** 解析当前请求实际使用的模型名称；DeepSeek 官方 OpenAI 协议开启思考时自动将 `deepseek-chat` 升级为 `deepseek-reasoner`。 */
     fun effectiveModel(thinking: Boolean = thinkingEnabled): String {
         if (isUsingDeepSeekAccount) return NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
         if (isUsingRankAIFree) return NuwaDefaults.RANKAI_MODEL
         val raw = apiModel.trim()
         if (apiProtocol == ApiProtocol.OPENAI &&
             thinking &&
-            effectiveBaseUrl.lowercase().contains("api.deepseek.com") &&
+            effectiveBaseUrl.toHttpUrlOrNull()?.let { it.isHttps && it.port == 443 && it.host == "api.deepseek.com" } == true &&
             (raw.isEmpty() || raw == "deepseek-chat")
         ) {
             return "deepseek-reasoner"
@@ -892,9 +1027,9 @@ data class AppSettings(
         get() = when {
             isUsingRankAIFree && rcUser != null -> rcUser.displayName
             isUsingDeepSeekAccount -> dshAccountLabel.ifBlank { "DeepSeek API 账号" }
-            apiKey.isNotBlank() -> effectiveModel(false).ifBlank { "API Key" }
+            authMode == AuthMode.API_KEY && apiKey.isNotBlank() -> effectiveModel(false).ifBlank { "API Key" }
             rcUser != null -> rcUser.displayName
-            else -> "API Key"
+            else -> if (locale == AppLocale.EN_US) "Not signed in" else "未登录"
         }
 
     val visibleBalanceText: String?

@@ -1,8 +1,19 @@
+/**
+ * 模块职责：提供 HarmonyOS 设备性能与内存档位检测、视觉特效等级仲裁、系统低内存告警广播及主线程协作式时间片让出（`yieldNativeTurn`）。
+ * 调用链与依赖：
+ * - 上游由 `EntryAbility.ets`（`onMemoryLevel`）、`NativeSettings.ets`（视觉模式切换）、`NativeChatStorage.ets`、`NativeCodeHighlightQueue.ets`、`NativeConversationCache.ets`、`NativeImmersiveUI.ets` 等调用；
+ * - 下游依赖 `@kit.AbilityKit`、`@kit.BasicServicesKit`（`deviceInfo`）与 `@kit.PerformanceAnalysisKit`（`hidebug.getSystemMemInfo`）。
+ * 核心约束：
+ * 1. 硬件与运行时双重降档：API <= 17、入门级机型命名或总物理内存 <= 8.5GB，以及运行期收到 `MEMORY_LEVEL_LOW` / `CRITICAL` 告警时统一判定为低性能档位（`smooth`），缩减缓存上限并关闭高开销模糊特效。
+ * 2. 有效主线程让出：`yieldNativeTurn` 必须使用 4ms 定时器而非 0ms，防止 HarmonyOS libuv 在单轮事件派发内连续排空 0ms 回调导致 ArkUI 渲染与看门狗饥饿。
+ */
 import { AbilityConstant } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hidebug } from '@kit.PerformanceAnalysisKit';
 
+/** 用户在设置中可选择的视觉特效模式（自动跟随硬件档位 / 流畅优先 / 视觉优先）。 */
 export type NativeVisualEffectMode = 'auto' | 'smooth' | 'visual';
+/** 最终解析生效的渲染档位：`smooth`（轻量流畅）或 `visual`（完整毛玻璃动效）。 */
 export type NativeVisualTier = 'smooth' | 'visual';
 
 // 8GB 及以下物理内存（内核保留后 MemTotal 约 7.2-8.2GB）纳入轻量流畅档位，避免入门/中端机因毛玻璃与高缓存数触发 Swap 抖动。
@@ -17,26 +28,31 @@ let lowMemoryPressure: boolean = false;
 let currentVisualEffectMode: NativeVisualEffectMode = 'auto';
 const lowMemoryListeners = new Set<() => void>();
 
+/** 将持久化存储的原始字符串归一化为合法的 `NativeVisualEffectMode`（非法值回退为 `'auto'`）。 */
 export function normalizeHarmonyVisualEffectMode(raw: string): NativeVisualEffectMode {
   if (raw === 'smooth') return 'smooth';
   if (raw === 'visual') return 'visual';
   return 'auto';
 }
 
+/** 更新全局生效的用户视觉特效偏好模式。 */
 export function setHarmonyVisualEffectMode(mode: NativeVisualEffectMode): void {
   currentVisualEffectMode = mode;
 }
 
+/** 读取当前全局配置的视觉特效偏好模式。 */
 export function getHarmonyVisualEffectMode(): NativeVisualEffectMode {
   return currentVisualEffectMode;
 }
 
+/** 根据指定模式及设备低配/低内存状态解析最终生效的渲染档位。 */
 export function resolveHarmonyVisualTier(mode: NativeVisualEffectMode = currentVisualEffectMode): NativeVisualTier {
   if (mode === 'smooth') return 'smooth';
   if (mode === 'visual') return 'visual';
   return isHarmonyLowPerfDevice() ? 'smooth' : 'visual';
 }
 
+/** 获取当前全局视觉偏好下最终生效的渲染档位。 */
 export function getEffectiveHarmonyVisualTier(): NativeVisualTier {
   return resolveHarmonyVisualTier(currentVisualEffectMode);
 }
@@ -101,9 +117,11 @@ export function onHarmonyLowMemory(listener: () => void): () => void {
 
 /** 主动让出一个宏任务时间片，避免导入/归档/搜索长循环阻塞主线程帧调度。 */
 export function yieldNativeTurn(): Promise<void> {
+  // Zero-delay timers may drain within one libuv dispatch on HarmonyOS. The JS heartbeat
+  // still advances while ArkUI and the native watchdog wait for that dispatch to end.
   return new Promise<void>((resolve: () => void): void => {
     setTimeout((): void => {
       resolve();
-    }, 0);
+    }, 4);
   });
 }

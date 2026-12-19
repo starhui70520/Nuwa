@@ -1,3 +1,10 @@
+/**
+ * 模块职责：从 `chat-demo` 锁定的 Prism 1.30.0 及 Android 代码高亮加载器/CSS 主题中，自动生成与 Android 43 种语言 + 25 个别名 + 亮/暗双主题 1:1 对齐的原生 JS 语法包（`PrismGrammars.js`）与样式规则表（`PrismStyles.js`）。
+ * 调用链与依赖：HarmonyOS 构建前由 Node 执行；读取 `chat-demo/node_modules/prismjs/`、`chat-demo/src/services/markdown/highlight.ts` 与 `highlight.css`，输出至 `entry/src/main/ets/native/prism/` 及 `rawfile/prism/PRISM-LICENSE.txt`，供同目录 `PrismNative.js` 导入。
+ * 核心约束：
+ * 1. 强制校验 Prism 版本为 `1.30.0` 且语言数（43）与别名数（25）未发生未同步变更；按拓扑依赖顺序（如 `cpp -> c`、`tsx -> jsx + typescript`、`php -> markup-templating`）惰性注册语法。
+ * 2. 针对 Ark JS 前端将 Rust 语法正则开头 `/#!?` 误判为 Shebang 的编译器缺陷，构建期自动等价转义为 `/\x23!?`；所有 CSS `hsl(...)` 与 `#rrggbb` 颜色统一预编译为大写 6 位十六进制并按选择器特异性升序排列。
+ */
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 
 const prism = new URL('../../chat-demo/node_modules/prismjs/', import.meta.url)
@@ -69,6 +76,7 @@ const source = [
   '',
 ].join('\n')
 
+/** 将 CSS `#rrggbb` 或 `hsl(h, s%, l%)` 颜色值精确转换为大写 `#RRGGBB` 十六进制字符串。 */
 function rgbHex(color) {
   if (/^#[0-9a-f]{6}$/i.test(color)) return color.toUpperCase()
   const match = /^hsl\(\s*([\d.]+),\s*([\d.]+)%,\s*([\d.]+)%\s*\)$/.exec(color)
@@ -84,6 +92,7 @@ function rgbHex(color) {
   }).join('')
 }
 
+/** 解析 Android `highlight.css` 主题块中的 `.token` / `.language-` 规则，编译为按特异性升序排列的类选择器链与字形颜色表。 */
 function tokenStyles(css) {
   const styles = []
   for (const [, head, value] of css.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {

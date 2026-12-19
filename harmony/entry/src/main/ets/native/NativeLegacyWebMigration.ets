@@ -1,3 +1,12 @@
+/**
+ * 模块职责：通过完全断网隔离的 1x1 隐藏本地 `Web` 组件，分块流式读取旧版混合应用保存在 ArkWeb IndexedDB / LocalStorage 中的历史对话归档、置顶记录与本地文档附件。
+ * 调用链与依赖：
+ * - 上游由应用启动迁移编排层在检测到尚未完成旧版迁移时条件挂载 `NativeLegacyWebMigration`；
+ * - 下游依赖 `@kit.ArkWeb`（执行 `resource://rawfile/web/legacy-migration.js`）、`NativeBackupFiles.ets`（磁盘空间预检与流式写盘）及 `NativeBackupZip.ets`。
+ * 核心约束：
+ * 1. 零网络与最小权限沙箱：隐藏 `Web` 强制开启 `blockNetwork(true)`、`fileAccess(false)`，并通过 `onLoadIntercept` 与 `onInterceptRequest` 双重白名单拦截，仅放行内置 `index.html` 与 `legacy-migration.js`，其余请求一律返回 HTTP 403。
+ * 2. 只读源与幂等重试：迁移以 256 KiB Base64 分块校验传输至临时 ZIP，导入完成后才调用 `markNativeLegacyWebMigrationDone` 刷盘标记（若 `flush` 失败立即删除内存键以便重试），且绝不修改旧版 WebView 原始存储。
+ */
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
@@ -33,10 +42,12 @@ interface LegacyChunk {
   data: string;
 }
 
+/** 旧版 Web 存储中单份待迁移本地文档附件的分块读取句柄。 */
 export interface NativeLegacyDocument extends NativeBackupZipInput {
   id: string;
 }
 
+/** 从旧版 Web 存储提取出的完整迁移数据包（含临时归档路径、偏好键值、置顶列表与按需文档读取器）。 */
 export interface NativeLegacyWebData {
   archivePath: string;
   settings: Record<string, string>;
@@ -45,10 +56,12 @@ export interface NativeLegacyWebData {
   document: (index: number) => Promise<NativeLegacyDocument>;
 }
 
+/** 查询本机是否已完成旧版 Web 数据向原生存储的一次性迁移。 */
 export async function nativeLegacyWebMigrationDone(context: common.UIAbilityContext): Promise<boolean> {
   return (await (await preferences.getPreferences(context, STORE)).get('done', false)) === true;
 }
 
+/** 持久化标记旧版 Web 数据迁移已完成；若 `flush` 落盘失败则回滚内存标记以保障后续可重试。 */
 export async function markNativeLegacyWebMigrationDone(context: common.UIAbilityContext): Promise<void> {
   const store = await preferences.getPreferences(context, STORE);
   await store.put('done', true);
@@ -74,6 +87,9 @@ function isMigrationResource(address: string): boolean {
   return address === PAGE || address === SCRIPT;
 }
 
+/**
+ * 隐藏的旧版 Web 存储只读提取桥接组件。
+ */
 @Component
 export struct NativeLegacyWebMigration {
   onImport: (data: NativeLegacyWebData) => Promise<void> = () => Promise.resolve();

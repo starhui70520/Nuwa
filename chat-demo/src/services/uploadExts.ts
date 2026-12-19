@@ -1,5 +1,20 @@
 /**
- * 允许上传的文件扩展名清单；不含 heic / heif。
+ * @fileoverview 聊天输入框允许用户选择与拖拽上传的文件扩展名白名单常量表。
+ *
+ * 模块职责：
+ * - 定义常规渠道（DeepSeek / Anthropic / OpenAI）通用的文档、源代码、配置及图片扩展名集合 `ACCEPT_FILE_EXTS`；
+ * - 定义仅在 Gemini 原生多模态通道额外开放的音视频及 HEIC/HEIF 图像扩展名集合 `GEMINI_MEDIA_EXTS`。
+ *
+ * 调用链与依赖：
+ * - 上游：`./attachments.ts`（文件选择器 `accept` 属性拼装与上传前扩展名合法性校验）；
+ * - 下游：无外部依赖（纯静态字符串常量表）。
+ *
+ * 核心约束：
+ * - 列表项均为不含前导点号（`.`）的扩展名，注意其中包含少量区分大小写的特定语言后缀（如 `'E'`、`'ML'`），做大小写不敏感匹配时由消费方统一归一化。
+ */
+
+/**
+ * 常规文件选择清单。Gemini 原生媒体仅在对应通道开放。
  */
 export const ACCEPT_FILE_EXTS: string[] = [
   'wxml',
@@ -983,4 +998,9 @@ export const ACCEPT_FILE_EXTS: string[] = [
   'xpm',
   'epub',
   'mobi',
+]
+
+/** Gemini 协议专属开放的原生音视频及高效图像容器扩展名列表。 */
+export const GEMINI_MEDIA_EXTS = [
+  'heic', 'heif', 'mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'mp4', 'mov', 'webm', 'mpeg', 'mpg',
 ]

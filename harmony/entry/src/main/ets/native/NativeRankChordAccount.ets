@@ -1,68 +1,71 @@
+/**
+ * 模块职责：实现 RankChord 统一通行证与 RankAI 托管网关的认证与账户生命周期控制器（邮箱验证码登录、密码+MFA 两步验证登录、单飞防重入令牌刷新、资料/头像修改、设备级托管 `rankaiApiKey` 置换、每日签到及双端吊销登出）。
+ * 调用链与依赖：
+ * - 上游由 `NativeRankChordLogin.ets`、`NativeRankAIBalance.ets`、设置页账户卡片及聊天主通道鉴权逻辑调用；
+ * - 下游依赖 `NativeRankChordSessionStore.ets`（双槽位原子安全存储与世代校验）、`@kit.NetworkKit`（`http`）、`@kit.RemoteCommunicationKit`（`rcp` 支持 `PATCH` 与二进制头像上传）及 `@kit.ArkData` `preferences`。
+ * 核心约束：
+ * 1. 单飞并发合并（Single-Flight）：同一会话世代（`generation`）并发触发的 `refreshSession` 与 `exchangeManagedRankAIKey` 分别通过 `refreshFlights` / `exchangeFlights` 共享同一个在途 Promise，防止一次性 Refresh Token 被并发重放导致整会话吊销。
+ * 2. 乐观状态防回退：拉取 `/account/me` 期间若用户已主动修改昵称或头像（`latest.user` 与快照不一致），放弃旧的拉取回写；登出操作先同步使本地会话世代失效再最佳努力异步吊销远端托管 Key 与 Refresh Token。
+ */
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
-import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { NativeLocale } from './NativeLocation';
+import {
+  beginRankChordLogin, clearNativeRankChordSession, commitRankChordLogin, currentRankChordSession,
+  loadNativeRankChordSession, NativeRankChordSession, NativeRankChordUser, RC_PREFS,
+  setRankChordQuotaMode, updateRankChordSession,
+} from './NativeRankChordSessionStore';
 
+export {
+  clearNativeRankChordSession, currentRankChordSession, loadNativeRankChordSession, NativeRankChordSession,
+  NativeRankChordUser, setRankChordQuotaMode,
+};
+
+/** RankChord 通行证认证服务官方 HTTPS Origin。 */
 export const RANKCHORD_ACCOUNT_ORIGIN: string = 'https://account.rankchord.com';
+/** Nuwa 原生客户端向 RankChord 认证服务申报的固定 `client_id`。 */
 export const RANKCHORD_CLIENT_ID: string = 'nuwa-app';
+/** RankAI 模型与账单 API 网关官方 HTTPS Origin。 */
 export const RANKAI_API_ORIGIN: string = 'https://api.rankai.rankchord.com';
+/** RankAI 网页控制台跳转 URL。 */
 export const RANKAI_CONSOLE_URL: string = 'https://rankai.rankchord.com';
 
-const RC_PREFS: string = 'nuwa_native_rankchord';
-const RC_REFRESH_ALIAS: string = 'nuwa_rc_refresh_token';
-const RC_ACCESS_ALIAS: string = 'nuwa_rc_access_token';
-const RC_RANKAI_KEY_ALIAS: string = 'nuwa_rc_rankai_key';
-const ASSET_NOT_FOUND: number = 24000002;
-const MAX_SECRET_BYTES: number = 1024;
-const encoder = new util.TextEncoder();
 const decoder = util.TextDecoder.create('utf-8');
+const refreshFlights = new Map<number, Promise<NativeRankChordSession | null>>();
+const exchangeFlights = new Map<number, Promise<NativeRankChordSession | null>>();
 
-export interface NativeRankChordUser {
-  id: string;
-  username: string;
-  nickname: string;
-  avatarUrl: string;
-  primaryEmail: string;
-}
-
-export interface NativeRankChordSession {
-  accessToken: string;
-  refreshToken: string;
-  accessExpiresAt: number;
-  sessionId: string;
-  user: NativeRankChordUser;
-  rankaiApiKey: string;
-  rankaiKeyId: string;
-  dailyQuotaMode: string;
-}
-
+/** 发送邮箱登录一次性验证码后的有效期与重发冷却结果。 */
 export interface NativeRankChordOtpSent {
   sent: boolean;
   expiresIn: number;
   cooldownSeconds: number;
 }
 
+/** 密码登录命中两步验证（MFA）时返回的挑战令牌、可用验证方式与脱敏邮箱。 */
 export interface NativeRankChordMfaChallenge {
   mfaToken: string;
   methods: string[];
   maskedEmail: string;
 }
 
+/** 邮箱验证码登录完成后的会话快照及新注册用户标记。 */
 export interface NativeRankChordAuthResult {
   session: NativeRankChordSession;
   isNewUser: boolean;
 }
 
+/** 密码登录结果（直接返回已提交会话，或指示进入 MFA 二次验证）。 */
 export interface NativeRankChordPasswordResult {
   mfaRequired: boolean;
   session?: NativeRankChordSession;
   challenge?: NativeRankChordMfaChallenge;
 }
 
+/** RankAI 每日签到赠金领取结果。 */
 export interface NativeRankChordCheckinOutcome {
   granted: boolean;
   alreadyClaimed: boolean;
@@ -70,6 +73,7 @@ export interface NativeRankChordCheckinOutcome {
   grantedCreditsDisplay: string;
 }
 
+/** RankChord / RankAI 接口返回非 2xx 或网络故障时抛出的结构化 API 异常。 */
 export class NativeRankChordApiError extends Error {
   status: number;
   code: string;
@@ -203,10 +207,12 @@ interface RawHttpResponse {
   body: string;
 }
 
+/** 判断给定配额模式是否属于每日签到领赠金模式（`daily_grant` 或 `daily_random`）。 */
 export function isRankAIDailyGrantMode(mode: string | null | undefined): boolean {
   return mode === 'daily_grant' || mode === 'daily_random';
 }
 
+/** 按“昵称 -> 用户名 -> 主邮箱”优先级提取用户的展示名称。 */
 export function rankChordDisplayName(user: NativeRankChordUser | null | undefined): string {
   if (!user) return '';
   if (user.nickname.trim()) return user.nickname.trim();
@@ -214,6 +220,7 @@ export function rankChordDisplayName(user: NativeRankChordUser | null | undefine
   return user.primaryEmail.trim();
 }
 
+/** 将毫秒时间戳格式化为北京时间（UTC+8）的 `YYYY-MM-DD` 日期字符串。 */
 export function beijingDateYmd(now: number = Date.now()): string {
   const cst = new Date(now + 8 * 3600000);
   const year = cst.getUTCFullYear();
@@ -222,6 +229,7 @@ export function beijingDateYmd(now: number = Date.now()): string {
   return `${year}-${month}-${day}`;
 }
 
+/** 格式化赠金批次的到期时间（若在北京时间当日到期则显示“今日 24:00”）。 */
 export function formatRankChordLotExpiry(expiresAt: string | null, locale: NativeLocale): string {
   if (!expiresAt) return '';
   const ts = Date.parse(expiresAt);
@@ -235,166 +243,6 @@ export function formatRankChordLotExpiry(expiresAt: string | null, locale: Nativ
   const hh = String(cst.getUTCHours()).padStart(2, '0');
   const min = String(cst.getUTCMinutes()).padStart(2, '0');
   return `${mm}-${dd} ${hh}:${min}`;
-}
-
-function cloneSession(source: NativeRankChordSession): NativeRankChordSession {
-  const user: NativeRankChordUser = {
-    id: source.user.id,
-    username: source.user.username,
-    nickname: source.user.nickname,
-    avatarUrl: source.user.avatarUrl,
-    primaryEmail: source.user.primaryEmail,
-  };
-  return {
-    accessToken: source.accessToken,
-    refreshToken: source.refreshToken,
-    accessExpiresAt: source.accessExpiresAt,
-    sessionId: source.sessionId,
-    user: user,
-    rankaiApiKey: source.rankaiApiKey,
-    rankaiKeyId: source.rankaiKeyId,
-    dailyQuotaMode: source.dailyQuotaMode,
-  };
-}
-
-async function readAssetSecret(alias: string): Promise<string> {
-  const query: asset.AssetMap = new Map();
-  query.set(asset.Tag.ALIAS, encoder.encodeInto(alias));
-  query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
-  try {
-    const records = await asset.query(query);
-    const secret = records[0]?.get(asset.Tag.SECRET);
-    if (secret instanceof Uint8Array && secret.length > 0) {
-      return decoder.decodeToString(secret);
-    }
-    return '';
-  } catch (error) {
-    if ((error as BusinessError).code === ASSET_NOT_FOUND) {
-      return '';
-    }
-    return '';
-  }
-}
-
-async function writeAssetSecret(alias: string, value: string): Promise<void> {
-  const aliasBytes = encoder.encodeInto(alias);
-  const query: asset.AssetMap = new Map();
-  query.set(asset.Tag.ALIAS, aliasBytes);
-  if (!value) {
-    try {
-      await asset.remove(query);
-    } catch {
-      // Ignore missing record when clearing.
-    }
-    return;
-  }
-  const secretBytes = encoder.encodeInto(value);
-  if (secretBytes.length > MAX_SECRET_BYTES) {
-    // Skip persisting oversized short-lived token; refresh token will regenerate it.
-    return;
-  }
-  const attrs: asset.AssetMap = new Map();
-  attrs.set(asset.Tag.SECRET, secretBytes);
-  try {
-    await asset.update(query, attrs);
-  } catch (error) {
-    if ((error as BusinessError).code !== ASSET_NOT_FOUND) {
-      return;
-    }
-    attrs.set(asset.Tag.ALIAS, aliasBytes);
-    attrs.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_FIRST_UNLOCKED);
-    try {
-      await asset.add(attrs);
-    } catch {
-      // Best-effort secure persistence.
-    }
-  }
-}
-
-let rankChordStorageQueue: Promise<void> = Promise.resolve();
-
-function queueRankChordStorage<T>(operation: () => Promise<T>): Promise<T> {
-  const result = rankChordStorageQueue.then<T>(operation);
-  rankChordStorageQueue = result.then<void, void>(() => {}, () => {});
-  return result;
-}
-
-export function loadNativeRankChordSession(
-  context: common.UIAbilityContext
-): Promise<NativeRankChordSession | null> {
-  return queueRankChordStorage<NativeRankChordSession | null>(async (): Promise<NativeRankChordSession | null> => {
-    try {
-      const store = await preferences.getPreferences(context, RC_PREFS);
-      const rawUser = await store.get('user', '') as string;
-      if (!rawUser) return null;
-      const parsedUser = JSON.parse(rawUser) as NativeRankChordUser;
-      if (!parsedUser || typeof parsedUser.id !== 'string' || !parsedUser.id.trim()) {
-        return null;
-      }
-      const refreshToken = await readAssetSecret(RC_REFRESH_ALIAS);
-      const accessToken = await readAssetSecret(RC_ACCESS_ALIAS);
-      if (!refreshToken && !accessToken) {
-        return null;
-      }
-      const rankaiApiKey = await readAssetSecret(RC_RANKAI_KEY_ALIAS);
-      const accessExpiresAt = await store.get('accessExpiresAt', 0) as number;
-      const sessionId = await store.get('sessionId', '') as string;
-      const rankaiKeyId = await store.get('rankaiKeyId', '') as string;
-      const storedMode = (await store.get('dailyQuotaMode', 'unlimited') as string).trim();
-      return {
-        accessToken: accessToken,
-        refreshToken: refreshToken,
-        accessExpiresAt: accessExpiresAt,
-        sessionId: sessionId,
-        user: {
-          id: parsedUser.id,
-          username: parsedUser.username || '',
-          nickname: parsedUser.nickname || '',
-          avatarUrl: parsedUser.avatarUrl || '',
-          primaryEmail: parsedUser.primaryEmail || '',
-        },
-        rankaiApiKey: rankaiApiKey,
-        rankaiKeyId: rankaiKeyId,
-        dailyQuotaMode: storedMode || 'unlimited',
-      };
-    } catch {
-      return null;
-    }
-  });
-}
-
-export function saveNativeRankChordSession(
-  context: common.UIAbilityContext,
-  session: NativeRankChordSession | null
-): Promise<void> {
-  return queueRankChordStorage<void>(async (): Promise<void> => {
-    const store = await preferences.getPreferences(context, RC_PREFS);
-    if (!session) {
-      await Promise.allSettled([
-        writeAssetSecret(RC_REFRESH_ALIAS, ''),
-        writeAssetSecret(RC_ACCESS_ALIAS, ''),
-        writeAssetSecret(RC_RANKAI_KEY_ALIAS, ''),
-      ]);
-      await store.put('user', '');
-      await store.put('accessExpiresAt', 0);
-      await store.put('sessionId', '');
-      await store.put('rankaiKeyId', '');
-      await store.put('dailyQuotaMode', 'unlimited');
-      await store.flush();
-      return;
-    }
-    await Promise.allSettled([
-      writeAssetSecret(RC_REFRESH_ALIAS, session.refreshToken),
-      writeAssetSecret(RC_ACCESS_ALIAS, session.accessToken),
-      writeAssetSecret(RC_RANKAI_KEY_ALIAS, session.rankaiApiKey),
-    ]);
-    await store.put('user', JSON.stringify(session.user));
-    await store.put('accessExpiresAt', session.accessExpiresAt);
-    await store.put('sessionId', session.sessionId);
-    await store.put('rankaiKeyId', session.rankaiKeyId);
-    await store.put('dailyQuotaMode', session.dailyQuotaMode || 'unlimited');
-    await store.flush();
-  });
 }
 
 function parseUserPayload(raw?: RawUserPayload): NativeRankChordUser {
@@ -433,12 +281,15 @@ function formatCreditsNumeric(raw: string | number | undefined): string {
   return num.toFixed(2);
 }
 
+/**
+ * RankChord 账号鉴权、令牌轮换、资料维护与 RankAI 托管密钥管理控制器。
+ */
 export class NativeRankChordController {
-  private refreshFlight: Promise<NativeRankChordSession | null> | null = null;
-  private exchangeInFlight: boolean = false;
+  private lastExchangeGeneration: number = -1;
+  private lastProfileGeneration: number = -1;
   private lastExchangeAttemptAt: number = 0;
   private lastProfileSyncAt: number = 0;
-  private checkinInFlight: boolean = false;
+  private readonly checkinInFlight = new Set<number>();
 
   private async getDeviceId(context: common.UIAbilityContext): Promise<string> {
     const store = await preferences.getPreferences(context, RC_PREFS);
@@ -496,6 +347,7 @@ export class NativeRankChordController {
     const sameUser = prev !== null && prev.user.id === user.id;
     const expiresIn = typeof payload.expires_in === 'number' && payload.expires_in > 0 ? payload.expires_in : 900;
     return {
+      generation: 0,
       accessToken: accessToken,
       refreshToken: refreshToken,
       accessExpiresAt: Date.now() + Math.max(60, expiresIn) * 1000,
@@ -503,7 +355,7 @@ export class NativeRankChordController {
       user: user,
       rankaiApiKey: sameUser ? prev.rankaiApiKey : '',
       rankaiKeyId: sameUser ? prev.rankaiKeyId : '',
-      dailyQuotaMode: sameUser ? prev.dailyQuotaMode : 'unlimited',
+      dailyQuotaMode: sameUser ? prev.dailyQuotaMode : '',
     };
   }
 
@@ -534,6 +386,7 @@ export class NativeRankChordController {
     code: string,
     prev: NativeRankChordSession | null
   ): Promise<NativeRankChordAuthResult> {
+    const attempt = beginRankChordLogin();
     const headers: Record<string, string> = {};
     headers['Content-Type'] = 'application/json';
     const body: VerifyEmailOtpBody = {
@@ -553,8 +406,7 @@ export class NativeRankChordController {
       throw parseApiError(res.status, res.body);
     }
     const parsed = JSON.parse(res.body) as RawAuthPayload;
-    const session = this.buildSession(parsed, prev);
-    await saveNativeRankChordSession(context, session);
+    const session = await commitRankChordLogin(context, this.buildSession(parsed, prev), attempt);
     return { session: session, isNewUser: parsed.is_new_user === true };
   }
 
@@ -564,6 +416,7 @@ export class NativeRankChordController {
     password: string,
     prev: NativeRankChordSession | null
   ): Promise<NativeRankChordPasswordResult> {
+    const attempt = beginRankChordLogin();
     const headers: Record<string, string> = {};
     headers['Content-Type'] = 'application/json';
     const body: PasswordLoginBody = {
@@ -602,8 +455,7 @@ export class NativeRankChordController {
         },
       };
     }
-    const session = this.buildSession(parsed, prev);
-    await saveNativeRankChordSession(context, session);
+    const session = await commitRankChordLogin(context, this.buildSession(parsed, prev), attempt);
     return { mfaRequired: false, session: session };
   }
 
@@ -631,6 +483,7 @@ export class NativeRankChordController {
     code: string,
     prev: NativeRankChordSession | null
   ): Promise<NativeRankChordSession> {
+    const attempt = beginRankChordLogin();
     const headers: Record<string, string> = {};
     headers['Content-Type'] = 'application/json';
     const body: MfaVerifyBody = {
@@ -648,35 +501,33 @@ export class NativeRankChordController {
       throw parseApiError(res.status, res.body);
     }
     const parsed = JSON.parse(res.body) as RawAuthPayload;
-    const session = this.buildSession(parsed, prev);
-    await saveNativeRankChordSession(context, session);
+    const session = await commitRankChordLogin(context, this.buildSession(parsed, prev), attempt);
     return session;
   }
 
-  /** 单飞互斥锁（Single-Flight Mutex）：严格遵守 Refresh Token 轮换与重放保护 */
   async refreshSession(
     context: common.UIAbilityContext,
     current: NativeRankChordSession,
     force: boolean = false
   ): Promise<NativeRankChordSession | null> {
-    if (!current.refreshToken) {
+    const active = currentRankChordSession(current);
+    if (!active) return null;
+    // A delayed 401 may describe a token which another controller already rotated.
+    if (active.refreshToken !== current.refreshToken || active.accessToken !== current.accessToken) return active;
+    const existing = refreshFlights.get(active.generation);
+    if (existing) return existing;
+    if (!force && active.accessToken && active.accessExpiresAt - Date.now() > 60000) return active;
+    if (!active.refreshToken) {
+      if (!force && active.accessToken && active.accessExpiresAt > Date.now()) return active;
+      await clearNativeRankChordSession(context);
       return null;
     }
-    if (!force && current.accessToken && current.accessExpiresAt - Date.now() > 60000) {
-      return current;
-    }
-    if (this.refreshFlight) {
-      return this.refreshFlight;
-    }
-    const snapshot = cloneSession(current);
-    const flight = this.executeRefresh(context, snapshot);
-    this.refreshFlight = flight;
+    const flight = this.executeRefresh(context, active);
+    refreshFlights.set(active.generation, flight);
     try {
       return await flight;
     } finally {
-      if (this.refreshFlight === flight) {
-        this.refreshFlight = null;
-      }
+      if (refreshFlights.get(active.generation) === flight) refreshFlights.delete(active.generation);
     }
   }
 
@@ -694,31 +545,39 @@ export class NativeRankChordController {
         headers,
         JSON.stringify(body)
       );
+      const latest = currentRankChordSession(snapshot);
+      if (!latest || latest.refreshToken !== snapshot.refreshToken) return latest;
       if (res.status === 401) {
-        await saveNativeRankChordSession(context, null);
+        await clearNativeRankChordSession(context);
         return null;
       }
-      if (res.status < 200 || res.status >= 300) {
-        return snapshot;
-      }
+      if (res.status < 200 || res.status >= 300) return latest;
       const parsed = JSON.parse(res.body) as RawAuthPayload;
-      if (!parsed.access_token || !parsed.refresh_token) {
-        return snapshot;
-      }
-      const next = cloneSession(snapshot);
-      next.accessToken = parsed.access_token;
-      next.refreshToken = parsed.refresh_token;
+      if (!parsed.access_token || !parsed.refresh_token) return latest;
+      const user = parsed.user?.id ? parseUserPayload(parsed.user) : null;
+      if (user && user.id !== latest.user.id) return null;
       const expiresIn = typeof parsed.expires_in === 'number' && parsed.expires_in > 0 ? parsed.expires_in : 900;
-      next.accessExpiresAt = Date.now() + Math.max(60, expiresIn) * 1000;
-      if (parsed.session_id) next.sessionId = parsed.session_id;
-      if (parsed.user && parsed.user.id) {
-        next.user = parseUserPayload(parsed.user);
-      }
-      await saveNativeRankChordSession(context, next);
-      return next;
+      return await updateRankChordSession(context, snapshot, (next: NativeRankChordSession): void => {
+        next.accessToken = parsed.access_token ?? '';
+        next.refreshToken = parsed.refresh_token ?? '';
+        next.accessExpiresAt = Date.now() + Math.max(60, expiresIn) * 1000;
+        if (parsed.session_id) next.sessionId = parsed.session_id;
+        if (user) next.user = user;
+      }, true);
     } catch {
-      return snapshot;
+      return currentRankChordSession(snapshot);
     }
+  }
+
+  private async updateUser(
+    context: common.UIAbilityContext, source: NativeRankChordSession, user: NativeRankChordUser
+  ): Promise<NativeRankChordSession> {
+    if (user.id !== source.user.id) throw new NativeRankChordApiError(401, 'user_changed', '账号信息已变化');
+    const updated = await updateRankChordSession(context, source, (latest: NativeRankChordSession): void => {
+      latest.user = user;
+    });
+    if (!updated) throw new NativeRankChordApiError(401, 'user_changed', '登录状态已变化');
+    return updated;
   }
 
   async fetchMe(
@@ -726,9 +585,10 @@ export class NativeRankChordController {
     current: NativeRankChordSession,
     force: boolean = false
   ): Promise<NativeRankChordSession | null> {
-    if (!force && Date.now() - this.lastProfileSyncAt < 300000) {
-      return current;
+    if (!force && this.lastProfileGeneration === current.generation && Date.now() - this.lastProfileSyncAt < 300000) {
+      return currentRankChordSession(current);
     }
+    this.lastProfileGeneration = current.generation;
     this.lastProfileSyncAt = Date.now();
     let active = await this.refreshSession(context, current, false);
     if (!active) return null;
@@ -746,17 +606,17 @@ export class NativeRankChordController {
         if (!active) return null;
         res = await doFetch(active.accessToken);
       }
-      if (res.status < 200 || res.status >= 300) {
-        return active;
-      }
+      if (res.status < 200 || res.status >= 300) return currentRankChordSession(active);
       const parsed = JSON.parse(res.body) as RawMePayload;
       const user = parseUserPayload(parsed.user ?? parsed);
-      const next = cloneSession(active);
-      next.user = user;
-      await saveNativeRankChordSession(context, next);
-      return next;
+      // A newer explicit profile edit wins over an earlier fetch.
+      const latest = currentRankChordSession(active);
+      if (!latest || latest.user.nickname !== active.user.nickname || latest.user.avatarUrl !== active.user.avatarUrl) {
+        return latest;
+      }
+      return await this.updateUser(context, active, user);
     } catch {
-      return active;
+      return currentRankChordSession(active);
     }
   }
 
@@ -825,10 +685,7 @@ export class NativeRankChordController {
     }
     const parsed = JSON.parse(res.body) as RawMePayload;
     const user = parseUserPayload(parsed.user ?? parsed);
-    const next = cloneSession(active);
-    next.user = user;
-    await saveNativeRankChordSession(context, next);
-    return next;
+    return this.updateUser(context, active, user);
   }
 
   async uploadAvatar(
@@ -865,10 +722,7 @@ export class NativeRankChordController {
     }
     const parsed = JSON.parse(res.body) as RawMePayload;
     const user = parseUserPayload(parsed.user ?? parsed);
-    const next = cloneSession(active);
-    next.user = user;
-    await saveNativeRankChordSession(context, next);
-    return next;
+    return this.updateUser(context, active, user);
   }
 
   async exchangeManagedRankAIKey(
@@ -876,14 +730,32 @@ export class NativeRankChordController {
     current: NativeRankChordSession,
     force: boolean = false
   ): Promise<NativeRankChordSession | null> {
-    if (this.exchangeInFlight) return current;
-    if (!force && Date.now() - this.lastExchangeAttemptAt < 60000) return current;
+    const latest = currentRankChordSession(current);
+    if (!latest) return null;
+    if (force && current.rankaiApiKey !== latest.rankaiApiKey && latest.rankaiApiKey) return latest;
+    const existing = exchangeFlights.get(latest.generation);
+    if (existing) return existing;
+    if (!force && this.lastExchangeGeneration === latest.generation &&
+      Date.now() - this.lastExchangeAttemptAt < 60000) return latest;
+    this.lastExchangeGeneration = latest.generation;
     this.lastExchangeAttemptAt = Date.now();
-    this.exchangeInFlight = true;
+    const flight = this.executeExchange(context, latest);
+    exchangeFlights.set(latest.generation, flight);
+    try {
+      return await flight;
+    } finally {
+      if (exchangeFlights.get(latest.generation) === flight) exchangeFlights.delete(latest.generation);
+    }
+  }
+
+  private async executeExchange(
+    context: common.UIAbilityContext, current: NativeRankChordSession
+  ): Promise<NativeRankChordSession | null> {
     try {
       let active = await this.refreshSession(context, current, false);
       if (!active) return null;
       const deviceId = await this.getDeviceId(context);
+      if (!currentRankChordSession(active)) return null;
       const body: ExchangeBody = {
         app_name: 'Nuwa',
         client_id: RANKCHORD_CLIENT_ID,
@@ -904,28 +776,19 @@ export class NativeRankChordController {
         if (!active) return null;
         res = await sendOnce(active.accessToken);
       }
-      if (res.status === 404 || res.status === 405 || res.status === 501) {
-        return active;
-      }
-      if (res.status < 200 || res.status >= 300) {
-        return active;
-      }
+      if (res.status < 200 || res.status >= 300) return currentRankChordSession(active);
       const parsed = JSON.parse(res.body) as RawExchangePayload;
-      if (typeof parsed.api_key === 'string' && parsed.api_key.trim()) {
-        const next = cloneSession(active);
-        next.rankaiApiKey = parsed.api_key.trim();
+      const key = typeof parsed.api_key === 'string' ? parsed.api_key.trim() : '';
+      if (!key) return currentRankChordSession(active);
+      return await updateRankChordSession(context, active, (next: NativeRankChordSession): void => {
+        next.rankaiApiKey = key;
         next.rankaiKeyId = typeof parsed.key_id === 'string' ? parsed.key_id.trim() : '';
         if (typeof parsed.app_daily_quota_mode === 'string' && parsed.app_daily_quota_mode.trim()) {
           next.dailyQuotaMode = parsed.app_daily_quota_mode.trim();
         }
-        await saveNativeRankChordSession(context, next);
-        return next;
-      }
-      return active;
+      });
     } catch {
-      return current;
-    } finally {
-      this.exchangeInFlight = false;
+      return currentRankChordSession(current);
     }
   }
 
@@ -934,8 +797,9 @@ export class NativeRankChordController {
     current: NativeRankChordSession,
     force: boolean = false
   ): Promise<NativeRankChordCheckinOutcome | null> {
-    const apiKey = current.rankaiApiKey.trim();
-    if (!apiKey || !current.user.id || this.checkinInFlight) {
+    const active = currentRankChordSession(current);
+    const apiKey = active?.rankaiApiKey.trim() ?? '';
+    if (!active || !apiKey || this.checkinInFlight.has(current.generation)) {
       return null;
     }
     const cstDate = beijingDateYmd();
@@ -947,7 +811,8 @@ export class NativeRankChordController {
         return null;
       }
     }
-    this.checkinInFlight = true;
+    if (this.checkinInFlight.has(current.generation) || currentRankChordSession(current)?.rankaiApiKey !== apiKey) return null;
+    this.checkinInFlight.add(current.generation);
     try {
       const headers: Record<string, string> = {};
       headers['Content-Type'] = 'application/json';
@@ -962,6 +827,7 @@ export class NativeRankChordController {
       if (res.status < 200 || res.status >= 300) {
         return null;
       }
+      if (!currentRankChordSession(current)) return null;
       const parsed = JSON.parse(res.body) as RawCheckinPayload;
       const mode = typeof parsed.mode === 'string' && parsed.mode.trim() ? parsed.mode.trim() : 'unlimited';
       const granted = parsed.granted === true;
@@ -970,6 +836,7 @@ export class NativeRankChordController {
         await store.put(cacheKey, cstDate);
         await store.flush();
       }
+      if (!currentRankChordSession(current)) return null;
       const display = isRankAIDailyGrantMode(mode) && granted ? formatCreditsNumeric(parsed.granted_credits) : '';
       return {
         granted: granted,
@@ -980,7 +847,7 @@ export class NativeRankChordController {
     } catch {
       return null;
     } finally {
-      this.checkinInFlight = false;
+      this.checkinInFlight.delete(current.generation);
     }
   }
 
@@ -989,10 +856,12 @@ export class NativeRankChordController {
     session: NativeRankChordSession | null,
     allDevices: boolean = false
   ): Promise<void> {
-    await saveNativeRankChordSession(context, null).catch(() => {});
-    if (!session) return;
+    const latest = currentRankChordSession(session);
+    if (session && !latest) return;
+    await clearNativeRankChordSession(context);
+    if (!latest) return;
 
-    const managedKey = session.rankaiApiKey.trim();
+    const managedKey = latest.rankaiApiKey.trim();
     if (managedKey) {
       const revokeHeaders: Record<string, string> = {};
       revokeHeaders['Content-Type'] = 'application/json';
@@ -1005,14 +874,14 @@ export class NativeRankChordController {
       ).catch(() => {});
     }
 
-    if (session.refreshToken) {
+    if (latest.refreshToken) {
       const logoutHeaders: Record<string, string> = {};
       logoutHeaders['Content-Type'] = 'application/json';
-      if (session.accessToken) {
-        logoutHeaders['Authorization'] = `Bearer ${session.accessToken}`;
+      if (latest.accessToken) {
+        logoutHeaders['Authorization'] = `Bearer ${latest.accessToken}`;
       }
       const body: LogoutBody = {
-        refresh_token: session.refreshToken,
+        refresh_token: latest.refreshToken,
         all_devices: allDevices,
       };
       void this.requestHttp(

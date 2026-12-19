@@ -1,8 +1,13 @@
+/// 模块职责：提供 iOS 15 至 iOS 26 跨代际 SwiftUI / UIKit 兼容层（表格列宽对齐网格、`onChange` 双参数修饰器、不规则圆角矩形、支持 CJK 组合态的自动增高多行输入框及流式降采样 `PHPickerViewController` 封装）。
+/// 调用链与依赖：供聊天输入栏、Markdown 表格渲染、弹窗面板及图片附件选择器调用；相册归一化复用 `AttachmentStore.normalizeImageForUpload`。
+/// 核心约束与不变量：`NuwaLegacyTextViewRepresentable` 必须在 `markedTextRange != nil` 期间跳过外部文本回写以保护中文拼音输入态，且焦点变更仅在 `wantsFocus != coordinator.lastDrivenFocus` 时异步派发以避免与 UIKit 键盘布局死循环；相册多图加载必须逐张在 `autoreleasepool` 中串行落盘归一化以防 4GB 设备 OOM。
+
 import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// 收集同一 `NuwaLegacyGrid` 内各列最大测量宽度的 `PreferenceKey`。
 private struct LegacyGridColumnWidths: PreferenceKey {
     static var defaultValue: [Int: CGFloat] { [:] }
 
@@ -11,6 +16,7 @@ private struct LegacyGridColumnWidths: PreferenceKey {
     }
 }
 
+/// 兼容 iOS 15 的自适应列宽对齐网格容器（替代 iOS 16+ `Grid`，并在自身边界清空向上冒泡的列宽偏好以支持嵌套）。
 struct NuwaLegacyGrid<Content: View>: View {
     let verticalSpacing: CGFloat
     @ViewBuilder let content: () -> Content
@@ -24,6 +30,7 @@ struct NuwaLegacyGrid<Content: View>: View {
     }
 }
 
+/// 承载 `NuwaLegacyGrid` 各列对齐宽度的环境键。
 private struct LegacyGridColumnWidthsKey: EnvironmentKey {
     static let defaultValue: [Int: CGFloat] = [:]
 }
@@ -35,6 +42,7 @@ private extension EnvironmentValues {
     }
 }
 
+/// `NuwaLegacyGrid` 的单元格包装器：测量自身自然宽度上报给所属列，并以该列最大宽度作为 `minWidth` 实现跨行对齐。
 struct NuwaLegacyGridCell<Content: View>: View {
     let column: Int
     var alignment: Alignment = .leading
@@ -55,6 +63,7 @@ struct NuwaLegacyGridCell<Content: View>: View {
 
 // MARK: - onChange compatibility (iOS 15 - 26)
 
+/// 在 iOS 15/16 上通过 `@State` 缓存上一帧旧值，模拟 iOS 17+ `(oldValue, newValue)` 双参数 `onChange` 语义。
 private struct LegacyOnChangeWithOldModifier<Value: Equatable>: ViewModifier {
     let value: Value
     let action: (Value, Value) -> Void
@@ -76,6 +85,7 @@ private struct LegacyOnChangeWithOldModifier<Value: Equatable>: ViewModifier {
 }
 
 extension View {
+    /// 跨 iOS 15-26 统一无弃用警告的单参数 `onChange` 监听修饰器。
     @ViewBuilder
     func nuwaOnChange<V: Equatable>(of value: V, perform action: @escaping (V) -> Void) -> some View {
         if #available(iOS 17.0, *) {
@@ -87,6 +97,7 @@ extension View {
         }
     }
 
+    /// 跨 iOS 15-26 统一提供 `(oldValue, newValue)` 回调的 `onChange` 监听修饰器。
     @ViewBuilder
     func nuwaOnChange<V: Equatable>(of value: V, perform action: @escaping (V, V) -> Void) -> some View {
         if #available(iOS 17.0, *) {
@@ -98,6 +109,7 @@ extension View {
         }
     }
 
+    /// 在 iOS 16+ 配置半屏 Sheet 停靠高度（`presentationDetents`），iOS 15 保持默认卡片模态展示。
     @ViewBuilder
     func nuwaPresentationDetents(height: CGFloat, includeMedium: Bool = false) -> some View {
         if #available(iOS 16.0, *) {
@@ -111,6 +123,7 @@ extension View {
         }
     }
 
+    /// 在 iOS 16+ 显式展示模态面板顶部拖拽指示条。
     @ViewBuilder
     func nuwaPresentationDragIndicatorVisible() -> some View {
         if #available(iOS 16.0, *) {
@@ -120,6 +133,7 @@ extension View {
         }
     }
 
+    /// 在 iOS 16+ 启用跟手下滑收起软键盘行为。
     @ViewBuilder
     func nuwaScrollDismissesKeyboardInteractively() -> some View {
         if #available(iOS 16.0, *) {
@@ -129,6 +143,7 @@ extension View {
         }
     }
 
+    /// 在 iOS 17+ 隔离父容器几何变换动画，避免子视图布局抖动。
     @ViewBuilder
     func nuwaGeometryGroup() -> some View {
         if #available(iOS 17.0, *) {
@@ -141,6 +156,7 @@ extension View {
 
 // MARK: - UnevenRoundedRectangle compatibility (iOS 15+)
 
+/// 兼容 iOS 15+ 的四角独立圆角矩形 `Shape`（替代 iOS 16+ `UnevenRoundedRectangle`，自动按宽高一半钳制半径避免路径交叉）。
 struct NuwaUnevenRoundedRectangle: Shape {
     var topLeadingRadius: CGFloat = 0
     var bottomLeadingRadius: CGFloat = 0
@@ -196,6 +212,7 @@ struct NuwaUnevenRoundedRectangle: Shape {
 
 // MARK: - iOS 15 Multi-line Auto-Growing TextView (fallback for TextField(..., axis: .vertical))
 
+/// 兼容 iOS 15 的多行自适应高度文本输入框（替代 iOS 16+ `TextField(..., axis: .vertical)`，超过 `maxLines` 后自动切换为内部可滚动）。
 struct NuwaLegacyMultilineTextField: View {
     let placeholder: String
     @Binding var text: String
@@ -232,6 +249,7 @@ struct NuwaLegacyMultilineTextField: View {
     }
 }
 
+/// 监听自身宽度变化与挂载入窗口时机的定制 `UITextView`，用于精确触发多行高度重算与延迟首响应者激活。
 private final class NuwaAutoSizingUITextView: UITextView {
     var onLayoutWidthChanged: (() -> Void)?
     var onMovedToWindow: (() -> Void)?
@@ -253,6 +271,7 @@ private final class NuwaAutoSizingUITextView: UITextView {
     }
 }
 
+/// 将 `NuwaAutoSizingUITextView` 桥接至 SwiftUI 的包装器，负责维护双向焦点同步、CJK 拼音预编辑保护与防抖高度回传。
 private struct NuwaLegacyTextViewRepresentable: UIViewRepresentable {
     @Binding var text: String
     @Binding var measuredHeight: CGFloat
@@ -330,6 +349,7 @@ private struct NuwaLegacyTextViewRepresentable: UIViewRepresentable {
         recalcHeight(uiView, coordinator: coordinator)
     }
 
+    /// 根据当前容器宽度计算文本排版高度，切换 `isScrollEnabled` 并在变化超过 0.5pt 时异步同步至 SwiftUI `@State`。
     fileprivate func recalcHeight(_ tv: UITextView, coordinator: Coordinator) {
         let width = tv.bounds.width
         guard width > 1 else { return }
@@ -349,6 +369,7 @@ private struct NuwaLegacyTextViewRepresentable: UIViewRepresentable {
         }
     }
 
+    /// `UITextView` 代理协调器，跟踪上一次由 SwiftUI 驱动的焦点状态与已上报高度以消除双向更新震荡。
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: NuwaLegacyTextViewRepresentable
         var lastDrivenFocus: Bool
@@ -397,14 +418,16 @@ private struct NuwaLegacyTextViewRepresentable: UIViewRepresentable {
 
 // MARK: - iOS 15 PHPickerViewController wrapper (fallback for PhotosPicker)
 
+/// 相册单张图片在后台归一化完成后的内存传输载体。
 struct NuwaLegacyPickedImage: Sendable {
     let data: Data
     let fileName: String
 }
 
+/// 兼容 iOS 15 的 `PHPickerViewController` 包装器（替代 iOS 16+ `PhotosPicker`），支持多选照片后台串行流式降采样。
 struct NuwaLegacyPhotoPicker: UIViewControllerRepresentable {
     let selectionLimit: Int
-    let onPicked: ([NuwaLegacyPickedImage]) -> Void
+    let beginSelection: @MainActor () -> PhotoSelection
     @Environment(\.dismiss) private var dismiss
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -427,10 +450,10 @@ struct NuwaLegacyPhotoPicker: UIViewControllerRepresentable {
             self.parent = parent
         }
 
-        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            let onPicked = parent.onPicked
+        @MainActor func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            let selection = results.isEmpty ? nil : parent.beginSelection()
             parent.dismiss()
-            guard !results.isEmpty else { return }
+            guard let selection else { return }
 
             // Stream and normalize picked photos sequentially from disk representations so 9 selected
             // camera photos never sit simultaneously as uncompressed Data/UIImage buffers in 4GB RAM.
@@ -439,15 +462,16 @@ struct NuwaLegacyPhotoPicker: UIViewControllerRepresentable {
                     let provider = result.itemProvider
                     let suggested = provider.suggestedName ?? "photo_\(Int(Date().timeIntervalSince1970))_\(index)"
                     if let single = await Self.loadSingleNormalizedImage(from: provider, suggested: suggested) {
-                        await MainActor.run {
-                            onPicked([single])
-                        }
-                        await Task.yield()
+                        await selection.receive(single.data, single.fileName, nil)
+                    } else {
+                        await selection.failed(suggested)
                     }
                 }
+                await selection.finish()
             }
         }
 
+        /// 从单个 `NSItemProvider` 优先通过磁盘文件表示（`loadFileRepresentation` + 内存映射）读取并调用 `AttachmentStore.normalizeImageForUpload` 降采样，失败时回退至 `UIImage` 对象加载。
         private static func loadSingleNormalizedImage(
             from provider: NSItemProvider,
             suggested: String
@@ -490,6 +514,7 @@ struct NuwaLegacyPhotoPicker: UIViewControllerRepresentable {
             return nil
         }
 
+        /// 根据图像头部魔数（PNG / GIF / RIFF-WebP）推断文件扩展名，其余回退为 `jpg`。
         private static func guessExtension(_ data: Data) -> String {
             let b = [UInt8](data.prefix(12))
             if b.count >= 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return "png" }

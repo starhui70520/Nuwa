@@ -1,8 +1,25 @@
+/**
+ * @fileoverview 跨端回复语音朗读（TTS）状态仓库与流式 PCM / 原生语音合成播放控制器。
+ *
+ * 模块职责：
+ * - 维护全局互斥的单消息朗读状态 `useReadAloud`（`idle` / `loading` / `playing`）；
+ * - Web 与云端模式下流式拉取服务端 16-bit 小端裸 PCM 音频，通过 `AudioContext` 零间隙排程连续播放（首帧缓冲 100ms 即时出声），并在 Android 端按语速权重估算同步通知栏逐句歌词；
+ * - Android / iOS 原生模式（通过 `createUtteranceGate` 对齐乱序状态广播）与 HarmonyOS 宿主模式下自动剥离 Markdown 标记并驱动系统级 TTS 朗读。
+ *
+ * 调用链与依赖：
+ * - 上游：消息气泡朗读按钮、会话切换/发送/停止生成时的 `stopReadAloud` 调用；
+ * - 下游：`./utterance.js`、`../api/speech.js`（`synthesize`）、`../nativeBridge.js`、`../settings.js`、`../api/errors.js`。
+ *
+ * 核心约束：
+ * - 同一时刻全局只允许一条回复处于朗读态，新点击或会话变更必须先调用 `stopReadAloud()` 释放 `AudioContext`、中止网络流并清理 Android 媒体通知；
+ * - `toggleReadAloud` 必须在用户点击手势的同步调用栈内触发，以满足浏览器 Autoplay Policy 对 `AudioContext` 创建的要求。
+ */
+import { createUtteranceGate } from './utterance.js'
 import { create } from 'zustand'
 import type { TranslationMessage } from '../../i18n/index.js'
 import { ApiError } from '../api/client.js'
 import { classifyApiError } from '../api/errors.js'
-import { synthesize, TTS_SAMPLE_RATE } from '../api/speech.js'
+import { canUseCloudAsr, synthesize, TTS_SAMPLE_RATE } from '../api/speech.js'
 import {
   createHarmonySpeechId,
   DeepSeekMigration,
@@ -12,7 +29,8 @@ import {
   type HarmonySpeechBridge,
   type HarmonyTtsEvent,
 } from '../nativeBridge.js'
-import { getActiveSecret, isUsingDeepSeekAccount, useSettings } from '../settings.js'
+import { isDeepSeekOfficialHost } from '../api/openaiFiles.js'
+import { getActiveSecret, useSettings } from '../settings.js'
 
 /**
  * 朗读：同一时间只读一条回复。
@@ -27,6 +45,7 @@ type ReadAloudState = {
   status: ReadAloudStatus
 }
 
+/** 全局语音朗读状态 Zustand Store 实例。 */
 export const useReadAloud = create<ReadAloudState>(() => ({ messageId: null, status: 'idle' }))
 
 /** 首帧前多缓冲一点，减少网络抖动造成的断续 */
@@ -42,11 +61,14 @@ let nativeCurrent: { cleanup: () => void; stop: () => void } | null = null
 
 const HARMONY_TTS_EVENT = 'nuwa:harmony-tts'
 
+const NATIVE_TTS_START_TIMEOUT_MS = 20_000
+
 const canUseCloudTts = (): boolean => {
   const state = useSettings.getState()
   return (
-    Boolean(state.apiKey) &&
-    (isUsingDeepSeekAccount(state) || state.apiBaseUrl.includes('deepseek.com'))
+    state.authMode === 'api-key' &&
+    canUseCloudAsr() &&
+    (!state.apiBaseUrl.trim() || isDeepSeekOfficialHost(state.apiBaseUrl))
   )
 }
 
@@ -196,7 +218,7 @@ const finish = (controller: AbortController) => {
     window.clearInterval(current.lyricTimer)
   }
   const hadLyrics = Boolean(current.lyricStarted)
-  void current.context.close()
+  void current.context.close().catch(() => {})
   current = null
   useReadAloud.setState({ messageId: null, status: 'idle' })
   if (hadLyrics && isNativeAndroid()) {
@@ -236,6 +258,7 @@ const toFloat32 = (bytes: Uint8Array) => {
   return samples
 }
 
+/** 将朗读链路捕获的异常映射为前端 Toast 可直接展示的多语言消息对象或文本。 */
 export const describeReadAloudError = (error: unknown): TranslationMessage | string => {
   if (error instanceof ApiError && error.kind === 'protocol') {
     return error.message
@@ -347,35 +370,54 @@ export const toggleReadAloud = (
       startHarmonyReadAloud(harmonyBridge, messageId, cleaned, onError)
       return
     }
-    let targetUtteranceId: string | null = null
     let cancelled = false
+    let startTimer: ReturnType<typeof setTimeout> | undefined
+    const clearStartTimer = () => {
+      if (startTimer !== undefined) {
+        clearTimeout(startTimer)
+        startTimer = undefined
+      }
+    }
     const cleanup = () => {
       cancelled = true
+      clearStartTimer()
       window.removeEventListener('dsapp:tts-state', onState)
     }
-    const onState = (event: Event) => {
+    const failNativeStartup = (error: unknown) => {
+      if (cancelled || nativeCurrent?.cleanup !== cleanup) {
+        return
+      }
+      cleanup()
+      nativeCurrent = null
+      useReadAloud.setState({ messageId: null, status: 'idle' })
+      void DeepSeekMigration.stopSpeaking().catch(() => {})
+      onError(error)
+    }
+    const gate = createUtteranceGate((state) => {
       if (cancelled) {
         return
       }
-      const detail = (event as CustomEvent<{ id?: string; state?: string }>).detail
-      if (!detail || (targetUtteranceId !== null && detail.id !== targetUtteranceId)) {
-        return
-      }
-      if (detail.state === 'playing') {
+      if (state === 'playing') {
+        clearStartTimer()
         useReadAloud.setState({ status: 'playing' })
-      } else if (detail.state === 'done') {
+      } else if (state === 'done') {
         cleanup()
         if (nativeCurrent?.cleanup === cleanup) {
           nativeCurrent = null
         }
         useReadAloud.setState({ messageId: null, status: 'idle' })
-      } else if (detail.state === 'error') {
+      } else if (state === 'error') {
         cleanup()
         if (nativeCurrent?.cleanup === cleanup) {
           nativeCurrent = null
         }
         useReadAloud.setState({ messageId: null, status: 'idle' })
         onError(new Error('TTS_FAILED'))
+      }
+    })
+    const onState = (event: Event) => {
+      if (!cancelled) {
+        gate.receive((event as CustomEvent<{ id?: string; state?: string }>).detail)
       }
     }
 
@@ -385,34 +427,44 @@ export const toggleReadAloud = (
       stop: () => void DeepSeekMigration.stopSpeaking().catch(() => {}),
     }
     useReadAloud.setState({ messageId, status: 'loading' })
+    startTimer = setTimeout(() => {
+      failNativeStartup(new Error('TTS_TIMEOUT'))
+    }, NATIVE_TTS_START_TIMEOUT_MS)
 
     const { locale, ttsVoice } = useSettings.getState()
     void DeepSeekMigration.speakText({ text: cleaned, locale, voice: ttsVoice })
       .then(({ utteranceId }) => {
         if (!cancelled) {
-          targetUtteranceId = utteranceId
+          gate.bind(utteranceId)
         }
       })
       .catch((error) => {
-        if (!cancelled && nativeCurrent?.cleanup === cleanup) {
-          cleanup()
-          nativeCurrent = null
-          useReadAloud.setState({ messageId: null, status: 'idle' })
-          onError(error)
-        }
+        failNativeStartup(error)
       })
     return
   }
 
+  if (!canUseCloudAsr()) {
+    onError(new ApiError('http', 'No active speech provider', 400))
+    return
+  }
+  const cleanedText = stripMarkdownForTts(text)
+  if (!cleanedText) {
+    onError(new ApiError('http', 'empty', 400))
+    return
+  }
   const controller = new AbortController()
   const context = new AudioContext({ sampleRate: TTS_SAMPLE_RATE })
+  if (typeof context.resume === 'function' && context.state !== 'running') {
+    void Promise.resolve(context.resume()).catch(() => {})
+  }
   current = { controller, context }
   useReadAloud.setState({ messageId, status: 'loading' })
   // 音色在开始朗读时读取，设置中切换后下一次朗读生效
   const { ttsVoice } = useSettings.getState()
   const secret = getActiveSecret()
   const useAndroidLyrics = isNativeAndroid()
-  const lyricSentences = useAndroidLyrics ? splitLyricSentences(stripMarkdownForTts(text)) : []
+  const lyricSentences = useAndroidLyrics ? splitLyricSentences(cleanedText) : []
   const sentenceThresholds: number[] = []
   let totalSpeechUnits = 0
   if (lyricSentences.length > 0) {
@@ -430,14 +482,27 @@ export const toggleReadAloud = (
     let firstStartTime = 0
     let streamEnded = false
     let lastSentLyricIdx = -1
-    let lastSource: AudioBufferSourceNode | null = null
+    let scheduled = false
+    let pending = 0
+    const finishIfDrained = () => {
+      if (streamEnded && pending === 0) {
+        finish(controller)
+      }
+    }
     let rest = new Uint8Array(0)
     try {
-      const stream = await synthesize(secret, text, ttsVoice, controller.signal)
+      const stream = await synthesize(secret, cleanedText, ttsVoice, controller.signal)
+      if (controller.signal.aborted) {
+        await stream.cancel().catch(() => {})
+        return
+      }
       const reader = stream.getReader()
       controller.signal.addEventListener('abort', () => void reader.cancel().catch(() => {}))
       for (;;) {
         const { done, value } = await reader.read()
+        if (controller.signal.aborted) {
+          return
+        }
         if (done) {
           break
         }
@@ -455,13 +520,20 @@ export const toggleReadAloud = (
         source.buffer = buffer
         source.connect(context.destination)
         // 网络慢于播放时从当前时间续上，不补播过去的时间
-        nextTime = Math.max(nextTime, context.currentTime + (lastSource ? 0 : START_DELAY))
-        if (!lastSource) {
+        nextTime = Math.max(nextTime, context.currentTime + (scheduled ? 0 : START_DELAY))
+        if (!scheduled) {
           firstStartTime = nextTime
+        }
+        // EOF 可能晚于最后一帧播放结束。先订阅每一帧，再排程播放。
+        scheduled = true
+        pending++
+        source.onended = () => {
+          source.onended = null
+          pending--
+          finishIfDrained()
         }
         source.start(nextTime)
         nextTime += buffer.duration
-        lastSource = source
         if (useReadAloud.getState().status === 'loading') {
           useReadAloud.setState({ status: 'playing' })
           if (useAndroidLyrics && lyricSentences.length > 0 && current?.controller === controller) {
@@ -483,7 +555,11 @@ export const toggleReadAloud = (
                   : Math.max(estFromText, bufferedDuration + 0.8)
                 const ratio = Math.min(0.999, Math.max(0, elapsed / estTotal))
                 let nextIdx = lastSentLyricIdx
-                for (let i = Math.max(0, lastSentLyricIdx + 1); i < sentenceThresholds.length; i++) {
+                for (
+                  let i = Math.max(0, lastSentLyricIdx + 1);
+                  i < sentenceThresholds.length;
+                  i++
+                ) {
                   if (sentenceThresholds[i] <= ratio) {
                     nextIdx = i
                   } else {
@@ -502,11 +578,7 @@ export const toggleReadAloud = (
         }
       }
       streamEnded = true
-      if (lastSource) {
-        lastSource.onended = () => finish(controller)
-      } else {
-        finish(controller)
-      }
+      finishIfDrained()
     } catch (error) {
       if (!controller.signal.aborted) {
         finish(controller)

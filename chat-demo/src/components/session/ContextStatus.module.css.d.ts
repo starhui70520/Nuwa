@@ -1,3 +1,15 @@
+/**
+ * @file ContextStatus.module.css.d.ts
+ * @description `ContextStatus.module.css` 的 TypeScript CSS Modules 类型声明文件。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`ContextStatus.tsx`（含顶栏四色环形指示器、`SessionSettingsModal` 会话设置弹窗与 `SelectiveRoundsExportModal` 轮次导出弹窗）。
+ * - 下游依赖：对应同目录下的 `ContextStatus.module.css` 样式表类名映射。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 声明绿/黄/橙/红四级上下文水位圆环与进度条、开关滑块、压缩记忆列表、轮次多选导出及二次确认弹窗只读类名。
+ */
+/** 会话上下文水位与记忆管理组件 CSS Modules 类名映射表 */
 declare const styles: {
   readonly trigger: string
   readonly ring: string

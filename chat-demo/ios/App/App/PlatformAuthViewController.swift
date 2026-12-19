@@ -1,3 +1,11 @@
+/// 模块职责：iOS 端 DeepSeek 开放平台（platform.deepseek.com）OAuth2 PKCE 原生模态授权控制器，对齐 Android `PlatformAuthActivity`。
+/// 调用链与依赖：上游由 `DeepSeekMigrationPlugin.startPlatformAuth` 以全屏模态弹出并通过 `onResult` 闭包回传授权结果；
+/// 下游依赖 CryptoKit（SHA-256 PKCE 摘要）、Security（`SecRandomCopyBytes`）、WebKit（`WKWebView`）与 `URLSession`。
+/// 核心约束：
+/// 1. 严格使用 32 字节密码学随机数生成 PKCE `code_verifier` 与 OAuth `state`，通过 S256 挑战码防止授权码劫持；
+/// 2. 校验服务端返回的 `authorize_url` 必须以 `https://platform.deepseek.com/dsh/authorize` 为前缀，阻断开放重定向；
+/// 3. 在 `WKNavigationDelegate` 中拦截本地回环 `http://127.0.0.1:<port>/oauth/callback` 取消真实跳转并换取 token；
+/// 4. 若用户主动关闭或授权未完成退出，后台发送 `auth_cancel` 通知服务端作废本次挂起授权。
 import CryptoKit
 import UIKit
 import WebKit
@@ -22,11 +30,13 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
     private var exchanging = false
     private var completed = false
 
+    /// 按系统首选语言映射开放平台接口所需的区域码（`zh_CN` 或 `en_US`）。
     private static func wireLocale() -> String {
         let lang = Locale.current.languageCode ?? "zh"
         return lang.lowercased().hasPrefix("zh") ? "zh_CN" : "en_US"
     }
 
+    /// 构造开放平台鉴权 API 统一客户端标识与时区请求头字典。
     private static func clientHeaders() -> [String: String] {
         [
             "x-client-bundle-id": "",
@@ -38,6 +48,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         ]
     }
 
+    /// 使用系统安全随机源生成指定字节数的无填充 Base64URL 字符串。
     private static func randomBase64Url(_ byteCount: Int) -> String {
         var bytes = [UInt8](repeating: 0, count: byteCount)
         _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
@@ -47,6 +58,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
             .replacingOccurrences(of: "=", with: "")
     }
 
+    /// 计算输入字符串的 SHA-256 哈希并编码为无填充 Base64URL（用于 PKCE `code_challenge`）。
     private static func sha256Base64Url(_ input: String) -> String {
         let digest = SHA256.hash(data: Data(input.utf8))
         return Data(digest).base64EncodedString()
@@ -55,6 +67,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
             .replacingOccurrences(of: "=", with: "")
     }
 
+    /// 读取或初始化持久化于 `UserDefaults` 的开放平台逻辑设备 UUID。
     private static func deviceId() -> String {
         if let existing = UserDefaults.standard.string(forKey: deviceIdKey), !existing.isEmpty {
             return existing
@@ -64,6 +77,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         return created
     }
 
+    /// 构建顶部暗色状态导航栏与清洗过 User-Agent 的授权 `WKWebView`，并启动 PKCE 握手。
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
@@ -118,10 +132,12 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         startPkceInit()
     }
 
+    /// 用户点击顶部「关闭」按钮取消授权。
     @objc private func closeTapped() {
         finish(token: nil, label: nil)
     }
 
+    /// 生成单次 PKCE 凭证并调用 `auth_init` 获取授权页地址，校验前缀安全后在主线程加载授权页面。
     private func startPkceInit() {
         let verifier = Self.randomBase64Url(32)
         let state = Self.randomBase64Url(32)
@@ -164,6 +180,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         }
     }
 
+    /// 拦截回环 `redirect_uri` 跳转，校验 `state` 防重放与防并发后提取 `code` 进入令牌换取流程。
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -190,6 +207,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         Task { await exchange(code) }
     }
 
+    /// 调用 `auth_exchange` 将授权码与 `code_verifier` 换取为用户访问令牌；失败时重置状态并重新发起 PKCE 初始化。
     private func exchange(_ code: String) async {
         do {
             let body: [String: Any] = [
@@ -216,6 +234,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         }
     }
 
+    /// 按用户昵称、手机号、邮箱顺序提取可读的开放平台账号展示名称。
     private func extractLabel(_ user: [String: Any]?) -> String {
         if let idProfile = user?["id_profile"] as? [String: Any],
            let name = idProfile["name"] as? String,
@@ -230,6 +249,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         return "DeepSeek API 账号"
     }
 
+    /// 调用开放平台 `/auth-api/v0/dsh/<method>` 接口并校验 HTTP 2xx、外层 `code == 0` 与业务层 `biz_code == 0`。
     private func postPlatform(_ method: String, body: [String: Any]) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "\(Self.platformOrigin)/auth-api/v0/dsh/\(method)")!)
         request.httpMethod = "POST"
@@ -256,6 +276,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         statusLabel.text = text
     }
 
+    /// 关闭模态授权页并回调 `onResult`；若尚未完成换取令牌则异步补发 `auth_cancel` 清理服务端授权上下文。
     private func finish(token: String?, label: String?, error: String? = nil) {
         // 中途退出时对齐 Android：通知平台取消本次授权
         if !completed, let cancelId = authorizeId, let verifier {

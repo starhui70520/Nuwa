@@ -45,17 +45,68 @@
       input[type='file'] {
         display: none;
       }
+      input[type='url'] {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 6px;
+        margin: 6px 0;
+      }
+      .help {
+        color: #57606a;
+        font-size: 12px;
+        line-height: 1.5;
+        overflow-wrap: anywhere;
+      }
+      .confirm {
+        margin: 8px 0;
+        padding: 10px;
+        border: 1px solid #f0b429;
+        border-radius: 8px;
+        background: #fff8e6;
+        line-height: 1.5;
+        overflow-wrap: anywhere;
+      }
+      .confirm[hidden] {
+        display: none;
+      }
+      .confirm-title {
+        margin-bottom: 4px;
+        font-weight: 600;
+        color: #7c4a03;
+      }
+      .confirm-address {
+        margin: 4px 0;
+        font-weight: 600;
+        color: #1f2329;
+      }
     </style>
   </head>
   <body>
     <h3>Nuwa 历史迁移助手</h3>
     <button id="openDs" class="btn btn-primary">1. 前往 DeepSeek 导出数据</button>
     <button id="pickZip" class="btn">2. 选择本地 .zip 一键推送到 Nuwa</button>
-    <button id="openApp" class="btn">打开本地 Nuwa</button>
-    <input id="fileInput" type="file" accept=".zip" />
-    <div id="status" class="status">
-      在 DeepSeek 网页点击「导出数据」后，若已开启“允许访问文件网址”，插件会自动推送到 Nuwa。
+    <button id="openApp" class="btn">打开 Nuwa</button>
+    <div id="currentApp" class="help"></div>
+    <details>
+      <summary>更改接收地址</summary>
+      <label for="appUrl" class="help">Nuwa 完整页面地址，支持 HTTPS 或本机 HTTP</label>
+      <input id="appUrl" type="url" spellcheck="false" autocomplete="off" />
+      <button id="saveApp" class="btn">确认并授权接收地址</button>
+      <button id="resetApp" class="btn">恢复默认本机地址</button>
+    </details>
+    <div id="confirmPanel" class="confirm" role="alertdialog" aria-labelledby="confirmTitle" hidden>
+      <div id="confirmTitle" class="confirm-title">确认更改接收地址？</div>
+      <div class="help">将手动选择和自动识别的官方 ZIP 发送给以下页面？</div>
+      <div id="confirmAddress" class="confirm-address"></div>
+      <div class="help">文件可能包含全部历史对话和附件。请只授权自己信任的 Nuwa 页面。</div>
+      <button id="confirmGrant" class="btn btn-primary" type="button">确认授权并切换地址</button>
+      <button id="cancelConfirm" class="btn" type="button">取消</button>
     </div>
+    <input id="fileInput" type="file" accept=".zip" />
+    <div id="status" class="status" role="status">
+      开启“允许访问文件网址”后，仅自动推送来自 chat.deepseek.com 的官方导出包。其他来源或超过 512 MiB 的文件可在 Nuwa 中直接导入。
+    </div>
+    <script src="transfer.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>

@@ -1,9 +1,23 @@
+/**
+ * 模块职责：解析并导入 DeepSeek 分享对话链接、裸分享 ID、重定向短链及官方数据导出 ZIP 下载链接，将远端树状消息结构还原为本地 `NativeConversation` 或归档文件。
+ * 调用链与依赖：上游由 `NativeChat` 页面链接导入入口与系统分享接收流程调用；下游依赖 `@kit.NetworkKit`、`@kit.CoreFileKit`、`./NativeRemoteDownload`、`./NativeToolTimeline` 及 `./NativeConversation`。
+ * 核心约束：
+ * 1. 严格限制输入与网络响应边界：单条输入上限 8 KiB（HTML 扫描上限 512 KiB）、分享 JSON 响应上限 64 MiB、消息数上限 20,000、单消息片段上限 512 且文本不超过 2 MiB、重定向最多 6 跳。
+ * 2. 消息图拓扑校验必须拒绝重复 ID、自环、根节点非 `user`、相邻同角色或不可达孤立分支；针对 DeepSeek 部分分享省略未选中中间轮次的特性，自动回溯关联最近异角色前驱节点。
+ * 3. 远端文件下载至 `cacheDir` 临时路径时，除返回给上层流式归档导入器的合法 ZIP（`keep = true`）外，任何重定向跳、HTTP 错误、分享页回退或异常路径必须在 `finally` 中 `unlink` 临时文件，杜绝缓存泄漏。
+ */
 import { common } from '@kit.AbilityKit';
 import { url, util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { NativeConversation, NativeConversationMessage } from './NativeConversation';
-import { buildArchivedNativeTimeline, NativeArchiveTimelineFragment } from './NativeToolTimeline';
+import { NativeAttachment } from './NativeChatAttachments';
+import { safeNativeSourceUrl } from './NativeChatSources';
+import { NativeReadLink } from './NativeReadLinks';
+import {
+  buildArchivedNativeTimeline, NativeArchiveTimelineFragment, NativeArchiveTimelineResult
+} from './NativeToolTimeline';
+import { downloadNativeResponse } from './NativeRemoteDownload';
 import { NativePrefillBlock } from './NativeReplyPrefill';
 
 const SHARE_ENDPOINT = 'https://chat.deepseek.com/api/v0/share/content?share_id=';
@@ -13,7 +27,6 @@ const HTTP_URL_PATTERN = /https?:\/\/[^\s<>"'`）)】》]+/i;
 const MAX_INPUT = 8_192;
 const MAX_HTML_SCAN_INPUT = 512 * 1024;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
-const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 6;
 const MAX_MESSAGES = 20_000;
 const MAX_FRAGMENTS = 512;
@@ -25,6 +38,12 @@ const SHARE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/5
 interface ShareFileEntry {
   file_name?: string;
   name?: string;
+  file_size?: number;
+  size?: number;
+  is_image?: boolean;
+  mime_type?: string;
+  nuwa_exclude_from_memory?: boolean;
+  exclude_from_memory?: boolean;
 }
 
 interface ShareFragment {
@@ -32,6 +51,12 @@ interface ShareFragment {
   content?: string;
   elapsed_secs?: number | null;
   files?: ShareFileEntry[];
+  status?: string;
+  queries?: unknown;
+  results?: unknown;
+  url?: string | null;
+  title?: string | null;
+  pattern?: unknown;
 }
 
 interface ShareRow {
@@ -105,6 +130,7 @@ function tooLarge(): never {
   throw new Error('分享对话过大，无法导入');
 }
 
+/** 从任意文本、DeepSeek 分享 URL（含各子域名 `/share/<id>` 与 `/a/chat/s/<id>`）或裸 ID 中提取合法的分享标识。 */
 export function extractDeepSeekShareId(input: string): string | null {
   if (!input || input.length > MAX_HTML_SCAN_INPUT) {
     return null;
@@ -120,6 +146,7 @@ export function extractDeepSeekShareId(input: string): string | null {
   return null;
 }
 
+/** 从用户输入文本中提取首个 HTTP/HTTPS 链接并剥离尾随中英文标点。 */
 export function extractHttpUrl(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed || trimmed.length > MAX_INPUT) {
@@ -203,6 +230,95 @@ function numberId(value: number | undefined): boolean {
   return Number.isSafeInteger(value) && (value ?? -1) >= 0;
 }
 
+const SHARE_MIME_BY_EXT: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  bmp: 'image/bmp', svg: 'image/svg+xml', heic: 'image/heic', heif: 'image/heif', avif: 'image/avif',
+  pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', json: 'application/json',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+
+function shareFileExt(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+/** FL-51：将分享 `FILE` 片段映射为本地只读附件占位（分享链接不含原件字节与可复用 file_id，ID 一律本地重新生成）。 */
+function sharedAttachmentPlaceholder(entry: ShareFileEntry, time: number): NativeAttachment | undefined {
+  const rawName = typeof entry.file_name === 'string' && entry.file_name.trim().length > 0
+    ? entry.file_name.trim()
+    : (typeof entry.name === 'string' && entry.name.trim().length > 0 ? entry.name.trim() : '');
+  if (!rawName) return undefined;
+  const ext = shareFileExt(rawName);
+  const isImage = typeof entry.is_image === 'boolean' ? entry.is_image :
+    ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'heic', 'heif', 'avif'].indexOf(ext) >= 0;
+  const rawSize = typeof entry.file_size === 'number' ? entry.file_size : Number(entry.file_size ?? entry.size ?? 0);
+  return {
+    id: util.generateRandomUUID(true),
+    name: rawName,
+    size: Number.isFinite(rawSize) && rawSize > 0 ? Math.trunc(rawSize) : 0,
+    isImage: isImage,
+    mimeType: typeof entry.mime_type === 'string' && entry.mime_type.trim().length > 0
+      ? entry.mime_type.trim() : (SHARE_MIME_BY_EXT[ext] ?? 'application/octet-stream'),
+    purpose: 'user_data',
+    createdAt: time,
+    serverId: null,
+    excludeFromMemory: entry.nuwa_exclude_from_memory === true || entry.exclude_from_memory === true,
+    local: false,
+  };
+}
+
+function sharedTimelineResult(raw: Object): NativeArchiveTimelineResult {
+  const row = raw as Record<string, Object>;
+  return {
+    url: typeof row['url'] === 'string' ? row['url'] : null,
+    title: typeof row['title'] === 'string' ? row['title'] : null,
+    signature: typeof row['signature'] === 'string' ? row['signature'] : undefined,
+  };
+}
+
+/**
+ * FL-51：把分享中的 `TOOL_SEARCH`/`TOOL_OPEN`/`TOOL_FIND`/`READ_LINK` 片段归一化为本地归档时间线片段，
+ * 保留查询词、命中来源、打开网页与阅读链接结果，避免导入分享会话后丢失整个搜索/读网页过程。
+ */
+function sharedToolTimelineFragment(fragment: ShareFragment): NativeArchiveTimelineFragment | undefined {
+  const type = typeof fragment.type === 'string' ? fragment.type.toUpperCase() : '';
+  if (type !== 'TOOL_SEARCH' && type !== 'TOOL_OPEN' && type !== 'TOOL_FIND' && type !== 'READ_LINK') {
+    return undefined;
+  }
+  const rawStatus = typeof fragment.status === 'string' ? fragment.status.trim().toUpperCase() : '';
+  const status = rawStatus === 'FAILED' || rawStatus === 'ERROR' ? 'FAILED' : 'FINISHED';
+  const rawResults = Array.isArray(fragment.results) ? fragment.results : [];
+  const results: NativeArchiveTimelineResult[] = [];
+  for (let i = 0; i < rawResults.length && i < 64; i++) {
+    const row = rawResults[i];
+    if (row && typeof row === 'object') results.push(sharedTimelineResult(row as Object));
+  }
+  if (type === 'TOOL_SEARCH') {
+    const rawQueries = Array.isArray(fragment.queries) ? fragment.queries : [];
+    const queries: string[] = [];
+    for (let i = 0; i < rawQueries.length && i < 64; i++) {
+      const query = rawQueries[i];
+      if (typeof query === 'string' && query.trim().length > 0) queries.push(query.trim().slice(0, 1_600));
+    }
+    return { type: 'TOOL_SEARCH', status: status, queries: queries, results: results };
+  }
+  if (type === 'TOOL_OPEN') {
+    return {
+      type: 'TOOL_OPEN', status: status, url: typeof fragment.url === 'string' ? fragment.url : '',
+      title: typeof fragment.title === 'string' ? fragment.title.slice(0, 320) : '',
+    };
+  }
+  if (type === 'TOOL_FIND') {
+    return {
+      type: 'TOOL_FIND', status: status,
+      pattern: typeof fragment.pattern === 'string' ? fragment.pattern.slice(0, 1_600) : '',
+    };
+  }
+  return { type: 'READ_LINK', status: status, results: results };
+}
+
 function normalizedNode(row: ShareRow, role: string, now: number): ShareNode {
   const id = typeof row.message_id === 'number' ? row.message_id : row.id;
   if (id === undefined || !numberId(id)) {
@@ -216,12 +332,14 @@ function normalizedNode(row: ShareRow, role: string, now: number): ShareNode {
   const prefillBlocks: NativePrefillBlock[] = [];
   const response: string[] = [];
   const thoughts: string[] = [];
+  const sharedFiles: NativeAttachment[] = [];
   const raw = Array.isArray(row.fragments) ? row.fragments : [];
   if (raw.length > MAX_FRAGMENTS) {
     return tooLarge();
   }
   let length = 0;
   const fileNames: string[] = [];
+  const time = timestamp(row.inserted_at, now);
   for (const fragment of raw) {
     if (!fragment) {
       continue;
@@ -229,36 +347,43 @@ function normalizedNode(row: ShareRow, role: string, now: number): ShareNode {
     const fragFiles = fragment.files;
     if (role === 'USER' && fragment.type === 'FILE' && Array.isArray(fragFiles)) {
       for (const fo of fragFiles) {
-        const rawFileName = fo ? fo.file_name : undefined;
-        const rawAltName = fo ? fo.name : undefined;
-        const fn = (typeof rawFileName === 'string' && rawFileName.trim().length > 0)
-          ? rawFileName.trim()
-          : (typeof rawAltName === 'string' && rawAltName.trim().length > 0 ? rawAltName.trim() : '');
-        if (fn.length > 0) fileNames.push(fn);
+        if (!fo) continue;
+        const attachment = sharedAttachmentPlaceholder(fo, time);
+        if (!attachment) continue;
+        fileNames.push(attachment.name);
+        sharedFiles.push(attachment);
       }
     }
-    if (typeof fragment.content !== 'string') {
-      continue;
+    // FL-51：助手的搜索/打开网页/页内查找/阅读链接工具片段不带正文 `content`，必须在文本长度门控前归一化保留。
+    if (role === 'ASSISTANT') {
+      const toolFragment = sharedToolTimelineFragment(fragment);
+      if (toolFragment) {
+        fragments.push(toolFragment);
+        continue;
+      }
     }
-    length += fragment.content.length;
-    if (length > MAX_MESSAGE_TEXT) {
-      tooLarge();
+    const rawContent = typeof fragment.content === 'string' ? fragment.content : '';
+    if (rawContent) {
+      length += rawContent.length;
+      if (length > MAX_MESSAGE_TEXT) {
+        tooLarge();
+      }
     }
-    if (role === 'USER' && fragment.type === 'REQUEST') {
-      response.push(fragment.content);
-    } else if (role === 'ASSISTANT' && fragment.content &&
+    if (role === 'USER' && fragment.type === 'REQUEST' && rawContent) {
+      response.push(rawContent);
+    } else if (role === 'ASSISTANT' && rawContent &&
       (fragment.type === 'RESPONSE' || fragment.type === 'THINK' || fragment.type === 'TEMPLATE_RESPONSE')) {
       if (fragment.type === 'RESPONSE') {
-        response.push(fragment.content);
-        prefillBlocks.push({ type: 'text', text: fragment.content });
+        response.push(rawContent);
+        prefillBlocks.push({ type: 'text', text: rawContent });
       } else if (fragment.type === 'THINK') {
-        thoughts.push(fragment.content);
-        prefillBlocks.push({ type: 'thinking', text: fragment.content });
+        thoughts.push(rawContent);
+        prefillBlocks.push({ type: 'thinking', text: rawContent });
       }
       const elapsed = fragment.elapsed_secs;
       fragments.push({
         type: fragment.type,
-        content: fragment.content,
+        content: rawContent,
         elapsed_secs: fragment.type === 'THINK' ?
           (typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null) : undefined,
       });
@@ -271,7 +396,27 @@ function normalizedNode(row: ShareRow, role: string, now: number): ShareNode {
   if (role === 'USER' && content) {
     fragments.push({ type: 'REQUEST', content: content });
   }
-  const time = timestamp(row.inserted_at, now);
+  const readLinks: NativeReadLink[] = [];
+  if (role === 'ASSISTANT') {
+    // FL-51：READ_LINK 片段还原为可续用的阅读链接（URL/标题/签名/正文偏移），与归档导入保持同一数据形态。
+    let responseOffset = 0;
+    for (let index = 0; index < fragments.length; index++) {
+      const item = fragments[index];
+      if (item.type === 'RESPONSE') responseOffset += (item.content ?? '').length;
+      if (item.type !== 'READ_LINK' || !Array.isArray(item.results)) continue;
+      for (let resultIndex = 0; resultIndex < item.results.length; resultIndex++) {
+        const result = item.results[resultIndex];
+        if (typeof result?.signature !== 'string' || !result.signature.trim()) continue;
+        const linkUrl = safeNativeSourceUrl(result.url);
+        if (!linkUrl) continue;
+        readLinks.push({
+          id: `share-${id}-${index}-${resultIndex}`, url: linkUrl,
+          title: typeof result.title === 'string' ? result.title.slice(0, 512) : null,
+          signature: result.signature, offset: responseOffset,
+        });
+      }
+    }
+  }
   const error = role === 'ASSISTANT' && row.status === 'FAILED';
   const message: NativeConversationMessage = {
     id: id.toString(),
@@ -281,6 +426,8 @@ function normalizedNode(row: ShareRow, role: string, now: number): ShareNode {
     reasoning: thoughts.join('\n'),
     createdAt: time,
     status: role === 'ASSISTANT' ? (error ? 'error' : 'done') : undefined,
+    files: role === 'USER' && sharedFiles.length > 0 ? sharedFiles : undefined,
+    readLinks: readLinks.length > 0 ? readLinks : undefined,
     prefillBlocks: role === 'ASSISTANT' &&
       !raw.some((fragment: ShareFragment): boolean => fragment?.type === 'TEMPLATE_RESPONSE') ? prefillBlocks : undefined,
   };
@@ -413,6 +560,7 @@ function buildSession(payload: SharePayload, raw: ShareRow[], now: number,
   };
 }
 
+/** 拉取指定 DeepSeek 分享链接或分享 ID 的远端会话数据，校验业务状态码并重构为不与 `reservedIds` 冲突的 `NativeConversation`。 */
 export async function importNativeShareLink(input: string, reservedIds: Set<string> = new Set<string>()): Promise<NativeConversation> {
   const payload = await fetchShare(parseShareId(input));
   if (payload?.code !== 0 || payload.data?.biz_code !== 0) {
@@ -427,6 +575,7 @@ export async function importNativeShareLink(input: string, reservedIds: Set<stri
   return buildSession(data, data.messages, Date.now(), reservedIds);
 }
 
+/** 统一链接导入结果：单条分享对话（`kind = 'share'`）或已下载至本地缓存待流式恢复的导出归档包（`kind = 'archive'`）。 */
 export interface NativeLinkImportResult {
   kind: 'share' | 'archive';
   session?: NativeConversation;
@@ -438,24 +587,6 @@ interface RemoteDownloadResult {
   finalUrl: string;
   filePath: string;
   size: number;
-}
-
-function headerValue(headers: Object | undefined, targetName: string): string {
-  if (!headers || typeof headers !== 'object') {
-    return '';
-  }
-  const lower = targetName.toLowerCase();
-  const entries = Object.entries(headers as Record<string, Object>);
-  for (let i = 0; i < entries.length; i++) {
-    if (entries[i][0].toLowerCase() === lower) {
-      const value = entries[i][1];
-      if (typeof value === 'string') return value;
-      if (Array.isArray(value) && value.length > 0 && typeof value[0] === 'string') {
-        return value[0] as string;
-      }
-    }
-  }
-  return '';
 }
 
 function resolveRedirectUrl(baseUrl: string, location: string): string {
@@ -473,81 +604,25 @@ async function downloadRemoteUrlToCache(context: common.UIAbilityContext, initia
   let currentUrl = initialUrl;
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
     const tempPath = context.cacheDir + '/nuwa_link_import_' + util.generateRandomUUID(true) + '.bin';
-    const file = await fileIo.open(tempPath, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-    const request = http.createHttp();
-    let totalBytes = 0;
-    let writeFailedMessage: string = '';
-    let redirectLocation = '';
+    let keep = false;
     try {
-      request.on('headersReceive', (headers: Object): void => {
-        const loc = headerValue(headers, 'location');
-        if (loc) {
-          redirectLocation = loc;
-        }
-      });
-      request.on('dataReceive', (chunk: ArrayBuffer): void => {
-        if (writeFailedMessage || chunk.byteLength === 0) return;
-        if (totalBytes + chunk.byteLength > MAX_DOWNLOAD_BYTES) {
-          writeFailedMessage = '导出文件过大，无法导入';
-          try { request.destroy(); } catch {}
-          return;
-        }
-        try {
-          let remaining = chunk;
-          while (remaining.byteLength > 0) {
-            const written = fileIo.writeSync(file.fd, remaining);
-            if (written <= 0) {
-              throw new Error('short write');
-            }
-            remaining = written >= remaining.byteLength ? new ArrayBuffer(0) : remaining.slice(written);
-          }
-          totalBytes += chunk.byteLength;
-        } catch {
-          writeFailedMessage = '保存下载文件失败，请检查设备存储空间';
-          try { request.destroy(); } catch {}
-        }
-      });
-      const status = await request.requestInStream(currentUrl, {
-        method: http.RequestMethod.GET,
-        header: { 'user-agent': SHARE_USER_AGENT },
-        usingCache: false,
-        maxRedirects: 0,
-        connectTimeout: 15000,
-        readTimeout: 60000,
-      });
-      await fileIo.fsync(file.fd).catch(() => {});
-      await fileIo.close(file);
-      request.destroy();
+      const response = await downloadNativeResponse(tempPath, currentUrl, SHARE_USER_AGENT);
+      const status = response.status;
       if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
-        await fileIo.unlink(tempPath).catch(() => {});
-        const nextUrl = resolveRedirectUrl(currentUrl, redirectLocation);
-        if (!nextUrl || hop === MAX_REDIRECT_HOPS) {
+        const nextUrl = resolveRedirectUrl(currentUrl, response.location);
+        if (!/^https?:\/\//i.test(nextUrl) || hop === MAX_REDIRECT_HOPS) {
           throw new Error('链接重定向失败，请检查链接是否有效');
         }
         currentUrl = nextUrl;
-        const redirectedShareId = extractDeepSeekShareId(currentUrl);
-        if (redirectedShareId) {
+        if (extractDeepSeekShareId(currentUrl)) {
           return { status: 200, finalUrl: currentUrl, filePath: '', size: 0 };
         }
         continue;
       }
-      if (writeFailedMessage) {
-        await fileIo.unlink(tempPath).catch(() => {});
-        throw new Error(writeFailedMessage);
-      }
-      return { status, finalUrl: currentUrl, filePath: tempPath, size: totalBytes };
-    } catch (error) {
-      await fileIo.close(file).catch(() => {});
-      try {
-        request.destroy();
-      } catch {
-        // Ignore teardown race.
-      }
-      await fileIo.unlink(tempPath).catch(() => {});
-      if (error instanceof Error && (error.message.includes('重定向') || error.message.includes('过大') || error.message.includes('存储空间'))) {
-        throw new Error(error.message);
-      }
-      throw new Error('链接下载失败，请检查网络或链接是否有效');
+      keep = true;
+      return { status: status, finalUrl: currentUrl, filePath: tempPath, size: response.size };
+    } finally {
+      if (!keep) await fileIo.unlink(tempPath).catch(() => {});
     }
   }
   throw new Error('链接重定向次数过多');
@@ -569,10 +644,9 @@ async function readHeadBytes(path: string, count: number): Promise<Uint8Array> {
 }
 
 /**
- * Unified link importer matching Android v0.1.34:
- * 1. DeepSeek share links (all subdomains, `/share/...` and `/a/chat/s/...`, or bare share ID) -> single chat import;
- * 2. DeepSeek official data export ZIP URLs (e.g. Huawei Cloud OBS signed links) or redirect short links ->
- *    follows redirects, imports share page if redirected to one, or imports ZIP archive incrementally.
+ * 对齐 Android v0.1.34 的统一链接导入入口：
+ * 1. 直接匹配 DeepSeek 全子域分享链接（`/share/...`、`/a/chat/s/...` 或裸分享 ID）时直接拉取单条对话；
+ * 2. 其他 HTTP(S) 链接（如官方数据导出华为云 OBS 签名 ZIP 链接或短链）按跳数受控追踪重定向：若跳向分享链接或返回内嵌分享 ID 的 HTML 则转为单条分享导入，若文件头匹配 ZIP 魔数则交由归档导入器增量恢复。
  */
 export async function importNativeLink(
   context: common.UIAbilityContext,
@@ -613,24 +687,28 @@ export async function importNativeLink(
     throw new Error(`链接下载失败（HTTP ${downloaded.status > 0 ? downloaded.status.toString() : '网络错误'}）`);
   }
 
-  const head = await readHeadBytes(downloaded.filePath, 4);
-  if (isZipMagic(head)) {
-    onStage?.('正在导入对话记录…');
-    return { kind: 'archive', archivePath: downloaded.filePath };
-  }
-
-  if (downloaded.size > 0 && downloaded.size <= 512 * 1024) {
-    const bodyBytes = await readHeadBytes(downloaded.filePath, downloaded.size);
-    const bodyText = util.TextDecoder.create('utf-8').decodeToString(bodyBytes);
-    const embeddedShareId = extractDeepSeekShareId(bodyText);
-    if (embeddedShareId) {
-      await fileIo.unlink(downloaded.filePath).catch(() => {});
-      onStage?.('正在拉取分享对话…');
-      const session = await importNativeShareLink(embeddedShareId, reservedIds);
-      return { kind: 'share', session };
+  let keep = false;
+  try {
+    const head = await readHeadBytes(downloaded.filePath, 4);
+    if (isZipMagic(head)) {
+      onStage?.('正在导入对话记录…');
+      keep = true;
+      return { kind: 'archive', archivePath: downloaded.filePath };
     }
-  }
 
-  await fileIo.unlink(downloaded.filePath).catch(() => {});
-  throw new Error('该链接返回的内容不是有效的 DeepSeek 导出压缩包（ZIP）或分享对话');
+    if (downloaded.size > 0 && downloaded.size <= 512 * 1024) {
+      const bodyBytes = await readHeadBytes(downloaded.filePath, downloaded.size);
+      const bodyText = util.TextDecoder.create('utf-8').decodeToString(bodyBytes);
+      const embeddedShareId = extractDeepSeekShareId(bodyText);
+      if (embeddedShareId) {
+        onStage?.('正在拉取分享对话…');
+        const session = await importNativeShareLink(embeddedShareId, reservedIds);
+        return { kind: 'share', session };
+      }
+    }
+
+    throw new Error('该链接返回的内容不是有效的 DeepSeek 导出压缩包（ZIP）或分享对话');
+  } finally {
+    if (!keep) await fileIo.unlink(downloaded.filePath).catch(() => {});
+  }
 }

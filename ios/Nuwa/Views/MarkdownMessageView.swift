@@ -1,8 +1,16 @@
 import SwiftUI
 import UIKit
 
+/// 模块职责：实现聊天正文的高性能富文本 Markdown 解析与原生 SwiftUI/TextKit 混合渲染引擎（`MarkdownMessageView`），以及消息分支切换器（`BranchSwitcherView`）、全屏缩放看图灯箱（`ImageLightboxOverlay`）与搜索跳转三脉冲高亮蒙层（`SearchParagraphBlinkOverlay`）。
+/// 调用链与依赖：上游由 `ChatView`、`CharacterIMMessageRowView` 与 `ReplyProcessView` 调用；下游依赖 `MarkdownFence`、`LatexParser` / `LatexRendererView`、`WebLinkPolicy`、`SearchTokenizer` 与 `ChatMemoryBudget`。
+/// 核心约束：
+/// 1. 流式前缀增量冻结：流式生成期间通过 `streamPrefixSlots` 缓存空行边界前已闭合稳定的块数组及其精确 UTF-8 字节偏移，后续增量帧仅解析活跃尾部文本，将长文流式解析复杂度从 O(N²) 降至近似 O(1)。
+/// 2. 紧凑指纹与等值短路：每个 `MarkdownBlock` 计算 64-bit FNV-1a `signature`，配合 `MarkdownBlockRowView: Equatable` 确保已闭合段落、表格与代码块在流式刷新和滚动中零重复构建。
+/// 3. 安全链接与联网引用角标：`[citation:N]` 仅在代码块外且落在 `1...searchSources.count` 范围内时重写为 `nuwa-citation://N`（iOS 16+ 由 TextKit 1 `CitationRichTextView` 绘制气泡角标并精确命中，外部 URL 统一经 `WebLinkPolicy.allows` 过滤）。
+
 // MARK: - Cached Rich Markdown Parser (Bulletproof Code Blocks, Inline Code Bubbles, Zero Scroll Jank)
 
+/// 块级 Markdown 语法单元（含稳定顺序 ID、64 位内容哈希签名与是否包含联网引用角标标记）。
 private struct MarkdownBlock: Identifiable {
     enum Kind {
         case heading(level: Int, attributed: AttributedString)
@@ -43,6 +51,7 @@ private final class CachedCodeHighlight: NSObject {
     init(_ value: AttributedString) { self.value = value }
 }
 
+/// 带双级 `NSCache` 与流式已闭合前缀冻结槽位的 Markdown 块级/行内解析缓存引擎。
 private enum MarkdownParseCache {
     static let citationRegex: NSRegularExpression? = try? NSRegularExpression(pattern: "\\[citation:(\\d+)\\]")
     static let inlineOptions = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -389,9 +398,14 @@ private enum MarkdownParseCache {
         return result
     }
 
-    private static func findClosingParenMath(in chars: [Character], from start: Int) -> Int? {
+    private static func findClosingParenMath(in chars: [Character], from start: Int, limit: Int? = nil) -> Int? {
+        let upper = limit ?? chars.count
         var j = start
-        while j + 1 < chars.count {
+        while j + 1 < upper {
+            if chars[j] == "\\" && chars[j + 1] == "\\" {
+                j += 2
+                continue
+            }
             if chars[j] == "\\" && chars[j + 1] == ")" {
                 return j > start ? j : nil
             }
@@ -400,18 +414,54 @@ private enum MarkdownParseCache {
         return nil
     }
 
-    private static func findClosingDollarMath(in chars: [Character], from start: Int) -> Int? {
-        guard start < chars.count, chars[start] != " " && chars[start] != "\t" && chars[start] != "\n" else {
+    private static func findClosingBracketMath(in chars: [Character], from start: Int, limit: Int? = nil) -> Int? {
+        let upper = limit ?? chars.count
+        var j = start
+        while j + 1 < upper {
+            if chars[j] == "\\" && chars[j + 1] == "\\" {
+                j += 2
+                continue
+            }
+            if chars[j] == "\\" && chars[j + 1] == "]" {
+                return j > start ? j : nil
+            }
+            j += 1
+        }
+        return nil
+    }
+
+    private static func findClosingDoubleDollarMath(in chars: [Character], from start: Int, limit: Int? = nil) -> Int? {
+        let upper = limit ?? chars.count
+        var j = start
+        while j + 1 < upper {
+            if chars[j] == "\n" { return nil }
+            if chars[j] == "\\" {
+                j += 2
+                continue
+            }
+            if chars[j] == "$" && chars[j + 1] == "$" {
+                return j > start ? j : nil
+            }
+            j += 1
+        }
+        return nil
+    }
+
+    private static func findClosingDollarMath(in chars: [Character], from start: Int, limit: Int? = nil) -> Int? {
+        let upper = limit ?? chars.count
+        guard start < upper, chars[start] != " " && chars[start] != "\t" && chars[start] != "\n" else {
             return nil
         }
         var j = start
-        while j < chars.count {
+        while j < upper {
             if chars[j] == "\n" { return nil }
             if chars[j] == "\\" {
                 j += 2
                 continue
             }
             if chars[j] == "$" {
+                if j + 1 < upper && chars[j + 1] == "$" { return nil }
+                if j + 1 < upper && chars[j + 1].isASCII && chars[j + 1].isNumber { return nil }
                 if j > start && chars[j - 1] != " " && chars[j - 1] != "\t" {
                     // Reject pure digit currency pairs like "$10 and $20"
                     let inner = String(chars[start..<j])
@@ -530,49 +580,6 @@ private enum MarkdownParseCache {
         return (out, hasCitations)
     }
 
-    private struct FenceInfo {
-        let char: Character
-        let count: Int
-        let language: String
-        let singleLineCode: String?
-    }
-
-    /// Detects opening code fences: ```lang, ````lang, ~~~lang, as well as single-line ```lang code ```.
-    private static func parseOpeningFence(_ trimmed: String) -> FenceInfo? {
-        guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
-        let fencePrefix = trimmed.prefix { $0 == first }
-        guard fencePrefix.count >= 3 else { return nil }
-        let rest = String(trimmed.dropFirst(fencePrefix.count))
-        let closingFence = String(repeating: first, count: fencePrefix.count)
-
-        // Single-line fenced block e.g. ```swift print("hi") ```
-        if rest.hasSuffix(closingFence), rest.count > closingFence.count {
-            let inner = String(rest.dropLast(closingFence.count)).trimmingCharacters(in: .whitespaces)
-            if !inner.isEmpty {
-                let parts = inner.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
-                if parts.count == 2 && parts[0].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "+" || $0 == "#" || $0 == "-" || $0 == "_" }) {
-                    return FenceInfo(char: first, count: fencePrefix.count, language: String(parts[0]), singleLineCode: String(parts[1]))
-                }
-                return FenceInfo(char: first, count: fencePrefix.count, language: "", singleLineCode: inner)
-            }
-        }
-
-        // Standard multi-line opening fence: info string cannot contain backticks for backtick fences
-        if first == "`" && rest.contains("`") {
-            return nil
-        }
-        let info = rest.trimmingCharacters(in: .whitespaces)
-        let lang = info.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
-        return FenceInfo(char: first, count: fencePrefix.count, language: lang, singleLineCode: nil)
-    }
-
-    private static func isClosingFence(_ trimmed: String, char: Character, minCount: Int) -> Bool {
-        guard trimmed.first == char else { return false }
-        let run = trimmed.prefix { $0 == char }
-        guard run.count >= minCount else { return false }
-        return trimmed.dropFirst(run.count).trimmingCharacters(in: .whitespaces).isEmpty
-    }
-
     private static let blockLatexEnvs = [
         "array", "aligned", "align", "align*", "gathered", "gather", "gather*",
         "cases", "dcases", "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "tabular"
@@ -635,7 +642,7 @@ private enum MarkdownParseCache {
             paraBuf.removeAll(keepingCapacity: true)
         }
 
-        func consumeCodeBlock(fence: FenceInfo, startLine: Int) -> Int {
+        func consumeCodeBlock(fence: MarkdownFence.Info, startLine: Int) -> Int {
             if let single = fence.singleLineCode {
                 result.append(MarkdownBlock(
                     id: nextId,
@@ -651,7 +658,7 @@ private enum MarkdownParseCache {
             while cursor < lines.count {
                 let rawLine = lines[cursor]
                 let candidate = rawLine.trimmingCharacters(in: .whitespaces)
-                if isClosingFence(candidate, char: fence.char, minCount: fence.count) {
+                if MarkdownFence.isClosing(candidate, char: fence.char, minCount: fence.count) {
                     cursor += 1
                     break
                 }
@@ -681,25 +688,17 @@ private enum MarkdownParseCache {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
             // 1. Standard fenced code block (``` or ~~~, 3+ chars, including single-line fences)
-            if let fence = parseOpeningFence(trimmed) {
+            if let fence = MarkdownFence.opening(trimmed) {
                 flushParagraph()
                 idx = consumeCodeBlock(fence: fence, startLine: idx)
                 continue
             }
 
-            // 2. Mid-line opening fence without preceding newline (e.g. "示例代码：```python")
-            if let fenceRange = trimmed.range(of: "```"),
-               fenceRange.lowerBound > trimmed.startIndex {
-                let before = String(trimmed[..<fenceRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-                let after = String(trimmed[fenceRange.lowerBound...])
-                if let fence = parseOpeningFence(after) {
-                    if !before.isEmpty && before != "-" && before != "*" && before != "•" && before != ">" {
-                        paraBuf.append(before)
-                    }
-                    flushParagraph()
-                    idx = consumeCodeBlock(fence: fence, startLine: idx)
-                    continue
-                }
+            if let intro = MarkdownFence.afterIntro(trimmed, lines: lines, index: idx) {
+                if !intro.prefix.isEmpty { paraBuf.append(intro.prefix) }
+                flushParagraph()
+                idx = consumeCodeBlock(fence: intro.fence, startLine: idx)
+                continue
             }
 
             // 3. LaTeX / KaTeX block: $$...$$, \[...\], multi-line or standalone \(...\), or bare \begin{array}...\end{array}
@@ -928,16 +927,115 @@ private enum MarkdownParseCache {
         return t.unicodeScalars.allSatisfy { allowed.contains($0) }
     }
 
-    private static func splitTableRow(_ line: String) -> [String] {
-        var s = line.trimmingCharacters(in: .whitespaces)
-        if s.hasPrefix("|") { s.removeFirst() }
-        if s.hasSuffix("|") { s.removeLast() }
-        return s.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    /// 按未转义且不在行内代码或合法闭合数学公式里的 `|` 切表。`\|` 留在单元格内，代码与 `$...$` / `$$...$$` / `\(...\)` / `\[...\]` 里的竖线不另起一列；独立货币 `$12` 与转义 `\$` 不吞列。
+    static func splitTableRow(_ line: String) -> [String] {
+        let chars = Array(line)
+        var begin = 0
+        var end = chars.count
+        while begin < end, chars[begin] == " " || chars[begin] == "\t" { begin += 1 }
+        while end > begin, chars[end - 1] == " " || chars[end - 1] == "\t" { end -= 1 }
+        if begin < end, chars[begin] == "|" { begin += 1 }
+        if end > begin, chars[end - 1] == "|" {
+            var slashes = 0
+            var probe = end - 2
+            while probe >= begin, chars[probe] == "\\" {
+                slashes += 1
+                probe -= 1
+            }
+            if slashes % 2 == 0 { end -= 1 }
+        }
+
+        var cells: [String] = []
+        var cell = ""
+        var inCode = false
+        var codeRun = 0
+        var index = begin
+        while index < end {
+            let ch = chars[index]
+            if ch == "`" {
+                var run = 0
+                var cursor = index
+                while cursor < end, chars[cursor] == "`" {
+                    run += 1
+                    cursor += 1
+                }
+                let ticks = String(repeating: "`", count: run)
+                if !inCode {
+                    inCode = true
+                    codeRun = run
+                } else if run == codeRun {
+                    inCode = false
+                    codeRun = 0
+                }
+                cell.append(ticks)
+                index = cursor
+                continue
+            }
+            if !inCode && ch == "\\" && index + 1 < end {
+                let next = chars[index + 1]
+                if next == "|" {
+                    cell.append("|")
+                    index += 2
+                    continue
+                }
+                if next == "$" || next == "\\" {
+                    cell.append(ch)
+                    cell.append(next)
+                    index += 2
+                    continue
+                }
+                if next == "(", let closeIdx = findClosingParenMath(in: chars, from: index + 2, limit: end) {
+                    cell.append(contentsOf: chars[index..<(closeIdx + 2)])
+                    index = closeIdx + 2
+                    continue
+                }
+                if next == "[", let closeIdx = findClosingBracketMath(in: chars, from: index + 2, limit: end) {
+                    cell.append(contentsOf: chars[index..<(closeIdx + 2)])
+                    index = closeIdx + 2
+                    continue
+                }
+            }
+            if !inCode && ch == "$" {
+                if index + 1 < end && chars[index + 1] == "$" {
+                    if let closeIdx = findClosingDoubleDollarMath(in: chars, from: index + 2, limit: end) {
+                        cell.append(contentsOf: chars[index..<(closeIdx + 2)])
+                        index = closeIdx + 2
+                        continue
+                    }
+                    var cursor = index
+                    while cursor < end, chars[cursor] == "$" {
+                        cell.append("$")
+                        cursor += 1
+                    }
+                    index = cursor
+                    continue
+                }
+                if let closeIdx = findClosingDollarMath(in: chars, from: index + 1, limit: end) {
+                    cell.append(contentsOf: chars[index...closeIdx])
+                    index = closeIdx + 1
+                    continue
+                }
+                cell.append(ch)
+                index += 1
+                continue
+            }
+            if ch == "|" && !inCode {
+                cells.append(cell.trimmingCharacters(in: .whitespaces))
+                cell = ""
+                index += 1
+                continue
+            }
+            cell.append(ch)
+            index += 1
+        }
+        cells.append(cell.trimmingCharacters(in: .whitespaces))
+        return cells
     }
 }
 
 // MARK: - Lightweight Cached Syntax Highlighter for Code Bubbles
 
+/// 面向围栏代码块的轻量级正则语法高亮器（带 `NSCache` 缓存，单块超过 16,000 字符或处于流式活跃尾部时自动跳过高亮以保障帧率）。
 private enum CodeSyntaxHighlighter {
     private static let cache: NSCache<NSString, CachedCodeHighlight> = {
         let c = NSCache<NSString, CachedCodeHighlight>()
@@ -997,12 +1095,19 @@ private enum CodeSyntaxHighlighter {
     }
 }
 
+/// 聊天消息富文本 Markdown 主视图：组织块级间距、流式尾部 210ms 渐显动画、搜索命中段落闪烁定位及底部兜底来源胶囊条。
 struct MarkdownMessageView: View, Equatable {
+    /// 清空 Markdown 块缓存、行内缓存、流式冻结前缀及代码语法高亮缓存（供内存警告时调用）。
     static func purgeRenderCaches() {
         MarkdownParseCache.cache.removeAllObjects()
         MarkdownParseCache.inlineCache.removeAllObjects()
         MarkdownParseCache.purgeStreamingPrefixCache()
         CodeSyntaxHighlighter.purgeCache()
+    }
+
+    /// 按 Markdown 表格切列规则拆分单行单元格（内部测试入口）。
+    nonisolated static func splitTableRow(_ line: String) -> [String] {
+        MarkdownParseCache.splitTableRow(line)
     }
 
     let text: String
@@ -1053,7 +1158,7 @@ struct MarkdownMessageView: View, Equatable {
         if let onTapCitation {
             onTapCitation(index)
         } else if index >= 1 && index <= searchSources.count,
-                  let url = URL(string: searchSources[index - 1].url) {
+                  let url = URL(string: searchSources[index - 1].url), WebLinkPolicy.allows(url) {
             openURL(url)
         }
     }
@@ -1167,7 +1272,7 @@ struct MarkdownMessageView: View, Equatable {
                     HStack(spacing: 6) {
                         ForEach(Array(citations.prefix(8).enumerated()), id: \.offset) { idx, cite in
                             Button {
-                                if let url = URL(string: cite.url) {
+                                if let url = URL(string: cite.url), WebLinkPolicy.allows(url) {
                                     openURL(url)
                                 }
                             } label: {
@@ -1198,6 +1303,7 @@ struct MarkdownMessageView: View, Equatable {
     }
 }
 
+/// 单个 `MarkdownBlock` 的等值短路渲染行：按块类别分发至标题、段落、列表项、引用块、代码气泡、LaTeX 公式、自适应表格或分割线。
 private struct MarkdownBlockRowView: View, Equatable {
     let block: MarkdownBlock
     let fontSize: Double
@@ -1239,7 +1345,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                     lineSpacing: lineSpacing,
                     darkMode: darkMode,
                     onTapCitation: onTapCitation,
-                    onOpenURL: { openURL($0) }
+                    onOpenURL: { if WebLinkPolicy.allows($0) { openURL($0) } }
                 )
             } else {
                 Text(attributed)
@@ -1252,6 +1358,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                             onTapCitation(num)
                             return .handled
                         }
+                        guard WebLinkPolicy.allows(url) else { return .discarded }
                         openURL(url)
                         return .handled
                     })
@@ -1344,6 +1451,7 @@ private struct MarkdownBlockRowView: View, Equatable {
                         onTapCitation(num)
                         return .handled
                     }
+                    guard WebLinkPolicy.allows(url) else { return .discarded }
                     openURL(url)
                     return .handled
                 })
@@ -1361,6 +1469,7 @@ private extension NSAttributedString.Key {
     static let nuwaCitationIndex = NSAttributedString.Key("com.nuwa.citationIndex")
 }
 
+/// 绘制并缓存 DeepSeek/Nuwa 标志性左下微尖角（`2pt`）对话气泡样式的联网引用数字角标图片。
 private enum CitationBubbleRenderer {
     private static let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
@@ -1435,6 +1544,7 @@ private enum CitationBubbleRenderer {
     }
 }
 
+/// 基于显式 TextKit 1（`UITextView(usingTextLayoutManager: false)`）的含引用角标段落视图：将 `nuwa-citation://N` 渲染为上标 `NSTextAttachment` 气泡并通过五点字形包围盒探测实现精准点击响应。
 @available(iOS 16.0, *)
 private struct CitationRichTextView: UIViewRepresentable {
     let attributed: AttributedString
@@ -1568,13 +1678,20 @@ private struct CitationRichTextView: UIViewRepresentable {
                 .foregroundColor: textColor,
                 .paragraphStyle: paragraph,
             ]
+            if let color = run.foregroundColor {
+                attrs[.foregroundColor] = UIColor(color)
+            }
+            if let background = run.backgroundColor {
+                attrs[.backgroundColor] = UIColor(background)
+            }
             if run.inlinePresentationIntent?.contains(.code) == true {
                 attrs[.backgroundColor] = inlineCodeBg
+                attrs[.font] = UIFont.monospacedSystemFont(ofSize: max(12, fontSize * 0.88), weight: .regular)
             }
-            if run.inlinePresentationIntent?.contains(.strikethrough) == true {
+            if run.inlinePresentationIntent?.contains(.strikethrough) == true || run.strikethroughStyle != nil {
                 attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
-            if let link = run.link, link.scheme != "nuwa-citation" {
+            if let link = run.link, WebLinkPolicy.allows(link) {
                 attrs[.link] = link
                 attrs[.foregroundColor] = brandColor
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
@@ -1726,6 +1843,7 @@ private struct ConditionalTextSelection: ViewModifier {
     }
 }
 
+/// 兼容 iOS 16+ 原生 `Grid` 与 iOS 15 `NuwaLegacyGrid` 的横向可滚动斑马纹 Markdown 表格组件。
 private struct MarkdownTableView: View {
     let headers: [AttributedString]
     let rows: [[AttributedString]]
@@ -1808,6 +1926,7 @@ private struct MarkdownTableView: View {
     }
 }
 
+/// 带语言标题栏、一键复制状态反馈与横向滚动等宽代码区的围栏代码块卡片视图。
 private struct CodeBlockView: View {
     let language: String
     let code: String
@@ -1888,6 +2007,7 @@ private struct CodeBlockView: View {
 
 // MARK: - Lightweight In-Scroll Message Controls (Zero Glass Shader Overhead)
 
+/// 消息多分支版本（如 `< 1/2 >`）左右切换胶囊控件（仅在分支数 `> 1` 时渲染，零毛玻璃着色器开销）。
 struct BranchSwitcherView: View {
     let versionInfo: MessageVersionInfo
     let onSelect: (UUID) -> Void

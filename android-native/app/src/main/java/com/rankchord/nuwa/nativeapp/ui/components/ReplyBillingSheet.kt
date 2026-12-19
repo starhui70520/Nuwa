@@ -45,9 +45,17 @@ import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 
 /**
- * Exact 1:1 vector rendition of `IconCoinsOutline16` from chat-demo (`icons.tsx:895-909`):
- * 16×16 viewBox stacked 3-coin cylinder outline.
+ * 模块职责：单轮助手回复 Token 用量计费明细半屏抽屉与三枚叠放硬币线框矢量图标组件。
+ *
+ * 状态流与事件调用链：
+ * - 上游调用方：用户在助手消息底部操作栏点击计费额度徽标时，由 `ChatScreen` 计算 `ReplyBillingEstimate` 并弹出 [ReplyBillingSheet]。
+ * - 展示维度：按高峰/空闲时段费率与模型档位（Pro / Flash），分项列出输入缓存命中、输入缓存未命中、输出三段单价、用量及金额，并展示截止本轮的上下文占用环形图。
+ *
+ * UI线程与排版约束：
+ * - 子树包裹 [NuwaProvideFontScale] 同步应用内字号缩放；金额与 Token 数字启用 `fontFeatureSettings = "tnum"` 等宽表格数字特性对齐小数位。
  */
+
+/** 16x16 视口三枚叠放硬币圆柱线框矢量图标（1:1 还原 Web 端 `IconCoinsOutline16`）。 */
 @Composable
 fun CoinsOutlineIcon(
     tint: Color,
@@ -92,9 +100,7 @@ fun CoinsOutlineIcon(
     }
 }
 
-/**
- * 1:1 native bottom drawer for `ReplyBillingDrawer` (`chat-demo/src/components/messages/ReplyBillingModal.tsx`).
- */
+/** 单轮回复额度消耗与上下文占用估算详情半屏弹窗（1:1 对齐 Web 端 `ReplyBillingDrawer`）。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReplyBillingSheet(

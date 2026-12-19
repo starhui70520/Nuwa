@@ -2,8 +2,13 @@ import Combine
 import SwiftUI
 import UIKit
 
-/// Reusable avatar image backed by RankChord public avatar URL, DeepSeek logo default
-/// when signed in via DeepSeek account, or NuwaLogo fallback (iOS 15.0+).
+/// 模块职责：封装 RankChord 账号体系的 UI 组件族，包含通用圆形头像（`RankChordAvatarImage`）、直连 API 登录/注册/MFA 二步验证表单（`RankChordAuthFormView`）、登录弹窗（`RankChordLoginSheetView`）及个人资料与头像上传弹窗（`RankChordProfileSheetView`）。
+/// 调用链与依赖：被 `OnboardingScreenView`、`SessionDrawerView` 与 `SettingsView` 调用；下游委托 `RankChordAccountService` 完成邮箱验证码、密码登录、TOTP/邮件二步验证、登录后托管密钥引导（`postLoginBootstrap`）以及昵称/头像更新。
+/// 核心约束：
+/// 1. 认证代际取消：监听 `settings.providerGeneration` 与 `settings.rankChordGeneration` 变化，一旦外部切换渠道或登出立即调用 `invalidateLogin()` 取消在途登录任务并清空 MFA 挑战态。
+/// 2. 倒计时生命周期：发送验证码冷却计时器绑定 `.task(id: hasActiveCooldown)`，随冷却归零或视图销毁自动退出，无后台残留 Timer。
+
+/// 支持加载 RankChord 公开头像 URL、DeepSeek 账号默认图标或 NuwaLogo 回退图像的圆形头像组件。
 struct RankChordAvatarImage: View {
     let urlString: String?
     let size: CGFloat
@@ -40,12 +45,13 @@ struct RankChordAvatarImage: View {
     }
 }
 
+/// RankChord 登录方式切换标签（邮箱验证码免密登录/注册 vs 账号密码登录）。
 private enum RankChordAuthTab {
     case email
     case password
 }
 
-/// Reusable direct-API RankChord Account login / register / 2FA form (iOS 15.0+).
+/// 可复用的 RankChord 账号直连登录/注册/MFA 二步验证表单组件。
 struct RankChordAuthFormView: View {
     @ObservedObject var settings: SettingsStore
     var activate: Bool = true
@@ -63,6 +69,7 @@ struct RankChordAuthFormView: View {
     @State private var cooldown = 0
     @State private var sendingCode = false
     @State private var submitting = false
+    @State private var loginTask: Task<Void, Never>?
     @State private var errorText: String?
 
     @State private var mfaChallenge: RankChordMfaChallenge?
@@ -90,6 +97,10 @@ struct RankChordAuthFormView: View {
                 legalFooter
             }
         }
+        .onDisappear { loginTask?.cancel() }
+        .nuwaOnChange(of: tab) { _ in loginTask?.cancel() }
+        .nuwaOnChange(of: settings.providerGeneration) { _ in invalidateLogin() }
+        .nuwaOnChange(of: settings.rankChordGeneration) { _ in invalidateLogin() }
         .task(id: hasActiveCooldown) {
             guard hasActiveCooldown else { return }
             while !Task.isCancelled && (cooldown > 0 || mfaCooldown > 0) {
@@ -179,7 +190,8 @@ struct RankChordAuthFormView: View {
 
             let disabled = submitting || !email.trimmingCharacters(in: .whitespacesAndNewlines).contains("@") || otpCode.count < 6
             Button {
-                Task { await submitEmailLogin() }
+                loginTask?.cancel()
+                loginTask = Task { await submitEmailLogin() }
             } label: {
                 HStack(spacing: 8) {
                     if submitting { ProgressView().tint(.white).controlSize(.small) }
@@ -224,7 +236,8 @@ struct RankChordAuthFormView: View {
 
             let disabled = submitting || identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty
             Button {
-                Task { await submitPasswordLogin() }
+                loginTask?.cancel()
+                loginTask = Task { await submitPasswordLogin() }
             } label: {
                 HStack(spacing: 8) {
                     if submitting { ProgressView().tint(.white).controlSize(.small) }
@@ -323,7 +336,8 @@ struct RankChordAuthFormView: View {
 
             let disabled = submitting || mfaCode.count < 6
             Button {
-                Task { await submitMfa(token: challenge.mfaToken) }
+                loginTask?.cancel()
+                loginTask = Task { await submitMfa(token: challenge.mfaToken) }
             } label: {
                 HStack(spacing: 8) {
                     if submitting { ProgressView().tint(.white).controlSize(.small) }
@@ -363,6 +377,7 @@ struct RankChordAuthFormView: View {
         .padding(.top, 2)
     }
 
+    /// 请求向目标邮箱发送一次性登录/注册验证码并启动服务端返回的冷却倒计时。
     private func sendEmailOtp() async {
         sendingCode = true
         errorText = nil
@@ -376,6 +391,15 @@ struct RankChordAuthFormView: View {
         }
     }
 
+    /// 取消当前进行中的登录请求并重置 MFA 挑战上下文。
+    private func invalidateLogin() {
+        loginTask?.cancel()
+        mfaChallenge = nil
+        mfaCode = ""
+        mfaCooldown = 0
+    }
+
+    /// 校验 6 位邮箱验证码完成登录或自动注册，成功后异步拉起 `postLoginBootstrap` 换取个人托管密钥与签到赠金。
     private func submitEmailLogin() async {
         submitting = true
         errorText = nil
@@ -390,8 +414,9 @@ struct RankChordAuthFormView: View {
             )
             toastHandler?(L10n.t(outcome.isNewUser ? "rcAccountRegisterSuccess" : "rcAccountLoginSuccess", locale: loc))
             onSuccess?()
+            let expected = settings.rankChordGeneration
             Task {
-                await RankChordAccountService.postLoginBootstrap(settings: settings) { giftToast in
+                await RankChordAccountService.postLoginBootstrap(settings: settings, expected: expected) { giftToast in
                     toastHandler?(giftToast)
                 }
             }
@@ -400,6 +425,7 @@ struct RankChordAuthFormView: View {
         }
     }
 
+    /// 提交账号/邮箱与密码登录；若命中二步验证挑战则切入 `mfaChallenge` 视图，若账号未设密码则自动回填邮箱方便切换验证码登录。
     private func submitPasswordLogin() async {
         submitting = true
         errorText = nil
@@ -416,8 +442,9 @@ struct RankChordAuthFormView: View {
             case .authenticated:
                 toastHandler?(L10n.t("rcAccountLoginSuccess", locale: loc))
                 onSuccess?()
+                let expected = settings.rankChordGeneration
                 Task {
-                    await RankChordAccountService.postLoginBootstrap(settings: settings) { giftToast in
+                    await RankChordAccountService.postLoginBootstrap(settings: settings, expected: expected) { giftToast in
                         toastHandler?(giftToast)
                     }
                 }
@@ -436,6 +463,7 @@ struct RankChordAuthFormView: View {
         }
     }
 
+    /// 在 MFA 邮件验证模式下请求发送二步验证邮件验证码。
     private func sendMfaEmailCode(token: String) async {
         sendingCode = true
         errorText = nil
@@ -449,6 +477,7 @@ struct RankChordAuthFormView: View {
         }
     }
 
+    /// 提交 6 位 TOTP 或邮件 MFA 验证码完成登录；若挑战令牌过期或失效则自动退回主登录表单。
     private func submitMfa(token: String) async {
         submitting = true
         errorText = nil
@@ -464,8 +493,9 @@ struct RankChordAuthFormView: View {
             )
             toastHandler?(L10n.t("rcAccountLoginSuccess", locale: loc))
             onSuccess?()
+            let expected = settings.rankChordGeneration
             Task {
-                await RankChordAccountService.postLoginBootstrap(settings: settings) { giftToast in
+                await RankChordAccountService.postLoginBootstrap(settings: settings, expected: expected) { giftToast in
                     toastHandler?(giftToast)
                 }
             }
@@ -479,7 +509,7 @@ struct RankChordAuthFormView: View {
     }
 }
 
-/// Modal sheet wrapper for RankChord login inside SettingsView.
+/// 在 `SettingsView` 内以模态 Sheet 承载 `RankChordAuthFormView` 的登录容器视图，内置独立顶部胶囊 Toast 提示。
 struct RankChordLoginSheetView: View {
     @ObservedObject var settings: SettingsStore
     var onToast: ((String) -> Void)? = nil
@@ -546,7 +576,7 @@ struct RankChordLoginSheetView: View {
     }
 }
 
-/// Profile editor sheet for RankChord Account (nickname + raw-binary avatar upload + account web center link).
+/// RankChord 账号个人资料编辑 Sheet，支持修改昵称、裁剪上传新头像以及跳转网页安全中心。
 struct RankChordProfileSheetView: View {
     @ObservedObject var settings: SettingsStore
     var onToast: ((String) -> Void)? = nil
@@ -680,6 +710,7 @@ struct RankChordProfileSheetView: View {
         }
     }
 
+    /// 提交新昵称至 `RankChordAccountService.updateProfile` 并在成功后关闭弹窗。
     private func saveNickname() async {
         saving = true
         errorText = nil
@@ -693,6 +724,7 @@ struct RankChordProfileSheetView: View {
         }
     }
 
+    /// 将选定头像交由 `RankChordAccountService.uploadAvatar` 压缩上传并弹出更新提示。
     private func uploadSelectedAvatar(_ image: UIImage) async {
         uploadingAvatar = true
         errorText = nil
@@ -706,6 +738,7 @@ struct RankChordProfileSheetView: View {
     }
 }
 
+/// 封装开启正方形编辑裁剪框的系统相册图片选择器（`UIImagePickerController`），用于选取用户自定义头像。
 private struct RankChordPhotoPicker: UIViewControllerRepresentable {
     let onPicked: (UIImage?) -> Void
 

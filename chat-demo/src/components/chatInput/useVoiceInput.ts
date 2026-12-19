@@ -1,3 +1,16 @@
+/**
+ * @file useVoiceInput.ts
+ * @description 多端统一语音输入状态机钩子（模块职责：统一编排 HarmonyOS 原生语音桥接、Android/iOS Capacitor 原生语音识别与 Web `MediaRecorder` + 云端 ASR 转写三条录音识别链路）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`ChatInput.tsx`（绑定语音按钮开关、频谱数据源及光标处转写文本插入回调）。
+ * - 下游依赖：`nativeBridge.ts`（HarmonyOS / Capacitor 语音桥接）、`recorder.ts`（Web 麦克风采集）、`api/speech.ts`（云端 ASR 转写）、`settings.ts` 与 `showToast`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 状态流转：`idle` -> `recording` -> `transcribing` -> `idle`；通过单调递增的 `operationRef` 令牌隔离并发或已取消的异步回调，杜绝过期识别结果串入当前草稿。
+ * - 安全边界：非安全上下文（非 HTTPS / localhost）且无 Harmony 桥接时静态禁用；录音或转写途中一旦检测到鉴权模式、API Key 或服务端点变更，立即自动中止当前会话，防止音频跨账号投递。
+ * - 时长兜底：Web 与原生录音满 `MAX_SECONDS`（120 秒）自动截断并提交转写，Harmony 短语音设置 65 秒完成超时与 8 秒停止收尾超时保护。
+ */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { TranslationMessage } from '../../i18n/index.js'
 import { canUseCloudAsr, transcribe } from '../../services/api/speech.js'
@@ -11,9 +24,11 @@ import {
   type HarmonyAsrEvent,
 } from '../../services/nativeBridge.js'
 import { MAX_SECONDS, startRecording, type Recording } from '../../services/speech/recorder.js'
+import { stopReadAloud } from '../../services/speech/readAloud.js'
 import { getActiveSecret, useSettings } from '../../services/settings.js'
 import { showToast } from '../base/toastState.js'
 
+/** 语音输入三态枚举：空闲 `idle`、采集中 `recording`、云端/本地收尾转写中 `transcribing` */
 export type VoiceInputStatus = 'idle' | 'recording' | 'transcribing'
 
 /**
@@ -34,6 +49,7 @@ const useNativeAsr = (): boolean => {
   return engine === 'native' || !canUseCloudAsr()
 }
 
+/** 将浏览器 `DOMException` 或原生桥接错误对象映射为对应的多语言 Toast 错误键 */
 const describeRecordingError = (error: unknown): TranslationMessage => {
   if (error instanceof DOMException) {
     if (error.name === 'NotAllowedError' || error.name === 'SecurityError') {
@@ -62,6 +78,7 @@ const describeRecordingError = (error: unknown): TranslationMessage => {
   return { key: 'voiceInputFailed' }
 }
 
+/** 将 HarmonyOS 原生语音识别错误码映射为多语言 Toast 错误键 */
 const describeHarmonyAsrError = (code?: HarmonyAsrError): TranslationMessage => {
   if (code === 'permission-denied') {
     return { key: 'voiceInputPermissionDeniedAndroid' }
@@ -77,7 +94,12 @@ const describeHarmonyAsrError = (code?: HarmonyAsrError): TranslationMessage => 
  * 转写中再次点击取消。录满 120 秒自动结束。
  */
 export const useVoiceInput = (onText: (text: string) => void) => {
-  const [status, setStatus] = useState<VoiceInputStatus>('idle')
+  const [status, setStatusState] = useState<VoiceInputStatus>('idle')
+  const statusRef = useRef<VoiceInputStatus>('idle')
+  const setStatus = useCallback((next: VoiceInputStatus) => {
+    statusRef.current = next
+    setStatusState(next)
+  }, [])
   /** 本次录音已录秒数，只在录音中递增 */
   const [seconds, setSeconds] = useState(0)
   const recordingRef = useRef<Recording | null>(null)
@@ -109,7 +131,7 @@ export const useVoiceInput = (onText: (text: string) => void) => {
   const cancel = useCallback(() => {
     cancelOperation()
     setStatus('idle')
-  }, [cancelOperation])
+  }, [cancelOperation, setStatus])
 
   const finish = useCallback(async () => {
     if (harmonyRecognitionRef.current) {
@@ -186,21 +208,24 @@ export const useVoiceInput = (onText: (text: string) => void) => {
         setStatus('idle')
       }
     }
-  }, [cancel])
+  }, [cancel, setStatus])
 
   const toggle = useCallback(async () => {
     const harmonyBridge = getHarmonySpeechBridge()
     if (!harmonyBridge && !AVAILABLE) {
       return
     }
-    if (status === 'recording') {
+    const currentStatus = statusRef.current
+    if (currentStatus === 'recording') {
       await finish()
       return
     }
-    if (status === 'transcribing') {
+    if (currentStatus === 'transcribing') {
       cancel()
       return
     }
+    // 开始录音前必须先停止 TTS 朗读，避免麦克风把正在播放的朗读音频回录进语音输入（FL-26）。
+    stopReadAloud()
     const operation = ++operationRef.current
     setStatus('recording')
     levelRef.current = 0
@@ -363,6 +388,11 @@ export const useVoiceInput = (onText: (text: string) => void) => {
       return
     }
 
+    if (!canUseCloudAsr()) {
+      setStatus('idle')
+      showToast({ key: 'voiceInputSystemUnavailable' })
+      return
+    }
     try {
       const recording = await startRecording(() => {
         if (operationRef.current === operation) {
@@ -381,7 +411,7 @@ export const useVoiceInput = (onText: (text: string) => void) => {
         showToast(describeRecordingError(error))
       }
     }
-  }, [status, finish, cancel])
+  }, [finish, cancel, setStatus])
 
   useEffect(() => {
     if (status !== 'recording') {
@@ -397,6 +427,16 @@ export const useVoiceInput = (onText: (text: string) => void) => {
   }, [status])
 
   useEffect(() => cancelOperation, [cancelOperation])
+
+  // 录音或识别期间切换账号/服务时，不把已录音频投递给新服务。
+  useEffect(() => useSettings.subscribe((state, previous) => {
+    if (
+      state.authMode !== previous.authMode || state.apiKey !== previous.apiKey ||
+      state.apiBaseUrl !== previous.apiBaseUrl || state.apiProtocol !== previous.apiProtocol
+    ) {
+      cancel()
+    }
+  }), [cancel])
 
   /** 当前录音的频谱分析节点，未录音时为 null */
   const getAnalyser = useCallback(() => recordingRef.current?.analyser ?? null, [])

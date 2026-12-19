@@ -69,6 +69,20 @@ import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+/**
+ * 模块职责：Nuwa Android 端核心 Capacitor 原生桥插件（JS 名称 "DeepSeekMigration"），
+ * 统一承载历史导出迁移、DeepSeek 开放平台 PKCE 登录、OEM 多引擎语音识别（ASR）与分句朗读（TTS + 状态栏歌词）、
+ * 应用内 APK 自更新、前台流式生成保活、原生沙盒会话保险库（SessionVault）、64KB 恒定内存流式 ZIP 导出、
+ * 最近相册缩略图读取、外链 Custom Tabs 预热及 RankChord 白名单原生网络代理。
+ * 调用链与依赖：上游由 {@link MainActivity#onCreate} 注册并响应 Web 端 `Capacitor.Plugins.DeepSeekMigration` 调用；
+ * 下游协调 {@link MigrationWebViewActivity}、{@link PlatformAuthActivity}、{@link PendingMigrationExports}、
+ * {@link SessionVault}、{@link StreamKeepAliveService}、{@link OemSpeechHelper}、{@link FlymeLyricsMediaHelper} 与 {@link InAppBrowserHelper}。
+ * 核心约束：
+ * 1. SpeechRecognizer 与 TextToSpeech 的创建、监听与销毁严格收敛于主线程 mainHandler，ASR 遇厂商私有权限拒绝自动拉黑并容灾切换下一候选引擎；
+ * 2. 流式 ZIP 导出（exportZip*）全链路运行于单线程守护执行器 exportZipExecutor，以 64KB 缓冲直写临时分片再流式拷入 MediaStore，避免超大历史整包进内存触发 OOM；
+ * 3. rankChordRequest 严格限制仅允许 HTTPS 协议且主机名精确匹配 account.rankchord.com 或 api.rankai.rankchord.com，禁止跟随重定向且设置响应体字节上限，防止沦为开放 SSRF 代理；
+ * 4. 插件销毁（handleOnDestroy）时必须主动停止保活服务、清理未完成的流式 ZIP 临时文件、释放音频焦点并关闭 ASR/TTS 与通知控制器。
+ */
 @CapacitorPlugin(
     name = "DeepSeekMigration",
     permissions = {
@@ -111,6 +125,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
     private volatile boolean updateDownloading = false;
     private volatile boolean streamKeepAliveActive = false;
 
+    /** 持有单次流式 ZIP 导出会话的输出流、64KB 缓冲压缩流及当前条目打开状态。 */
     private static final class StreamingZipSession {
         final String fileName;
         final String mode;
@@ -161,6 +176,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         return t;
     });
     private final Map<String, StreamingZipSession> activeZipExports = new ConcurrentHashMap<>();
+    /** 拉起内置 DeepSeek 历史导出辅助浏览器 {@link MigrationWebViewActivity}，支持清理旧会话或强制重新导出。 */
     @PluginMethod
     public void openExportBrowser(PluginCall call) {
         boolean clearSession = Boolean.TRUE.equals(call.getBoolean("clearSession", false));
@@ -172,52 +188,48 @@ public class DeepSeekMigrationPlugin extends Plugin {
         call.resolve();
     }
 
+    /** 查询待导入队列中最新就绪的导出 ZIP 元信息（支持排除已暂缓的损坏归档 ID），不会提前删除文件。 */
     @PluginMethod
     public void consumePendingExport(PluginCall call) {
-        SharedPreferences prefs = getContext().getSharedPreferences(
-            MigrationWebViewActivity.PREFS_NAME,
-            Context.MODE_PRIVATE
-        );
-        String path = prefs.getString(MigrationWebViewActivity.KEY_PENDING_PATH, null);
-        String name = prefs.getString(MigrationWebViewActivity.KEY_PENDING_NAME, "deepseek_data.zip");
-
-        JSObject ret = new JSObject();
-        if (path == null) {
-            ret.put("hasPending", false);
+        try {
+            JSArray exclusions = call.getArray("excludeExportIds");
+            Set<String> excluded = new HashSet<>();
+            if (exclusions != null) {
+                for (int i = 0; i < exclusions.length(); i++) {
+                    excluded.add(exclusions.optString(i));
+                }
+            }
+            File file = PendingMigrationExports.latest(getContext(), excluded);
+            JSObject ret = new JSObject();
+            ret.put("hasPending", file != null);
+            if (file != null) {
+                ret.put("exportId", file.getName());
+                ret.put("filePath", file.getAbsolutePath());
+                ret.put("fileName", PendingMigrationExports.displayName(getContext(), file));
+            }
             call.resolve(ret);
-            return;
+        } catch (Exception error) {
+            call.reject("PENDING_EXPORT_READ_FAILED");
         }
-
-        File file = new File(path);
-        if (!file.exists()) {
-            prefs.edit().clear().apply();
-            ret.put("hasPending", false);
-            call.resolve(ret);
-            return;
-        }
-
-        android.util.Log.d("DSAPP_MIGRATION", "consumePendingExport: " + file.getAbsolutePath() + " size=" + file.length());
-        ret.put("hasPending", true);
-        ret.put("filePath", file.getAbsolutePath());
-        ret.put("fileName", name);
-        call.resolve(ret);
     }
 
+    /** 在 Web 端完成 IndexedDB 事务提交后按 exportId + filePath 双重校验确认删除已导入的原生 ZIP 文件。 */
     @PluginMethod
     public void clearPendingExport(PluginCall call) {
-        SharedPreferences prefs = getContext().getSharedPreferences(
-            MigrationWebViewActivity.PREFS_NAME,
-            Context.MODE_PRIVATE
-        );
-        String path = prefs.getString(MigrationWebViewActivity.KEY_PENDING_PATH, null);
-        if (path != null) {
-            //noinspection ResultOfMethodCallIgnored
-            new File(path).delete();
+        try {
+            boolean cleared = PendingMigrationExports.clear(
+                getContext(), call.getString("exportId"), call.getString("filePath")
+            );
+            JSObject ret = new JSObject();
+            ret.put("cleared", cleared);
+            ret.put("hasPending", PendingMigrationExports.latest(getContext()) != null);
+            call.resolve(ret);
+        } catch (Exception error) {
+            call.reject("PENDING_EXPORT_CLEANUP_FAILED");
         }
-        prefs.edit().clear().apply();
-        call.resolve();
     }
 
+    /** 启动 DeepSeek 开放平台 PKCE 授权登录 Activity {@link PlatformAuthActivity}。 */
     @PluginMethod
     public void startPlatformAuth(PluginCall call) {
         Intent intent = new Intent(getContext(), PlatformAuthActivity.class);
@@ -225,6 +237,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         call.resolve();
     }
 
+    /** 一次性读取并清除原生层暂存的开放平台授权令牌与账号名称。 */
     @PluginMethod
     public void consumePendingPlatformAuth(PluginCall call) {
         SharedPreferences prefs = getContext().getSharedPreferences(
@@ -252,6 +265,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** 异步调用开放平台登出接口注销指定的 x-dsh-auth-token（尽力而为，不阻塞前端本地退出）。 */
     @PluginMethod
     public void logoutPlatformAuth(PluginCall call) {
         final String token = call.getString("token", "");
@@ -279,6 +293,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         call.resolve();
     }
 
+    /** 检查或动态申请 RECORD_AUDIO 麦克风运行时权限，返回 { granted: boolean }。 */
     @PluginMethod
     public void ensureMicrophonePermission(PluginCall call) {
         boolean granted = ContextCompat.checkSelfPermission(
@@ -308,6 +323,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** 启动原生连续语音识别：按 OEM 品牌排序候选引擎并支持静音断句自动续听与失败热切换。 */
     @PluginMethod
     public void startSpeechRecognition(PluginCall call) {
         final String locale = call.getString("locale", "zh-CN");
@@ -348,6 +364,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 使用指定候选 RecognitionService 组件初始化识别器并挂载音量 RMS、增量文本、断句续听及容灾切换监听。 */
     private void startRecognizerWithCandidate(final ComponentName candidate, final PluginCall initialCall) {
         if (!speechActive) {
             if (initialCall != null) {
@@ -514,6 +531,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }
     }
 
+    /** 当前语音识别引擎不可用或拒绝连接时，切换至黑名单之外的下一个最高分候选引擎；全部耗尽时回报 UNAVAILABLE。 */
     private void tryNextAsrCandidate(final PluginCall initialCall, final Exception lastError) {
         destroySpeechRecognizerInternal();
         if (!speechActive) {
@@ -556,6 +574,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }, delayMs);
     }
 
+    /** 停止语音识别并等待最终识别片段回调（最长 900ms 超时兜底），返回拼接后的完整文本。 */
     @PluginMethod
     public void stopSpeechRecognition(PluginCall call) {
         mainHandler.post(() -> {
@@ -585,6 +604,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 立即取消正在进行的语音识别会话并丢弃全部已累积文本。 */
     @PluginMethod
     public void cancelSpeechRecognition(PluginCall call) {
         mainHandler.post(() -> {
@@ -606,6 +626,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 宿主恢复前台时：若流式保活标志仍处于激活态，重新确保前台保活服务与屏幕常亮策略生效。 */
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
@@ -625,6 +646,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }
     }
 
+    /** 插件销毁生命周期：关闭流式保活服务、清理未完成 ZIP 会话、销毁 ASR/TTS 实例并释放音频焦点与媒体通知。 */
     @Override
     protected void handleOnDestroy() {
         streamKeepAliveActive = false;
@@ -702,6 +724,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }
     }
 
+    /** 读取当前 Android 安装包的版本号（versionName 与 versionCode）。 */
     @PluginMethod
     public void getAppVersion(PluginCall call) {
         try {
@@ -721,6 +744,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }
     }
 
+    /** 下载应用更新 APK（支持最多 6 跳重定向与进度事件推送）并通过 FileProvider 调起系统安装器；缺少未知来源安装权限时引导跳转系统设置。 */
     @PluginMethod
     public void downloadAndInstallApk(PluginCall call) {
         String downloadUrl = call.getString("url");
@@ -797,10 +821,10 @@ public class DeepSeekMigrationPlugin extends Plugin {
                     partFile.delete();
                 }
 
+                long downloaded = 0L;
                 try (InputStream in = conn.getInputStream();
                      FileOutputStream out = new FileOutputStream(partFile)) {
                     byte[] buffer = new byte[16384];
-                    long downloaded = 0L;
                     int lastPercent = -1;
                     long lastEmitMs = 0L;
                     int read;
@@ -822,6 +846,14 @@ public class DeepSeekMigrationPlugin extends Plugin {
                         }
                     }
                     out.flush();
+                }
+
+                if (totalBytes > 0 && downloaded != totalBytes) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    throw new java.io.IOException(
+                        "Incomplete APK download (" + downloaded + "/" + totalBytes + " bytes)"
+                    );
                 }
 
                 if (targetFile.exists()) {
@@ -860,6 +892,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }).start();
     }
 
+    /** 动态切换宿主状态栏与导航栏的深色/浅色外观。 */
     @PluginMethod
     public void setSystemBarsStyle(PluginCall call) {
         final boolean dark = Boolean.TRUE.equals(call.getBoolean("dark", false));
@@ -871,6 +904,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 开启或关闭 AI 流式回复期间的前台服务保活、短时唤醒锁与 WebView 渲染高优先级保护。 */
     @PluginMethod
     public void setStreamKeepAlive(PluginCall call) {
         final boolean active = Boolean.TRUE.equals(call.getBoolean("active", false));
@@ -891,6 +925,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 将指定会话的最新 JSON 异步合并写入原生沙盒保险库 {@link SessionVault}。 */
     @PluginMethod
     public void vaultSaveSession(PluginCall call) {
         String id = call.getString("id", "");
@@ -901,31 +936,36 @@ public class DeepSeekMigrationPlugin extends Plugin {
         call.resolve();
     }
 
+    /** 从原生沙盒保险库同步删除单个已移除会话的镜像文件，失败时明确 reject 供前端保留待清理标记。 */
     @PluginMethod
     public void vaultDeleteSession(PluginCall call) {
         final String id = call.getString("id", "");
-        new Thread(() -> {
-            try {
-                if (id != null && !id.trim().isEmpty()) {
-                    SessionVault.getInstance(getContext()).deleteSync(id);
-                }
-            } catch (Throwable ignored) {
-            }
-            mainHandler.post(call::resolve);
-        }).start();
+        runVaultDelete(call, () -> SessionVault.getInstance(getContext()).deleteSync(id));
     }
 
+    /** 清空原生沙盒保险库中的全部会话镜像文件。 */
     @PluginMethod
     public void vaultClearSessions(PluginCall call) {
+        runVaultDelete(call, () -> SessionVault.getInstance(getContext()).clearSync());
+    }
+
+    private void runVaultDelete(PluginCall call, java.util.concurrent.Callable<Boolean> delete) {
         new Thread(() -> {
             try {
-                SessionVault.getInstance(getContext()).clearSync();
-            } catch (Throwable ignored) {
+                if (Boolean.TRUE.equals(delete.call())) {
+                    JSObject result = new JSObject();
+                    result.put("deleted", true);
+                    mainHandler.post(() -> call.resolve(result));
+                    return;
+                }
+            } catch (Exception ignored) {
+                // 明确回报失败，交给 Web 端保留删除标记并重试。
             }
-            mainHandler.post(call::resolve);
+            mainHandler.post(() -> call.reject("Vault cleanup failed"));
         }).start();
     }
 
+    /** 列举原生沙盒保险库中当前存留的全部会话安全键 ID。 */
     @PluginMethod
     public void vaultListSessionIds(PluginCall call) {
         new Thread(() -> {
@@ -943,6 +983,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }).start();
     }
 
+    /** 按会话 ID 从原生沙盒保险库读取 GZIP 解压后的会话 JSON 字符串（用于 IndexedDB 丢失后的冷启动恢复）。 */
     @PluginMethod
     public void vaultReadSession(PluginCall call) {
         final String id = call.getString("id", "");
@@ -963,6 +1004,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }).start();
     }
 
+    /** 查询当前设备品牌、ROM 标签、生效的 ASR/TTS 语音引擎名称以及内嵌浏览器模式信息。 */
     @PluginMethod
     public void getSpeechEngineInfo(PluginCall call) {
         OemSpeechHelper.Brand brand = OemSpeechHelper.detectBrand();
@@ -1010,6 +1052,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** 预热即将展示在消息中的最多 5 个外部链接（委托 {@link InAppBrowserHelper} 执行连接与 Custom Tabs 预热）。 */
     @PluginMethod
     public void prepareExternalUrls(PluginCall call) {
         JSArray arr = call.getArray("urls");
@@ -1032,6 +1075,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         call.resolve();
     }
 
+    /** 使用应用内 Custom Tabs / 小米 MiCT 打开外部 http(s) 网页链接。 */
     @PluginMethod
     public void openExternalUrl(PluginCall call) {
         final String url = call.getString("url", "");
@@ -1044,6 +1088,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 校验纯数字群号（5-15 位）后通过 mqqapi Scheme 调起手机 QQ 打开指定群资料卡。 */
     @PluginMethod
     public void openQQGroup(PluginCall call) {
         final String rawGroup = call.getString("groupNumber", "");
@@ -1076,6 +1121,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 跳转系统 TTS 语音合成设置页（不兼容特定 Action 的 ROM 自动回退至系统主设置页）。 */
     @PluginMethod
     public void openSystemTtsSettings(PluginCall call) {
         try {
@@ -1093,6 +1139,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         call.resolve();
     }
 
+    /** 按句子切分文本并调用原生 TextToSpeech 队列朗读，同步申请音频焦点并联动锁屏媒体卡片与 Flyme 状态栏歌词。 */
     @PluginMethod
     public void speakText(PluginCall call) {
         final String rawText = call.getString("text", "");
@@ -1154,6 +1201,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         ));
     }
 
+    /** 立即停止当前原生 TTS 朗读，释放音频焦点并清除朗读通知栏/状态栏歌词。 */
     @PluginMethod
     public void stopSpeaking(PluginCall call) {
         mainHandler.post(() -> {
@@ -1175,6 +1223,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 供前端云端 TTS 播放期间主动更新通知栏媒体卡片与 Flyme 状态栏实时朗读字幕。 */
     @PluginMethod
     public void updateReadAloudNotification(PluginCall call) {
         final String line = call.getString("line", "");
@@ -1186,6 +1235,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 清除通知栏朗读媒体卡片与状态栏歌词。 */
     @PluginMethod
     public void clearReadAloudNotification(PluginCall call) {
         mainHandler.post(() -> {
@@ -1537,6 +1587,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         return cjkOrPunct ? (prev + next) : (prev + " " + next);
     }
 
+    /** 校验分享 ID 格式（4-64 位字母数字下划线连字符）并在原生层拉取 DeepSeek 公开分享对话 JSON，绕过 WebView CORS 限制。 */
     @PluginMethod
     public void fetchShareContent(PluginCall call) {
         final String shareId = call.getString("shareId", "").trim();
@@ -1583,6 +1634,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }).start();
     }
 
+    /** 在原生层追踪最多 6 跳重定向并下载远程导出归档文件至缓存目录，返回状态码、本地路径、文件名与最终 URL。 */
     @PluginMethod
     public void downloadRemoteFile(PluginCall call) {
         final String rawUrl = call.getString("url", "").trim();
@@ -1650,18 +1702,22 @@ public class DeepSeekMigrationPlugin extends Plugin {
                     } catch (Exception ignored) {
                     }
                 }
-                java.io.File outFile = new java.io.File(getContext().getCacheDir(), "link_import_latest.zip");
+                java.io.File outFile = new java.io.File(
+                    getContext().getCacheDir(),
+                    "link_import_" + java.util.UUID.randomUUID() + ".zip"
+                );
                 java.io.InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
                 if (stream != null) {
-                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile)) {
+                    try (java.io.InputStream in = stream;
+                         java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile)) {
                         byte[] buf = new byte[16384];
                         int read;
-                        while ((read = stream.read(buf)) != -1) {
+                        while ((read = in.read(buf)) != -1) {
                             fos.write(buf, 0, read);
                         }
                     }
-                    stream.close();
                 } else if (outFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
                     outFile.delete();
                 }
                 JSObject ret = new JSObject();
@@ -1681,6 +1737,27 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }).start();
     }
 
+    /** 清理 {@link #downloadRemoteFile} 生成的缓存临时文件（仅允许删除 cacheDir 下 link_import_<UUID>.zip）。 */
+    @PluginMethod
+    public void cleanupRemoteFile(PluginCall call) {
+        String rawPath = call.getString("filePath", "");
+        if (rawPath != null && !rawPath.trim().isEmpty()) {
+            try {
+                File cacheDir = getContext().getCacheDir().getCanonicalFile();
+                File target = new File(rawPath.trim()).getCanonicalFile();
+                if (cacheDir.equals(target.getParentFile())
+                    && target.getName().matches("^link_import_[0-9a-fA-F-]{36}\\.zip$")
+                    && target.isFile()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    target.delete();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        call.resolve();
+    }
+
+    /** 将 Base64 编码的小型导出文件保存至系统公共「Download/Nuwa」目录（Android 10+ MediaStore）或拉起系统分享面板。 */
     @PluginMethod
     public void saveFileToDocuments(PluginCall call) {
         String rawName = call.getString("name", "");
@@ -1791,6 +1868,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }).start();
     }
 
+    /** 开启单线程流式 ZIP 导出会话，清理超过 2 小时的孤儿 .zip.part 分片并返回唯一 exportId。 */
     @PluginMethod
     public void exportZipBegin(PluginCall call) {
         String rawName = call.getString("name", "nuwa-history.zip");
@@ -1835,6 +1913,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 在指定流式 ZIP 会话中打开新条目（可按条目类型切换快速压缩或零压缩级别）。 */
     @PluginMethod
     public void exportZipOpenEntry(PluginCall call) {
         final String exportId = call.getString("exportId", "");
@@ -1868,6 +1947,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 向当前打开的流式 ZIP 条目追加写入 UTF-8 文本分块或 Base64 二进制分块。 */
     @PluginMethod
     public void exportZipWriteChunk(PluginCall call) {
         final String exportId = call.getString("exportId", "");
@@ -1900,6 +1980,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 关闭流式 ZIP 会话中当前处于打开状态的条目。 */
     @PluginMethod
     public void exportZipCloseEntry(PluginCall call) {
         final String exportId = call.getString("exportId", "");
@@ -1925,6 +2006,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 完成流式 ZIP 归档尾部写入并以 64KB 恒定缓冲提交至 MediaStore Download/Nuwa 或调起系统分享面板。 */
     @PluginMethod
     public void exportZipFinish(PluginCall call) {
         final String exportId = call.getString("exportId", "");
@@ -2031,6 +2113,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         });
     }
 
+    /** 中止流式 ZIP 导出会话并静默关闭、删除未完成的临时 .zip.part 文件。 */
     @PluginMethod
     public void exportZipAbort(PluginCall call) {
         final String exportId = call.getString("exportId", "");
@@ -2069,6 +2152,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         ) == PackageManager.PERMISSION_GRANTED;
     }
 
+    /** 读取系统相册最近最多 30 张照片的 JPEG 压缩缩略图（兼容 Android 13/14 媒体细粒度授权）。 */
     @PluginMethod
     public void getRecentPhotos(PluginCall call) {
         boolean requestPermission = Boolean.TRUE.equals(call.getBoolean("requestPermission", true));
@@ -2196,6 +2280,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }
     }
 
+    /** 按 MediaStore 图片 ID 读取原图字节并编码为 Base64 返回前端（单张上限 24MB 防止桥传输 OOM）。 */
     @PluginMethod
     public void readRecentPhoto(PluginCall call) {
         String idStr = call.getString("id", "");
@@ -2259,6 +2344,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }).start();
     }
 
+    /** 返回去重拼接制造商与型号后的可读 Android 设备展示名称。 */
     @PluginMethod
     public void getDeviceDisplayName(PluginCall call) {
         String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER.trim() : "";
@@ -2280,6 +2366,10 @@ public class DeepSeekMigrationPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /**
+     * 执行受严格域名白名单（仅限 HTTPS account.rankchord.com 与 api.rankai.rankchord.com）约束的原生 HTTP 请求，
+     * 绕过 WebView CORS 限制并支持二进制 Base64 请求体/响应体（最大 12MB 二进制或 2MB 文本截断保护）。
+     */
     @PluginMethod
     public void rankChordRequest(PluginCall call) {
         final String urlStr = call.getString("url", "");
@@ -2411,6 +2501,7 @@ public class DeepSeekMigrationPlugin extends Plugin {
         }).start();
     }
 
+    /** 在主线程向宿主 Capacitor WebView 注入一段事件派发 JavaScript。 */
     private void emitWebEvent(final String script) {
         if (getBridge() != null && getBridge().getWebView() != null) {
             mainHandler.post(() -> {

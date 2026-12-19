@@ -1,3 +1,15 @@
+/**
+ * @file CodeBlock.tsx
+ * @description Markdown 围栏代码块与 Mermaid 图表容器组件（模块职责：提供按需懒加载的 Prism 语法高亮、一键复制代码顶栏、以及 `mermaid` 代码块的图表/源码双视图切换）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`MarkdownAstRenderer.tsx`（处理 `node.type === 'code'` 块级 AST 节点）。
+ * - 下游依赖：`services/markdown/highlight.js`（Prism 语言包动态加载器）、`MermaidDiagram`、`copyText` 剪贴板工具、`isLowPerfDevice` 设备性能分级与 `showToast`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 性能保护阈值：流式生成阶段（`loading === true`）超过 6000 字符（低性能设备 1200 字符），或静止态超过 65536 字符（低性能设备 32768 字符）时跳过同步 `Prism.highlight`，退化为纯文本 `<pre>` 直出以防主线程卡顿，流式结束后在上限内自动补齐高亮。
+ * - Mermaid 切换按钮组采用 `aria-pressed` 暴露当前激活视图（图表或源码）。
+ */
 import { useTranslate } from '../../i18n/index.js'
 import { memo, useEffect, useMemo, useReducer, useState } from 'react'
 import Prism from 'prismjs'
@@ -70,9 +82,13 @@ const CodeInfoRow = ({
   )
 }
 
+/** 低性能设备在流式输出期间启用实时语法高亮的最大字符数上限 */
 const STREAMING_HIGHLIGHT_LIMIT_LOW = 1200
+/** 常规设备在流式输出期间启用实时语法高亮的最大字符数上限 */
 const STREAMING_HIGHLIGHT_LIMIT_NORMAL = 6000
+/** 低性能设备静态代码块允许执行语法高亮的绝对字符数上限 */
 const MAX_HIGHLIGHT_CHARS_LOW = 32_768
+/** 常规设备静态代码块允许执行语法高亮的绝对字符数上限 */
 const MAX_HIGHLIGHT_CHARS_NORMAL = 65_536
 
 /** 代码块：语言包按需加载，不支持、尚未加载或流式超大代码块按纯文本直出，结束后再高亮 */
@@ -101,10 +117,12 @@ export const CodeBlock = memo(function CodeBlock({
       return
     }
     let unmounted = false
-    loadHighlight(lang).then(() => {
+    void loadHighlight(lang).then(() => {
       if (!unmounted) {
         rerender()
       }
+    }).catch(() => {
+      // 语言包加载失败时保留代码原文，之后挂载时可重新加载。
     })
     return () => {
       unmounted = true

@@ -1,3 +1,12 @@
+/**
+ * 模块职责：会话历史备份导出（全量/单会话/多选批量/自选轮次节选 ZIP 或 Markdown）、增量合并导入入口、全量清空及 iOS iCloud Drive 自动快照备份编排。
+ * 调用链与依赖：被 `App.tsx`、侧边栏会话菜单、多选操作栏、设置页「数据管理」及 `migrationBridge.ts` 调用；协调 `sessionStore.ts`、`chat/db.ts`、`history/operations.ts`、`history/exportArchive.ts`、`history/importArchive.ts` 与 `nativeBridge.ts`。
+ * 核心约束：
+ * - 所有导出任务均排入 `historyOperations.run` 串行队列，快照阶段（`captureExport`）仅驻留当前在途未落盘会话与待写 Blob 引用，其余已持久化会话与大附件均按异步生成器逐条流式读取；
+ * - Android 全量/会话 ZIP 导出优先走 `exportArchiveToNativeAndroid` 原生流式分片落盘，彻底避免 WebView 内存拼接大 Blob 引发 OOM；仅完整本机保存（`!snapshot && mode === 'save'`）才包含文档原件与 Nuwa 记忆压缩块，分享归档与自动云备份仅附带图片原件且永不导出任何账号密钥；
+ * - `importHistory` 通过 `importRunning` 与 `store.importingHistory` 双重互斥拒绝并发重入，先执行 `checkArchiveFormat` 预检通过后再流式入暂存库合并，预检失败不打断当前在途流式对话；
+ * - `maybeAutoBackupToIcloud` 仅在 iOS 原生端开启开关、距离上次成功满 1 小时且内存摘要列表已完整覆盖 IndexedDB 全部持久化记录时才覆写 `deepseek_data-latest.zip`，严防冷启动半截列表覆盖完整云备份。
+ */
 import { formatDate } from '../../utils/format.js'
 import { createId } from '../../utils/id.js'
 import { DeepSeekMigration, isNativeAndroid, isNativeIos } from '../nativeBridge.js'
@@ -5,19 +14,18 @@ import { useSettings } from '../settings.js'
 import { getVisibleMessages } from './branches.js'
 import * as db from './db.js'
 import { getContextRounds, getReplyText } from './reply.js'
-import { mergeHistory, replaceHistory, setImportProgress, useChatStore } from './store.js'
-import type { Message, Session } from './types.js'
+import {
+  importPreparedHistory,
+  requireHistoryReady,
+  pendingSessionSnapshot,
+  replaceHistory,
+  setImportProgress,
+  useChatStore,
+} from './sessionStore.js'
+import { historyOperations } from './history/operations.js'
+import { toSessionSummary, type Message, type Session } from './types.js'
 
 export { BackupError } from './history/errors.js'
-
-// 导入、导出与全部删除串行处理，避免读取归档时数据被清空或两个替换事务交错。
-let backupQueue: Promise<unknown> = Promise.resolve()
-
-const enqueueBackup = <T>(run: () => Promise<T>): Promise<T> => {
-  const task = backupQueue.then(run)
-  backupQueue = task.catch(() => {})
-  return task
-}
 
 const backupFileName = (date: Date) => `deepseek_data-${formatDate(date)}.zip`
 
@@ -30,28 +38,75 @@ const sanitizeExportTitle = (title: string): string => {
   return cleaned || 'session'
 }
 
+/** 只保留已加载的会话与待写 Blob 的引用。已落盘的原件仍分两阶段按需读取。 */
+const captureExport = (
+  selected?: ReadonlySet<string>,
+  sessions = useChatStore.getState().sessions
+) => {
+  const { sessionCache, streaming, compacting } = useChatStore.getState()
+  // The store replaces its summary array on edits. Keeping that snapshot avoids
+  // building a second 300k-key directory for every full export.
+  const summaries = selected ? sessions.filter((row) => selected.has(row.id)) : sessions
+  const cached = new Map<string, Session>()
+  const originals = new Map<string, Blob>()
+  const snapshot = (id: string) => {
+    const pending = pendingSessionSnapshot(id)
+    // 仅保留本页未写完的版本。普通缓存可能在另一页编辑或删除后过期。
+    const local = pending || Object.hasOwn(streaming, id) || Object.hasOwn(compacting, id)
+    const session = local && Object.hasOwn(sessionCache, id) ? sessionCache[id] : pending?.session
+    if (session) {
+      cached.set(id, session)
+    }
+    for (const file of pending?.files ?? []) {
+      originals.set(file.id, file.blob)
+    }
+  }
+  if (selected) {
+    for (const id of selected) {
+      snapshot(id)
+    }
+  } else {
+    for (const summary of summaries) {
+      snapshot(summary.id)
+    }
+  }
+  const readSession = async (
+    id: string,
+    summary = summaries.find((row) => row.id === id)
+  ): Promise<Session> => {
+    const session = cached.get(id) ?? (await db.loadSession(id))
+    if (!session) {
+      throw new Error('History session disappeared during export')
+    }
+    return summary && cached.has(id)
+      ? { ...session, ...toSessionSummary(summary), pinnedAt: summary.pinnedAt }
+      : session
+  }
+  async function* readSessions(): AsyncGenerator<Session> {
+    if (selected && selected.size !== summaries.length) {
+      throw new Error('Selected session disappeared during export')
+    }
+    for (const summary of summaries) {
+      yield await readSession(summary.id, summary)
+    }
+  }
+  return { summaries, originals, readSession, readSessions }
+}
+
 /** 导出单个会话及其图片为标准 ZIP 归档，可再次导入到任意端。 */
-export const exportSession = (sessionId: string): Promise<{ name: string; blob: Blob }> =>
-  enqueueBackup(async () => {
-    const { sessions, sessionCache } = useChatStore.getState()
-    const summary = sessions.find((s) => s.id === sessionId)
-    const loaded = Object.hasOwn(sessionCache, sessionId)
-      ? sessionCache[sessionId]
-      : await db.loadSession(sessionId)
-    if (!loaded) {
-      throw new Error(`History session not found during export: ${sessionId}`)
-    }
-    const merged: Session = summary ? { ...loaded, ...summary } : loaded
-    async function* readSingle(): AsyncGenerator<Session> {
-      yield merged
-    }
+export const exportSession = (sessionId: string): Promise<{ name: string; blob: Blob }> => {
+  return historyOperations.run(async () => {
+    const source = captureExport(new Set([sessionId]))
+    const merged = await source.readSession(sessionId)
     const { exportArchive } = await import('./history/exportArchive.js')
     const now = new Date()
-    const blob = await exportArchive(readSingle())
+    const blob = await exportArchive([merged], source.originals)
     const safeTitle = sanitizeExportTitle(merged.title)
     return { name: `nuwa-${safeTitle}-${formatDate(now)}.zip`, blob }
   })
+}
 
+/** 导出文件的投递目标模式：`share` 调起系统分享面板，`save` 直接保存至本机下载/文档目录。 */
 export type ExportDestination = 'share' | 'save'
 
 /** 跨端保存或分享导出的文件（Android 支持系统分享 / 写入 Download/Nuwa，iOS 支持系统分享 / 文件保存，Web 支持分享或下载）。 */
@@ -71,7 +126,11 @@ export const saveExportArchive = async (
   const mime = name.toLowerCase().endsWith('.md')
     ? 'text/markdown;charset=utf-8'
     : 'application/zip'
-  if (mode === 'share' && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+  if (
+    mode === 'share' &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function'
+  ) {
     const file = new File([blob], name, { type: mime })
     if (typeof navigator.canShare !== 'function' || navigator.canShare({ files: [file] })) {
       await navigator.share({ files: [file], title: name })
@@ -87,39 +146,37 @@ export const saveExportArchive = async (
   return {}
 }
 
-const exportSessionList = (
-  readSessions: () => AsyncGenerator<Session>,
+const writeSessionList = async (
+  snapshot: Pick<ReturnType<typeof captureExport>, 'readSessions' | 'originals'> | undefined,
   fileName: string,
   mode: ExportDestination
-): Promise<{ savedPath?: string }> =>
-  enqueueBackup(async () => {
-    if (isNativeAndroid()) {
-      const { exportArchiveToNativeAndroid } = await import('./history/exportArchive.js')
-      return exportArchiveToNativeAndroid(readSessions(), fileName, mode)
-    }
-    const { exportArchive } = await import('./history/exportArchive.js')
-    const blob = await exportArchive(readSessions())
-    return saveExportArchive(fileName, blob, mode)
-  })
+): Promise<{ savedPath?: string }> => {
+  const source = snapshot ?? (await captureCompleteHistory())
+  if (isNativeAndroid()) {
+    const { exportArchiveToNativeAndroid } = await import('./history/exportArchive.js')
+    return exportArchiveToNativeAndroid(
+      source.readSessions(),
+      fileName,
+      mode,
+      source.originals,
+      !snapshot && mode === 'save'
+    )
+  }
+  const { exportArchive } = await import('./history/exportArchive.js')
+  const blob = await exportArchive(
+    source.readSessions(),
+    source.originals,
+    !snapshot && mode === 'save'
+  )
+  return saveExportArchive(fileName, blob, mode)
+}
 
 /** 导出全部历史对话（Android 走原生流式落盘彻底规避 OOM 闪退；iOS/Web 沿用 Blob 保存/分享） */
 export const exportAndSaveHistory = (
   mode: ExportDestination = 'save'
 ): Promise<{ savedPath?: string }> => {
-  const { sessions, sessionCache } = useChatStore.getState()
   const fileName = backupFileName(new Date())
-  async function* readAll(): AsyncGenerator<Session> {
-    for (const summary of sessions) {
-      const session = Object.hasOwn(sessionCache, summary.id)
-        ? sessionCache[summary.id]
-        : await db.loadSession(summary.id)
-      if (!session) {
-        throw new Error(`History session disappeared during export: ${summary.id}`)
-      }
-      yield { ...session, ...summary }
-    }
-  }
-  return exportSessionList(readAll, fileName, mode)
+  return historyOperations.run(() => writeSessionList(undefined, fileName, mode))
 }
 
 /** 导出单个会话（Android 走原生流式落盘零 OOM） */
@@ -127,20 +184,13 @@ export const exportAndSaveSession = (
   sessionId: string,
   mode: ExportDestination = 'save'
 ): Promise<{ savedPath?: string }> => {
-  const { sessions, sessionCache } = useChatStore.getState()
-  const summary = sessions.find((s) => s.id === sessionId)
-  const safeTitle = sanitizeExportTitle(summary?.title ?? '')
-  const fileName = `nuwa-${safeTitle}-${formatDate(new Date())}.zip`
-  async function* readOne(): AsyncGenerator<Session> {
-    const loaded = Object.hasOwn(sessionCache, sessionId)
-      ? sessionCache[sessionId]
-      : await db.loadSession(sessionId)
-    if (!loaded) {
-      throw new Error(`History session not found during export: ${sessionId}`)
-    }
-    yield summary ? { ...loaded, ...summary } : loaded
-  }
-  return exportSessionList(readOne, fileName, mode)
+  return historyOperations.run(async () => {
+    const source = captureExport(new Set([sessionId]))
+    const summary = source.summaries[0]
+    const safeTitle = sanitizeExportTitle(summary?.title ?? '')
+    const fileName = `nuwa-${safeTitle}-${formatDate(new Date())}.zip`
+    return writeSessionList(source, fileName, mode)
+  })
 }
 
 /** 批量导出多选的若干会话为一个标准 ZIP 归档 */
@@ -151,21 +201,12 @@ export const exportAndSaveSessions = (
   if (sessionIds.length === 1) {
     return exportAndSaveSession(sessionIds[0], mode)
   }
-  const idSet = new Set(sessionIds)
-  const { sessions, sessionCache } = useChatStore.getState()
-  const selectedSummaries = sessions.filter((s) => idSet.has(s.id))
-  const fileName = `nuwa-selected-${selectedSummaries.length}-${formatDate(new Date())}.zip`
-  async function* readSelected(): AsyncGenerator<Session> {
-    for (const summary of selectedSummaries) {
-      const loaded = Object.hasOwn(sessionCache, summary.id)
-        ? sessionCache[summary.id]
-        : await db.loadSession(summary.id)
-      if (loaded) {
-        yield { ...loaded, ...summary }
-      }
-    }
-  }
-  return exportSessionList(readSelected, fileName, mode)
+  const selected = new Set(sessionIds)
+  return historyOperations.run(async () => {
+    const source = captureExport(selected)
+    const fileName = `nuwa-selected-${source.summaries.length}-${formatDate(new Date())}.zip`
+    return writeSessionList(source, fileName, mode)
+  })
 }
 
 /** 从指定会话中按勾选的轮次索引（0-based）构造一条独立可再导入的节选会话 */
@@ -174,7 +215,7 @@ export const buildFilteredSession = (
   selectedRoundIndexes: ReadonlySet<number>
 ): Session | null => {
   const visible = getVisibleMessages(session)
-  const rounds = getContextRounds(visible)
+  const rounds = getContextRounds(visible, true)
   const picked: Message[] = []
   for (let i = 0; i < rounds.length; i++) {
     if (!selectedRoundIndexes.has(i)) {
@@ -205,7 +246,7 @@ export const buildFilteredSession = (
 /** 将会话（或节选会话）格式化为易读 Markdown 文本 */
 export const formatSessionAsMarkdown = (session: Session): string => {
   const visible = getVisibleMessages(session)
-  const rounds = getContextRounds(visible)
+  const rounds = getContextRounds(visible, true)
   const title = session.title.trim() || '未命名对话'
   const lines: string[] = [
     `# ${title}`,
@@ -241,55 +282,70 @@ export const exportAndSaveSelectedRounds = async (
   format: 'zip' | 'md',
   mode: ExportDestination = 'save'
 ): Promise<{ savedPath?: string }> => {
-  const { sessions, sessionCache } = useChatStore.getState()
-  const summary = sessions.find((s) => s.id === sessionId)
-  const loaded = Object.hasOwn(sessionCache, sessionId)
-    ? sessionCache[sessionId]
-    : await db.loadSession(sessionId)
-  if (!loaded) {
-    throw new Error(`History session not found during export: ${sessionId}`)
-  }
-  const merged: Session = summary ? { ...loaded, ...summary } : loaded
-  const filtered = buildFilteredSession(merged, selectedRoundIndexes)
-  if (!filtered) {
-    throw new Error('No messages selected for export')
-  }
-  const safeTitle = sanitizeExportTitle(merged.title)
-  const stamp = formatDate(new Date())
-  if (format === 'md') {
-    const markdown = formatSessionAsMarkdown(filtered)
-    const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
-    return saveExportArchive(`nuwa-${safeTitle}-selected-${stamp}.md`, blob, mode)
-  }
-  const targetSession: Session = filtered
-  async function* readFiltered(): AsyncGenerator<Session> {
-    yield targetSession
-  }
-  return exportSessionList(readFiltered, `nuwa-${safeTitle}-selected-${stamp}.zip`, mode)
+  const selected = new Set(selectedRoundIndexes)
+  return historyOperations.run(async () => {
+    const source = captureExport(new Set([sessionId]))
+    const merged = await source.readSession(sessionId)
+    const filtered = buildFilteredSession(merged, selected)
+    if (!filtered) {
+      throw new Error('No messages selected for export')
+    }
+    const safeTitle = sanitizeExportTitle(merged.title)
+    const stamp = formatDate(new Date())
+    if (format === 'md') {
+      const markdown = formatSessionAsMarkdown(filtered)
+      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
+      return saveExportArchive(`nuwa-${safeTitle}-selected-${stamp}.md`, blob, mode)
+    }
+    const targetSession: Session = filtered
+    async function* readFiltered(): AsyncGenerator<Session> {
+      yield targetSession
+    }
+    return writeSessionList(
+      { readSessions: readFiltered, originals: source.originals },
+      `nuwa-${safeTitle}-selected-${stamp}.zip`,
+      mode
+    )
+  })
 }
 
 /** 导出为历史会话导出格式的 ZIP，可再次导入。 */
-export const exportHistory = (): Promise<{ name: string; blob: Blob }> =>
-  enqueueBackup(async () => {
-    // 列表和已加载内容保留导出开始时的快照；未打开的会话逐条读取，不填满详情缓存。
-    const { sessions, sessionCache } = useChatStore.getState()
-    async function* readSessions(): AsyncGenerator<Session> {
-      for (const summary of sessions) {
-        const session = Object.hasOwn(sessionCache, summary.id)
-          ? sessionCache[summary.id]
-          : await db.loadSession(summary.id)
-        if (!session) {
-          throw new Error(`History session disappeared during export: ${summary.id}`)
-        }
-        // 详情读取期间可能重命名，归档标题与开始时的列表保持一致。
-        yield { ...session, ...summary }
+const buildHistoryArchive = async (
+  source: ReturnType<typeof captureExport>,
+  fullBackup = false
+) => {
+  const { exportArchive } = await import('./history/exportArchive.js')
+  const now = new Date()
+  const blob = await exportArchive(source.readSessions(), source.originals, fullBackup)
+  return { name: backupFileName(now), blob }
+}
+
+const captureCompleteHistory = async () => {
+  await requireHistoryReady()
+  const durable = await db.loadSessionSummaries()
+  const { sessions, streaming, compacting } = useChatStore.getState()
+  const remaining = new Set(durable.map((row) => row.id))
+  const rows = sessions.filter(
+    ({ id }) =>
+      remaining.delete(id) ||
+      pendingSessionSnapshot(id) ||
+      Object.hasOwn(streaming, id) ||
+      Object.hasOwn(compacting, id)
+  )
+  // 保持本页列表顺序，同时合入本页启动后其他标签新增的记录。
+  if (remaining.size) {
+    for (const row of durable) {
+      if (remaining.has(row.id)) {
+        rows.push(row)
       }
     }
-    const { exportArchive } = await import('./history/exportArchive.js')
-    const now = new Date()
-    const blob = await exportArchive(readSessions())
-    return { name: backupFileName(now), blob }
-  })
+  }
+  return captureExport(undefined, rows)
+}
+
+/** 导出完整本机备份（包含全部会话、记忆压缩摘要、本地图片及文档原件）并返回文件名与 ZIP Blob。 */
+export const exportHistory = (): Promise<{ name: string; blob: Blob }> =>
+  historyOperations.run(async () => buildHistoryArchive(await captureCompleteHistory(), true))
 
 let importRunning = false
 
@@ -298,23 +354,20 @@ let importRunning = false
  * 通过后从 ZIP 流式写入暂存，成功按 ID 合并进本地会话与图片原件。返回本次导入的会话数。
  * 已有导入进行中时直接拒绝重复排队，避免误操作连续触发两次导入。
  */
-export const importHistory = (file: File): Promise<number> => {
+export const importHistory = (file: File, signal?: AbortSignal): Promise<number> => {
   if (importRunning || useChatStore.getState().importingHistory) {
     return Promise.reject(new Error('History import is already in progress'))
   }
   importRunning = true
-  return enqueueBackup(async () => {
-    try {
-      const { checkArchiveFormat, importArchive } = await import('./history/importArchive.js')
-      await checkArchiveFormat(file)
-      return await mergeHistory(() =>
-        importArchive(file, (progress) =>
-          setImportProgress({ phase: 'reading', sessions: progress.sessions, images: progress.images })
-        )
-      )
-    } finally {
-      importRunning = false
-    }
+  return importPreparedHistory(async () => {
+    const { checkArchiveFormat, importArchive } = await import('./history/importArchive.js')
+    const archive = await checkArchiveFormat(file, signal)
+    signal?.throwIfAborted()
+    return () =>
+      importArchive(archive, (progress) => setImportProgress({ phase: 'reading', ...progress }))
+  }, signal).finally(() => {
+    // Web Locks 也可能在进入回调之前失败，此时仍须释放本页的导入标志。
+    importRunning = false
   })
 }
 
@@ -335,14 +388,13 @@ export const importHistoryFromBytes = (
 }
 
 /** 确认删除后调用：以空历史原子替换全部本地会话与附件，保留 API Key 和其他设置。 */
-export const clearHistory = (): Promise<void> =>
-  enqueueBackup(async () => {
-    await db.clearNativeVault()
-    await replaceHistory(async () => {})
-  })
+export const clearHistory = async (): Promise<void> => {
+  await replaceHistory(async () => {})
+}
 
 const ICLOUD_BACKUP_NAME = 'deepseek_data-latest.zip'
 let lastIcloudBackupAt = 0
+let icloudBackup: Promise<void> | undefined
 
 const blobToBase64 = async (blob: Blob): Promise<string> => {
   const bytes = new Uint8Array(await blob.arrayBuffer())
@@ -358,26 +410,55 @@ const blobToBase64 = async (blob: Blob): Promise<string> => {
  * 覆盖写入 ubiquity container（iCloud Drive Documents 目录，随系统自动同步到云端）。
  * 未开通 iCloud entitlement 时静默跳过。
  */
-export const maybeAutoBackupToIcloud = async (): Promise<void> => {
-  if (!isNativeIos() || !useSettings.getState().icloudAutoBackup) {
-    return
+const canAutoBackup = () => {
+  const { ready, initError, importingHistory, sessions } = useChatStore.getState()
+  return (
+    isNativeIos() &&
+    useSettings.getState().icloudAutoBackup &&
+    ready &&
+    !initError &&
+    !importingHistory &&
+    sessions.length > 0
+  )
+}
+
+/** 按条件触发 iOS iCloud Drive 静默自动快照备份（单飞互斥，1 小时节流，异常静默吞掉不打扰用户）。 */
+export const maybeAutoBackupToIcloud = (): Promise<void> => {
+  if (!canAutoBackup() || Date.now() - lastIcloudBackupAt < 60 * 60 * 1000) {
+    return Promise.resolve()
   }
-  const now = Date.now()
-  if (now - lastIcloudBackupAt < 60 * 60 * 1000) {
-    return
-  }
-  try {
-    const { available } = await DeepSeekMigration.icloudStatus()
-    if (!available) {
-      return
-    }
-    lastIcloudBackupAt = now
-    const { blob } = await exportHistory()
-    await DeepSeekMigration.icloudBackupNow({
-      name: ICLOUD_BACKUP_NAME,
-      data: await blobToBase64(blob),
+  return (icloudBackup ??= historyOperations
+    .run(async () => {
+      if (
+        !canAutoBackup() ||
+        !(await DeepSeekMigration.icloudStatus()).available ||
+        !canAutoBackup()
+      ) {
+        return
+      }
+      const source = captureExport()
+      // 单条导入也可能让界面先于完整列表就绪，不能用部分列表覆盖唯一的云端快照。
+      const durable = await db.loadSessionSummaries()
+      const capturedIds = new Set<string>()
+      for (const row of source.summaries) {
+        capturedIds.add(row.id)
+      }
+      if (durable.some((item) => !capturedIds.has(item.id))) {
+        return
+      }
+      capturedIds.clear()
+      const { blob } = await buildHistoryArchive(source)
+      const data = await blobToBase64(blob)
+      if (!canAutoBackup()) {
+        return
+      }
+      await DeepSeekMigration.icloudBackupNow({ name: ICLOUD_BACKUP_NAME, data })
+      lastIcloudBackupAt = Date.now()
     })
-  } catch {
-    // 自动备份失败不打扰用户；下次进入应用重试
-  }
+    .catch(() => {
+      // 冷启动、归档读取或原生写入失败均保留旧备份，不阻止后续重试。
+    })
+    .finally(() => {
+      icloudBackup = undefined
+    }))
 }

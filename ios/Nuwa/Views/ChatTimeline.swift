@@ -2,11 +2,21 @@ import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
+/// 模块职责：基于 `UICollectionViewCompositionalLayout` + `UICollectionViewDiffableDataSource` 实现支持千轮长对话、120Hz 高刷流式自增高、思考折叠顶边锚定、跨尺寸阅读位置保持及底部阻尼上滑新建对话的高性能聊天时间线容器。
+/// 调用链与依赖：上游由 `ChatView` 驱动并注入单行 SwiftUI 渲染闭包；下游桥接 UIKit `TimelineCollectionView`、`TimelineLayout`、`TimelineCell`（iOS 16+ `UIHostingConfiguration` / iOS 15 `LegacyCellHostingController`）与 `TimelineReplyState`。
+/// 核心约束：
+/// 1. 流式布局防抖与防递归：流式生成期间通过 `TimelineLayout.suppressLastItemOffsetAdjustment` 屏蔽 UIKit 默认自增高偏移补偿，由 `syncStreamingLayout` 合并至下一 RunLoop 帧统一贴底；单帧同步 `contentOffset` 修正硬限制最多 4 次（`applyBoundedLayoutOffset`），彻底杜绝 iOS 18+ `UICollectionViewRecursion` 死循环崩溃。
+/// 2. 折叠零跳动锚定：用户点击“已思考”展开/收起前，预先记录目标 Cell 顶边相对视口的精确像素偏移（`captureDisclosureAnchor`），在接下来 120ms 的多轮自增高布局中持续锁住该 Cell 顶边不跳变。
+/// 3. 切会话首屏直达底部/命中行：会话切换时在 `layoutIfNeeded()` 前直接 `scrollToItem` 至末尾或搜索命中行，避免 2,400 条消息长会话在切入瞬间白白实例化顶部不可见 Cell 0..8。
+/// 4. 防误触底部上滑新对话：仅当用户起手拖拽前已静止停留在距绝对底部 4pt 以内、非减速回弹态、非生成中且持续越界拉满 136pt 保持 ≥0.18s 时才武装触发新建会话。
+
+/// 连接流式增量事件与底层 `TimelineCollectionView` 下一帧合并布局贴底的轻量级主线程协调器。
 @MainActor
 final class TimelineStreamingCoordinator {
     var onLiveRowUpdated: (() -> Void)?
 }
 
+/// 时间线全局外观与交互派生状态包（实现 `Equatable` 以便仅在实际关联属性变化时按需重配可见 Cell）。
 struct ChatTimelineAppearance: Equatable {
     let fontSize: Double
     let locale: AppLocale
@@ -20,9 +30,11 @@ struct ChatTimelineAppearance: Equatable {
     let searchBlinkMessageID: UUID?
     let searchBlinkToken: Int
     var characterModeKey: String? = nil
-    var invocationsRevision: Int = 0
+    var extractingMemoryCharacterId: String? = nil
+    var invocations: [String: [CharacterInvocationRecord]] = [:]
 }
 
+/// 聊天消息时间线顶层 SwiftUI 容器：组合底层 `UICollectionView`、底部阻尼上滑新建对话胶囊提示与悬浮“回到底部”玻璃按钮。
 struct ChatTimeline<Row: View>: View {
     let sessionId: UUID
     @Binding var isAtBottom: Bool
@@ -177,6 +189,7 @@ struct ChatTimeline<Row: View>: View {
     }
 }
 
+/// 将 `TimelineCollectionView` 与 `UICollectionViewDiffableDataSource` 桥接至 SwiftUI 的表示层。
 private struct TimelineCollection<Row: View>: UIViewRepresentable {
     let sessionId: UUID
     @Binding var isAtBottom: Bool
@@ -269,6 +282,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
         context.coordinator.update(self, view: view)
     }
 
+    /// 管理 Diffable 快照增量应用、可见 Cell 最小化重配置、滚动跟随判定及底部上滑蓄力状态机的主线程协调器。
     @MainActor
     final class Coordinator: NSObject, UICollectionViewDelegate, UIGestureRecognizerDelegate {
         private var input: TimelineCollection
@@ -571,7 +585,12 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 searchBlinkToken: appearance.searchBlinkMessageID == id ? appearance.searchBlinkToken : 0,
                 colorScheme: input.colorScheme,
                 characterModeKey: appearance.characterModeKey,
-                invocationsRevision: appearance.invocationsRevision
+                replyState: TimelineReplyState(
+                    alwaysExpandThinking: appearance.alwaysExpandThinking,
+                    extractingMemoryCharacterId: appearance.extractingMemoryCharacterId,
+                    invocations: appearance.invocations[id.uuidString]
+                        ?? appearance.invocations[id.uuidString.lowercased()] ?? []
+                )
             )
             guard cell.key != key else { return false }
             cell.update(key: key, row: input.row(message))
@@ -715,8 +734,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
     }
 }
 
-/// Suppresses UIKit's automatic self-sizing `contentOffsetAdjustment` on the live streaming cell
-/// so UIKit never fights our lock-to-bottom offset or shoves scrolled-up reading position.
+/// 自定义组合布局：在流式输出活跃时清零末尾 Cell 自增高产生的系统自动 `contentOffsetAdjustment`，防止与手动贴底或用户上滑回看位置冲突。
 private final class TimelineLayout: UICollectionViewCompositionalLayout {
     var suppressLastItemOffsetAdjustment = false
     var lastItemIndex = -1
@@ -738,6 +756,7 @@ private final class TimelineLayout: UICollectionViewCompositionalLayout {
     }
 }
 
+/// 单个时间线 Cell 的完整渲染输入等价键：仅当该键不等时才更新内部 SwiftUI 宿主视图，隔离无关行重绘。
 private struct TimelineCellKey: Equatable {
     let message: ChatMessage
     let version: MessageVersionInfo?
@@ -753,17 +772,17 @@ private struct TimelineCellKey: Equatable {
     let searchBlinkToken: Int
     let colorScheme: ColorScheme
     let characterModeKey: String?
-    let invocationsRevision: Int
+    let replyState: TimelineReplyState
 }
 
+/// iOS 15 兼容层自增高 Cell 布局刷新与高度漂移检测协议。
 @MainActor
 private protocol LegacySelfSizingTimelineCell: AnyObject {
     func flushLegacyHostLayout()
     func needsLegacyHeightInvalidation(for width: CGFloat) -> Bool
 }
 
-/// Neutralizes window/scene safe-area insets on orphan iOS 15 `UIHostingController` instances
-/// without using `.ignoresSafeArea()` (which distorts `UIHostingController.sizeThatFits` height).
+/// iOS 15 专用的 Cell 内嵌 `UIHostingController`：通过反向抵消 `additionalSafeAreaInsets` 消除窗口安全区传递造成的 `sizeThatFits` 高度膨胀。
 private final class LegacyCellHostingController<Content: View>: UIHostingController<Content> {
     var onDidLayout: (() -> Void)?
     private var isAdjustingSafeArea = false
@@ -791,6 +810,7 @@ private final class LegacyCellHostingController<Content: View>: UIHostingControl
     }
 }
 
+/// 时间线消息复用单元：iOS 16+ 采用复用友好的 `UIHostingConfiguration`（保留底层 `AttributeGraph`）并消除 1px 浮点舍入抖动；iOS 15 回退至自适应高度的 `LegacyCellHostingController`。
 private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSizingTimelineCell {
     private(set) var key: TimelineCellKey?
 
@@ -1004,6 +1024,7 @@ private final class TimelineCell<Row: View>: UICollectionViewCell, LegacySelfSiz
     }
 }
 
+/// 定制版 `UICollectionView`：负责悬浮顶栏/输入栏安全区内边距对齐、流式输出帧合并贴底、思考展开锚定及键盘弹出时的阅读锚点恢复。
 private final class TimelineCollectionView: UICollectionView {
     private let timelineLayout: TimelineLayout
 
@@ -1494,6 +1515,7 @@ private final class TimelineCollectionView: UICollectionView {
     }
 }
 
+/// 挂载于 `UIWindow` 的非阻塞焦点探测手势：在用户点击非底部状态下的消息内嵌可编辑文本框前提前捕获当前视口阅读锚点。
 private final class TimelineFocusProbe: UIGestureRecognizer {
     let onFocus: (UIView) -> Void
 

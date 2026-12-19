@@ -52,6 +52,10 @@ import androidx.compose.ui.window.DialogProperties
 import com.rankchord.nuwa.nativeapp.R
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.AuthMode
+import com.rankchord.nuwa.nativeapp.model.ProviderDraft
+import com.rankchord.nuwa.nativeapp.ui.components.ApiVerification
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.ui.theme.DeepSeekLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
@@ -62,8 +66,21 @@ import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import kotlinx.coroutines.launch
 
+/**
+ * 模块职责：未配置活跃凭据时的首屏引导登录界面（[OnboardingScreen]）与首次认证成功后的历史数据迁移引导弹窗（[MigrationPromptModal]）。
+ *
+ * 状态流与事件调用链：
+ * - 上游调用方：`ChatScreen` 在 `!settings.hasActiveCredential` 时展示 [OnboardingScreen]；首次登录且本地无会话时根据 `showMigrationPrompt` 弹出 [MigrationPromptModal]。
+ * - 认证分支：支持复用本地已存的其他渠道凭据、RankChord 账号登录（邮箱验证码 / 密码 / MFA）、DeepSeek 开放平台 Web 登录、DeepSeek 官方 API Key 与第三方兼容协议（OpenAI / Anthropic / Gemini）。
+ *
+ * UI线程、横竖屏适配与安全约束：
+ * - 无遮挡边缘布局：摒弃不透明顶栏，采用悬浮左上角“返回”与右上角“帮助”毛玻璃胶囊；横屏矮视口（`maxHeight < 520.dp`）自动切换左右双栏可滚动布局，杜绝小屏或软键盘顶起时遮挡登录按钮。
+ * - 密钥防泄漏守卫：修改自定义 API `Base URL` 或切换协议时，通过 `ProviderDraft.canCarryKeyTo` 检测目标域名，跨域变更时立即自动清空输入框中的 `apiKey`，防止将旧平台密钥误发往新第三方端点。
+ */
+
 private enum class OnboardingStep { HOME, RANKCHORD_ACCOUNT, DEEPSEEK_KEY, THIRD_PARTY }
 
+/** 首次启动或未选定活跃渠道时的多渠道引导登录全屏视图。 */
 @Composable
 fun OnboardingScreen(
     viewModel: ChatViewModel,
@@ -80,8 +97,19 @@ fun OnboardingScreen(
     var baseUrl by remember { mutableStateOf(NuwaDefaults.DEEPSEEK_ORIGIN) }
     var model by remember { mutableStateOf(NuwaDefaults.DEFAULT_ANTHROPIC_MODEL) }
     var apiKey by remember { mutableStateOf("") }
-    var verifying by remember { mutableStateOf(false) }
-    var verifyError by remember { mutableStateOf<String?>(null) }
+    val verification = remember { ApiVerification() }
+    val verifying = verification.busy
+    fun editEndpoint(value: String) {
+        if (!ProviderDraft(baseUrl, model).canCarryKeyTo(value)) apiKey = ""
+        baseUrl = value
+        verification.reset()
+    }
+    fun returnHome() {
+        step = OnboardingStep.HOME
+        apiKey = ""
+        verification.reset()
+    }
+    androidx.activity.compose.BackHandler(enabled = step != OnboardingStep.HOME, onBack = ::returnHome)
 
     Box(
         modifier = Modifier
@@ -95,6 +123,26 @@ fun OnboardingScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                // Credentials for a different channel remain available only by explicit choice.
+                val en = locale == AppLocale.EN_US
+                if (state.settings.isRankChordSignedIn) {
+                    GlassActionCapsuleButton(
+                        label = if (en) "Use saved RankChord login" else "使用已登录的 RankChord 账号",
+                        onClick = { viewModel.switchAuthMode(AuthMode.RANKAI_FREE) },
+                    )
+                }
+                if (state.settings.dshToken.isNotBlank()) {
+                    GlassActionCapsuleButton(
+                        label = if (en) "Use saved DeepSeek login" else "使用已登录的 DeepSeek 账号",
+                        onClick = { viewModel.switchAuthMode(AuthMode.DEEPSEEK_ACCOUNT) },
+                    )
+                }
+                if (state.settings.apiKey.isNotBlank()) {
+                    GlassActionCapsuleButton(
+                        label = if (en) "Use saved API key" else "使用已保存的自定义 API Key",
+                        onClick = { viewModel.switchAuthMode(AuthMode.API_KEY) },
+                    )
+                }
                 PrimaryCapsuleButton(
                     label = L10n.t("onboardingLoginRankChordAccount", locale),
                     enabled = true,
@@ -111,7 +159,7 @@ fun OnboardingScreen(
                         baseUrl = NuwaDefaults.DEEPSEEK_ORIGIN
                         model = NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
                         apiKey = ""
-                        verifyError = null
+                        verification.reset()
                         step = OnboardingStep.DEEPSEEK_KEY
                     },
                 )
@@ -122,7 +170,7 @@ fun OnboardingScreen(
                         baseUrl = "https://api.openai.com/v1"
                         model = "gpt-4o-mini"
                         apiKey = ""
-                        verifyError = null
+                        verification.reset()
                         step = OnboardingStep.THIRD_PARTY
                     },
                 )
@@ -152,20 +200,14 @@ fun OnboardingScreen(
                                             .weight(1f)
                                             .nuwaPillSurface(palette, selected = selected)
                                             .clickable {
-                                                protocol = p
-                                                when (p) {
-                                                    ApiProtocol.OPENAI -> {
-                                                        baseUrl = "https://api.openai.com/v1"
-                                                        model = "gpt-4o-mini"
-                                                    }
-                                                    ApiProtocol.ANTHROPIC -> {
-                                                        baseUrl = "https://api.anthropic.com"
-                                                        model = "claude-sonnet-4-20250514"
-                                                    }
-                                                    ApiProtocol.GEMINI -> {
-                                                        baseUrl = NuwaDefaults.DEFAULT_GEMINI_BASE_URL
-                                                        model = NuwaDefaults.DEFAULT_GEMINI_MODEL
-                                                    }
+                                                if (protocol != p) {
+                                                    val current = ProviderDraft(baseUrl, model)
+                                                    val next = current.forProtocol(p, thirdParty = true)
+                                                    if (!current.canCarryKeyTo(next.baseUrl)) apiKey = ""
+                                                    protocol = p
+                                                    baseUrl = next.baseUrl
+                                                    model = next.model
+                                                    verification.reset()
                                                 }
                                             }
                                             .padding(vertical = 8.dp),
@@ -181,33 +223,25 @@ fun OnboardingScreen(
                                     }
                                 }
                             }
-                            AuthCapsuleInput(value = baseUrl, onValueChange = { baseUrl = it }, placeholder = "API 地址 (Base URL)")
-                            AuthCapsuleInput(value = model, onValueChange = { model = it }, placeholder = "模型名称")
+                            AuthCapsuleInput(value = baseUrl, onValueChange = ::editEndpoint, placeholder = "API 地址 (Base URL)")
+                            AuthCapsuleInput(value = model, onValueChange = { model = it; verification.reset() }, placeholder = "模型名称")
                         }
 
                         AuthCapsuleInput(
                             value = apiKey,
-                            onValueChange = { apiKey = it },
+                            onValueChange = { apiKey = it; verification.reset() },
                             placeholder = "粘贴 API Key",
                             isPassword = true,
                         )
-                        verifyError?.let { Text(it, fontSize = 13.sp, color = palette.error) }
+                        verification.error?.let { Text(it, fontSize = 13.sp, color = palette.error) }
 
                         PrimaryCapsuleButton(
                             label = if (verifying) "正在验证..." else "验证并继续",
                             enabled = !verifying && apiKey.trim().isNotEmpty(),
                             loading = verifying,
                             onClick = {
-                                verifying = true
-                                verifyError = null
-                                scope.launch {
-                                    try {
-                                        viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
-                                    } catch (e: Exception) {
-                                        verifyError = e.message ?: "API Key 验证失败"
-                                    } finally {
-                                        verifying = false
-                                    }
+                                verification.start(scope) {
+                                    viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
                                 }
                             },
                         )
@@ -355,10 +389,7 @@ fun OnboardingScreen(
                     .displayCutoutPadding()
                     .padding(start = 20.dp, top = 12.dp)
                     .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
-                    .clickable {
-                        step = OnboardingStep.HOME
-                        verifyError = null
-                    }
+                    .clickable(onClick = ::returnHome)
                     .padding(horizontal = 14.dp, vertical = 8.dp),
             ) {
                 Text("返回", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
@@ -412,6 +443,7 @@ private fun GlassActionCapsuleButton(label: String, onClick: () -> Unit) {
 
 // MARK: - Post-Auth Migration Prompt Modal
 
+/** 首次登录成功后引导用户通过“一键迁移”或“上传 ZIP 导出包”导入官方 DeepSeek 历史对话的模态弹窗。 */
 @Composable
 fun MigrationPromptModal(
     onOneClickMigrate: () -> Unit,

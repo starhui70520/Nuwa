@@ -1,3 +1,14 @@
+/**
+ * 模块职责：渲染“按住说话”（Hold-to-Talk）全宽底部极光渐变与 41 柱实时声波动态反馈蒙层组件。
+ * 调用链与依赖：上游由聊天输入栏长按语音录制手势控制挂载，传入 `active`、`transcribing`（转写识别中）、`canceling`（上滑取消态）及归一化音量 `level`；无下游业务依赖。
+ * 核心约束：
+ * 1. 零手势拦截：外层设置 `HitTestMode.None`，确保不抢占底部输入栏持续跟踪的手指滑动与抬起事件。
+ * 2. 定时器严密回收：仅在 `active === true` 期间启动 33ms（~30fps）相位推进定时器，`active` 变假或 `aboutToDisappear` 时立即 `clearInterval`。
+ */
+
+/**
+ * 原生按住说话极光声波覆盖层组件。
+ */
 @Component
 export struct NativeHoldVoiceOverlay {
   @Prop @Watch('onActiveChanged') active: boolean = false;

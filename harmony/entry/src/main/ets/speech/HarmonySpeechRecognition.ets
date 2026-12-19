@@ -1,3 +1,13 @@
+/**
+ * 模块职责：HarmonyOS 统一语音识别（ASR）状态机与多引擎自动降级编排器，整合系统原生 `CoreSpeechKit`（外部 PCM 喂入长语音 -> 内置麦克风长语音 -> 分段自动续接短语音）、Sherpa-ONNX 离线英语 Worker 以及云端 WAV 转写三大通路。
+ * 调用链与依赖：
+ * - 上游：由 `NativeChat.ets` 语音输入按钮（开始录音、完成转写、取消录音与 40ms 音量波形回调）持有并驱动；
+ * - 下游：协调 `@kit.AbilityKit`（麦克风权限动态申请）、`@kit.AudioKit`（16kHz `AudioCapturer`）、`@kit.CoreSpeechKit`（`speechRecognizer`）、`./HarmonyOfflineEnglish`、`./HarmonyCloudSpeech`、`./HarmonySpeechOptions` 与 `./HarmonySpeechWav`。
+ * 核心约束：
+ * 1. 麦克风与引擎串行互斥锁：新会话 `start()` 必须先同步 `cancel()` 旧会话，并在 `opening` 链中 `await this.releasing` 确保上一任 `AudioCapturer` 完全 `stop` + `release` 后再申请麦克风，杜绝硬件设备抢占失败；
+ * 2. 四级无感降级链（中文/自动模式未产出文本前）：外置采集长语音（支持实时音量电平与 640 字节帧喂入） -> 系统内置采集长语音 -> 系统短语音（60s 分段 + 120ms 自动续接） -> 云端 WAV 上传转写；英语语种优先走云端路由（若配置），无云端路由时自动走本地 Sherpa-ONNX 离线英语识别；
+ * 3. 时长与收尾看门狗：单次录音硬上限 `120s`（`RECORDING_LIMIT_MS`，到点发出 `'limit'` 并自动触发 `finish`）；系统引擎启动宽限 `7s`（超时自动触发降级），`finish()` 等待尾字回调宽限 `5s`（超时以已有文本兜底完成）。
+ */
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { audio } from '@kit.AudioKit';
 import { speechRecognizer } from '@kit.CoreSpeechKit';
@@ -17,6 +27,7 @@ const RECORDING_LIMIT_MS = HARMONY_ASR_MAX_SECONDS * 1000;
 const LEVEL_INTERVAL_MS = 40;
 const DEVICE_AUDIO_FRAME_BYTES = 640;
 
+/** 计算 16-bit LE 单声道 PCM 采样块的 RMS 分贝电平并线性归一化至 `[0, 1]` 区间（供 UI 录音动效展示）。 */
 export function harmonySpeechInputLevel(pcm: ArrayBuffer): number {
   const samples = new DataView(pcm);
   const count = Math.floor(samples.byteLength / 2);
@@ -30,6 +41,7 @@ export function harmonySpeechInputLevel(pcm: ArrayBuffer): number {
   return Math.max(0, Math.min(1, (db + 55) / 37));
 }
 
+/** 单次语音识别会话的多引擎句柄、PCM 缓冲、分段累加文本与超时定时器状态容器。 */
 class RecognitionSession {
   readonly id: string;
   engine?: speechRecognizer.SpeechRecognitionEngine;
@@ -60,6 +72,9 @@ class RecognitionSession {
   }
 }
 
+/**
+ * 统一语音输入识别控制器，通过 `emit(id, state, text?, code?)` 向 UI 发布 `started` / `limit` / `transcribing` / `done` / `cancelled` / `error` 生命周期事件。
+ */
 export class HarmonySpeechRecognition {
   private active?: RecognitionSession;
   private opening: Promise<void> = Promise.resolve();
@@ -73,6 +88,7 @@ export class HarmonySpeechRecognition {
     this.onInputLevel = onInputLevel;
   }
 
+  /** 取消在途会话并排队开启指定 `id` 的新一轮语音识别会话。 */
   start(id: string, context: common.UIAbilityContext, options?: HarmonySpeechOptions): void {
     this.cancel();
     const session = new RecognitionSession(id);
@@ -88,6 +104,7 @@ export class HarmonySpeechRecognition {
     });
   }
 
+  /** 结束当前录音并进入转写收尾阶段（冲刷尾帧或上传 WAV）；若尚未成功开始录音则直接按取消处理。 */
   finish(id: string): void {
     const session = this.active;
     if (!session || session.id !== id) {
@@ -131,6 +148,7 @@ export class HarmonySpeechRecognition {
     }
   }
 
+  /** 幂等中止指定（或当前活跃）识别会话并释放云端请求、离线 Worker、系统识别引擎及麦克风采集器。 */
   cancel(id?: string): void {
     const session = this.active;
     if (!session || (id !== undefined && session.id !== id)) {
@@ -146,6 +164,7 @@ export class HarmonySpeechRecognition {
     void this.releaseCapturer(session);
   }
 
+  /** 动态请求麦克风授权并根据语种、引擎偏好及系统能力选择离线英语、云端录音或端侧 `CoreSpeechKit` 通路。 */
   private async open(session: RecognitionSession, context: common.UIAbilityContext,
     options: HarmonySpeechOptions | undefined): Promise<void> {
     if (this.active !== session) {
@@ -154,8 +173,14 @@ export class HarmonySpeechRecognition {
     const engine = options?.engine ?? 'native';
     const english = (options?.locale ?? '').toLowerCase().startsWith('en');
     session.route = engine === 'native' ? undefined : resolveHarmonySpeechRoute(options, false);
+    if (engine === 'cloud' && !session.route) {
+      this.fail(session, 'key-required');
+      return;
+    }
     const nativeAvailable = canIUse('SystemCapability.AI.SpeechRecognizer');
-    const offlineEnglish = english && !session.route;
+    // FL-25：英文 auto 模式不再因为第三方 OpenAI 兼容 Key 解析出云端路由就放弃内置离线 Sherpa-ONNX；
+    // 只有用户显式选择 cloud 才强制走云端 ASR，auto/native 下的英文优先端侧离线识别（其初始化失败时再回退云端路由）。
+    const offlineEnglish = english && engine !== 'cloud';
     if (!offlineEnglish && !nativeAvailable && !session.route) {
       this.fail(session, 'unavailable');
       return;
@@ -183,6 +208,7 @@ export class HarmonySpeechRecognition {
     }
   }
 
+  /** 初始化系统 `speechRecognizer` 引擎（支持外置 `AudioCapturer` 推流长语音、系统直采长语音及分段短语音三种模式）。 */
   private async openDevice(session: RecognitionSession, longSpeech: boolean = true,
     external: boolean = longSpeech && !!this.onInputLevel && canIUse('SystemCapability.Multimedia.Audio.Capturer')): Promise<void> {
     session.deviceLong = longSpeech;
@@ -322,6 +348,7 @@ export class HarmonySpeechRecognition {
     });
   }
 
+  /** 在未开始产字且非权限拒绝时，按“外置长语音 -> 内置长语音 -> 内置短语音 -> 云端 ASR”顺序平滑降级；已产字时保留已有文本直接完成。 */
   private async fallbackOrFail(session: RecognitionSession, code: HarmonySpeechError): Promise<void> {
     if (this.active !== session) {
       return;
@@ -388,7 +415,20 @@ export class HarmonySpeechRecognition {
     }
     const recognizer = new HarmonyOfflineEnglish();
     session.english = recognizer;
-    await recognizer.open(context);
+    try {
+      await recognizer.open(context);
+    } catch {
+      recognizer.cancel();
+      session.english = undefined;
+      if (this.active !== session) return;
+      // 离线模型/Worker 初始化失败且当前渠道具备可用 ASR 路由时，自动回退云端识别，避免英文 auto 直接不可用。
+      if (session.route) {
+        await this.openCloudRecorder(session);
+        return;
+      }
+      this.fail(session, 'unavailable');
+      return;
+    }
     if (this.active !== session) return;
     await this.startCapturer(session, (data: ArrayBuffer): void => {
       if (this.active !== session || session.finishing) return;
@@ -412,6 +452,7 @@ export class HarmonySpeechRecognition {
     }
   }
 
+  /** 创建并启动 16kHz S16LE 单声道 `AudioCapturer`，注册数据回调与强制音频打断自动收尾监听。 */
   private async startCapturer(session: RecognitionSession, onData: (data: ArrayBuffer) => void): Promise<void> {
     session.captureStarting = true;
     try {

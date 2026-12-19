@@ -1,3 +1,11 @@
+/**
+ * 模块职责：负责 HarmonyOS 客户端版本读取、RankChord 发布门户新版本查询、历史发版记录获取、AppGallery 商店链接白名单校验及更新弹窗免打扰调度持久化。
+ * 调用链与依赖：上游由 `NativeChat` 启动/前台恢复轮询及设置页“检查更新/版本历史”调用；下游依赖 `@kit.AbilityKit`（`bundleManager`）、`@kit.NetworkKit`（`http`）、`@kit.ArkData`（`preferences`）及 `@kit.ArkTS`（`url`）。
+ * 核心约束：
+ * 1. 新版本判定优先对比正整数 `versionCode`，仅当任一方缺失有效 `versionCode` 时才回退至语义化版本号分段数值比较（`compareVersions`）。
+ * 2. 缓存恢复与接口返回的 `appGalleryUrl` 必须为无凭据的 `https:` 协议且域名严格限定为 `appgallery.huawei.com` 或 `appgallery.cloud.huawei.com`；直链 `downloadUrl` 严格限定为发布门户标准 `/api/releases/<id>/download` 路径，防止缓存投毒或开放重定向。
+ * 3. 用户点击“暂不更新”后对同一 `latestVersion` 实施 6 小时（`UPDATE_SNOOZE_MS`）静默期，`checked` 与 `dismissed` 写入均保证时间戳单调不回退。
+ */
 import { preferences } from '@kit.ArkData';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { url } from '@kit.ArkTS';
@@ -38,6 +46,7 @@ interface PortalReleasesResponse {
   harmony?: PortalHarmonyConfig;
 }
 
+/** 单条已发布的 HarmonyOS 历史版本日志记录。 */
 export interface NativeReleaseHistoryItem {
   id: string;
   version: string;
@@ -46,6 +55,7 @@ export interface NativeReleaseHistoryItem {
   createdAt: string;
 }
 
+/** 单次客户端版本检查结果快照（含门户直链与可选 AppGallery 跳转信息）。 */
 export interface NativeUpdateCheck {
   currentVersion: string;
   currentVersionCode: number;
@@ -102,6 +112,7 @@ async function getBundleVersion(): Promise<NativeBundleVersion> {
   return { versionName: info.versionName, versionCode: info.versionCode };
 }
 
+/** 读取当前运行应用自身的 `versionName`（去首尾空白），读取为空时抛出异常。 */
 export async function getNativeCurrentVersion(): Promise<string> {
   const info = await getBundleVersion();
   const version = info.versionName.trim();
@@ -133,7 +144,11 @@ async function fetchPortalReleases(): Promise<PortalReleasesResponse> {
     }
     return parsed as PortalReleasesResponse;
   } finally {
-    request.destroy();
+    try {
+      request.destroy();
+    } catch {
+      // 释放请求不能掩盖发布服务本身的错误。
+    }
   }
 }
 
@@ -173,6 +188,7 @@ function appGalleryLink(config: PortalHarmonyConfig | undefined): string | null 
   }
 }
 
+/** 拉取发布门户上所有已发布的 HarmonyOS 平台历史版本列表。 */
 export async function fetchNativeReleaseHistory(): Promise<NativeReleaseHistoryItem[]> {
   const data = await fetchPortalReleases();
   const releases = data.releases ?? [];
@@ -193,6 +209,7 @@ export async function fetchNativeReleaseHistory(): Promise<NativeReleaseHistoryI
   return result;
 }
 
+/** 检查远端发布门户是否存在比当前安装包更新的 HarmonyOS 版本，并返回经过域名白名单净化的跳转地址。 */
 export async function checkNativeUpdate(): Promise<NativeUpdateCheck> {
   const bundle = await getBundleVersion();
   const data = await fetchPortalReleases();
@@ -236,6 +253,7 @@ export async function checkNativeUpdate(): Promise<NativeUpdateCheck> {
   };
 }
 
+/** 本地持久化的更新检查时间戳、免打扰版本记录及待展示更新缓存。 */
 export interface NativeUpdatePreferences {
   checkAt: number;
   dismissedAt: number;
@@ -272,7 +290,9 @@ function restorePendingUpdate(raw: string, bundle: NativeBundleVersion): NativeU
   };
 }
 
+/** 更新轮询时间表与免打扰状态持久化管理器。 */
 export class NativeUpdateSchedule {
+  /** 加载本地更新调度状态，并在升级安装后自动剔除不再高于当前版本的陈旧 `pendingUpdate` 缓存。 */
   async load(context: common.UIAbilityContext): Promise<NativeUpdatePreferences> {
     const store = await preferences.getPreferences(context, STORE_NAME);
     const state: NativeUpdatePreferences = {
@@ -291,6 +311,7 @@ export class NativeUpdateSchedule {
     return state;
   }
 
+  /** 记录一次成功完成的更新检查结果与单调递增检查时间。 */
   async checked(context: common.UIAbilityContext, checkAt: number, update: NativeUpdateCheck): Promise<void> {
     const store = await preferences.getPreferences(context, STORE_NAME);
     const previousCheck = store.getSync('checkAt', 0);
@@ -304,6 +325,7 @@ export class NativeUpdateSchedule {
     await store.flush();
   }
 
+  /** 记录用户对指定版本号触发“暂不更新”的免打扰时间戳。 */
   async dismissed(context: common.UIAbilityContext, version: string, at: number): Promise<void> {
     const store = await preferences.getPreferences(context, STORE_NAME);
     const previous = store.getSync('dismissedAt', 0);
@@ -314,6 +336,7 @@ export class NativeUpdateSchedule {
   }
 }
 
+/** 判断给定新版本在当前时刻是否仍处于用户手动关闭后的 6 小时免打扰窗口内。 */
 export function isUpdateSnoozed(update: NativeUpdateCheck, state: NativeUpdatePreferences, now: number): boolean {
   return state.dismissedVersion === update.latestVersion && now - state.dismissedAt < UPDATE_SNOOZE_MS;
 }

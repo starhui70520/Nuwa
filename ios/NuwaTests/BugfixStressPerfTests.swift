@@ -1,18 +1,35 @@
+//
+//  BugfixStressPerfTests.swift
+//  NuwaTests
+//
+//  模块职责：针对 v0.3.1 核心缺陷修复与大规模长会话场景提供回归校验与吞吐量基准压测（Token 统计、重度思考/搜索视图模型构建、
+//           流式检查点落盘持久性、FTS4 倒排索引增量检索、归档魔数嗅探与截断 JSON 抢救、规则附件跨压缩保留及 DOCX 提取）。
+//  调用链与依赖：BugfixStressPerfTests -> SettingsStore / ContextCompaction / ReplyPresentation /
+//              ChatHistoryPersistence / ChatView / SearchIndexStore / DeepSeekZipImporter / AttachmentStore。
+//  核心约束：
+//  1. 1,000 轮（>32K Token）上下文统计与 300 次重度思考+10 来源 `ReplyPresentation` 构建必须满足严格 p50/p99 延迟预算；
+//  2. 流中 `forcedDirtyIDs` 检查点保存绝不能推进 `savedRevisions`，确保同版本号的最终定稿回合必定落盘；
+//  3. 倒排全文检索对未变更会话重复索引必须为 O(0) 空操作，且截断损坏的直传 JSON 数组必须抢救所有已完成前缀会话。
+//
+
 import XCTest
 @testable import Nuwa
 
-/// Targeted single-feature unit & performance stress benchmarks for v0.3.1 on iOS:
-/// 1. alwaysExpandThinking persistence round-trip
-/// 2. 1,000-round heavy novel 32K long-chat token estimation & context stats throughput
-/// 3. Heavy 4.2K-char thinking + 10 web search sources ReplyPresentation construction throughput
+/// v0.3.1 核心功能回归与长文本/检索/归档抢救性能压测套件：
+/// 1. 思考链默认展开与上拉新建会话配置持久化往返；
+/// 2. 1,000 轮 32K 长篇小说上下文 Token 估算吞吐量；
+/// 3. 重度思考块 + 10 条联网搜索来源 `ReplyPresentation` 构建吞吐量；
+/// 4. 流式检查点落盘后同修订号定稿提交持久性、历史重生成后续轮次计数、FTS4 检索、归档嗅探抢救及压缩规则附件保留。
 final class BugfixStressPerfTests: XCTestCase {
 
+    /// 计算已升序排列纳秒耗时样本在分位点 `p`（0.0~1.0）处的毫秒耗时。
     private func percentileMs(_ sortedNanos: [UInt64], p: Double) -> Double {
         guard !sortedNanos.isEmpty else { return 0 }
         let idx = min(sortedNanos.count - 1, max(0, Int(Double(sortedNanos.count - 1) * p)))
         return Double(sortedNanos[idx]) / 1_000_000.0
     }
 
+    /// 验证 `alwaysExpandThinking`（始终展开思考过程）开关在 `SettingsStore` 重载前后的持久化往返一致性。
     @MainActor
     func testAlwaysExpandThinkingSettingsRoundTrip() {
         let store = SettingsStore()
@@ -31,6 +48,7 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertFalse(store.alwaysExpandThinking)
     }
 
+    /// 验证 `pullUpNewChatEnabled`（底部上拉新建对话）缺省值为 `true`，且关闭与重新开启均可跨实例持久化。
     @MainActor
     func testPullUpNewChatSettingsDefaultAndRoundTrip() {
         let key = "nuwa.pullUpNewChatEnabled"
@@ -58,6 +76,7 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertTrue(reloadedOn.pullUpNewChatEnabled)
     }
 
+    /// 压测 1,000 轮（2,000 条消息、有效上下文超过 32K Token）长会话在 120 次 `inspectContextStats` 调用下的 p50/p99 延迟上限。
     func testLongChat32KTokenInspection1000RoundsThroughput() {
         var messages: [ChatMessage] = []
         messages.reserveCapacity(2000)
@@ -109,6 +128,7 @@ final class BugfixStressPerfTests: XCTestCase {
         #endif
     }
 
+    /// 压测含 18 段思考节点、服务端 `deep_search` 工具调用及 10 条网页搜索结果的回复在 300 次 `ReplyPresentation` 构建下的 p99 延迟（< 5ms）。
     func testHeavyThinkingAndSearchReplyPresentationThroughput() {
         let thinkingText = (1...18).map { idx in
             "**构思节点 \(idx)**：梳理本章雨夜伏笔与第十二章怀表刻字细节，确保动机、情绪递进与悬念留白严丝合缝。"
@@ -186,8 +206,8 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertLessThan(p99, 5.0, "ReplyPresentation p99 should stay under 5ms (was \(p99)ms)")
     }
 
-    /// Regression test: a mid-stream forcedDirty checkpoint MUST NOT advance `savedRevisions`
-    /// in `ChatHistoryPersistence`, guaranteeing the finalized turn commit ALWAYS persists to SQLite!
+    /// 回归测试：流式输出中途通过 `forcedDirtyIDs` 触发的检查点保存不得推进 `ChatHistoryPersistence` 中的 `savedRevisions`，
+    /// 确保流结束定稿时即使修订号未递增也必定将完整正文刷入 SQLite。
     func testCheckpointSaveNeverSkipsFinalizedTurnCommit() throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("nuwa-persistence-durability-\(UUID().uuidString)", isDirectory: true)
@@ -243,6 +263,7 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertEqual(loaded.messages[1].content, "完整定稿章节")
     }
 
+    /// 验证历史消息重新生成守卫准确统计目标助手回复之后紧随的已完成对话轮数，用于防误触二次确认提示。
     func testHistoricalRegenerateGuardCountsFollowingRounds() {
         var session = ChatSession(title: "连载测试")
         var assistantIds: [UUID] = []
@@ -263,6 +284,7 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertEqual(ChatView.countFollowingRoundsAfter(messages: timeline, messageId: UUID()), 0)
     }
 
+    /// 验证 SQLite FTS4 倒排索引增量构建幂等性（未变更重索引耗时 O(0)）、多关键词与单字中文前缀召回及免全量解码摘要片段提取。
     func testInvertedFts4SearchEngineAndZeroDecodeSnippet() throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nuwa-search-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -315,8 +337,7 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertEqual(singleHits[sid]?.messageId, targetAssistantId)
     }
 
-    /// Targeted single-feature unit + perf stress test for NW-DQAPX8 archive sniffing,
-    /// direct unzipped DeepSeek JSON import, and truncated JSON array salvage on iOS.
+    /// 验证导入归档魔数嗅探（空数据、过期网页 HTML、RAR、7z、带 UTF-8 BOM 的直传 JSON）友好报错、120 会话尾部截断抢救及 20,000 次嗅探性能。
     func testArchiveMagicSniffDirectJsonAndTruncatedSalvagePerf() throws {
         // 1. Verify magic-byte probing & friendly localized errors (never raw decode errors!)
         XCTAssertEqual(DeepSeekZipImporter.probeArchiveData(Data()).kind, .empty)
@@ -384,8 +405,7 @@ final class BugfixStressPerfTests: XCTestCase {
         #endif
     }
 
-    /// Targeted single-feature unit + perf stress test for Compaction Rule Attachment Retention
-    /// (files + images), streaming DOCX XML extraction, incremental auto-compact trigger, and 1M release.
+    /// 验证单遍提前退出式 Word XML 纯文本提取、200 轮角色扮演会话跨 8 段压缩后的唯一规则文档/截图携带上限、增量自动压缩防抖、1M 模式滞回释放及投影吞吐量。
     func testCompactionRuleAttachmentRetentionAndDocxExtractionPerf() {
         // 1. Verify single-pass early-exit Word XML extraction (paragraphs, tabs, XML entities, clamp)
         let sampleXml = """
@@ -400,6 +420,8 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertTrue(extracted?.contains("规则一：每轮必须包含环境描写 & 心理细节") == true)
         XCTAssertTrue(extracted?.contains("规则二：单次回复不超过 1200 字\t禁止「突然」<硬性>") == true)
 
+        // The first rule document and screenshot have unique hashes. Every other hash is
+        // repeated in the uncovered tail, where it already appears in the outgoing request.
         // 2. Build 200-round heavy RP session with 8 spans + 200 mixed rule/casual files & images
         var msgs: [ChatMessage] = []
         msgs.reserveCapacity(400)
@@ -415,7 +437,7 @@ final class BugfixStressPerfTests: XCTestCase {
                         size: isRuleDoc ? 24_000 : 220_000,
                         isImage: false,
                         mimeType: isRuleDoc ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document" : "text/plain",
-                        localFileName: String(format: "%024x_%08x.dat", (i % 6) + 1, i)
+                        localFileName: String(format: "%024x_%08x.dat", i == 1 ? 80 : (i % 6) + 1, i)
                     )
                 )
             }
@@ -428,7 +450,7 @@ final class BugfixStressPerfTests: XCTestCase {
                         size: 180_000,
                         isImage: true,
                         mimeType: "image/png",
-                        localFileName: String(format: "%024x_%08x.png", (i % 12) + 100, i)
+                        localFileName: String(format: "%024x_%08x.png", i == 16 ? 180 : (i % 12) + 100, i)
                     )
                 )
             }
@@ -481,6 +503,7 @@ final class BugfixStressPerfTests: XCTestCase {
         for item in projected1 {
             if case .compaction(let sp, let carried) = item {
                 for f in carried {
+                    XCTAssertTrue(["doc-1", "img-16"].contains(f.id), "A file already in an original turn should not be carried again")
                     if f.isImage { imgsCount += 1 } else { docsCount += 1 }
                     if f.size >= 220_000 && f.name.hasSuffix(".txt") { hasGiantTxt = true }
                 }

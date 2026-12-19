@@ -1,7 +1,15 @@
+/**
+ * 模块职责：设置页中的语音朗读音色（海星/暗潮）与语音识别/合成引擎（自动/设备原生/云端）配置区块组件，并按当前云端能力动态呈现隐私数据流向说明。
+ * 调用链与依赖：上游由 `NativeSettingsSheet` 设置抽屉嵌入；下游依赖 `../speech/HarmonySpeechOptions`、`./NativeIconTint` 及 `./NativeLocation`。
+ * 核心约束：
+ * 1. 当云端识别与云端合成均未配置可用时（`!canSelectEngine()`），隐藏引擎下拉选择器并固定显示“设备原生”，避免暴露无效云端选项。
+ * 2. 底部隐私与回退提示（`hint()`）必须如实区分纯端侧离线英文听写、英文男声缺失时的系统默认音色回退，以及云端模式下的录音/朗读文本外发边界。
+ */
 import { HarmonySpeechEngine, HarmonySpeechVoice } from '../speech/HarmonySpeechOptions';
 import { nativeIconTint } from './NativeIconTint';
 import { NativeLocale } from './NativeLocation';
 
+/** 语音朗读音色与端云语音引擎选择卡片组件。 */
 @Component
 export struct NativeSpeechSettings {
   @Prop fontScale: number = 1;

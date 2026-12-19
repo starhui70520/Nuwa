@@ -1,3 +1,10 @@
+/**
+ * 模块职责：渲染 RankChord 通行证内嵌登录表单组件（支持“邮箱验证码自动注册/登录”、“密码登录”与“TOTP / 邮箱两步验证 MFA”完整交互流）。
+ * 调用链与依赖：上游由欢迎引导页（`NativeOnboarding.ets`）与设置页账号登录弹窗挂载；下游依赖 `NativeRankChordAccount.ets`、`NativeImmersiveUI.ets` 与 `NativeLocation.ets`。
+ * 核心约束：
+ * 1. 倒计时定时器托管：`aboutToAppear` 启动每秒递减冷却计时器，`aboutToDisappear` 必须 `clearInterval` 释放。
+ * 2. 智能交互衔接：当密码登录返回 `password_not_set` 且输入为邮箱时自动预填至邮箱验证码页；当 MFA 令牌过期（`invalid_mfa_token` / `mfa_expired`）时自动退回一级登录视图。
+ */
 import { common } from '@kit.AbilityKit';
 import { NATIVE_CARD_CLICK_EFFECT, triggerNativeHaptic } from './NativeImmersiveUI';
 import { NativeLocale } from './NativeLocation';
@@ -11,6 +18,9 @@ import {
 
 type RankChordTab = 'email' | 'password';
 
+/**
+ * RankChord 账号双模（邮箱验证码 / 密码 + MFA）原生登录表单组件。
+ */
 @Component
 export struct NativeRankChordLoginForm {
   @Prop locale: NativeLocale = 'zh-CN';

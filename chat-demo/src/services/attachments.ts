@@ -1,3 +1,12 @@
+/**
+ * 模块职责：聊天附件全生命周期预处理与并发上传队列管理，涵盖扩展名白名单与分渠道体积校验、魔数图片格式嗅探与超长图 Canvas 等比缩放转码、限流上传队列、OpenAI 无 Files API 端点平滑内联降级及敏感信息脱敏错误描述。
+ * 调用链与依赖：上游被 `App.tsx`（配额通知订阅）、`chat/drafts.ts`、`chat/attachmentDelivery.ts` 与附件卡片 UI 调用；下游调用 `api/client.ts`（`uploadFile`）、`api/openaiFiles.ts`、`api/errors.ts`、`api/providerSession.ts` 与 `uploadExts.ts`。
+ * 核心约束：
+ * - 全局并发上传上限 `MAX_CONCURRENT = 3`，单批附件数上限 `MAX_COUNT = 50`；RankAI 策略下文档上限 50 MiB、处理后图片上限 20 MiB，常规策略下版面文档/原图上限 64 MiB、`user_data` 文件上限 32 MiB；
+ * - 图片上传前通过前 16 字节文件头魔数嗅探真实格式（JPEG/PNG/GIF/WebP）：非标准格式（BMP/HEIC/AVIF 等）或任一边 `> 4096px` 的超长图自动经 Canvas 缩放并编码为 0.92 质量 JPEG，合规原图零损直传；
+ * - 上传任务全程绑定 `uploadScope` 与 `watchActiveProvider`，队列等待或上传途中发生账号/渠道切换立即中止并拒绝提交；
+ * - `sanitizeUploadDetail` 在拼接服务端错误详情前自动掩码 `sk-***` 与 `Bearer ***` 令牌并截断至 200 字符，严防报错弹窗泄漏密钥。
+ */
 import { create } from 'zustand'
 import type { LinkedMessage, TranslationMessage } from '../i18n/index.js'
 import { ApiError, uploadFile } from './api/client.js'
@@ -5,18 +14,26 @@ import { classifyApiError, getUploadErrorInfo, isRetryableApiError } from './api
 import {
   canInlineTextFile,
   getActiveFileProviderScope,
+  getActiveOpenAIBaseUrl,
   isOpenAIFilesEndpointUnsupportedError,
   setOpenAIFileCapability,
 } from './api/openaiFiles.js'
-import type { FilePurpose } from './api/types.js'
+import type { FilePurpose, FileObject } from './api/types.js'
 import { recordAppLog } from './errorLog.js'
 import { isUsingDeepSeekAccount, isUsingRankAIFree, useSettings } from './settings.js'
-import { ACCEPT_FILE_EXTS } from './uploadExts.js'
+import { watchActiveProvider } from './api/providerSession.js'
+import { ACCEPT_FILE_EXTS, GEMINI_MEDIA_EXTS } from './uploadExts.js'
 
 /** 允许上传的扩展名，按扩展名白名单过滤，清单见 uploadExts.ts */
 export const ACCEPTED_EXTS = ACCEPT_FILE_EXTS
 /** 选择文件对话框的过滤条件 */
 export const ACCEPT = ACCEPTED_EXTS.map((ext) => `.${ext}`).join(',')
+const GEMINI_ACCEPT = ACCEPT + ',' + GEMINI_MEDIA_EXTS.map((ext) => '.' + ext).join(',')
+const useGeminiMedia = (state: ReturnType<typeof useSettings.getState>) =>
+  state.authMode === 'api-key' && state.apiProtocol === 'gemini'
+/** 根据当前生效协议动态生成 `<input type="file" accept="...">` 过滤串（Gemini 模式额外开放音视频媒体扩展名）。 */
+export const attachmentAccept = (state: ReturnType<typeof useSettings.getState>) =>
+  useGeminiMedia(state) ? GEMINI_ACCEPT : ACCEPT
 /** 单文件大小上限与 Files API 一致 */
 export const MAX_SIZE_MB = 64
 /** 按 user_data 上传的文件（纯文本、代码、表格、电子书）原文件上限更小 */
@@ -31,7 +48,11 @@ export const getFileExt = (name: string) => {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : ''
 }
 
-export const isAcceptedExt = (name: string) => ACCEPTED_EXTS.includes(getFileExt(name))
+/** 校验文件名扩展名是否在当前渠道允许上传的白名单内。 */
+export const isAcceptedExt = (name: string) => {
+  const ext = getFileExt(name)
+  return ACCEPTED_EXTS.includes(ext) || (useGeminiMedia(useSettings.getState()) && GEMINI_MEDIA_EXTS.includes(ext))
+}
 
 /** 需要服务端做版面解析的文档；其余非图片文件（纯文本、代码、表格、电子书）无需解析 */
 const LAYOUT_RECOGNITION_EXTS = new Set(['pdf', 'doc', 'docx', 'ppt', 'pptx'])
@@ -44,20 +65,71 @@ export const getUploadPurpose = (name: string, isImage: boolean): FilePurpose | 
   return LAYOUT_RECOGNITION_EXTS.has(getFileExt(name)) ? 'rich_layout_recognition' : 'user_data'
 }
 
-/** 文件允许的最大体积（MB），按上传时的 purpose 区分 */
-const getMaxSizeMB = (file: File) =>
-  getUploadPurpose(file.name, isImage(resolveMimeType(file))) === 'user_data'
-    ? MAX_USER_DATA_SIZE_MB
-    : MAX_SIZE_MB
+/** RankAI 渠道非图片文档单文件体积上限（50 MiB）。 */
+export const RANKAI_DOCUMENT_MIB = 50
+/** RankAI 渠道图片经缩放转码后实际投递体积上限（20 MiB）。 */
+export const RANKAI_IMAGE_MIB = 20
+
+/** 判断当前生效渠道是否适用 RankAI 专属文件体积策略（RankAI 免费额度或直连 `api.rankai.rankchord.com`）。 */
+export const usesRankAIFilePolicy = (): boolean => {
+  if (isUsingRankAIFree()) {
+    return true
+  }
+  if (isUsingDeepSeekAccount() || useSettings.getState().apiProtocol !== 'openai') {
+    return false
+  }
+  try {
+    const url = new URL(getActiveOpenAIBaseUrl())
+    return url.origin === 'https://api.rankai.rankchord.com' && !url.username && !url.password
+  } catch {
+    return false
+  }
+}
+
+/** 计算指定文件在选取阶段（source）的单文件体积上限（单位 MiB）。 */
+export const fileLimitMiB = (name: string, image: boolean): number => {
+  if (!image && usesRankAIFilePolicy()) {
+    return RANKAI_DOCUMENT_MIB
+  }
+  return getUploadPurpose(name, image) === 'user_data' ? MAX_USER_DATA_SIZE_MB : MAX_SIZE_MB
+}
+
+/** 校验文件在原件选取阶段（`source`）或转码后实际上传阶段（`upload`）是否超出渠道体积上限。 */
+export const fileSizeError = (
+  name: string,
+  image: boolean,
+  bytes: number,
+  stage: 'source' | 'upload' = 'source'
+): TranslationMessage | null => {
+  // 先允许选取可缩放的原图，再按实际投递给 RankAI 的文件字节数校验。
+  const limit = image && stage === 'upload' && usesRankAIFilePolicy()
+    ? RANKAI_IMAGE_MIB
+    : fileLimitMiB(name, image)
+  return bytes > limit * 1024 * 1024 ? { key: 'uploadMaxMBSize', params: { size: limit } } : null
+}
+
+/** 将 Files API 返回的 `expires_at`（秒级/毫秒级时间戳或 ISO 字符串）统一解析为毫秒级 UTC 时间戳。 */
+export const fileExpiry = (raw: FileObject['expires_at']): number | undefined => {
+  if (raw === null || raw === undefined || raw === '') {
+    return undefined
+  }
+  const value = typeof raw === 'number' ? raw : Number(raw)
+  const ms = Number.isFinite(value)
+    ? value < 1e12 ? value * 1000 : value
+    : typeof raw === 'string' ? Date.parse(raw) : NaN
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined
+}
 
 /** 添加前校验：格式 → 大小 → 数量，任一不满足即整批不添加 */
 export const validateFiles = (files: File[], currentCount: number): TranslationMessage | null => {
   if (files.some((file) => !isAcceptedExt(file.name))) {
     return { key: 'uploadUnsupportedFormat' }
   }
-  const oversized = files.find((file) => file.size > getMaxSizeMB(file) * 1024 * 1024)
-  if (oversized) {
-    return { key: 'uploadMaxMBSize', params: { size: getMaxSizeMB(oversized) } }
+  for (const file of files) {
+    const error = fileSizeError(file.name, isImage(resolveMimeType(file)), file.size)
+    if (error) {
+      return error
+    }
   }
   if (currentCount + files.length > MAX_COUNT) {
     return { key: 'uploadMaxFiles', params: { count: MAX_COUNT } }
@@ -70,6 +142,9 @@ export const validateFiles = (files: File[], currentCount: number): TranslationM
  * 服务端原文多为英文且较长，不直接展示。
  */
 export const describeUploadError = (error: unknown): TranslationMessage => {
+  if (error instanceof ApiError && error.localMessage) {
+    return error.localMessage
+  }
   if (classifyApiError(error) === 'serverBusy') {
     return { key: 'uploadServerBusy' }
   }
@@ -309,21 +384,38 @@ const enqueueUpload = (
   file: Blob,
   name: string,
   isImage: boolean,
-  signal: AbortSignal
+  signal: AbortSignal,
+  scope: string
 ) =>
-  new Promise<string>((resolve, reject) => {
+  new Promise<FileObject>((resolve, reject) => {
     queue.push(async () => {
       if (signal.aborted) {
         reject(signal.reason)
         return
       }
       try {
+        const validate = (size: number, stage: 'source' | 'upload') => {
+          if (scope !== getActiveFileProviderScope()) {
+            throw new ApiError('protocol', { key: 'attachmentScopeChanged' })
+          }
+          const error = fileSizeError(name, isImage, size, stage)
+          if (error) {
+            throw new ApiError('protocol', error, 413)
+          }
+        }
+        validate(file.size, 'source')
         const body = isImage
           ? await normalizeImageForUpload(file, name)
           : file instanceof File
             ? file
             : new File([file], name, { type: file.type })
-        resolve((await uploadFile(apiKey, body, getUploadPurpose(body.name, isImage), signal)).id)
+        validate(body.size, 'upload')
+        const uploaded = await uploadFile(apiKey, body, getUploadPurpose(body.name, isImage), signal)
+        validate(body.size, 'upload')
+        if (!uploaded.id?.trim()) {
+          throw new ApiError('protocol', { key: 'uploadFileStatusFailed' })
+        }
+        resolve(uploaded)
       } catch (error) {
         reject(error)
       }
@@ -338,11 +430,12 @@ const enqueueUpload = (
  */
 export type UploadTask =
   | { status: 'uploading' }
-  | { status: 'done'; serverId: string | null; serverIdScope?: string; inlineFallback?: boolean }
+  | { status: 'done'; serverId: string | null; serverIdScope?: string; expiresAt?: number; inlineFallback?: boolean }
   | { status: 'error'; error: TranslationMessage; retryable: boolean }
 
 type UploadState = { tasks: Record<string, UploadTask> }
 
+/** 附件上传任务的内存状态存储（按附件本地 `id` 索引）。 */
 export const useUploads = create<UploadState>(() => ({ tasks: {} }))
 
 const setTask = (id: string, task: UploadTask | null) =>
@@ -352,7 +445,7 @@ const setTask = (id: string, task: UploadTask | null) =>
       : Object.fromEntries(Object.entries(state.tasks).filter(([key]) => key !== id)),
   }))
 
-const pending = new Map<string, { promise: Promise<string>; controller: AbortController }>()
+const pending = new Map<string, { promise: Promise<string>; controller: AbortController; scope: string }>()
 
 const isOpenAIUploadActive = () =>
   isUsingRankAIFree() ||
@@ -367,24 +460,38 @@ export const uploadAttachment = (
   isImage: boolean
 ): Promise<string> => {
   const current = pending.get(id)
-  if (current) {
+  const uploadScope = getActiveFileProviderScope()
+  if (current?.scope === uploadScope && !current.controller.signal.aborted) {
     return current.promise
   }
+  current?.controller.abort()
   const controller = new AbortController()
-  const uploadScope = getActiveFileProviderScope()
+  const releaseProvider = watchActiveProvider(controller)
   const openAIActive = isOpenAIUploadActive()
   setTask(id, { status: 'uploading' })
-  const promise = enqueueUpload(apiKey, blob, name, isImage, controller.signal)
-    .then((serverId) => {
-      setTask(id, { status: 'done', serverId, serverIdScope: uploadScope })
+  const promise = enqueueUpload(apiKey, blob, name, isImage, controller.signal, uploadScope)
+    .then((uploaded) => {
+      if (controller.signal.aborted) {
+        throw controller.signal.reason
+      }
+      const serverId = uploaded.id
+      setTask(id, { status: 'done', serverId, serverIdScope: uploadScope, expiresAt: fileExpiry(uploaded.expires_at) })
       return serverId
     })
     .catch((error: unknown) => {
       if (controller.signal.aborted) {
-        setTask(id, null)
+        // 切账号/渠道等外部中止：不能把任务清成 null（DraftAttachments 会回落为永久「上传中」锁死发送），
+        // 而应写入可重试失败态；用户手动删除附件时 cancelUpload 会先移除 pending 并清理任务（FL-17）。
+        if (pending.get(id)?.controller === controller) {
+          setTask(id, {
+            status: 'error',
+            error: { key: 'attachmentScopeChanged' },
+            retryable: true,
+          })
+        }
         throw error
       }
-      if (openAIActive && isOpenAIFilesEndpointUnsupportedError(error)) {
+      if (openAIActive && uploadScope === getActiveFileProviderScope() && isOpenAIFilesEndpointUnsupportedError(error)) {
         setOpenAIFileCapability('unsupported')
         // 图片或 ≤200KB 纯文本/代码文件无缝降级为本地内联模式，不打断用户发送
         if (isImage || canInlineTextFile(name, blob.size)) {
@@ -404,8 +511,7 @@ export const uploadAttachment = (
         throw wrapped
       }
       if (!(error instanceof ApiError)) {
-        const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-        recordAppLog('error', 'attachment.upload', `Upload failed (${name})`, msg)
+        recordAppLog('error', 'attachment.upload', 'Upload failed')
       }
       setTask(id, {
         status: 'error',
@@ -420,8 +526,13 @@ export const uploadAttachment = (
       }
       throw error
     })
-    .finally(() => pending.delete(id))
-  pending.set(id, { promise, controller })
+    .finally(() => {
+      releaseProvider()
+      if (pending.get(id)?.controller === controller) {
+        pending.delete(id)
+      }
+    })
+  pending.set(id, { promise, controller, scope: uploadScope })
   return promise
 }
 
@@ -430,8 +541,14 @@ export const markAttachmentLocalReady = (id: string, inlineFallback = true) => {
   setTask(id, { status: 'done', serverId: null, inlineFallback })
 }
 
+/** 取消指定本地附件 ID 的在途上传任务并从任务状态表中移除。 */
 export const cancelUpload = (id: string) => {
-  pending.get(id)?.controller.abort()
+  const current = pending.get(id)
+  if (current) {
+    // 先摘除 pending，abort 回调据此识别为主动取消，不再写入可重试错误态。
+    pending.delete(id)
+    current.controller.abort()
+  }
   setTask(id, null)
 }
 
@@ -442,11 +559,15 @@ const MIME_BY_EXT: Record<string, string> = {
   jpeg: 'image/jpeg',
   gif: 'image/gif',
   webp: 'image/webp',
+  heic: 'image/heic',
+  heif: 'image/heif',
 }
 
 /** 取文件的 MIME：优先用浏览器给出的类型，缺失时按扩展名推断 */
-export const resolveMimeType = (file: File) => file.type || MIME_BY_EXT[getFileExt(file.name)] || ''
+export const resolveMimeType = (file: File) =>
+  file.type && file.type !== 'application/octet-stream' ? file.type : MIME_BY_EXT[getFileExt(file.name)] || file.type || ''
 
+/** 判断给定 MIME 类型是否为图片类型（`image/` 前缀）。 */
 export const isImage = (mimeType: string) => mimeType.startsWith('image/')
 
 /** 文件扩展名（大写），用于卡片元信息 */
@@ -455,6 +576,7 @@ export const getExtension = (name: string) => {
   return dot > 0 ? name.slice(dot + 1).toUpperCase() : ''
 }
 
+/** 将字节数格式化为人类可读的 `B / KB / MB / GB` 字符串。 */
 export const formatSize = (bytes: number) => {
   if (bytes < 1024) {
     return `${bytes} B`

@@ -1,3 +1,11 @@
+/**
+ * 模块职责：提供 120fps 原生 Canvas 三星呼吸倾斜思考徽标组件（`NativeThinkingSparkles`）与低开销活动状态微光文本组件（`NativeActivityShimmerText`）。
+ * 调用链与依赖：上游由聊天气泡思考等待行、`NativeToolTimelinePanel` 推理折叠头及活动状态栏挂载；下游依赖 `@kit.ArkGraphics2D`（`displaySync`）、`@kit.AbilityKit` 与 `./NativeDevicePerf`。
+ * 核心约束：
+ * 1. 采用全局墙钟取模相位（`44800ms` = 10 倍倾斜周期 = 20 倍呼吸周期），确保首 Token 到达前等待行与推理折叠面板接力切换时动画相位无缝衔接、无跳帧。
+ * 2. 严格零空闲 CPU 占用：当 `animating` 变为 `false` 时，在 220ms 呼气收敛至静止权重（`activeWeight <= 0.0001`）后立即停止并注销 `DisplaySync` / 降级定时器；`NativeActivityShimmerText` 同样仅在 `shimmering === true` 期间挂载脉冲定时器。
+ * 3. 低性能设备自动将期望帧率降至 30fps（`min: 20, max: 60`）并限制最小重绘间隔 28ms。
+ */
 import { displaySync } from '@kit.ArkGraphics2D';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { isHarmonyLowPerfDevice } from './NativeDevicePerf';
@@ -109,17 +117,16 @@ function currentSparkleClockSec(nowMs: number): number {
 }
 
 /**
- * Native 120fps three-sparkle AI thinking emblem (1:1 port of NuwaThinkingSparkles).
- * - Uses monotonic wall-clock modulo phase (44.8s = 10x tilt / 20x breathe) for seamless handoff
- *   between the pre-token waiting row and the reasoning disclosure header.
- * - Exits the DisplaySync / timer loop immediately after a 220ms exhale settle when `animating` turns false (0% idle CPU).
+ * 原生 120fps 三星 AI 思考徽标组件（1:1 移植自 `NuwaThinkingSparkles`）：
+ * - 基于墙钟取模相位（44.8s = 10x 倾斜 / 20x 呼吸）实现等待行与思考折叠头之间的无感动画接力；
+ * - `animating` 置为 `false` 后经 220ms 平滑收敛即刻退出 `DisplaySync` / 定时器循环，静止态零 CPU 消耗。
  */
 @Component
 export struct NativeThinkingSparkles {
   @Prop @Watch('onAnimatingChange') animating: boolean = false;
   @Prop iconSize: number = 20;
-  @Prop muted: boolean = false;
-  @Prop dark: boolean = false;
+  @Prop @Watch('onAppearanceChange') muted: boolean = false;
+  @Prop @Watch('onAppearanceChange') dark: boolean = false;
   @Prop mainColor: string = '';
   @Prop subColor: string = '';
 
@@ -159,6 +166,12 @@ export struct NativeThinkingSparkles {
     } catch {
       this.resolvedDark = false;
     }
+  }
+
+  private onAppearanceChange(): void {
+    if (!this.mounted) return;
+    this.detectColorMode();
+    this.drawFrame(Date.now());
   }
 
   private onAnimatingChange(): void {
@@ -326,8 +339,8 @@ export struct NativeThinkingSparkles {
 }
 
 /**
- * Lightweight breathing-shimmer status label for "正在思考" / "正在搜索" / "正在浏览网页".
- * Runs a soft opacity pulse ONLY while `shimmering === true`; zero timer/animation cost when settled.
+ * 面向“正在思考”/“正在搜索”/“正在浏览网页”等状态提示的轻量级呼吸微光文本组件。
+ * 仅在 `shimmering === true` 时运行透明度脉冲定时器，静止态无任何后台计时开销。
  */
 @Component
 export struct NativeActivityShimmerText {

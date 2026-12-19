@@ -10,6 +10,8 @@ import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import androidx.annotation.NonNull;
 import androidx.browser.customtabs.CustomTabColorSchemeParams;
 import androidx.browser.customtabs.CustomTabsCallback;
@@ -23,61 +25,30 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 /**
- * In-app external link pre-warming and instant browser launcher.
- * Uses Xiaomi MiCT SDK via reflection when bundled & configured, and seamlessly
- * falls back to AndroidX Custom Tabs (Xiaomi Browser / OEM Browser / Chrome).
+ * 模块职责：应用内外部网页链接按需预热与极速浏览器打开组件，支持小米浏览器 MiCT 反射加速、各厂商首选浏览器 Custom Tabs 绑定及系统 {@code ACTION_VIEW} 三级无感降级。
+ * 调用链与依赖：由 {@link com.rankchord.nuwa.nativeapp.MainActivity} 及各文档/信源点击入口通过单例调用，依赖 {@link BrowserWarmup} 与 {@link OemSpeechHelper#detectBrand()}。
+ * 核心约束：
+ * 1. 采用懒加载按需初始化策略：纯浏览本地聊天历史绝不提前拉起或驻留外部浏览器后台服务，仅在首次调用 {@link #prepareUrls} 或 {@link #openUrl} 时绑定 Custom Tabs 服务。
+ * 2. 仅接受显式 {@code http://} 或 {@code https://} 协议 URL，拒绝 {@code file://}、{@code intent://}、{@code javascript:} 等危险 URI Scheme。
+ * 3. 连接建立、服务断连与预热提示下发均通过 {@code synchronized (this)} 保护连接归属一致性，避免陈旧 ServiceConnection 回调误解绑新连接。
  */
 public final class InAppBrowserHelper {
     private static final InAppBrowserHelper INSTANCE = new InAppBrowserHelper();
     private static final String ACTION_CUSTOM_TABS_SERVICE =
         "android.support.customtabs.action.CustomTabsService";
 
-    private final Set<String> prewarmedUrls = Collections.synchronizedSet(
-        Collections.newSetFromMap(new LinkedHashMap<String, Boolean>(64, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
-                return size() > 64;
-            }
-        })
-    );
-
-    private volatile boolean initialized = false;
-    private volatile boolean mictReady = false;
-    private Object mictHelper = null;
-    private String customTabsPkg = null;
-    private CustomTabsClient customTabsClient = null;
-    private CustomTabsSession customTabsSession = null;
-    private boolean serviceBound = false;
-
-    private final CustomTabsServiceConnection serviceConnection = new CustomTabsServiceConnection() {
-        @Override
-        public void onCustomTabsServiceConnected(@NonNull ComponentName name, @NonNull CustomTabsClient client) {
-            customTabsClient = client;
-            try {
-                client.warmup(0L);
-            } catch (Throwable ignored) {
-            }
-            try {
-                customTabsSession = client.newSession(new CustomTabsCallback());
-            } catch (Throwable ignored) {
-            }
-        }
-
-        @Override
-        public void onServiceDisconnected(ComponentName name) {
-            customTabsClient = null;
-            customTabsSession = null;
-            serviceBound = false;
-        }
-    };
+    private final BrowserWarmup warmup = new BrowserWarmup();
+    private boolean mictInitialized;
+    private volatile boolean mictReady;
+    private volatile Object mictHelper;
+    private volatile String customTabsPkg;
+    private volatile CustomTabsSession customTabsSession;
+    private CustomTabsServiceConnection connection;
 
     private InAppBrowserHelper() {}
 
@@ -85,14 +56,15 @@ public final class InAppBrowserHelper {
         return INSTANCE;
     }
 
+    /** 懒初始化小米 MiCT（若在小米设备且配置了 AppId）并按厂商优先级绑定最佳 Custom Tabs 服务。 */
     public synchronized void init(Context context) {
-        if (initialized || context == null) {
-            return;
+        if (context == null) return;
+        Context app = context.getApplicationContext();
+        if (!mictInitialized) {
+            mictInitialized = true;
+            tryInitXiaomiMict(app);
         }
-        initialized = true;
-        Context appCtx = context.getApplicationContext();
-        tryInitXiaomiMict(appCtx);
-        bindStandardCustomTabs(appCtx);
+        if (connection == null) bindStandardCustomTabs(app);
     }
 
     public String getMode() {
@@ -112,64 +84,59 @@ public final class InAppBrowserHelper {
         return customTabsPkg != null ? customTabsPkg : "";
     }
 
-    public void prepareUrls(Context context, List<String> urls) {
-        if (context == null || urls == null || urls.isEmpty()) {
-            return;
-        }
-        if (!initialized) {
-            init(context);
-        }
-
-        List<String> fresh = new ArrayList<>();
+    /** 将最多 4 条 HTTP/HTTPS 候选链接加入预热队列并向已就绪的 MiCT / Custom Tabs 会话下发 {@code mayLaunchUrl} 预连接提示。 */
+    public synchronized void prepareUrls(Context context, List<String> urls) {
+        if (context == null || urls == null || urls.isEmpty()) return;
+        init(context);
+        int accepted = 0;
         for (String raw : urls) {
-            if (!isHttpUrl(raw) || prewarmedUrls.contains(raw)) {
-                continue;
-            }
-            prewarmedUrls.add(raw);
-            fresh.add(raw);
-            if (fresh.size() >= 4) {
-                break;
-            }
+            if (isHttpUrl(raw) && warmup.enqueue(raw) && ++accepted == 4) break;
         }
-        if (fresh.isEmpty()) {
-            return;
-        }
+        sendPendingHints(context.getApplicationContext());
+    }
 
+    private synchronized void sendPendingHints(Context app) {
+        List<String> fresh = warmup.batch();
+        if (fresh.isEmpty()) return;
         if (mictHelper != null && mictReady) {
             try {
                 Method prepare = mictHelper.getClass().getMethod("prepare", Context.class, String.class);
                 for (String url : fresh) {
-                    prepare.invoke(mictHelper, context.getApplicationContext(), url);
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-
-        if (customTabsSession != null) {
-            try {
-                Uri primary = Uri.parse(fresh.get(0));
-                List<Bundle> likely = null;
-                if (fresh.size() > 1) {
-                    likely = new ArrayList<>(fresh.size() - 1);
-                    for (int i = 1; i < fresh.size(); i++) {
-                        Bundle bundle = new Bundle();
-                        bundle.putParcelable(CustomTabsService.KEY_URL, Uri.parse(fresh.get(i)));
-                        likely.add(bundle);
+                    Object response = prepare.invoke(mictHelper, app, url);
+                    if (response == null || Boolean.TRUE.equals(response) || Integer.valueOf(0).equals(response)) {
+                        warmup.accepted(url);
                     }
                 }
-                customTabsSession.mayLaunchUrl(primary, null, likely);
-            } catch (Throwable ignored) {
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // Custom Tabs remains available even if the optional SDK refuses a hint.
             }
+        }
+        CustomTabsSession session = customTabsSession;
+        if (session == null) return;
+        try {
+            List<Bundle> likely = null;
+            if (fresh.size() > 1) {
+                likely = new ArrayList<>(fresh.size() - 1);
+                for (int i = 1; i < fresh.size(); i++) {
+                    Bundle bundle = new Bundle();
+                    bundle.putParcelable(CustomTabsService.KEY_URL, Uri.parse(fresh.get(i)));
+                    likely.add(bundle);
+                }
+            }
+            if (session.mayLaunchUrl(Uri.parse(fresh.get(0)), null, likely)) {
+                for (String url : fresh) warmup.accepted(url);
+            }
+        } catch (RuntimeException ignored) {
+            // Do not cache unsuccessful requests.
         }
     }
 
+    /** 按当前明暗主题定制顶栏配色并依次尝试通过 MiCT、指定包名 Custom Tabs、通用 Custom Tabs 或系统默认浏览器打开 HTTP(S) 链接。 */
     public void openUrl(Activity activity, String url, boolean dark) {
         if (activity == null || !isHttpUrl(url)) {
             return;
         }
-        if (!initialized) {
-            init(activity.getApplicationContext());
-        }
+        init(activity.getApplicationContext());
 
         int barColor = dark ? Color.parseColor("#151517") : Color.WHITE;
         CustomTabColorSchemeParams colors = new CustomTabColorSchemeParams.Builder()
@@ -237,18 +204,11 @@ public final class InAppBrowserHelper {
                     Object callbackProxy = Proxy.newProxyInstance(
                         helperClass.getClassLoader(),
                         new Class<?>[] { params[1] },
-                        (proxy, cbMethod, args) -> {
-                            boolean ok = true;
-                            if (args != null && args.length > 0) {
-                                if (args[0] instanceof Boolean) {
-                                    ok = (Boolean) args[0];
-                                } else if (args[0] instanceof Integer) {
-                                    ok = ((Integer) args[0]) == 0;
-                                }
-                            }
-                            mictReady = ok;
-                            return null;
-                        }
+                        BrowserWarmup.authCallback(ready -> new Handler(Looper.getMainLooper()).post(() -> {
+                            if (mictHelper != instance) return;
+                            mictReady = ready;
+                            if (ready) sendPendingHints(appCtx);
+                        }))
                     );
                     method.invoke(instance, appCtx, callbackProxy);
                     return;
@@ -283,14 +243,52 @@ public final class InAppBrowserHelper {
     }
 
     private void bindStandardCustomTabs(Context appCtx) {
-        customTabsPkg = resolveBestCustomTabsPackage(appCtx);
-        if (customTabsPkg != null && !customTabsPkg.isEmpty() && !serviceBound) {
-            try {
-                serviceBound = CustomTabsClient.bindCustomTabsService(appCtx, customTabsPkg, serviceConnection);
-            } catch (Throwable ignored) {
-                serviceBound = false;
-            }
+        try {
+            customTabsPkg = resolveBestCustomTabsPackage(appCtx);
+        } catch (RuntimeException unavailable) {
+            customTabsPkg = null;
         }
+        if (customTabsPkg == null || customTabsPkg.isEmpty()) return;
+        CustomTabsServiceConnection next = new CustomTabsServiceConnection() {
+            @Override
+            public void onCustomTabsServiceConnected(@NonNull ComponentName name, @NonNull CustomTabsClient client) {
+                synchronized (InAppBrowserHelper.this) {
+                    if (connection != this) return;
+                    try {
+                        client.warmup(0L);
+                    } catch (RuntimeException ignored) {}
+                    try {
+                        customTabsSession = client.newSession(new CustomTabsCallback());
+                    } catch (RuntimeException unavailable) {
+                        customTabsSession = null;
+                    }
+                    if (customTabsSession == null) disconnect(appCtx, this);
+                    else sendPendingHints(appCtx);
+                }
+            }
+
+            @Override public void onServiceDisconnected(ComponentName name) { disconnect(appCtx, this); }
+            @Override public void onBindingDied(ComponentName name) { disconnect(appCtx, this); }
+            @Override public void onNullBinding(ComponentName name) { disconnect(appCtx, this); }
+        };
+        connection = next;
+        try {
+            if (!CustomTabsClient.bindCustomTabsService(appCtx, customTabsPkg, next)) {
+                connection = null;
+            }
+        } catch (RuntimeException unavailable) {
+            connection = null;
+        }
+    }
+
+    private synchronized void disconnect(Context context, CustomTabsServiceConnection owner) {
+        if (connection != owner) return;
+        connection = null;
+        customTabsSession = null;
+        warmup.disconnected();
+        try {
+            context.unbindService(owner);
+        } catch (RuntimeException ignored) {}
     }
 
     private boolean tryOpenWithMict(Activity activity, Uri uri, CustomTabsIntent customTabsIntent) {

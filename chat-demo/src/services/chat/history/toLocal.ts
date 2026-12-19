@@ -1,3 +1,19 @@
+/**
+ * @fileoverview 归档会话结构（`SessionFile`）到本地运行时会话（`Session`）及待提取原件清单的还原器。
+ *
+ * 模块职责：
+ * - 将归档中的 `ChatMessage` 与 `Fragment` 还原为本地 `UserMessage`、`AssistantMessage` 与协议对齐的 `ReplyBlock`；
+ * - 校验并重建严格父子交替、根节点为提问的消息分支树，依据 `current_message_id` 回溯恢复用户当前停留的激活分支路径；
+ * - 收集并校验本会话引用的所有 ZIP 附件路径（强制约束在 `chat_sessions/{id}_files/` 目录下且无同路径异 ID 冲突）。
+ *
+ * 调用链与依赖：
+ * - 上游：`./importArchive.ts`（`importArchive` 逐会话解析入暂存库）；
+ * - 下游：`./schema.js`（`parseValidatedIsoTime`）、`./memory.js`（`restoreMemory`）、`./paths.js`、`./errors.js`。
+ *
+ * 核心约束：
+ * - 所有外部 URL（搜索结果、站点图标、打开网页、阅读链接）仅放行 `http:` / `https:` 协议，阻断 `javascript:` 等危险协议进入渲染层；
+ * - `CONTENT_FILTER` 拒答消息在还原时强制标记 `stopReason: 'refusal'` 并剥离思考与非模板正文，确保后续多轮对话不回传违规内容。
+ */
 import type {
   ServerToolUseBlock,
   WebFetchResult,
@@ -14,12 +30,14 @@ import type {
 } from '../types.js'
 import { fail } from './errors.js'
 import type { ChatMessage, FileEntry, Fragment, SessionFile } from './format.js'
-import { sessionFilesDir } from './paths.js'
+import { restoreMemory } from './memory.js'
+import { isSessionId, sessionFilesDir } from './paths.js'
 import { parseValidatedIsoTime } from './schema.js'
 
+/** 单个归档会话转换结果：还原后的本地 `Session` 以及本会话需从 ZIP 提取的附件映射表。 */
 export type LocalSession = {
   session: Session
-  /** 本会话目录下应存在的图片：ZIP 条目名 → 文件 ID */
+  /** 本会话目录下应存在的附件原件：ZIP 条目名 → 文件 ID */
   images: Map<string, string>
 }
 
@@ -44,6 +62,7 @@ const toFile = (file: FileEntry): FileAttachment => ({
   name: file.file_name,
   size: file.file_size,
   isImage: file.is_image,
+  ...(file.nuwa_exclude_from_memory ? { excludeFromMemory: true } : {}),
   // 图片身份来自归档；原件随后从 ZIP 读取后补充具体 MIME。
   mimeType: '',
 })
@@ -293,15 +312,18 @@ const buildTree = (file: SessionFile): Pick<Session, 'messages' | 'rootMessageId
   return { messages, rootMessageId: current.id }
 }
 
-/** 转换单个会话，并列出本会话目录下需要从 ZIP 读取的图片。 */
+/** 转换单个会话，并列出本会话目录下需要从 ZIP 读取的附件原件。 */
 export const toLocalSession = (file: SessionFile): LocalSession => {
+  const tree = buildTree(file)
   const session: Session = {
     id: file.id,
     // 空标题按「新对话」显示，导出时还原为 null。
     title: file.title ?? '',
     createdAt: time(file.inserted_at),
     updatedAt: time(file.updated_at),
-    ...buildTree(file),
+    ...(file.pinned ? { pinnedAt: time(file.pinned_at ?? file.updated_at) } : {}),
+    ...tree,
+    ...restoreMemory(file, tree.messages),
   }
   const images = new Map<string, string>()
   for (const message of file.messages) {
@@ -310,17 +332,15 @@ export const toLocalSession = (file: SessionFile): LocalSession => {
         continue
       }
       for (const entry of item.files) {
-        if (!entry.is_image) {
-          continue
-        }
         // 读取端把条目名规范为 NFC，引用也按同样规则比较。
         const path = entry.export_path?.normalize('NFC')
         if (path === undefined) {
           continue
         }
-        // 图片只能在本会话目录下，同一条目不能对应不同文件。
+        // 原件只能在本会话目录下，同一条目不能对应不同文件。
+        const dir = sessionFilesDir(file.id)
         if (
-          !path.startsWith(sessionFilesDir(file.id)) ||
+          !path.startsWith(dir) || !isSessionId(path.slice(dir.length)) ||
           (images.get(path) ?? entry.id) !== entry.id
         ) {
           fail('backupInvalidFiles')

@@ -1,3 +1,12 @@
+/**
+ * 模块职责：渲染支持深浅双色自适应、精确 8 列制表符（Tab）对齐测量与流式节流防抖的原生语法高亮代码文本组件。
+ * 调用链与依赖：
+ * - 上游由 `NativeMarkdown.ets` 在渲染围栏代码块（Fenced Code Block）时挂载；
+ * - 下游依赖 `NativeCodeHighlightQueue.ets`（后台 Worker 分词着色）、`@kit.ArkGraphics2D`（`text.ParagraphBuilder` 精确测量 `\t` 制表位间距）、`NativeDevicePerf.ets` 与 `NativeSettings.ets`。
+ * 核心约束：
+ * 1. 流式背压保护：流式生成中（`loading === true`）当源码超过 6000 字符（低配机 1200 字符）时暂停高亮请求，待流结束瞬间再一次性着色；短代码流式更新启用 100ms（低配机 220ms）防抖。
+ * 2. 精确制表符布局：在 `sdkApiVersion >= 18` 且代码含 `\t` 时，按每批最多 128 行测量每个 `\t` 到下一个 8 空格列边界的像素补偿量并注入 `Span.letterSpacing`。
+ */
 import { AbilityConstant, common, Configuration, ConfigurationConstant } from '@kit.AbilityKit';
 import { text } from '@kit.ArkGraphics2D';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -121,6 +130,9 @@ function measureCodeTabs(source: string, width: number, fontSize: number): Map<n
   return spacing;
 }
 
+/**
+ * 原生语法高亮代码块文本渲染组件。
+ */
 @Component
 export struct NativeHighlightedCode {
   @Prop @Watch('schedule') language: string = 'text';

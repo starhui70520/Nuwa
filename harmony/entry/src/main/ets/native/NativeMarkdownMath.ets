@@ -1,4 +1,12 @@
-/** Bounded TeX subset used by the native ArkUI equation components. */
+/**
+ * 模块职责：实现受界 TeX 数学公式子集的纯 ArkTS 递归下降语法分析器、行内上下标扁平化 Span 投影器及行内/块级数学定界符扫描器。
+ * 调用链与依赖：上游由 `NativeMarkdownStructure.ets`、`NativeMarkdown.ets` 与 `NativeMathEquation.ets` 调用（在离屏 KaTeX 图片尚未就绪或不可用时提供 0ms 原生公式排版降级）；无外部依赖。
+ * 核心约束：
+ * 1. 严格复杂度上界：单条公式上限 `MAX_FORMULA = 2048` 字符、递归深度上限 `MAX_DEPTH = 12`、AST 节点数上限 `MAX_NODES = 384`，超限或遇到不支持宏命令时安全返回 `null` 回退纯文本。
+ * 2. 货币误判防护：扫描 `$...$` 行内公式时通过 `isCurrencyPair` 过滤 `$100` 等常见货币数字对，且自动跳过反引号代码片段与转义 `\$`。
+ */
+
+/** 原生数学公式抽象语法树节点（覆盖分组、变量、上下标 `script`、分式 `fraction`、根式 `radical` 与字体修饰）。 */
 export interface NativeMathNode {
   kind: string;
   text: string;
@@ -7,6 +15,7 @@ export interface NativeMathNode {
   low?: NativeMathNode;
 }
 
+/** 供行内 `Text/Span` 直接排版的扁平化数学文本片段（含字号缩放比例、基线偏移及粗斜体样式）。 */
 export interface NativeMathSpan {
   text: string;
   scale: number;
@@ -15,6 +24,7 @@ export interface NativeMathSpan {
   bold: boolean;
 }
 
+/** Markdown 源码中扫描匹配到的数学公式起止偏移（或行号）与内部公式体。 */
 export interface NativeMathMatch {
   start: number;
   end: number;
@@ -190,6 +200,9 @@ class MathParser {
   }
 }
 
+/**
+ * 将 TeX 公式字符串解析为受界的 `NativeMathNode` 语法树；若输入为空、超长或包含未支持的 TeX 语法则返回 `null`。
+ */
 export function parseNativeMath(source: string): NativeMathNode | null {
   if (!source.trim() || source.length > MAX_FORMULA) return null;
   try {
@@ -251,6 +264,7 @@ function flattenOperand(item: NativeMathNode, result: NativeMathSpan[], scale: n
   if (wrap) appendInline(result, ')', scale, offset);
 }
 
+/** 将数学公式语法树扁平化为一组带字号缩放与基线偏移的行内 `NativeMathSpan`，用于原生 `Span` 零延迟近似渲染。 */
 export function nativeMathSpans(root: NativeMathNode): NativeMathSpan[] {
   const result: NativeMathSpan[] = [];
   flattenMath(root, result, 1, 0, '');
@@ -274,6 +288,7 @@ function codeEnd(input: string, start: number, ticks: string): number {
   return -1;
 }
 
+/** 从指定字符偏移起向后扫描首个合法的行内数学公式（支持 `$...$`、`\(...\)`、`\[...\]`，自动跳过反引号代码区并排除普通货币金额）。 */
 export function findNativeInlineMath(input: string, offset: number = 0): NativeMathMatch | null {
   const marker = /\\[$\\\x60]|\\[([]|\$+|\x60+/g;
   marker.lastIndex = offset;
@@ -327,7 +342,7 @@ function isCurrencyPair(input: string, begin: number, end: number): boolean {
   return /^\d+(?:[.,]\d+)*[,.:;!?]?\s/.test(input.slice(begin, end)) && /\s/.test(input.charAt(end - 1));
 }
 
-/** A complete flow fence matches a standalone Markdown display equation. */
+/** 从 Markdown 行数组的指定行索引处匹配完整闭合的独立块级数学公式围栏（`$$...$$` 或 `\[...\]`）。 */
 export function findNativeDisplayMath(lines: string[], index: number): NativeMathMatch | null {
   const first = lines[index].trim();
   const dollarFence = first.match(/^\$\$+/)?.[0] ?? '';

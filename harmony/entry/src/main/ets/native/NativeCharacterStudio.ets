@@ -1,12 +1,37 @@
+/**
+ * 模块职责：角色创作工作室（Character Studio）核心领域模型与纯算法引擎，涵盖：
+ * 1. 角色卡（`CharacterCard`）、双轨记忆（`CharacterMemoryEntry`）、世界书（`WorldbookEntry`）、创作项目（`CreationGroup`）与会话绑定模型；
+ * 2. 微信/LINE 多气泡自然分段与流式未闭合气泡切分器（`splitCharacterChatBubbles` / `splitStreamingCharacterBubbles`）；
+ * 3. `< 2ms` 本地三层知识检索引擎（常驻词条/状态 -> 关键词触发 + 1 跳关联扩展 -> IDF 混合补召）与“信息迷雾”（角色视角机密隔离）；
+ * 4. 角色单聊与导演统筹多智能体（`<call_character>` XML 协议）系统提示词组装、流式标签隐藏与提前切流判定；
+ * 5. 双轨记忆防磨损整理器（不可变历史 `事件/偏好` 防覆写 + 可变 `状态/关系/秘密` 槽位归一化唯一覆写）；
+ * 6. 多格式角色卡与项目包编解码器（PNG tEXt/zTXt/iTXt V1/V2/V3、CHARX ZIP V3、SillyTavern JSON/WorldInfo、AI 视觉提取及跨端兼容全量备份与延迟会话绑定重映射）。
+ * 调用链与依赖：
+ * - 上游：由 `pages/NativeChat.ets`、`NativeCharacterStudioSheets.ets`、`NativeCharacterStudioStorage.ets`、`NativeCharacterVision.ets` 及 `NativeChatBackup.ets` 调用；
+ * - 下游：依赖 `@kit.ArkTS`、`@kit.BasicServicesKit`（`zlib`）、`./NativeContextCompaction`（Token 估算）、`./NativeConversation` 与 `./NativeStudioProjectImport`。
+ * 核心约束：
+ * 1. 纯不可变快照演进：所有 `*InSnapshot` 辅助函数均返回全新浅拷贝快照引用，确保 ArkUI `@Prop` / `@Watch` 变更检测可靠触发；
+ * 2. 信息迷雾硬隔离：`retrieveLocalKnowledge` 传入 `forCharacter` 时，严禁召回 `visibilityScope === 'director'` 或未授权给该角色的 `'specific'` 词条，命中触发词但被隔离的词条仅记入 `blockedSecretTitles` 供检索沙盒诊断；
+ * 3. 防解压炸弹与严格 ArkTS 兼容：PNG 块与 CHARX `card.json` 解压上限 `4 MiB`，CHARX 头像上限 `8 MiB`；所有 JSON 反序列化均通过 `asRecord`/`readStr` 类型守卫访问，零动态异常抛出。
+ */
+import {
+  alternateId, characterBody, importedCharacter, loreBody, mergeStudioProject
+} from './NativeStudioProjectImport';
+import { NativeConversationSummary } from './NativeConversation';
 import { zlib } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { estimateNativeTextTokens } from './NativeContextCompaction';
 
+/** 世界书词条激活方式：常驻注入、关键词触发或仅导演手动检索。 */
 export type LoreActivationMode = 'always' | 'keyword' | 'manual';
+/** 世界书词条对角色的可见性范围（信息迷雾权限）：全员公开、仅指定角色知情或仅导演主会话机密。 */
 export type LoreVisibilityScope = 'all' | 'specific' | 'director';
+/** 聊天会话绑定的工作室运行模式：角色 1v1 单聊或导演统筹多角色创作会话。 */
 export type SessionRoleMode = 'character_chat' | 'creation_session';
+/** 创作会话中单次子角色独立演绎调用的执行状态。 */
 export type CharacterCallStatus = 'streaming' | 'done' | 'error';
 
+/** 无自定义图片头像时的内置渐变徽章预设规格。 */
 export interface CharacterAvatarPresetSpec {
   key: string;
   badgeGlyph: string;
@@ -26,6 +51,7 @@ export const CHARACTER_AVATAR_PRESETS: CharacterAvatarPresetSpec[] = [
   { key: 'star_oracle', badgeGlyph: '星', startColor: '#4C1D95', endColor: '#8B5CF6', labelZh: '星穹秘语' },
 ];
 
+/** 根据预设键名查找内置渐变头像规格，未命中时回退至首项默认预设（`ink_sword`）。 */
 export function resolveAvatarPreset(key?: string): CharacterAvatarPresetSpec {
   const clean = (key ?? '').trim();
   for (let i = 0; i < CHARACTER_AVATAR_PRESETS.length; i++) {
@@ -39,6 +65,7 @@ export function resolveAvatarPreset(key?: string): CharacterAvatarPresetSpec {
 export const MEMORY_DEFAULT_CATEGORY = '事件';
 export const MEMORY_CATEGORIES: string[] = ['事件', '关系', '状态', '秘密', '偏好'];
 
+/** 角色单条长期记忆或动态状态槽位记录。 */
 export interface CharacterMemoryEntry {
   id: string;
   characterId: string;
@@ -52,11 +79,13 @@ export interface CharacterMemoryEntry {
   updatedAt: number;
 }
 
+/** 判断记忆条目是否属于允许按槽位原地更新的可变状态类别（`状态` / `关系` / `秘密` 或显式携带 `slotKey`）。 */
 export function isMutableMemoryCategory(entry: CharacterMemoryEntry): boolean {
   return entry.category === '状态' || entry.category === '关系' || entry.category === '秘密' ||
     entry.slotKey.trim().length > 0;
 }
 
+/** 角色卡完整实体定义（包含人设、开场白、头像及专属双轨记忆库）。 */
 export interface CharacterCard {
   id: string;
   name: string;
@@ -71,6 +100,7 @@ export interface CharacterCard {
   updatedAt: number;
 }
 
+/** 合并角色卡的 `personality` 与 `persona` 非空段落为统一设定文本。 */
 export function combinedCharacterPersona(card: CharacterCard): string {
   const parts: string[] = [];
   const p1 = card.personality.trim();
@@ -80,6 +110,7 @@ export function combinedCharacterPersona(card: CharacterCard): string {
   return parts.join('\n\n');
 }
 
+/** 创作项目世界书单条设定词条结构。 */
 export interface WorldbookEntry {
   id: string;
   groupId: string;
@@ -96,6 +127,7 @@ export interface WorldbookEntry {
   updatedAt: number;
 }
 
+/** 依据信息迷雾可见性规则判定指定角色是否有权知晓该世界书词条。 */
 export function isLoreVisibleToCharacter(entry: WorldbookEntry, characterId: string): boolean {
   if (entry.visibilityScope === 'all') return true;
   if (entry.visibilityScope === 'specific') {
@@ -104,6 +136,7 @@ export function isLoreVisibleToCharacter(entry: WorldbookEntry, characterId: str
   return false;
 }
 
+/** 多角色创作项目（企划分组）实体，关联参演角色列表与专属世界书。 */
 export interface CreationGroup {
   id: string;
   name: string;
@@ -113,14 +146,19 @@ export interface CreationGroup {
   updatedAt: number;
 }
 
+/** 聊天会话 ID 与角色单聊或创作项目的绑定关系（跨包导入时保留 `sourceSessionId` 与 `sessionCreatedAt` 以支持延迟匹配）。 */
 export interface SessionCreationBinding {
   sessionId: string;
   mode: SessionRoleMode;
+  // Only imported links carry these fields. Local bindings always stay on their own branch.
+  sourceSessionId?: string;
+  sessionCreatedAt?: number;
   groupId?: string;
   characterId?: string;
   createdAt: number;
 }
 
+/** 导演主会话通过 `<call_character>` 唤起子角色独立演绎的单次审计与 UI 展示记录。 */
 export interface CharacterInvocationRecord {
   id: string;
   sessionId: string;
@@ -140,6 +178,7 @@ export interface CharacterInvocationRecord {
   createdAt: number;
 }
 
+/** 本地三层知识检索引擎的单轮召回结果（含各层命中词条、角色记忆及被信息迷雾拦截的机密标题）。 */
 export interface KnowledgeRetrievalResult {
   pinnedLore: WorldbookEntry[];
   triggeredLore: WorldbookEntry[];
@@ -150,11 +189,13 @@ export interface KnowledgeRetrievalResult {
   blockedSecretTitles: string[];
 }
 
+/** 统计知识检索结果中命中的世界书词条与角色记忆总条数。 */
 export function retrievalTotalHitCount(res: KnowledgeRetrievalResult): number {
   return res.pinnedLore.length + res.triggeredLore.length + res.ftsRecalledLore.length +
     res.pinnedMemories.length + res.activeStateMemories.length + res.recalledMemories.length;
 }
 
+/** 提取本次知识检索命中的所有去重世界书词条标题列表。 */
 export function retrievalMatchedLoreTitles(res: KnowledgeRetrievalResult): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -169,7 +210,15 @@ export function retrievalMatchedLoreTitles(res: KnowledgeRetrievalResult): strin
   return out;
 }
 
+export interface StudioAvatarAsset {
+  characterId: string;
+  ext: string;
+  data: string;
+}
+
 export interface StudioPackagePayload {
+  bindings?: SessionCreationBinding[];
+  avatars?: StudioAvatarAsset[];
   group?: CreationGroup;
   groups: CreationGroup[];
   characters: CharacterCard[];
@@ -216,6 +265,7 @@ export interface PromptPair {
   user: string;
 }
 
+/** 角色创作工作室持久化的顶层完整状态快照（`version: 1`）。 */
 export interface CharacterStudioSnapshot {
   version: number;
   characters: CharacterCard[];
@@ -225,6 +275,7 @@ export interface CharacterStudioSnapshot {
   invocations: CharacterInvocationRecord[];
 }
 
+/** 构造空的角色创作工作室初始快照。 */
 export function createEmptyStudioSnapshot(): CharacterStudioSnapshot {
   return {
     version: 1,
@@ -236,6 +287,7 @@ export function createEmptyStudioSnapshot(): CharacterStudioSnapshot {
   };
 }
 
+/** 生成工作室实体唯一 ID（优先系统随机 UUID，异常时回退时间戳+随机基 36 字符串）。 */
 export function generateStudioId(): string {
   try {
     const u = util.generateRandomUUID(true);
@@ -254,8 +306,8 @@ const EXPLICIT_STYLE_OVERRIDE_REGEX =
   /(字数|字以上|字以内|字左右|动作描写|心理描写|环境描写|神态描写|括号描写|星号|旁白|小说体|小说风格|小说笔法|剧本|细腻描写|回复格式|输出格式|书信体|文言|古风长文|详细展开|写长一点|写一段剧情|演一段)/i;
 const NARRATION_CUE_REGEX = /(\*[^*\n]{2,60}\*|[（(][^（）()\n]{4,60}[）)])/;
 const MARKDOWN_STRUCTURAL_LINE_REGEX = /^\s*(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\|.*\||---+|===+|\*\*\*+)/;
-const FENCE_LINE_REGEX = /^\s*```/gm;
 
+/** 检测角色人设或用户最新发言是否显式要求了长文、小说笔法、动作心理旁白或特定篇幅格式（命中时解除默认短句口语约束）。 */
 export function hasExplicitStyleOrFormatOverride(persona: string, latestUserMessage: string = ''): boolean {
   if (EXPLICIT_STYLE_OVERRIDE_REGEX.test(persona)) return true;
   const trimmedUser = latestUserMessage.trim();
@@ -266,6 +318,7 @@ export function hasExplicitStyleOrFormatOverride(persona: string, latestUserMess
   return false;
 }
 
+/** 将角色完整回复按围栏代码块完整性、空行段落与 2~5 行非结构化短句切分为独立聊天气泡列表。 */
 export function splitCharacterChatBubbles(text: string): string[] {
   const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   if (normalized.length === 0) return [];
@@ -344,6 +397,38 @@ export function splitCharacterChatBubbles(text: string): string[] {
   return bubbles.filter((b: string): boolean => b.trim().length > 0);
 }
 
+interface CharacterFenceScan {
+  inFence: boolean;
+  openOffset: number;
+}
+
+/** 逐行扫描行首围栏（`^\s*````）状态：代码块内部的“行内三反引号”不改变围栏状态，并记录未闭合围栏的起始偏移。 */
+function scanCharacterFence(text: string): CharacterFenceScan {
+  let inFence = false;
+  let openOffset = -1;
+  let offset = 0;
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineStart = offset;
+    offset += line.length + 1;
+    if (!/^\s*```/.test(line)) continue;
+    if (!inFence) {
+      inFence = true;
+      openOffset = lineStart;
+    } else {
+      inFence = false;
+      openOffset = -1;
+    }
+  }
+  return { inFence: inFence, openOffset: openOffset };
+}
+
+/**
+ * 在角色流式输出期间将已稳定闭合的前缀切分为 `committedBubbles`，对未换行的短尾段（`<= 85` 字）展示“正在输入”气泡防逐字跳闪。
+ * FL-34：① 仅当上一行整行为空白（而不是仅尾随空格）才视为空行段落边界；② 未闭合围栏按行首围栏定位，不被代码内行内三反引号误导；
+ * ③ 闭合围栏刚到达（尚无尾换行）时整体提交刚闭合的代码块，不再按最后一个换行切出未闭合残缺代码。
+ */
 export function splitStreamingCharacterBubbles(text: string, isStreaming: boolean): StreamingCharacterBubbles {
   const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   if (!isStreaming) {
@@ -357,12 +442,10 @@ export function splitStreamingCharacterBubbles(text: string, isStreaming: boolea
     return { committedBubbles: [], activeBubble: undefined, showTypingIndicator: true };
   }
 
-  const fenceMatches = normalized.match(FENCE_LINE_REGEX);
-  const fenceCount = fenceMatches ? fenceMatches.length : 0;
-  if (fenceCount % 2 === 1) {
-    const lastFenceIdx = normalized.lastIndexOf('```');
-    const beforeFence = lastFenceIdx > 0 ? normalized.slice(0, lastFenceIdx) : '';
-    const activeCode = normalized.slice(lastFenceIdx).trimStart();
+  const fenceScan = scanCharacterFence(normalized);
+  if (fenceScan.inFence && fenceScan.openOffset >= 0) {
+    const beforeFence = fenceScan.openOffset > 0 ? normalized.slice(0, fenceScan.openOffset) : '';
+    const activeCode = normalized.slice(fenceScan.openOffset).trimStart();
     return {
       committedBubbles: splitCharacterChatBubbles(beforeFence),
       activeBubble: activeCode,
@@ -389,7 +472,23 @@ export function splitStreamingCharacterBubbles(text: string, isStreaming: boolea
 
   const prefix = normalized.slice(0, lastNl);
   const tail = normalized.slice(lastNl + 1).trimStart();
-  const hasBlankLineBeforeTail = prefix.endsWith('\n') || prefix.trimEnd().length < prefix.length;
+  if (/^\s*```/.test(tail)) {
+    // 尾行是围栏：若前缀仍处于未闭合围栏内，它就是刚刚到达的闭合围栏——整段代码现已完整，整体提交。
+    if (scanCharacterFence(prefix).inFence) {
+      return {
+        committedBubbles: splitCharacterChatBubbles(normalized),
+        activeBubble: undefined,
+        showTypingIndicator: true,
+      };
+    }
+    // 尾行是新开启围栏：保留为活动气泡，前缀照常提交。
+    return { committedBubbles: splitCharacterChatBubbles(prefix), activeBubble: tail, showTypingIndicator: false };
+  }
+  // 空行判定必须看“上一行是否整行为空白”；上一行仅尾随空格/制表符不是空行，否则列表/引用/表格会一直藏在输入中状态。
+  const prevLineStart = prefix.lastIndexOf('\n');
+  const prevLine = prevLineStart >= 0 ? prefix.slice(prevLineStart + 1) : prefix;
+  const hasBlankLineBeforeTail = prefix.endsWith('\n') ||
+    (prevLineStart >= 0 && prevLine.length > 0 && prevLine.trim().length === 0);
   const tailIsStructural = MARKDOWN_STRUCTURAL_LINE_REGEX.test(tail);
   const committed = splitCharacterChatBubbles(prefix);
 
@@ -545,6 +644,21 @@ function scoreDocumentsByIdf<T>(
   return scored;
 }
 
+/** 汇总指定角色所属全部创作项目中对该角色可见且非手动模式的启用态世界书词条（供角色单聊自动挂载世界观）。 */
+export function characterChatLore(snapshot: CharacterStudioSnapshot, characterId: string): WorldbookEntry[] {
+  const groups = new Set<string>();
+  for (const group of snapshot.creationGroups) {
+    if (group.characterIds.includes(characterId)) groups.add(group.id);
+  }
+  return snapshot.worldbookEntries.filter((entry: WorldbookEntry): boolean =>
+    groups.has(entry.groupId) && entry.enabled && entry.activationMode !== 'manual' &&
+    isLoreVisibleToCharacter(entry, characterId));
+}
+
+/**
+ * 在给定的 `maxTokenBudget`（默认 2800 tokens）内执行三层本地知识检索与信息迷雾过滤：
+ * Tier 1 常驻高优先级世界书与置顶记忆/最新 8 个状态槽 -> Tier 2 标题/关键词精确触发 + 1 跳关联扩展 -> Tier 3 中文二三元组与英文词项 IDF 补召。
+ */
 export function retrieveLocalKnowledge(
   queryText: string,
   recentContextText: string,
@@ -572,6 +686,13 @@ export function retrieveLocalKnowledge(
     }
   }
 
+  // FL-48：Tier-1 常驻世界书与置顶记忆共享 62% 上限子预算，并为动态召回保留至少 12% 预算；
+  // 实时状态槽最多可使用“总预算 - 动态保留”，防止长篇常驻内容吃光配额把最新状态槽全部饿死。
+  const tier1Budget = Math.min(maxTokenBudget,
+    Math.max(Math.min(400, maxTokenBudget), Math.floor(maxTokenBudget * 62 / 100)));
+  const dynamicReserve = Math.min(maxTokenBudget,
+    Math.max(Math.min(80, Math.floor(maxTokenBudget / 4)), Math.floor(maxTokenBudget * 12 / 100)));
+  const activeStateLimit = Math.max(0, maxTokenBudget - dynamicReserve);
   let usedTokens = 0;
   const pinnedLore: WorldbookEntry[] = [];
   const alwaysEntries = allowedLore
@@ -580,7 +701,7 @@ export function retrieveLocalKnowledge(
   for (let i = 0; i < alwaysEntries.length; i++) {
     const entry = alwaysEntries[i];
     const tok = estimateNativeTextTokens(entry.title + '\n' + entry.content);
-    if (usedTokens + tok <= maxTokenBudget) {
+    if (usedTokens + tok <= tier1Budget) {
       pinnedLore.push(entry);
       usedTokens += tok;
     }
@@ -594,7 +715,7 @@ export function retrieveLocalKnowledge(
       const mem = forCharacter.memories[i];
       if (mem.isPinned && mem.slotKey.trim().length === 0) {
         const tok = estimateNativeTextTokens(mem.content);
-        if (usedTokens + tok <= maxTokenBudget) {
+        if (usedTokens + tok <= tier1Budget) {
           pinnedMemories.push(mem);
           usedMemIds.add(mem.id);
           usedTokens += tok;
@@ -608,7 +729,7 @@ export function retrieveLocalKnowledge(
     for (let i = 0; i < stateCandidates.length; i++) {
       const mem = stateCandidates[i];
       const tok = estimateNativeTextTokens(mem.slotKey + ' ' + mem.content);
-      if (usedTokens + tok <= maxTokenBudget) {
+      if (usedTokens + tok <= activeStateLimit) {
         activeStateMemories.push(mem);
         usedMemIds.add(mem.id);
         usedTokens += tok;
@@ -661,10 +782,34 @@ export function retrieveLocalKnowledge(
   const recalledMemories: CharacterMemoryEntry[] = [];
   const queryTerms = extractKnowledgeTerms(queryText);
 
+  // FL-48：非置顶角色记忆的关键词直击唤醒不依赖 queryTerms——短追问/停用词（“嗯？”“继续”“为什么？”）时
+  // queryTerms 为空，仍必须扫描提问与最近 4 轮对话命中角色记忆关键词，避免记忆召回归零。
+  if (queryTerms.length === 0 && forCharacter !== undefined && usedTokens < maxTokenBudget) {
+    const directMems = forCharacter.memories.filter((m: CharacterMemoryEntry): boolean => !usedMemIds.has(m.id));
+    for (let i = 0; i < directMems.length; i++) {
+      const mem = directMems[i];
+      let matched = false;
+      for (let k = 0; k < mem.keywords.length; k++) {
+        const c = mem.keywords[k].trim().toLowerCase();
+        if (c.length >= 2 && combinedScanLower.indexOf(c) >= 0) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        const tok = estimateNativeTextTokens(mem.content);
+        if (usedTokens + tok <= maxTokenBudget) {
+          recalledMemories.push(mem);
+          usedMemIds.add(mem.id);
+          usedTokens += tok;
+        }
+      }
+    }
+  }
+
   if (queryTerms.length > 0 && usedTokens < maxTokenBudget) {
     const remainingLore = allowedLore.filter((e: WorldbookEntry): boolean =>
-      !usedLoreIds.has(e.id) &&
-      (e.activationMode === 'keyword' || (forCharacter === undefined && e.activationMode === 'manual'))
+      !usedLoreIds.has(e.id) && e.activationMode === 'keyword'
     );
     if (remainingLore.length > 0) {
       const rankedLore = scoreDocumentsByIdf<WorldbookEntry>(
@@ -686,9 +831,9 @@ export function retrieveLocalKnowledge(
     }
 
     if (forCharacter !== undefined) {
-      const unpinnedMems = forCharacter.memories.filter((m: CharacterMemoryEntry): boolean => !usedMemIds.has(m.id));
-      for (let i = 0; i < unpinnedMems.length; i++) {
-        const mem = unpinnedMems[i];
+      const pendingMems = forCharacter.memories.filter((m: CharacterMemoryEntry): boolean => !usedMemIds.has(m.id));
+      for (let i = 0; i < pendingMems.length; i++) {
+        const mem = pendingMems[i];
         let matched = false;
         for (let k = 0; k < mem.keywords.length; k++) {
           const c = mem.keywords[k].trim().toLowerCase();
@@ -706,7 +851,7 @@ export function retrieveLocalKnowledge(
           }
         }
       }
-      const leftForIdf = unpinnedMems.filter((m: CharacterMemoryEntry): boolean => !usedMemIds.has(m.id));
+      const leftForIdf = forCharacter.memories.filter((m: CharacterMemoryEntry): boolean => !usedMemIds.has(m.id));
       if (leftForIdf.length > 0) {
         const rankedMems = scoreDocumentsByIdf<CharacterMemoryEntry>(
           leftForIdf,
@@ -743,6 +888,7 @@ export function retrieveLocalKnowledge(
 // 3. Prompts & Creation Director `<call_character>` Parser
 // ============================================================================
 
+/** 组装角色单聊（日常微信口吻 vs 用户覆写文风）或创作会话子智能体（小说演绎口吻）的完整角色系统提示词。 */
 export function buildCharacterSystemPrompt(
   character: CharacterCard,
   group: CreationGroup | undefined,
@@ -818,6 +964,7 @@ export function buildCharacterSystemPrompt(
   return out;
 }
 
+/** 将本轮动态触发的世界书词条、唤醒记忆及导演透传背景封装为 `<character_context_slice>` 上下文前缀（自动脱敏“机密/仅XX知晓”字样防止模型戏外拒答）。 */
 export function buildDynamicCharacterKnowledgePrefix(
   retrieval: KnowledgeRetrievalResult,
   injectedDirectorKnowledge: string = '',
@@ -850,6 +997,60 @@ export function buildDynamicCharacterKnowledgePrefix(
   return out;
 }
 
+/** 给导演名册附上常驻记忆和最新状态槽原文，单角色预算 250 字；没有可摘录内容时只保留条数。 */
+function directorCastMemoryNote(memories: CharacterMemoryEntry[]): string {
+  if (memories.length === 0) return '';
+  const sorted = memories.slice().sort((a: CharacterMemoryEntry, b: CharacterMemoryEntry): number =>
+    (b.updatedAt - a.updatedAt) || (b.createdAt - a.createdAt) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+  const pinned: string[] = [];
+  const slots: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < sorted.length; i++) {
+    const memory = sorted[i];
+    const clean = memory.content.replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    const slot = normalizeMemorySlotKey(memory.slotKey);
+    if (slot.length > 0) {
+      if (!seen.has(slot)) {
+        seen.add(slot);
+        slots.push(memory.slotKey.trim() + ':' + clean.slice(0, 64));
+      }
+    } else if (memory.isPinned) {
+      pinned.push('[' + memory.category + ']' + clean.slice(0, 72));
+    }
+  }
+  const combined = pinned.concat(slots);
+  if (combined.length === 0) return `｜已有记忆 ${memories.length} 条`;
+  const budget = 250;
+  let note = '';
+  for (let i = 0; i < combined.length; i++) {
+    const item = combined[i];
+    const sep = note.length === 0 ? '' : '；';
+    if (note.length + sep.length + item.length > budget) {
+      const remaining = budget - note.length - sep.length;
+      if (remaining >= 16) note += sep + item.slice(0, remaining - 1) + '…';
+      break;
+    }
+    note += sep + item;
+  }
+  if (!note) return `｜已有记忆 ${memories.length} 条`;
+  return `｜已有记忆 ${memories.length} 条（核心记忆与实时状态：${note}）`;
+}
+
+/** 将 `SPECIFIC_CHARACTERS` 词条的授权角色 ID 名单解析为当前出场阵容中的角色姓名，供导演严守信息迷雾。 */
+export function describeSpecificLoreAudience(entry: WorldbookEntry, cast: CharacterCard[]): string {
+  const names: string[] = [];
+  for (let i = 0; i < cast.length; i++) {
+    const character = cast[i];
+    if (entry.allowedCharacterIds.indexOf(character.id) >= 0 && names.indexOf(character.name) < 0) {
+      names.push(character.name);
+    }
+  }
+  if (names.length === 0) return '当前出场阵容均不知情';
+  return `仅限角色：${names.join('、')}知情；严禁向其余角色透露`;
+}
+
+/** 组装创作项目导演主会话系统提示词，注入世界书常驻大纲、参演角色名册及 `<call_character>` XML 子智能体调用协议。 */
 export function buildCreationDirectorSystemPrompt(
   baseSystemPrompt: string,
   group: CreationGroup,
@@ -872,7 +1073,7 @@ export function buildCreationDirectorSystemPrompt(
       const lore = pinnedDirectorLore[i];
       const scopeTag = lore.visibilityScope === 'director'
         ? '（仅导演主会话机密，角色不知情）'
-        : (lore.visibilityScope === 'specific' ? '（仅部分指定角色知情）' : '（公开常识）');
+        : (lore.visibilityScope === 'specific' ? `（${describeSpecificLoreAudience(lore, cast)}）` : '（公开常识）');
       out += `- 《${lore.title}》${scopeTag}：${lore.content.trim()}\n`;
     }
     out += '\n';
@@ -883,7 +1084,7 @@ export function buildCreationDirectorSystemPrompt(
     for (let i = 0; i < cast.length; i++) {
       const c = cast[i];
       const aliasNote = c.aliases.length > 0 ? `（别名：${c.aliases.join('/')}）` : '';
-      const memNote = c.memories.length > 0 ? `｜已有记忆 ${c.memories.length} 条` : '';
+      const memNote = directorCastMemoryNote(c.memories);
       out += `- 角色名：「${c.name}」${aliasNote}${memNote}｜设定摘要：${combinedCharacterPersona(c).slice(0, 240)}\n`;
     }
     out += '\n【角色对话接口调用协议（重要）】\n' +
@@ -899,7 +1100,8 @@ export function buildCreationDirectorSystemPrompt(
   return out;
 }
 
-export function buildDirectorTurnKnowledgePrefix(retrieval: KnowledgeRetrievalResult): string {
+/** 将导演主会话本轮动态召回的世界书词条（附带机密范围警示标签）封装为 `<worldbook_recalled_context>` 前缀。 */
+export function buildDirectorTurnKnowledgePrefix(retrieval: KnowledgeRetrievalResult, cast: CharacterCard[] = []): string {
   const dynamicLore: WorldbookEntry[] = [...retrieval.triggeredLore, ...retrieval.ftsRecalledLore];
   if (dynamicLore.length === 0) return '';
   let out = '<worldbook_recalled_context>\n';
@@ -907,7 +1109,7 @@ export function buildDirectorTurnKnowledgePrefix(retrieval: KnowledgeRetrievalRe
     const lore = dynamicLore[i];
     const scopeNote = lore.visibilityScope === 'director'
       ? ' [导演隐藏机密·勿直接透传给不知情角色]'
-      : (lore.visibilityScope === 'specific' ? ' [仅特定角色知情]' : '');
+      : (lore.visibilityScope === 'specific' ? ` [${describeSpecificLoreAudience(lore, cast)}]` : '');
     out += `- 《${lore.title}》${scopeNote}：${lore.content.trim()}\n`;
   }
   out += '</worldbook_recalled_context>';
@@ -917,10 +1119,11 @@ export function buildDirectorTurnKnowledgePrefix(retrieval: KnowledgeRetrievalRe
 const OPEN_TAG_PREFIX = '<call_character';
 const CLOSE_TAG = '</call_character>';
 const CALL_BLOCK_REGEX = /<call_character\b([^>]*)>([\s\S]*?)<\/call_character>/gi;
-const NAME_ATTR_REGEX = /name\s*=\s*["'「]([^"'」]+)["'」]/i;
+const NAME_ATTR_REGEX = /(?:^|\s)name\s*=\s*(?:"([^"]+)"|'([^']+)'|「([^」]+)」)(?=\s|$)/i;
 const KNOWLEDGE_TAG_REGEX = /<knowledge>([\s\S]*?)<\/knowledge>/i;
 const PROMPT_TAG_REGEX = /<prompt>([\s\S]*?)<\/prompt>/i;
 
+/** 在参演角色列表中按“精确姓名 -> 精确别名 -> 唯一子串包含（>=2 字）”三级优先级匹配目标角色卡（歧义时返回 `undefined`）。 */
 export function matchCharacterInCast(rawName: string, cast: CharacterCard[]): CharacterCard | undefined {
   let clean = rawName.trim();
   while (clean.length > 0 && (clean.charAt(0) === '「' || clean.charAt(0) === '"' || clean.charAt(0) === '\'')) {
@@ -932,21 +1135,20 @@ export function matchCharacterInCast(rawName: string, cast: CharacterCard[]): Ch
   clean = clean.trim();
   if (clean.length === 0 || cast.length === 0) return undefined;
   const lower = clean.toLowerCase();
-  for (let i = 0; i < cast.length; i++) {
-    if (cast[i].name.trim().toLowerCase() === lower) return cast[i];
-  }
-  for (let i = 0; i < cast.length; i++) {
-    for (let j = 0; j < cast[i].aliases.length; j++) {
-      if (cast[i].aliases[j].trim().toLowerCase() === lower) return cast[i];
-    }
-  }
-  for (let i = 0; i < cast.length; i++) {
-    const cn = cast[i].name.toLowerCase();
-    if (cn.indexOf(lower) >= 0 || lower.indexOf(cn) >= 0) return cast[i];
-  }
-  return undefined;
+  const exact = cast.filter((item: CharacterCard): boolean => item.name.trim().toLowerCase() === lower);
+  if (exact.length) return exact.length === 1 ? exact[0] : undefined;
+  const aliases = cast.filter((item: CharacterCard): boolean => item.aliases.some((alias: string): boolean =>
+    alias.trim().toLowerCase() === lower));
+  if (aliases.length) return aliases.length === 1 ? aliases[0] : undefined;
+  if (lower.length < 2) return undefined;
+  const partial = cast.filter((item: CharacterCard): boolean => {
+    const name = item.name.trim().toLowerCase();
+    return name.length >= 2 && (name.indexOf(lower) >= 0 || lower.indexOf(name) >= 0);
+  });
+  return partial.length === 1 ? partial[0] : undefined;
 }
 
+/** 从导演模型输出中提取所有 `<call_character name="...">` 调用块及其前置可见导语。 */
 export function extractCharacterCalls(rawText: string): ExtractedCharacterCallsResult {
   CALL_BLOCK_REGEX.lastIndex = 0;
   let firstMatchIndex = -1;
@@ -957,12 +1159,12 @@ export function extractCharacterCalls(rawText: string): ExtractedCharacterCallsR
     const attrs = match[1] ?? '';
     const inner = match[2] ?? '';
     const nameMatch = NAME_ATTR_REGEX.exec(attrs);
-    const attrName = nameMatch ? (nameMatch[1] ?? '').trim() : '';
+    const attrName = nameMatch ? (nameMatch[1] ?? nameMatch[2] ?? nameMatch[3] ?? '').trim() : '';
     const knowMatch = KNOWLEDGE_TAG_REGEX.exec(inner);
     const knowledge = knowMatch ? (knowMatch[1] ?? '').trim() : '';
     const promptMatch = PROMPT_TAG_REGEX.exec(inner);
     const prompt = promptMatch ? (promptMatch[1] ?? '').trim() : inner.replace(KNOWLEDGE_TAG_REGEX, '').trim();
-    if (attrName.length > 0 && prompt.length > 0 && calls.length < 3) {
+    if (attrName.length > 0 && prompt.length > 0) {
       calls.push({ characterName: attrName, injectedKnowledge: knowledge, promptToCharacter: prompt });
     }
     match = CALL_BLOCK_REGEX.exec(rawText);
@@ -973,6 +1175,7 @@ export function extractCharacterCalls(rawText: string): ExtractedCharacterCallsR
   return { preText: rawText.slice(0, firstMatchIndex).trim(), calls };
 }
 
+/** 裁剪导演流式输出中已出现或末尾正在拼写一半的 `<call_character` 标签后缀，防止界面闪现原始 XML 控制协议。 */
 export function visibleDirectorStreamPrefix(rawStreamed: string): string {
   const lower = rawStreamed.toLowerCase();
   const fullIdx = lower.indexOf(OPEN_TAG_PREFIX);
@@ -989,6 +1192,7 @@ export function visibleDirectorStreamPrefix(rawStreamed: string): string {
   return rawStreamed;
 }
 
+/** 检测导演模型在闭合 `</call_character>` 后是否未停笔而继续擅自续写超过 18 字符正文，用于主控流提前截断切入子角色执行。 */
 export function shouldCutoverToCharacterExecution(rawStreamed: string): boolean {
   const lower = rawStreamed.toLowerCase();
   const lastClose = lower.lastIndexOf(CLOSE_TAG);
@@ -1006,14 +1210,19 @@ export function shouldCutoverToCharacterExecution(rawStreamed: string): boolean 
 // 4. Dual-Track Memory Organizer & Anti-Erosion Guard
 // ============================================================================
 
-const TARGET_REL_SLOT_REGEX = /(?:对|与|和)([\u4e00-\u9fa5A-Za-z0-9]{1,8})(?:的)?(?:立场|关系|态度|阵营)/;
+// FL-38：排除“用户/对方”泛称与“关系阶段”复合词，避免把人设关系阶段误归一成 `关系:对用户` 而与真实角色槽冲突。
+const TARGET_REL_SLOT_REGEX =
+  /(?<![对与和])(?:对|与|和)((?:(?!用户|对方)[\u4e00-\u9fa5A-Za-z0-9]){1,8}?)(?:的)?(?:立场|关系(?!阶段)|态度|阵营)/;
 const MECHANICAL_COUNTER_SLOT_REGEX = /(计数|遍数|连胜数|排查进度|背诵进度|打卡次数)/;
 
+/** 将自由文本形式的记忆状态槽位名归一化为标准槽位键（如 `关系:对XX`、`当前关系阶段`、`专属称呼` 等），最长 24 字符。 */
 export function normalizeMemorySlotKey(raw: string): string {
-  const clean = raw.trim().replace(/[\s「」【】\[\]]+/g, '');
+  // 统一折叠全角冒号并做 ASCII 小写，保证 `关系：对Alice` / `关系:对alice` / `与Alice的立场` 归入同一槽位键。
+  const clean = raw.trim().replace(/[\s「」【】\[\]]+/g, '').replace(/：/g, ':').replace(/[A-Z]/g, (ch: string): string => ch.toLowerCase());
   if (clean.length === 0) return '';
   const relMatch = TARGET_REL_SLOT_REGEX.exec(clean);
-  if (relMatch && relMatch[1] && relMatch[1].trim().length > 0) {
+  if (relMatch && relMatch[1] && relMatch[1].trim().length > 0 &&
+    relMatch[1] !== '用户' && relMatch[1] !== '对方') {
     return '关系:对' + relMatch[1].trim();
   }
   if (clean.indexOf('关系阶段') >= 0 || clean.indexOf('恋爱阶段') >= 0 || clean.indexOf('感情阶段') >= 0) return '当前关系阶段';
@@ -1027,19 +1236,18 @@ export function normalizeMemorySlotKey(raw: string): string {
   return clean.slice(0, 24);
 }
 
+/**
+ * 判断两个记忆槽位键在归一化后是否指向同一状态槽。
+ * FL-62：`关系:对XX` 必须精确相等——`林晚` 与 `林晚秋` 是不同角色，双向子串包含会让两人的关系槽互相覆写。
+ */
 export function memorySlotsMatch(existingRaw: string, incomingRaw: string): boolean {
   const a = normalizeMemorySlotKey(existingRaw);
   const b = normalizeMemorySlotKey(incomingRaw);
   if (a.length === 0 || b.length === 0) return false;
-  if (a === b) return true;
-  if (a.startsWith('关系:对') && b.startsWith('关系:对')) {
-    const ta = a.slice(4);
-    const tb = b.slice(4);
-    if (ta.length >= 2 && tb.length >= 2 && (ta.indexOf(tb) >= 0 || tb.indexOf(ta) >= 0)) return true;
-  }
-  return false;
+  return a === b;
 }
 
+/** 构造双轨角色记忆自动提炼的系统与用户提示词（标注不可变只读历史并截取最近 8000 字符互动记录）。 */
 export function buildMemoryExtractionPrompts(
   character: CharacterCard,
   existingWindow: CharacterMemoryEntry[],
@@ -1068,24 +1276,68 @@ export function buildMemoryExtractionPrompts(
   return { system, user };
 }
 
+/**
+ * 解析并安全校验模型输出的记忆变更 JSON 数组（单次最多采纳 5 条）：
+ * 过滤机械计数槽位，强制拦截对不可变 `事件/偏好` 历史记忆的 `replace_index` 覆写，并对可变槽位执行幂等合并。
+ */
+/** 跳过散文里的方括号，只解析第一个以对象或空数组开头的顶层 JSON 数组。 */
+function extractMemoryMutationArray(raw: string): Object[] {
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] !== '[') continue;
+    let j = i + 1;
+    while (j < raw.length && raw[j] <= ' ') j++;
+    if (raw[j] !== '{' && raw[j] !== ']') continue;
+    const end = matchingJsonEnd(raw, i);
+    if (end < 0) continue;
+    try {
+      const parsed = JSON.parse(raw.slice(i, end + 1)) as Object;
+      if (Array.isArray(parsed)) return parsed as Object[];
+    } catch {
+      continue;
+    }
+  }
+  return [];
+}
+
+function matchingJsonEnd(raw: string, open: number): number {
+  let depth = 0;
+  let quote = false;
+  let escape = false;
+  for (let i = open; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escape = true;
+        continue;
+      }
+      if (ch === '"') quote = false;
+      continue;
+    }
+    if (ch === '"') {
+      quote = true;
+      continue;
+    }
+    if (ch === '[' || ch === '{') depth++;
+    else if (ch === ']' || ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 export function parseMemoryMutationsJson(
   raw: string,
   characterId: string,
   existingMemories: CharacterMemoryEntry[],
   sourceSessionId?: string,
 ): CharacterMemoryEntry[] {
-  const start = raw.indexOf('[');
-  const end = raw.lastIndexOf(']');
-  if (start < 0 || end <= start) return [];
-  const slice = raw.slice(start, end + 1);
-  let parsed: Object;
-  try {
-    parsed = JSON.parse(slice) as Object;
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(parsed)) return [];
-  const arr = parsed as Object[];
+  const arr = extractMemoryMutationArray(raw);
+  if (arr.length === 0) return [];
 
   const existingContents = new Set<string>();
   for (let i = 0; i < existingMemories.length; i++) {
@@ -1133,6 +1385,11 @@ export function parseMemoryMutationsJson(
       ? rawCat
       : (targetExisting ? targetExisting.category : MEMORY_DEFAULT_CATEGORY);
 
+    // FL-36：AI 提炼不得覆写用户置顶的常驻核心记忆（即使分类为可变状态），也不得借 update 取消置顶；
+    // 任何命中已置顶记忆的变更（含 add 同槽位）一律跳过，防止借新增路径复用旧 ID 覆盖并取消置顶。
+    if (targetExisting !== undefined && targetExisting.isPinned) {
+      continue;
+    }
     if (action === 'update' && targetExisting !== undefined && !isMutableMemoryCategory(targetExisting)) {
       continue;
     }
@@ -1234,13 +1491,12 @@ async function inflateBounded(compressed: Uint8Array, windowBits: number, maxByt
       }
       const produced = outBuf.byteLength - availOut;
       if (produced > 0) {
-        const allowed = Math.min(produced, maxBytes - total);
-        if (allowed > 0) {
-          outChunks.push(new Uint8Array(outBuf.slice(0, allowed)));
-          total += allowed;
-        }
+        if (total + produced > maxBytes) return undefined;
+        outChunks.push(new Uint8Array(outBuf.slice(0, produced)));
+        total += produced;
       }
-      if (rc === zlib.ReturnStatus.STREAM_END || total >= maxBytes) break;
+      if (rc === zlib.ReturnStatus.STREAM_END) break;
+      if (total >= maxBytes) return undefined;
       if (produced === 0 && availIn === pending.byteLength) break;
       if (availIn === 0) {
         pending = new ArrayBuffer(0);
@@ -1364,6 +1620,7 @@ async function parsePngChunk(type: string, payload: Uint8Array): Promise<KeyJson
   return { keyword, json: decoded };
 }
 
+/** 扫描 PNG 字节流中的 `tEXt` / `zTXt` / `iTXt` 元数据块，优先提取 `ccv3`（V3）或 `chara`（V2/V1）Base64/JSON 角色卡载荷。 */
 export async function extractPngCardJson(bytes: Uint8Array): Promise<PngCardExtraction | undefined> {
   if (!isPngBytes(bytes)) return undefined;
   let ccv3Json: string | undefined = undefined;
@@ -1393,6 +1650,7 @@ export async function extractPngCardJson(bytes: Uint8Array): Promise<PngCardExtr
   return undefined;
 }
 
+/** 解析内嵌元数据的 PNG 角色卡字节流，并将原 PNG 字节挂载为草稿头像。 */
 export async function parsePngCardBytes(pngBytes: Uint8Array): Promise<ImportedCharacterDraft | undefined> {
   const extracted = await extractPngCardJson(pngBytes);
   if (!extracted) return undefined;
@@ -1418,6 +1676,7 @@ function readU32LE(b: Uint8Array, off: number): number {
   return ((b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0);
 }
 
+/** 解析 `.charx`（Character Card V3 ZIP 容器）字节流，有界提取 `card.json`（<=4MiB）与主图标资产（<=8MiB）。 */
 export async function parseCharxBytes(zipBytes: Uint8Array): Promise<ImportedCharacterDraft | undefined> {
   if (!isZipBytes(zipBytes) || zipBytes.length < 22) return undefined;
   const searchMin = Math.max(0, zipBytes.length - 65557);
@@ -1487,7 +1746,8 @@ export async function parseCharxBytes(zipBytes: Uint8Array): Promise<ImportedCha
     const cap = isCard ? MAX_METADATA_CHUNK_BYTES : MAX_CHARX_AVATAR_BYTES;
     let decoded: Uint8Array | undefined = undefined;
     if (e.method === 0) {
-      decoded = rawSlice.length <= cap ? rawSlice.slice() : rawSlice.subarray(0, cap).slice();
+      if (rawSlice.length > cap) continue;
+      decoded = rawSlice.slice();
     } else if (e.method === 8) {
       decoded = await inflateBounded(rawSlice, -15, cap);
     }
@@ -1509,6 +1769,7 @@ export async function parseCharxBytes(zipBytes: Uint8Array): Promise<ImportedCha
   return draft;
 }
 
+/** 兼容解析 Tavern V1 / V2 / CCv3 及 Nuwa JSON 角色卡结构，自动替换 `{{char}}`/`<BOT>` 占位符并提取内嵌 `character_book` 世界书。 */
 export function parseCharacterCardJson(
   rawJson: string,
   fromPng: boolean = false,
@@ -1610,6 +1871,7 @@ export function parseCharacterCardJson(
   };
 }
 
+/** 构造“AI 识图提取角色卡”多模态视觉系统与用户提示词。 */
 export function buildVisionExtractionPrompts(): PromptPair {
   return {
     system: '你是一位专业的角色卡文字整理助手。用户上传了一张包含角色设定信息的图片。\n' +
@@ -1622,6 +1884,7 @@ export function buildVisionExtractionPrompts(): PromptPair {
   };
 }
 
+/** 解析视觉大模型输出的识图 JSON 文本（兼容中英文键名与代码块包裹，`unreadable: true` 时返回 `undefined`）。 */
 export function parseAiVisionCardJson(rawOutput: string): ImportedCharacterDraft | undefined {
   const cleaned = stripCodeFence(rawOutput);
   const first = cleaned.indexOf('{');
@@ -1678,6 +1941,9 @@ export const FORMAT_NUWA_FULL_BACKUP_V1 = 'nuwa_studio_full_backup_v1';
 
 interface ExportedMemoryJson {
   id: string;
+  createdAt: number;
+  updatedAt: number;
+  sourceSessionId?: string;
   category: string;
   slotKey?: string;
   content: string;
@@ -1687,9 +1953,13 @@ interface ExportedMemoryJson {
 
 interface ExportedCharacterJson {
   id: string;
+  createdAt: number;
+  updatedAt: number;
   name: string;
   aliases: string[];
   avatarPreset: string;
+  /** 与 Android StudioPackageCodec 对齐：personality 与 persona 分离导出，避免单项目重导时按合并文本误判为不同角色。 */
+  personality: string;
   persona: string;
   openingGreeting: string;
   memories: ExportedMemoryJson[];
@@ -1697,6 +1967,8 @@ interface ExportedCharacterJson {
 
 interface ExportedGroupJson {
   id: string;
+  createdAt: number;
+  updatedAt: number;
   name: string;
   description: string;
   characterIds: string[];
@@ -1704,6 +1976,8 @@ interface ExportedGroupJson {
 
 interface ExportedLoreJson {
   id: string;
+  createdAt: number;
+  updatedAt: number;
   groupId?: string;
   title: string;
   category: string;
@@ -1718,6 +1992,9 @@ interface ExportedLoreJson {
 
 interface ExportedFullBackupJson {
   format: string;
+  version: number;
+  avatars: StudioAvatarAsset[];
+  bindings: SessionCreationBinding[];
   exportedAt: number;
   groups: ExportedGroupJson[];
   characters: ExportedCharacterJson[];
@@ -1726,6 +2003,8 @@ interface ExportedFullBackupJson {
 
 interface ExportedProjectPackageJson {
   format: string;
+  version: number;
+  avatars: StudioAvatarAsset[];
   exportedAt: number;
   group: ExportedGroupJson;
   characters: ExportedCharacterJson[];
@@ -1736,6 +2015,9 @@ function serializeCharacterForExport(c: CharacterCard): ExportedCharacterJson {
   const mems: ExportedMemoryJson[] = c.memories.map((m: CharacterMemoryEntry): ExportedMemoryJson => {
     const obj: ExportedMemoryJson = {
       id: m.id,
+      createdAt: m.createdAt,
+      updatedAt: m.updatedAt,
+      sourceSessionId: m.sourceSessionId,
       category: m.category,
       content: m.content,
       keywords: [...m.keywords],
@@ -1746,18 +2028,32 @@ function serializeCharacterForExport(c: CharacterCard): ExportedCharacterJson {
   });
   return {
     id: c.id,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
     name: c.name,
     aliases: [...c.aliases],
     avatarPreset: c.avatarPreset,
-    persona: combinedCharacterPersona(c),
+    personality: c.personality,
+    persona: c.persona,
     openingGreeting: c.openingGreeting,
     memories: mems,
   };
 }
 
-export function exportAllStudioDataJson(snapshot: CharacterStudioSnapshot): string {
+/** 将完整工作室快照、角色头像资产与会话创建时间绑定信息序列化为跨端兼容的全量备份 JSON（`nuwa_studio_full_backup_v1` v2）。 */
+export function exportAllStudioDataJson(snapshot: CharacterStudioSnapshot,
+  avatars: StudioAvatarAsset[] = [], sessions: NativeConversationSummary[] = []): string {
+  const sessionTimes = new Map<string, number>();
+  for (const session of sessions) sessionTimes.set(session.id, session.createdAt);
+  const bindings = snapshot.bindings.map((link: SessionCreationBinding): SessionCreationBinding => ({
+    sessionId: sessionTimes.has(link.sessionId) ? link.sessionId : link.sourceSessionId ?? link.sessionId,
+    mode: link.mode, groupId: link.groupId, characterId: link.characterId, createdAt: link.createdAt,
+    sessionCreatedAt: sessionTimes.get(link.sessionId) ?? link.sessionCreatedAt,
+  }));
   const groups: ExportedGroupJson[] = snapshot.creationGroups.map((g: CreationGroup): ExportedGroupJson => ({
     id: g.id,
+    createdAt: g.createdAt,
+    updatedAt: g.updatedAt,
     name: g.name,
     description: g.description,
     characterIds: [...g.characterIds],
@@ -1765,6 +2061,8 @@ export function exportAllStudioDataJson(snapshot: CharacterStudioSnapshot): stri
   const characters: ExportedCharacterJson[] = snapshot.characters.map(serializeCharacterForExport);
   const worldbook: ExportedLoreJson[] = snapshot.worldbookEntries.map((w: WorldbookEntry): ExportedLoreJson => ({
     id: w.id,
+    createdAt: w.createdAt,
+    updatedAt: w.updatedAt,
     groupId: w.groupId,
     title: w.title,
     category: w.category,
@@ -1778,24 +2076,30 @@ export function exportAllStudioDataJson(snapshot: CharacterStudioSnapshot): stri
   }));
   const root: ExportedFullBackupJson = {
     format: FORMAT_NUWA_FULL_BACKUP_V1,
+    version: 2, avatars, bindings,
     exportedAt: Date.now(),
     groups,
     characters,
     worldbook,
   };
-  return JSON.stringify(root, null, 2);
+  return JSON.stringify(root);
 }
 
+/** 将单个创作项目及其参演角色、世界书与关联头像序列化为独立项目分享包 JSON（`nuwa_studio_package_v1` v2）。 */
 export function exportProjectPackageJson(
   group: CreationGroup,
   characters: CharacterCard[],
   worldbook: WorldbookEntry[],
+  avatars: StudioAvatarAsset[] = [],
 ): string {
   const root: ExportedProjectPackageJson = {
     format: FORMAT_NUWA_V1,
+    version: 2, avatars,
     exportedAt: Date.now(),
     group: {
       id: group.id,
+      createdAt: group.createdAt,
+      updatedAt: group.updatedAt,
       name: group.name,
       description: group.description,
       characterIds: [...group.characterIds],
@@ -1803,6 +2107,8 @@ export function exportProjectPackageJson(
     characters: characters.map(serializeCharacterForExport),
     worldbook: worldbook.map((w: WorldbookEntry): ExportedLoreJson => ({
       id: w.id,
+      createdAt: w.createdAt,
+      updatedAt: w.updatedAt,
       title: w.title,
       category: w.category,
       content: w.content,
@@ -1814,9 +2120,12 @@ export function exportProjectPackageJson(
       enabled: w.enabled,
     })),
   };
-  return JSON.stringify(root, null, 2);
+  return JSON.stringify(root);
 }
 
+/**
+ * 多格式自适应导入解析器：自动识别纯世界书数组、SillyTavern World Info、Nuwa 全量工作室备份、Nuwa 单项目包及单张角色卡 JSON，同时拦截误传的聊天历史备份 JSON。
+ */
 export function importProjectOrWorldbookJson(
   rawJson: string,
   targetGroupId?: string,
@@ -1835,7 +2144,19 @@ export function importProjectOrWorldbookJson(
     const gid = targetGroupId ?? generateStudioId();
     const entries = parseFlexibleLoreArray(parsed as Object[], gid, now);
     if (entries.length === 0) return undefined;
-    return { groups: [], characters: [], worldbook: entries, sourceFormat: 'lore_array' };
+    // FL-41：全局导入裸数组世界书时未指定目标项目，必须像 SillyTavern 分支一样新建 CreationGroup，
+    // 否则词条挂在随机 gid 下却没有任何项目持有，落库后成为永久不可见的孤儿数据。
+    const grp: CreationGroup | undefined = targetGroupId === undefined
+      ? {
+        id: gid,
+        name: '导入的世界书项目',
+        description: '',
+        characterIds: [],
+        createdAt: now,
+        updatedAt: now,
+      }
+      : undefined;
+    return { group: grp, groups: [], characters: [], worldbook: entries, sourceFormat: 'lore_array' };
   }
 
   const root = asRecord(parsed);
@@ -1893,8 +2214,10 @@ export function importProjectOrWorldbookJson(
             category: readStr(mo, 'category') || MEMORY_DEFAULT_CATEGORY,
             slotKey: readStr(mo, 'slotKey') || readStr(mo, 'slot_key'),
             isPinned: hasKey(mo, 'isPinned') ? readBool(mo, 'isPinned', false) : readBool(mo, 'pinned', false),
-            createdAt: now + j,
-            updatedAt: now + j,
+            sourceSessionId: readStr(mo, 'sourceSessionId') || undefined,
+            // Version 1 exported newest first, without timestamps.
+            createdAt: readInt(mo, 'createdAt', now - j),
+            updatedAt: readInt(mo, 'updatedAt', now - j),
           });
         }
       }
@@ -1907,12 +2230,20 @@ export function importProjectOrWorldbookJson(
         persona: readStr(obj, 'persona'),
         openingGreeting: readStr(obj, 'openingGreeting'),
         memories: mems,
-        createdAt: now + i,
-        updatedAt: now + i,
+        createdAt: readInt(obj, 'createdAt', now - i),
+        updatedAt: readInt(obj, 'updatedAt', now - i),
       });
     }
   }
 
+  const avatars: StudioAvatarAsset[] = [];
+  if (Array.isArray(root['avatars'])) {
+    for (const asset of root['avatars'] as Object[]) {
+      const obj = asRecord(asset);
+      if (!obj) throw new Error('Invalid Studio avatar');
+      avatars.push({ characterId: readStr(obj, 'characterId'), ext: readStr(obj, 'ext'), data: readStr(obj, 'data') });
+    }
+  }
   const parsedGroups: CreationGroup[] = [];
   if (Array.isArray(root['groups'])) {
     const gArr = root['groups'] as Object[];
@@ -1924,13 +2255,34 @@ export function importProjectOrWorldbookJson(
         name: readStr(go, 'name') || '导入的创作项目',
         description: readStr(go, 'description'),
         characterIds: dedupStrings(readStrArray(go, 'characterIds')),
-        createdAt: now + i,
-        updatedAt: now + i,
+        createdAt: readInt(go, 'createdAt', now - i),
+        updatedAt: readInt(go, 'updatedAt', now - i),
       });
     }
   }
 
   if (parsedGroups.length > 0 || readStr(root, 'format') === FORMAT_NUWA_FULL_BACKUP_V1) {
+    const bindings: SessionCreationBinding[] = [];
+    if (Array.isArray(root['bindings'])) {
+      for (const item of root['bindings'] as Object[]) {
+        const obj = asRecord(item);
+        if (!obj) continue;
+        const mode = readStr(obj, 'mode');
+        const sessionId = readStr(obj, 'sessionId');
+        const characterId = readStr(obj, 'characterId');
+        const groupId = readStr(obj, 'groupId');
+        if (!sessionId || (mode !== 'character_chat' && mode !== 'creation_session')) continue;
+        if (mode === 'character_chat' && !parsedChars.some((card: CharacterCard): boolean => card.id === characterId)) continue;
+        if (mode === 'creation_session' && !parsedGroups.some((g: CreationGroup): boolean => g.id === groupId)) continue;
+        const sessionTime = readInt(obj, 'sessionCreatedAt', -1);
+        bindings.push({
+          sessionId, sourceSessionId: sessionId, mode: mode === 'character_chat' ? 'character_chat' : 'creation_session',
+          sessionCreatedAt: sessionTime >= 0 ? sessionTime : undefined,
+          characterId: mode === 'character_chat' ? characterId : undefined,
+          groupId: mode === 'creation_session' ? groupId : undefined, createdAt: readInt(obj, 'createdAt', now),
+        });
+      }
+    }
     const loreWithOwnGroup: WorldbookEntry[] = [];
     if (Array.isArray(root['worldbook'])) {
       const wArr = root['worldbook'] as Object[];
@@ -1938,7 +2290,7 @@ export function importProjectOrWorldbookJson(
         const wo = asRecord(wArr[i]);
         if (!wo) continue;
         const gid = readStr(wo, 'groupId') || (parsedGroups.length > 0 ? parsedGroups[0].id : resolvedGroupId);
-        const one = parseFlexibleLoreArray([wo], gid, now + i);
+        const one = parseFlexibleLoreArray([wo], gid, now - i);
         for (let k = 0; k < one.length; k++) loreWithOwnGroup.push(one[k]);
       }
     }
@@ -1948,7 +2300,7 @@ export function importProjectOrWorldbookJson(
         groups: parsedGroups,
         characters: parsedChars,
         worldbook: loreWithOwnGroup,
-        sourceFormat: 'nuwa_full_backup',
+        sourceFormat: 'nuwa_full_backup', avatars, bindings,
       };
     }
   }
@@ -1965,8 +2317,8 @@ export function importProjectOrWorldbookJson(
       name: readStr(groupObj, 'name') || '导入的创作项目',
       description: readStr(groupObj, 'description'),
       characterIds: ids,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: readInt(groupObj, 'createdAt', now),
+      updatedAt: readInt(groupObj, 'updatedAt', now),
     };
   } else if (targetGroupId === undefined && (parsedChars.length > 0 || parsedLore.length > 0)) {
     parsedGroup = {
@@ -2036,7 +2388,7 @@ export function importProjectOrWorldbookJson(
     groups: [],
     characters: parsedChars,
     worldbook: parsedLore,
-    sourceFormat: 'nuwa',
+    sourceFormat: 'nuwa', avatars,
   };
 }
 
@@ -2044,6 +2396,7 @@ export function importProjectOrWorldbookJson(
 // 7. Immutable Snapshot Mutation Helpers
 // ============================================================================
 
+/** 在不可变快照头部插入或按 ID 替换角色卡。 */
 export function upsertCharacterInSnapshot(snapshot: CharacterStudioSnapshot, card: CharacterCard): CharacterStudioSnapshot {
   const nextChars: CharacterCard[] = [card];
   for (let i = 0; i < snapshot.characters.length; i++) {
@@ -2059,6 +2412,7 @@ export function upsertCharacterInSnapshot(snapshot: CharacterStudioSnapshot, car
   };
 }
 
+/** 从不可变快照中删除指定角色卡，并级联清理各创作项目参演名单与该角色的单聊会话绑定。 */
 export function deleteCharacterInSnapshot(snapshot: CharacterStudioSnapshot, characterId: string): CharacterStudioSnapshot {
   const nextChars = snapshot.characters.filter((c: CharacterCard): boolean => c.id !== characterId);
   const nextGroups = snapshot.creationGroups.map((g: CreationGroup): CreationGroup => ({
@@ -2080,6 +2434,7 @@ export function deleteCharacterInSnapshot(snapshot: CharacterStudioSnapshot, cha
   };
 }
 
+/** 在指定角色记忆库中按归一化 `slotKey` 或记忆 `id` 更新/新增记忆，并保持置顶优先、按更新时间倒序排列。 */
 export function upsertMemoryInSnapshot(snapshot: CharacterStudioSnapshot, rawMem: CharacterMemoryEntry): CharacterStudioSnapshot {
   const normSlot = normalizeMemorySlotKey(rawMem.slotKey);
   const mem: CharacterMemoryEntry = {
@@ -2150,6 +2505,7 @@ export function upsertMemoryInSnapshot(snapshot: CharacterStudioSnapshot, rawMem
   };
 }
 
+/** 从不可变快照指定角色中删除单条记忆。 */
 export function deleteMemoryInSnapshot(snapshot: CharacterStudioSnapshot, characterId: string, memoryId: string): CharacterStudioSnapshot {
   const nextChars = snapshot.characters.map((c: CharacterCard): CharacterCard => {
     if (c.id !== characterId) return c;
@@ -2177,6 +2533,7 @@ export function deleteMemoryInSnapshot(snapshot: CharacterStudioSnapshot, charac
   };
 }
 
+/** 在不可变快照头部插入或按 ID 替换创作项目分组。 */
 export function upsertGroupInSnapshot(snapshot: CharacterStudioSnapshot, group: CreationGroup): CharacterStudioSnapshot {
   const nextGroups: CreationGroup[] = [group];
   for (let i = 0; i < snapshot.creationGroups.length; i++) {
@@ -2192,6 +2549,7 @@ export function upsertGroupInSnapshot(snapshot: CharacterStudioSnapshot, group: 
   };
 }
 
+/** 从不可变快照中删除指定创作项目，并级联清理归属该项目的世界书词条与创作会话绑定。 */
 export function deleteGroupInSnapshot(snapshot: CharacterStudioSnapshot, groupId: string): CharacterStudioSnapshot {
   return {
     version: snapshot.version,
@@ -2203,6 +2561,7 @@ export function deleteGroupInSnapshot(snapshot: CharacterStudioSnapshot, groupId
   };
 }
 
+/** 在不可变快照中插入或更新世界书词条，并按 `priority` 降序、`updatedAt` 降序重排。 */
 export function upsertWorldbookInSnapshot(snapshot: CharacterStudioSnapshot, entry: WorldbookEntry): CharacterStudioSnapshot {
   const nextLore: WorldbookEntry[] = [entry];
   for (let i = 0; i < snapshot.worldbookEntries.length; i++) {
@@ -2222,6 +2581,7 @@ export function upsertWorldbookInSnapshot(snapshot: CharacterStudioSnapshot, ent
   };
 }
 
+/** 从不可变快照中删除指定 ID 的世界书词条。 */
 export function deleteWorldbookInSnapshot(snapshot: CharacterStudioSnapshot, entryId: string): CharacterStudioSnapshot {
   return {
     version: snapshot.version,
@@ -2233,14 +2593,95 @@ export function deleteWorldbookInSnapshot(snapshot: CharacterStudioSnapshot, ent
   };
 }
 
+// Keep an explicit source and a missing timestamp distinct from a local link and
+// timestamp zero. Use direct references for the first two dates per source.
+function appendStudioBindings(current: SessionCreationBinding[], incoming: SessionCreationBinding[],
+  singleGid?: string): SessionCreationBinding[] {
+  const links = current.slice();
+  const first = new Map<string, SessionCreationBinding>();
+  const second = new Map<string, SessionCreationBinding>();
+  const additional = new Map<string, Set<number | undefined>>();
+  const remember = (source: string, link: SessionCreationBinding): boolean => {
+    const prior = first.get(source);
+    if (!prior) {
+      first.set(source, link);
+      return true;
+    }
+    const time = link.sessionCreatedAt;
+    if (prior.sessionCreatedAt === time) return false;
+    const next = second.get(source);
+    if (!next) {
+      second.set(source, link);
+      return true;
+    }
+    if (next.sessionCreatedAt === time) return false;
+    // Set compares NaN with itself, whereas strict timestamp matching never did.
+    if (time !== undefined && Number.isNaN(time)) return true;
+    let dates = additional.get(source);
+    if (!dates) {
+      dates = new Set<number | undefined>();
+      additional.set(source, dates);
+    }
+    if (dates.has(time)) return false;
+    dates.add(time);
+    return true;
+  };
+  for (const link of current) {
+    if (link.sourceSessionId !== undefined) remember(link.sourceSessionId, link);
+  }
+  for (const link of incoming) {
+    const source = link.sourceSessionId ?? link.sessionId;
+    if (!remember(source, link)) continue;
+    links.push({
+      sessionId: link.sessionId, sourceSessionId: source, sessionCreatedAt: link.sessionCreatedAt,
+      mode: link.mode, characterId: link.characterId, groupId: link.groupId ? singleGid ?? link.groupId : undefined,
+      createdAt: link.createdAt,
+    });
+  }
+  return links;
+}
+
+/** 将解析后的工作室项目包或全量备份合并进当前快照（保持原有导出顺序、保留本地已有自定义头像并解析导入会话绑定）。 */
 export function importStudioPayloadIntoSnapshot(
   snapshot: CharacterStudioSnapshot,
   payload: StudioPackagePayload,
   overrideGroupId?: string,
+  sessions: NativeConversationSummary[] = [],
 ): CharacterStudioSnapshot {
+  const targetId = overrideGroupId ?? (payload.sourceFormat === 'nuwa' ? payload.group?.id : undefined);
+  if (targetId && (payload.group || payload.characters.length || payload.worldbook.length || payload.groups.length)) {
+    const project = snapshot.creationGroups.find((item: CreationGroup): boolean => item.id === targetId);
+    if (project) return mergeStudioProject(snapshot, project, payload);
+    if (overrideGroupId) throw new Error('目标项目不存在，请重新选择项目。');
+  }
   let cur = snapshot;
-  for (let i = 0; i < payload.characters.length; i++) {
-    cur = upsertCharacterInSnapshot(cur, payload.characters[i]);
+  // FL-47：全量备份与新项目导入（未经 mergeStudioProject 的路径）同样执行 ID 冲突检测与确定性重映射：
+  // 与本地实体同 ID 但内容不同的角色、项目、世界书绝不盲目覆写本地原数据，而是派生新 ID 后增量并入；
+  // 同 ID 且内容等价的重复导入保持幂等并保留本地头像关联。
+  const localCharacters = new Map<string, CharacterCard>();
+  for (const item of snapshot.characters) localCharacters.set(item.id, item);
+  const characterRemap = new Map<string, string>();
+  const addedCharacters: CharacterCard[] = [];
+  for (const source of payload.characters) {
+    if (characterRemap.has(source.id)) throw new Error('项目包包含重复角色标识。');
+    const body = characterBody(source);
+    let id = source.id;
+    let existing = localCharacters.get(id);
+    let suffix = 0;
+    while ((existing && characterBody(existing) !== body) ||
+      (existing === undefined && addedCharacters.some((item: CharacterCard): boolean => item.id === id))) {
+      id = alternateId('studio-import-character', source.id, body, suffix++);
+      existing = localCharacters.get(id);
+    }
+    characterRemap.set(source.id, id);
+    if (existing) continue;
+    const created = importedCharacter(source, id);
+    localCharacters.set(id, created);
+    addedCharacters.push(created);
+  }
+  // The upsert helpers prepend. Replay in reverse to retain the exported order.
+  for (let i = addedCharacters.length - 1; i >= 0; i--) {
+    cur = upsertCharacterInSnapshot(cur, addedCharacters[i]);
   }
   const allGroups: CreationGroup[] = [];
   if (payload.group !== undefined) allGroups.push(payload.group);
@@ -2248,36 +2689,197 @@ export function importStudioPayloadIntoSnapshot(
     const g = payload.groups[i];
     if (!allGroups.some((x: CreationGroup): boolean => x.id === g.id)) allGroups.push(g);
   }
-  for (let i = 0; i < allGroups.length; i++) {
-    const g = allGroups[i];
-    const finalGroup: CreationGroup = (overrideGroupId !== undefined && allGroups.length === 1)
-      ? { id: overrideGroupId, name: g.name, description: g.description, characterIds: g.characterIds, createdAt: g.createdAt, updatedAt: g.updatedAt }
-      : g;
-    cur = upsertGroupInSnapshot(cur, finalGroup);
+  const groupBody = (g: CreationGroup): string => JSON.stringify([g.name, g.description, g.characterIds]);
+  const localGroups = new Map<string, CreationGroup>();
+  for (const item of snapshot.creationGroups) localGroups.set(item.id, item);
+  const groupRemap = new Map<string, string>();
+  const addedGroups: CreationGroup[] = [];
+  for (const source of allGroups) {
+    const mappedCharacterIds: string[] = [];
+    for (const sourceId of source.characterIds) {
+      const mapped = payload.characters.length > 0 ? characterRemap.get(sourceId) : (characterRemap.get(sourceId) ?? sourceId);
+      if (mapped && mappedCharacterIds.indexOf(mapped) < 0) mappedCharacterIds.push(mapped);
+    }
+    const candidate: CreationGroup = {
+      id: source.id, name: source.name, description: source.description, characterIds: mappedCharacterIds,
+      createdAt: source.createdAt, updatedAt: source.updatedAt,
+    };
+    const body = groupBody(candidate);
+    let id = source.id;
+    let existing = localGroups.get(id);
+    let suffix = 0;
+    while ((existing && groupBody(existing) !== body) ||
+      (existing === undefined && addedGroups.some((item: CreationGroup): boolean => item.id === id))) {
+      id = alternateId('studio-import-group', source.id, body, suffix++);
+      existing = localGroups.get(id);
+    }
+    groupRemap.set(source.id, id);
+    candidate.id = id;
+    if (existing) continue;
+    localGroups.set(id, candidate);
+    addedGroups.push(candidate);
   }
-  const singleGid: string | undefined = allGroups.length <= 1 ? (overrideGroupId ?? (allGroups.length > 0 ? allGroups[0].id : undefined)) : undefined;
-  for (let i = 0; i < payload.worldbook.length; i++) {
-    const w = payload.worldbook[i];
-    const finalEntry: WorldbookEntry = singleGid !== undefined
-      ? {
-        id: w.id,
-        groupId: singleGid,
-        title: w.title,
-        category: w.category,
-        content: w.content,
-        keywords: w.keywords,
-        activationMode: w.activationMode,
-        visibilityScope: w.visibilityScope,
-        allowedCharacterIds: w.allowedCharacterIds,
-        priority: w.priority,
-        enabled: w.enabled,
-        createdAt: w.createdAt,
-        updatedAt: w.updatedAt,
-      }
-      : w;
-    cur = upsertWorldbookInSnapshot(cur, finalEntry);
+  for (let i = addedGroups.length - 1; i >= 0; i--) {
+    cur = upsertGroupInSnapshot(cur, addedGroups[i]);
+  }
+  const singleGid: string | undefined = allGroups.length <= 1
+    ? (overrideGroupId ?? (allGroups.length > 0 ? (groupRemap.get(allGroups[0].id) ?? allGroups[0].id) : undefined))
+    : undefined;
+  const localLore = new Map<string, WorldbookEntry>();
+  for (const item of snapshot.worldbookEntries) localLore.set(item.id, item);
+  const addedLore: WorldbookEntry[] = [];
+  for (const original of payload.worldbook) {
+    const mappedAllowed: string[] = [];
+    for (const sourceId of original.allowedCharacterIds) {
+      const mapped = payload.characters.length > 0 ? characterRemap.get(sourceId) : (characterRemap.get(sourceId) ?? sourceId);
+      if (mapped && mappedAllowed.indexOf(mapped) < 0) mappedAllowed.push(mapped);
+    }
+    const mappedGroupId = singleGid !== undefined ? singleGid : (groupRemap.get(original.groupId) ?? original.groupId);
+    let w: WorldbookEntry = {
+      id: original.id, groupId: mappedGroupId, title: original.title, category: original.category,
+      content: original.content, keywords: original.keywords, activationMode: original.activationMode,
+      visibilityScope: original.visibilityScope, allowedCharacterIds: mappedAllowed, priority: original.priority,
+      enabled: original.enabled, createdAt: original.createdAt, updatedAt: original.updatedAt,
+    };
+    let existing = localLore.get(w.id);
+    let suffix = 0;
+    const body = loreBody(w);
+    while ((existing && loreBody(existing) !== body) ||
+      (existing === undefined && addedLore.some((item: WorldbookEntry): boolean => item.id === w.id))) {
+      w = {
+        id: alternateId('studio-import-lore', original.id, body, suffix++), groupId: mappedGroupId, title: original.title,
+        category: original.category, content: original.content, keywords: original.keywords,
+        activationMode: original.activationMode, visibilityScope: original.visibilityScope,
+        allowedCharacterIds: mappedAllowed, priority: original.priority, enabled: original.enabled,
+        createdAt: original.createdAt, updatedAt: original.updatedAt,
+      };
+      existing = localLore.get(w.id);
+    }
+    if (existing) continue;
+    localLore.set(w.id, w);
+    addedLore.push(w);
+  }
+  for (let i = addedLore.length - 1; i >= 0; i--) {
+    cur = upsertWorldbookInSnapshot(cur, addedLore[i]);
+  }
+  if (payload.bindings?.length) {
+    const mappedBindings: SessionCreationBinding[] = payload.bindings.map((link: SessionCreationBinding): SessionCreationBinding => ({
+      sessionId: link.sessionId,
+      sourceSessionId: link.sourceSessionId,
+      sessionCreatedAt: link.sessionCreatedAt,
+      mode: link.mode,
+      characterId: link.characterId ? (characterRemap.get(link.characterId) ?? link.characterId) : undefined,
+      groupId: link.groupId ? (singleGid ?? groupRemap.get(link.groupId) ?? link.groupId) : undefined,
+      createdAt: link.createdAt,
+    }));
+    const links = appendStudioBindings(cur.bindings, mappedBindings, singleGid);
+    cur = resolveStudioBindings({
+      version: cur.version, characters: cur.characters, creationGroups: cur.creationGroups,
+      worldbookEntries: cur.worldbookEntries, invocations: cur.invocations, bindings: links,
+    }, sessions);
   }
   return cur;
+}
+
+// Most archive IDs have one or two candidates. Store their references directly
+// instead of allocating one array or timestamp map for every imported ID.
+// A null result means "ambiguous": even a matching local ID must not be used.
+function matchingStudioBranch(time: number | undefined, first: NativeConversationSummary,
+  second: NativeConversationSummary | undefined,
+  further: Map<number, NativeConversationSummary | null> | undefined): NativeConversationSummary | null | undefined {
+  if (time === undefined) return second ? null : first;
+  if (Number.isNaN(time)) return undefined;
+  let match = further?.get(time);
+  if (first.createdAt === time) {
+    if (match !== undefined) return null;
+    match = first;
+  }
+  if (second && second.createdAt === time) {
+    if (match !== undefined) return null;
+    match = second;
+  }
+  return match;
+}
+
+/**
+ * 将跨包导入的工作室会话绑定（`sourceSessionId` + `sessionCreatedAt`）与当前会话列表重映射对齐：
+ * 支持工作室 JSON 与聊天 ZIP 任意先后导入，对尚未到达或存在 ID 冲突的挂起链接分配 `pending-*` 占位会话 ID 以防串绑本地同名会话。
+ */
+export function resolveStudioBindings(snapshot: CharacterStudioSnapshot,
+  sessions: NativeConversationSummary[]): CharacterStudioSnapshot {
+  // Only imported links need remapping. Purely local studios keep their
+  // original object identity without allocating a second full history map.
+  if (!snapshot.bindings.some((link: SessionCreationBinding): boolean => !!link.sourceSessionId)) return snapshot;
+  const first = new Map<string, NativeConversationSummary>();
+  const second = new Map<string, NativeConversationSummary>();
+  const further = new Map<string, Map<number, NativeConversationSummary | null>>();
+  for (const session of sessions) {
+    const source = session.archiveSessionId;
+    if (!source || source === session.id) continue;
+    if (!first.has(source)) {
+      first.set(source, session);
+    } else if (!second.has(source)) {
+      second.set(source, session);
+    } else {
+      let dates = further.get(source);
+      if (!dates) {
+        dates = new Map<number, NativeConversationSummary | null>();
+        further.set(source, dates);
+      }
+      const key = session.createdAt;
+      dates.set(key, dates.has(key) ? null : session);
+    }
+  }
+  // Only unmatched or ambiguous sources need the full local catalog.
+  let byId: Map<string, NativeConversationSummary> | undefined = undefined;
+  // First local wins even when it occurs after the incoming link. A null entry
+  // reserves an imported target without making it eligible for local coalescing.
+  const reserved = new Map<string, SessionCreationBinding | null>();
+  for (const link of snapshot.bindings) {
+    if (!link.sourceSessionId && !reserved.has(link.sessionId)) reserved.set(link.sessionId, link);
+  }
+  let changed = false;
+  const bindings: SessionCreationBinding[] = [];
+  for (const link of snapshot.bindings) {
+    const source = link.sourceSessionId;
+    if (!source) {
+      bindings.push(link);
+      continue;
+    }
+    const candidate = first.get(source);
+    const branch = candidate ?
+      matchingStudioBranch(link.sessionCreatedAt, candidate, second.get(source), further.get(source)) : undefined;
+    let target = branch ?? undefined;
+    if (!target) {
+      if (!byId) {
+        byId = new Map<string, NativeConversationSummary>();
+        for (const row of sessions) byId.set(row.id, row);
+      }
+      const local = byId.get(source);
+      if (branch !== null && local && (link.sessionCreatedAt === undefined || local.createdAt === link.sessionCreatedAt)) {
+        target = local;
+      }
+    }
+    let id = target?.id ?? link.sessionId;
+    const existing = reserved.get(id);
+    if (target && existing && existing.mode === link.mode &&
+      existing.characterId === link.characterId && existing.groupId === link.groupId) {
+      changed = true;
+      continue;
+    }
+    if (existing !== undefined || (!target && byId?.has(id))) id = 'pending-' + generateStudioId();
+    if (!reserved.has(id)) reserved.set(id, null);
+    if (id === link.sessionId) {
+      bindings.push(link);
+    } else {
+      changed = true;
+      bindings.push({ sessionId: id, sourceSessionId: source, sessionCreatedAt: link.sessionCreatedAt,
+        mode: link.mode, characterId: link.characterId, groupId: link.groupId, createdAt: link.createdAt });
+    }
+  }
+  if (!changed) return snapshot;
+  return { version: snapshot.version, characters: snapshot.characters, creationGroups: snapshot.creationGroups,
+    worldbookEntries: snapshot.worldbookEntries, bindings, invocations: snapshot.invocations };
 }
 
 // ============================================================================
@@ -2374,8 +2976,8 @@ function parseFlexibleLoreArray(arr: Object[], groupId: string, now: number): Wo
       allowedCharacterIds: readStrArray(obj, 'allowedCharacterIds'),
       priority: prio,
       enabled,
-      createdAt: now + i,
-      updatedAt: now + i,
+      createdAt: readInt(obj, 'createdAt', now + i),
+      updatedAt: readInt(obj, 'updatedAt', now + i),
     });
   }
   return out;
@@ -2416,7 +3018,9 @@ function parseSillyTavernEntries(raw: Object | undefined, groupId: string, now: 
       category: constant ? '常驻法则' : '世界书',
       content,
       keywords: keys,
-      activationMode: (constant || keys.length === 0) ? 'always' : 'keyword',
+      // FL-62：SillyTavern 中未填关键词且非常驻（constant=false）的普通词条不应被迫全量常驻塞爆提示词，
+      // 归为手动引用（manual），仅在用户主动引用或显式开启时使用。
+      activationMode: constant ? 'always' : (keys.length === 0 ? 'manual' : 'keyword'),
       visibilityScope: 'all',
       allowedCharacterIds: [],
       priority: order,

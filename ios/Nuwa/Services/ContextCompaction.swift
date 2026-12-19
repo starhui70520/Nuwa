@@ -1,21 +1,29 @@
+/// 模块职责：无损分块上下文压缩（Context Compaction）与端侧零延迟历史记忆召回（IDF-Weighted Memory Recall）核心引擎，负责会话场景检测（文学创作 vs 通用协作）、UTF-8 字节级中英加权 Token 估算、分支感知的活跃/禁用跨度解析、规则类附件跨压缩保留、自动/手动/批量压缩目标切片规划、跨会话接力草稿生成及基于关键词与逆文档频率（IDF）的历史原文切片按需唤醒。
+/// 调用链与依赖：1:1 对齐 `chat-demo/src/services/chat/compaction.ts`，被 `ChatStore`、`AIClient`、`CompactionValidation` 及上下文状态环 UI 调用；依赖 `CompactionRules`、`RecallIndex`、`AttachmentStore` 与 `AIClient.contextRounds`。
+/// 核心约束与不变量：压缩始终是非破坏性的（原始消息完整保留在 `ChatSession.messages` 中，仅在构建模型请求时由 `projectContextItems` 将被覆盖轮次替换为 `<context_memory>` 合成对，且末尾 `protectedTailRounds` 轮原文受保护不压缩以维持语气连贯）。前 3 轮高优开场图在 6 张总预算内最多保住 4 张。未失效的 `rule_or_persona` 原文由代码挂到顶部静态锚定块，不要求模型抄写。投影时重复的 `### 0.` 口头规则只留最新一份，且 `<context_memory>` 属性与闭合标签做 XML 转义。历史召回采用纯本地 0ms 计算且严格遵守尾部已召回轮次去重（Append-Only Dedup）。
+
 import Foundation
 
+/// 会话语境场景分类（决定采用小说/角色扮演档案提示词还是通用协作摘要提示词）。
 enum ConversationScene: String {
     case creative
     case general
 }
 
+/// 已成功锚定到当前可见分支具体轮次下标区间 `[startRoundIndex, endRoundIndex]` 的有效压缩跨度。
 struct ResolvedCompaction: Equatable {
     let span: CompactionSpan
     let startRoundIndex: Int
     let endRoundIndex: Int
 }
 
+/// 上下文投影后的单个发送单元：一段压缩摘要合成对（可附带跨期保留的规则附件）或一轮原始问答。
 enum ProjectedContextItem {
     case compaction(CompactionSpan, carriedFiles: [FileAttachment] = [])
     case round(question: ChatMessage, reply: ChatMessage)
 }
 
+/// 待提交给大模型生成阶段摘要的单个连续未压缩轮次切片目标。
 struct CompactionTarget {
     let rounds: [(question: ChatMessage, reply: ChatMessage)]
     let startMessageId: UUID
@@ -29,6 +37,7 @@ struct CompactionTarget {
     var strippedPreviousSummaries: Bool = false
 }
 
+/// 当前可见分支的完整上下文水位与压缩状态统计快照（驱动顶栏四色上下文圆环与自动压缩门控）。
 struct ContextStats: Equatable {
     let totalRounds: Int
     let activeCompactions: [ResolvedCompaction]
@@ -38,21 +47,28 @@ struct ContextStats: Equatable {
     let uncompactedTokens: Int
     let effectiveTokens: Int
     let estimatedProjectedTokens: Int
+    let latestMeasuredInput: Int?
+    let latestSingleRequestInput: Int?
+    let recentUncompactedCount: Int
+    let retryableBlockCount: Int
     let pressure: Double
     let canManualCompact: Bool
 }
 
+/// 当轮用户输入触发的本地历史原文召回结果（拼装好的 `<recalled_memory>` 文本块、命中的轮次编号与所属摘要标题）。
 struct RecalledMemoryResult: Equatable {
     let blockText: String
     let roundNumbers: [Int]
     let spanTitles: [String]
 }
 
+/// 多分块批量压缩任务实时完成进度。
 struct CompactionProgress: Equatable {
     let done: Int
     let total: Int
 }
 
+/// 单次自动或手动压缩批次的终态分类。
 enum CompactionOutcomeStatus: Equatable, Sendable {
     case success
     case partial
@@ -62,6 +78,7 @@ enum CompactionOutcomeStatus: Equatable, Sendable {
     case failed
 }
 
+/// 压缩任务执行完毕后的汇总结果（成功/失败分块计数、错误码与是否存在因隐私/尺寸被略过的附件）。
 struct CompactionOutcome: Equatable, Sendable {
     let status: CompactionOutcomeStatus
     let succeeded: Int
@@ -69,6 +86,7 @@ struct CompactionOutcome: Equatable, Sendable {
     let total: Int
     let errorCode: Int?
     let errorMessage: String?
+    let hasAttachmentLimits: Bool
 
     init(
         status: CompactionOutcomeStatus,
@@ -76,7 +94,8 @@ struct CompactionOutcome: Equatable, Sendable {
         failed: Int = 0,
         total: Int = 0,
         errorCode: Int? = nil,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        hasAttachmentLimits: Bool = false
     ) {
         self.status = status
         self.succeeded = succeeded
@@ -84,6 +103,7 @@ struct CompactionOutcome: Equatable, Sendable {
         self.total = total
         self.errorCode = errorCode
         self.errorMessage = errorMessage
+        self.hasAttachmentLimits = hasAttachmentLimits
     }
 }
 
@@ -112,6 +132,7 @@ enum ContextCompaction {
     /// Bounded rule/reference attachment retention limits across active compacted spans.
     static let maxCarriedCompactionDocs = 4
     static let maxCarriedCompactionImages = 6
+    static let maxProtectedOpeningRuleImages = 4
     static let maxCarriedPlainTextDocBytes = 40 * 1024
     static let maxCarriedRuleTextDocBytes = 80 * 1024
     static let maxCarriedRichDocBytes = 5 * 1024 * 1024
@@ -119,7 +140,7 @@ enum ContextCompaction {
     static let maxCompactionAttachmentCharsPerChunk = 16_000
 
     private static let ruleAttachmentSignalRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"格式|规则|要求|设定|人设|模板|注意事项|禁忌|文风|字数|环境描写|对话|提示词|指令|世界观|角色卡|背景|大纲|禁止|必须|不要|切记|规范|遵守|strict|rule|format|prompt|style|guideline"#,
+        pattern: #"格式|规则|设定|人设|模板|注意事项|禁忌|文风|字数|环境描写|提示词|指令|世界观|角色卡|大纲|禁止|切记|规范|遵守|strict|rule|format|prompt|style|guideline"#,
         options: [.caseInsensitive]
     )
 
@@ -200,6 +221,7 @@ enum ContextCompaction {
 
     static let systemPromptCreative = """
     你是一位专业的小说编辑与剧情档案员，擅长为长篇写作与角色扮演整理高保真、低幻觉的记忆档案。
+    记住叙述节奏、称呼、人物身份与情感边界，保留能代表说话方式的原句。只将用户明确提出的限制记为硬性规则，切勿把示例、意象或情绪推断升级为指令。情感陪伴需如实保留现实语境与边界，不擅自设定人物性别或虚构关系。
     你必须严格遵守以下规则：
     1. 忠实原文：严禁编造、脑补对话中未发生的事件、台词或心理活动。
     2. 保留专有名词：所有人名、昵称、地名、组织、招式、道具、特定称呼与角色口癖必须原样保留。
@@ -210,6 +232,7 @@ enum ContextCompaction {
 
     static let systemPromptGeneral = """
     你是一位严谨的对话上下文整理助手，擅长为长对话（日常咨询、学习、分析、技术协作等）提炼高保真、低冗余的阶段记忆。
+    记住叙述节奏、称呼、人物身份与情感边界，保留能代表说话方式的原句。只将用户明确提出的限制记为硬性规则，切勿把示例、意象或情绪推断升级为指令。情感陪伴需如实保留现实语境与边界，不擅自设定人物性别或虚构关系。
     你必须严格遵守以下规则：
     1. 忠实原文：严禁编造对话中未出现的结论、数字、参数或事实。
     2. 硬性规则零损耗：人名、项目名、文件路径、代码标识、明确的数字/日期、输出格式规范、字数/次数约束及附件里的要求，无论出现在开篇还是中途，必须逐条原样保留。
@@ -224,14 +247,15 @@ enum ContextCompaction {
 
     // MARK: - Token Estimation & Formatting
 
-    private static let tokenEstimateCache: NSCache<NSString, NSNumber> = {
+    private static let tokenEstimateCache = LockedState {
         let cache = NSCache<NSString, NSNumber>()
         cache.countLimit = ChatMemoryBudget.isConstrainedDevice ? 2048 : 4096
         return cache
-    }()
+    }
 
+    /// 收到系统内存警告时清空消息级 Token 估算缓存。
     static func purgeTokenCache() {
-        tokenEstimateCache.removeAllObjects()
+        tokenEstimateCache.withLock { $0.removeAllObjects() }
     }
 
     /// Fast UTF-8 byte-level token estimator matching the exact CJK/other heuristic without UTF-16 transcoding.
@@ -299,29 +323,17 @@ enum ContextCompaction {
         return (cjk, other)
     }
 
-    private static func fastContentSignature(_ text: String) -> UInt64 {
-        let utf8Count = text.utf8.count
-        var h: UInt64 = 0xcbf29ce484222325 ^ UInt64(utf8Count)
-        func mix(_ byte: UInt8) {
-            h = (h ^ UInt64(byte)) &* 0x100000001b3
-        }
-        let sampled = text.utf8.withContiguousStorageIfAvailable { buf -> Bool in
-            let n = buf.count
-            guard n > 0 else { return true }
-            let strideStep = max(1, n / 16)
-            var idx = 0
-            while idx < n {
-                mix(buf[idx])
-                idx += strideStep
-            }
-            mix(buf[n - 1])
+    /// A same-size edit can leave every sampled byte unchanged. Hash every byte
+    /// without retaining a second copy of a long conversation in the cache.
+    private static func contentSignature(_ text: String) -> Int {
+        var hash = Hasher()
+        if text.utf8.withContiguousStorageIfAvailable({ buffer in
+            hash.combine(bytes: UnsafeRawBufferPointer(buffer))
             return true
+        }) == nil {
+            for byte in text.utf8 { hash.combine(byte) }
         }
-        if sampled == nil {
-            for b in text.utf8.prefix(16) { mix(b) }
-            for b in text.utf8.suffix(8) { mix(b) }
-        }
-        return h
+        return hash.finalize()
     }
 
     private static func cachedTokens(for message: ChatMessage, isReply: Bool) -> Int {
@@ -331,13 +343,13 @@ enum ContextCompaction {
         if message.isStreaming || utf8Count < 64 {
             return estimateTextTokens(text)
         }
-        let sig = fastContentSignature(text)
+        let sig = contentSignature(text)
         let key = "\(message.id.uuidString):\(isReply ? 1 : 0):\(utf8Count):\(sig)" as NSString
-        if let hit = tokenEstimateCache.object(forKey: key) {
-            return hit.intValue
+        if let hit = tokenEstimateCache.withLock({ $0.object(forKey: key)?.intValue }) {
+            return hit
         }
         let estimated = estimateTextTokens(text)
-        tokenEstimateCache.setObject(NSNumber(value: estimated), forKey: key)
+        tokenEstimateCache.withLock { $0.setObject(NSNumber(value: estimated), forKey: key) }
         return estimated
     }
 
@@ -357,6 +369,7 @@ enum ContextCompaction {
 
     // MARK: - Scene Detection
 
+    /// 采样对话首尾轮次与既有摘要标题，启发式判定当前会话属于文学创作/角色扮演（`.creative`）还是通用咨询协作（`.general`）。
     static func detectConversationScene(
         _ rounds: [(question: ChatMessage, reply: ChatMessage)],
         sessionRounds: [(question: ChatMessage, reply: ChatMessage)]? = nil,
@@ -369,6 +382,7 @@ enum ContextCompaction {
             for i in 0..<headCount {
                 let text = "\(sample[i].question.content)\n\(sample[i].reply.fullTextContent)"
                 let range = NSRange(text.startIndex..., in: text)
+                if CompactionRules.styleSignal(text) { return 3 }
                 score += regex.numberOfMatches(in: text, options: [], range: range)
                 if score >= 3 { return score }
             }
@@ -377,6 +391,7 @@ enum ContextCompaction {
                 for i in tailStart..<sample.count {
                     let text = "\(sample[i].question.content)\n\(sample[i].reply.fullTextContent)"
                     let range = NSRange(text.startIndex..., in: text)
+                    if CompactionRules.styleSignal(text) { return 3 }
                     score += regex.numberOfMatches(in: text, options: [], range: range)
                     if score >= 3 { return score }
                 }
@@ -400,6 +415,7 @@ enum ContextCompaction {
         AIClient.contextRounds(messages)
     }
 
+    /// 将会话保存的 `CompactionSpan` 列表映射到当前可见分支的问答轮次下标上，按起始位置升序、跨度更长优先、更新时间更新优先贪心消解重叠，输出互不重叠的活跃压缩跨度序列。
     static func resolveActiveCompactions(
         rounds: [(question: ChatMessage, reply: ChatMessage)],
         compactions: [CompactionSpan]?
@@ -418,7 +434,7 @@ enum ContextCompaction {
             if let startIdx = userIndexById[span.startMessageId],
                let endIdx = replyIndexById[span.endMessageId],
                startIdx <= endIdx {
-                matched.append(ResolvedCompaction(span: span, startRoundIndex: startIdx, endRoundIndex: endIdx))
+                matched.append(ResolvedCompaction(span: withCurrentEstimate(span), startRoundIndex: startIdx, endRoundIndex: endIdx))
             }
         }
         if matched.count <= 1 { return matched }
@@ -446,6 +462,7 @@ enum ContextCompaction {
         return active
     }
 
+    /// 解析当前可见分支上所有处于已禁用（`disabled == true`）状态的压缩跨度（用于 UI 展示与恢复启用，以及全覆盖替换清理）。
     static func resolveDisabledCompactions(
         rounds: [(question: ChatMessage, reply: ChatMessage)],
         compactions: [CompactionSpan]?
@@ -462,7 +479,7 @@ enum ContextCompaction {
             if let startIdx = userIndexById[span.startMessageId],
                let endIdx = replyIndexById[span.endMessageId],
                startIdx <= endIdx {
-                disabled.append(ResolvedCompaction(span: span, startRoundIndex: startIdx, endRoundIndex: endIdx))
+                disabled.append(ResolvedCompaction(span: withCurrentEstimate(span), startRoundIndex: startIdx, endRoundIndex: endIdx))
             }
         }
         disabled.sort { lhs, rhs in
@@ -488,7 +505,7 @@ enum ContextCompaction {
         return regex.firstMatch(in: text, options: [], range: range) != nil
     }
 
-    private static func attachmentDedupKey(_ file: FileAttachment) -> String {
+    private static func attachmentDedupKey(_ file: FileAttachment) -> String? {
         if let local = file.localFileName?.trimmingCharacters(in: .whitespacesAndNewlines),
            !local.isEmpty,
            let regex = hashPrefixRegex,
@@ -497,26 +514,46 @@ enum ContextCompaction {
            let r = Range(m.range(at: 1), in: local) {
             return "hash:\(local[r].lowercased())"
         }
-        return "meta:\(file.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()):\(file.size)"
+        if let scope = file.serverIdScope, !scope.isEmpty, let sid = file.serverId, !sid.isEmpty {
+            return "remote:\(scope):\(sid)"
+        }
+        if !file.id.isEmpty { return "local:\(file.id)" }
+        guard let path = file.localFileName, !path.isEmpty else { return nil }
+        return "path:\(path)"
     }
 
     private static func isEligibleCarriedDoc(_ file: FileAttachment, priority: Int) -> Bool {
         let ext = (file.name as NSString).pathExtension.lowercased()
+        let bytes: Int
+        if file.size > 0 {
+            bytes = file.size
+        } else if let url = AttachmentStore.localURL(for: file),
+                  let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0 {
+            bytes = size
+        } else {
+            return false
+        }
         if plainTextDocExts.contains(ext) {
             let limit = priority >= 3 ? maxCarriedRuleTextDocBytes : maxCarriedPlainTextDocBytes
-            return file.size <= 0 || file.size <= limit
+            return bytes <= limit
         }
-        return file.size <= 0 || file.size <= maxCarriedRichDocBytes
+        return bytes <= maxCarriedRichDocBytes
     }
 
     /// Deterministically selects bounded rule/reference attachments (files + images) from active
-    /// compacted spans. Depends solely on compacted spans (never on uncompacted tail), preserving
-    /// 100% DeepSeek Prefix Cache immutability across turns while rescuing legacy sessions immediately.
+    /// compacted spans. Keep uncovered user references in their original positions.
     static func selectCarriedAttachmentsBySpan(
         rounds: [(question: ChatMessage, reply: ChatMessage)],
         active: [ResolvedCompaction]
     ) -> [Int: [FileAttachment]] {
         guard !active.isEmpty, !rounds.isEmpty else { return [:] }
+        // An explicit original in the uncovered history wins over a carried copy.
+        var covered = Set<Int>()
+        for span in active { covered.formUnion(span.startRoundIndex...span.endRoundIndex) }
+        var uncoveredFiles = Set<String>()
+        for index in rounds.indices where !covered.contains(index) {
+            uncoveredFiles.formUnion(rounds[index].question.files.compactMap(attachmentDedupKey))
+        }
         var dedupedDocs: [String: CarriedAttachmentCandidate] = [:]
         var dedupedImgs: [String: CarriedAttachmentCandidate] = [:]
 
@@ -540,9 +577,13 @@ enum ContextCompaction {
                     roundPriority = 1
                 }
                 for (fIdx, f) in files.enumerated() {
-                    let filePriority = matchesRegex(ruleAttachmentSignalRegex, in: f.name) ? 3 : roundPriority
+                    var filePriority = matchesRegex(ruleAttachmentSignalRegex, in: f.name) ? 3 : roundPriority
+                    if let cls = lookupDocType(resolved.span.docTypes, file: f) {
+                        if cls == "one_off" { continue }
+                        if cls == "rule_or_persona" || cls.hasPrefix("rule_replace:") { filePriority = 3 }
+                    }
                     if !f.isImage && !isEligibleCarriedDoc(f, priority: filePriority) { continue }
-                    let key = attachmentDedupKey(f)
+                    guard let key = attachmentDedupKey(f), !uncoveredFiles.contains(key) else { continue }
                     if f.isImage {
                         let merged = max(dedupedImgs[key]?.priority ?? 0, filePriority)
                         dedupedImgs[key] = CarriedAttachmentCandidate(
@@ -566,8 +607,36 @@ enum ContextCompaction {
             return lhs.fileOrder > rhs.fileOrder
         }
 
-        let chosenDocs = dedupedDocs.values.sorted(by: rankSort).prefix(maxCarriedCompactionDocs)
-        let chosenImgs = dedupedImgs.values.sorted(by: rankSort).prefix(maxCarriedCompactionImages)
+        func choose(_ candidates: [CarriedAttachmentCandidate], cap: Int) -> [CarriedAttachmentCandidate] {
+            var ordered = candidates.sorted(by: rankSort)
+            // Preserve the initial explicit rule even if six later screenshots
+            // also mention rules. Remaining slots still prefer recent updates.
+            if let anchor = ordered.lastIndex(where: { $0.priority >= 3 }) {
+                let initial = ordered.remove(at: anchor)
+                ordered.insert(initial, at: 0)
+            }
+            return Array(ordered.prefix(cap))
+        }
+        let chosenDocs = choose(Array(dedupedDocs.values), cap: maxCarriedCompactionDocs)
+        let images = Array(dedupedImgs.values)
+        let protectedOpening = images
+            .filter { $0.roundIndex < 3 && $0.priority >= 2 }
+            .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                if lhs.roundIndex != rhs.roundIndex { return lhs.roundIndex < rhs.roundIndex }
+                return lhs.fileOrder < rhs.fileOrder
+            }
+            .prefix(min(maxProtectedOpeningRuleImages, maxCarriedCompactionImages))
+        let protectedKeys = Set(protectedOpening.compactMap { attachmentDedupKey($0.file) })
+        let remainingImageCap = max(0, maxCarriedCompactionImages - protectedOpening.count)
+        let laterImages = images
+            .filter { candidate in
+                guard let key = attachmentDedupKey(candidate.file) else { return true }
+                return !protectedKeys.contains(key)
+            }
+            .sorted(by: rankSort)
+            .prefix(remainingImageCap)
+        let chosenImgs = Array(protectedOpening) + Array(laterImages)
 
         var buckets: [Int: [CarriedAttachmentCandidate]] = [:]
         for c in chosenDocs { buckets[c.spanIndex, default: []].append(c) }
@@ -585,43 +654,82 @@ enum ContextCompaction {
         return result
     }
 
+    /// 判断压缩完成后是否满足退出 1M 长上下文降级通道的回滞条件（总输入低于 27K 释放阈值且上下文中无任何需要长窗口的富文档附件）。
     static func shouldRelease1MMode(
         effectiveTokens: Int,
         questionTokens: Int,
-        projectedItems: [ProjectedContextItem]
+        projectedItems: [ProjectedContextItem],
+        currentFiles: [FileAttachment] = []
     ) -> Bool {
         if effectiveTokens + questionTokens >= proactive1MReleaseTokenThreshold { return false }
+        if currentFiles.contains(where: CompactionRules.needsLongContext) { return false }
         for item in projectedItems {
-            if case .compaction(_, let carriedFiles) = item {
-                if carriedFiles.contains(where: { !$0.isImage && $0.size > maxCarriedPlainTextDocBytes }) {
-                    return false
-                }
+            let files: [FileAttachment]
+            switch item {
+            case .compaction(_, let carried): files = carried
+            case .round(let question, _): files = question.files
             }
+            if files.contains(where: CompactionRules.needsLongContext) { return false }
         }
         return true
     }
 
+    /// 将完整可见历史与活跃压缩跨度投影为线性发送项序列。`readRuleText` 有值时，把未失效的规则原文挂到顶部静态锚定块。
     static func projectContextItems(
         history: [ChatMessage],
-        compactions: [CompactionSpan]?
+        compactions: [CompactionSpan]?,
+        readRuleText: ((FileAttachment) -> String?)? = nil
     ) -> [ProjectedContextItem] {
         let rounds = AIClient.contextRounds(history)
-        let active = resolveActiveCompactions(rounds: rounds, compactions: compactions)
-        if active.isEmpty {
+        let rawActive = resolveActiveCompactions(rounds: rounds, compactions: compactions)
+        if rawActive.isEmpty {
             return rounds.map { .round(question: $0.question, reply: $0.reply) }
         }
-
+        let active = deduplicateOralRuleSections(rawActive)
         let carriedBySpanIdx = selectCarriedAttachmentsBySpan(rounds: rounds, active: active)
+        let ruleResolution = resolveRuleDocuments(
+            rounds: rounds,
+            active: active,
+            carriedBySpanIdx: carriedBySpanIdx,
+            readRuleText: readRuleText
+        )
+        let anchored = ruleResolution.anchored
+        let excludedCarriedIds = Set(anchored.map(\.fileId)).union(ruleResolution.supersededIds)
         var byStart = [Int: (ResolvedCompaction, Int)](minimumCapacity: active.count)
         for (sIdx, item) in active.enumerated() {
             byStart[item.startRoundIndex] = (item, sIdx)
         }
 
         var projected: [ProjectedContextItem] = []
+        if !anchored.isEmpty, let first = active.first?.span {
+            let summary = anchored.map { "【《\($0.name)》原文】\n\($0.text.trimmingCharacters(in: .whitespacesAndNewlines))" }
+                .joined(separator: "\n\n")
+            let tokens = estimateTextTokens(summary)
+            let anchor = CompactionSpan(
+                id: deterministicUUID(named: "rule-anchor-\(first.id.uuidString.lowercased())"),
+                startMessageId: first.startMessageId,
+                endMessageId: first.endMessageId,
+                title: "全局规则与设定原文锚定",
+                summary: summary,
+                keywords: nil,
+                editedByUser: nil,
+                disabled: false,
+                source: .auto,
+                coveredRounds: 0,
+                originalTokensEstimate: tokens,
+                summaryTokensEstimate: tokens,
+                model: nil,
+                createdAt: first.createdAt,
+                updatedAt: first.updatedAt,
+                docTypes: nil
+            )
+            projected.append(.compaction(anchor, carriedFiles: []))
+        }
         var i = 0
         while i < rounds.count {
             if let (hit, sIdx) = byStart[i] {
-                projected.append(.compaction(hit.span, carriedFiles: carriedBySpanIdx[sIdx] ?? []))
+                let carried = (carriedBySpanIdx[sIdx] ?? []).filter { !excludedCarriedIds.contains($0.id) }
+                projected.append(.compaction(hit.span, carriedFiles: carried))
                 i = hit.endRoundIndex + 1
             } else {
                 projected.append(.round(question: rounds[i].question, reply: rounds[i].reply))
@@ -631,26 +739,349 @@ enum ContextCompaction {
         return projected
     }
 
+    /// 将单个压缩跨度包装为注入模型上下文的合成用户 `<context_memory>` 消息与助手确认回复对。
     static func toCompactionMessagePair(
         _ span: CompactionSpan,
         carriedFiles: [FileAttachment] = []
     ) -> (userText: String, assistantText: String) {
-        let trimmedSummary = span.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeTitle = xmlAttributeEscape(span.title)
+        let safeBody = span.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(
+                of: #"(?i)</\s*context_memory\s*>"#,
+                with: "&lt;/context_memory&gt;",
+                options: .regularExpression
+            )
+        let isRuleAnchor = span.title == "全局规则与设定原文锚定" && span.coveredRounds == 0
         let footer: String
-        if carriedFiles.isEmpty {
+        if isRuleAnchor {
+            footer = "以上是对话全程生效的全局规则与设定原文，请严格逐条遵循其中的人设、世界观、格式与禁忌要求。"
+        } else if carriedFiles.isEmpty {
             footer = "以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。"
         } else {
             let names = carriedFiles.map(\.name).joined(separator: "、")
             footer = "以上是此前已整理的对话记忆，并随本段原样保留了此前发送的规则/参考附件（\(names)）。请严格遵循记忆与附件中的格式规范、字数/篇幅要求、设定、禁忌与上下文状态，自然承接后续对话。"
         }
+        let openTag = isRuleAnchor
+            ? "<context_memory title=\"\(safeTitle)\">"
+            : "<context_memory title=\"\(safeTitle)\" rounds=\"\(span.coveredRounds)\">"
         let userText = """
-        <context_memory title="\(span.title)" rounds="\(span.coveredRounds)">
-        \(trimmedSummary)
+        \(openTag)
+        \(safeBody)
         </context_memory>
         \(footer)
         """
         let assistantText = "已载入此前记忆，我将保持上下文与设定连贯继续。"
         return (userText, assistantText)
+    }
+
+    private static let docTypeValueRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(?:rule_or_persona|reference|one_off|rule_replace:[^\s"']{1,200})$"#
+    )
+    private static let docClassifyExcludedExts: Set<String> = ["xlsx", "xls", "csv", "tsv", "jsonl", "log"]
+    private static let oralRuleHeading = try? NSRegularExpression(pattern: #"^###\s+0\."#)
+    private static let markdownHeading = try? NSRegularExpression(pattern: #"^###\s+"#)
+    private static let oralRuleBullet = try? NSRegularExpression(pattern: #"^(?:[-*•]\s+|\d+[.)、]\s+)"#)
+
+    private struct AnchoredRuleDoc {
+        let fileId: String
+        let name: String
+        let text: String
+        let keys: Set<String>
+    }
+
+    private static func deterministicUUID(named name: String) -> UUID {
+        func mix(_ text: String, seed: UInt64) -> UInt64 {
+            var hash = seed
+            for byte in text.utf8 {
+                hash = (hash ^ UInt64(byte)) &* 0x100000001b3
+            }
+            return hash
+        }
+        let left = mix(name, seed: 0xcbf29ce484222325)
+        let right = mix(String(name.reversed()), seed: 0x84222325cbf29ce4)
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<8 {
+            bytes[i] = UInt8((left >> (i * 8)) & 0xff)
+            bytes[8 + i] = UInt8((right >> (i * 8)) & 0xff)
+        }
+        bytes[6] = (bytes[6] & 0x0f) | 0x50
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+
+    private static func lookupDocType(_ docTypes: [String: String]?, file: FileAttachment) -> String? {
+        guard let docTypes else { return nil }
+        if let hit = docTypes[file.id] { return hit }
+        if let key = attachmentDedupKey(file), let hit = docTypes[key] { return hit }
+        return docTypes[file.name]
+    }
+
+    private struct RuleDocumentResolution {
+        let anchored: [AnchoredRuleDoc]
+        let supersededIds: Set<String>
+    }
+
+    private struct SeenRuleDoc {
+        let fileId: String
+        let name: String
+        let keys: Set<String>
+    }
+
+    static func isEligibleRuleOriginal(_ file: FileAttachment, text: String) -> Bool {
+        if file.isImage || file.excludeFromMemory == true { return false }
+        let ext = (file.name as NSString).pathExtension.lowercased()
+        if docClassifyExcludedExts.contains(ext) { return false }
+        if text.contains("...[已截断")
+            || text.contains("…[中间已省略]…")
+            || text.contains("...[中间内容已省略") {
+            return false
+        }
+        let nonWs = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+        return (50...15_000).contains(nonWs)
+    }
+
+    private static func resolveRuleDocuments(
+        rounds: [(question: ChatMessage, reply: ChatMessage)],
+        active: [ResolvedCompaction],
+        carriedBySpanIdx: [Int: [FileAttachment]],
+        readRuleText: ((FileAttachment) -> String?)?
+    ) -> RuleDocumentResolution {
+        guard active.contains(where: { $0.span.docTypes?.isEmpty == false }) else {
+            return RuleDocumentResolution(anchored: [], supersededIds: [])
+        }
+        var covered = Set<Int>()
+        for item in active {
+            let end = min(item.endRoundIndex, rounds.count - 1)
+            guard item.startRoundIndex <= end else { continue }
+            covered.formUnion(item.startRoundIndex...end)
+        }
+        var explicitByKey: [String: [FileAttachment]] = [:]
+        var explicitEligibleTexts = Set<String>()
+        for index in rounds.indices where !covered.contains(index) {
+            for file in rounds[index].question.files where !file.isImage && file.excludeFromMemory != true {
+                explicitByKey[file.id, default: []].append(file)
+                if let key = attachmentDedupKey(file) {
+                    explicitByKey[key, default: []].append(file)
+                }
+                if let readRuleText,
+                   let text = readRuleText(file)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   isEligibleRuleOriginal(file, text: text) {
+                    explicitEligibleTexts.insert(text)
+                }
+            }
+        }
+        let carriedIds = Set(carriedBySpanIdx.values.flatMap { $0.map(\.id) })
+
+        var anchored: [String: AnchoredRuleDoc] = [:]
+        var order: [String] = []
+        var seenDocs: [SeenRuleDoc] = []
+        var supersededIds = Set<String>()
+
+        func removeReplaced(_ target: String, replacingFileId: String) {
+            let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            let staleAnchored = anchored.filter { _, doc in
+                doc.fileId != replacingFileId && (doc.fileId == clean || doc.name == clean || doc.keys.contains(clean))
+            }.map(\.key)
+            for key in staleAnchored {
+                if let removed = anchored.removeValue(forKey: key) {
+                    supersededIds.insert(removed.fileId)
+                }
+                order.removeAll { $0 == key }
+            }
+            for doc in seenDocs where doc.fileId != replacingFileId {
+                if doc.fileId == clean || doc.name == clean || doc.keys.contains(clean) {
+                    supersededIds.insert(doc.fileId)
+                }
+            }
+        }
+
+        func matchingExplicitFiles(for file: FileAttachment, dedup: String?) -> [FileAttachment] {
+            var matches = explicitByKey[file.id] ?? []
+            if let dedup, let byDedup = explicitByKey[dedup] {
+                for candidate in byDedup where !matches.contains(where: { $0.id == candidate.id }) {
+                    matches.append(candidate)
+                }
+            }
+            return matches
+        }
+
+        for resolved in active {
+            let docTypes = resolved.span.docTypes
+            let end = min(resolved.endRoundIndex, rounds.count - 1)
+            guard resolved.startRoundIndex <= end else { continue }
+            for roundIndex in resolved.startRoundIndex...end {
+                for file in rounds[roundIndex].question.files {
+                    if file.isImage || file.excludeFromMemory == true { continue }
+                    let dedup = attachmentDedupKey(file)
+                    var docKeys: Set<String> = [file.id, file.name]
+                    if let dedup { docKeys.insert(dedup) }
+                    defer {
+                        seenDocs.append(SeenRuleDoc(fileId: file.id, name: file.name, keys: docKeys))
+                    }
+
+                    guard let docTypes, let cls = lookupDocType(docTypes, file: file) else { continue }
+                    guard cls == "rule_or_persona" || cls.hasPrefix("rule_replace:") else { continue }
+                    let replaceTarget = cls.hasPrefix("rule_replace:")
+                        ? String(cls.dropFirst("rule_replace:".count))
+                        : nil
+
+                    let explicitMatches = matchingExplicitFiles(for: file, dedup: dedup)
+                    if !explicitMatches.isEmpty {
+                        let tailDeliverable: Bool
+                        if let readRuleText {
+                            tailDeliverable = explicitMatches.contains { candidate in
+                                let text = (readRuleText(candidate) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                return isEligibleRuleOriginal(candidate, text: text)
+                            }
+                        } else {
+                            tailDeliverable = true
+                        }
+                        if tailDeliverable, let replaceTarget {
+                            removeReplaced(replaceTarget, replacingFileId: file.id)
+                        }
+                        continue
+                    }
+
+                    if let readRuleText {
+                        let text = (readRuleText(file) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard isEligibleRuleOriginal(file, text: text) else { continue }
+                        if let replaceTarget {
+                            removeReplaced(replaceTarget, replacingFileId: file.id)
+                        }
+                        if explicitEligibleTexts.contains(text) {
+                            supersededIds.insert(file.id)
+                            continue
+                        }
+                        if let existingKey = anchored.first(where: { _, doc in
+                            doc.fileId == file.id || (dedup.map { doc.keys.contains($0) } ?? false)
+                        })?.key {
+                            anchored.removeValue(forKey: existingKey)
+                            order.removeAll { $0 == existingKey }
+                        }
+                        anchored[file.id] = AnchoredRuleDoc(fileId: file.id, name: file.name, text: text, keys: docKeys)
+                        order.append(file.id)
+                    } else if let replaceTarget, carriedIds.contains(file.id) {
+                        removeReplaced(replaceTarget, replacingFileId: file.id)
+                    }
+                }
+            }
+        }
+        return RuleDocumentResolution(
+            anchored: order.compactMap { anchored[$0] },
+            supersededIds: supersededIds
+        )
+    }
+
+    private static func normalizeOralRuleLine(_ line: String) -> String {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let stripped: String
+        if let regex = oralRuleBullet,
+           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let range = Range(match.range, in: trimmed) {
+            stripped = String(trimmed[range.upperBound...])
+        } else {
+            stripped = trimmed
+        }
+        return stripped.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    private static func lineMatches(_ regex: NSRegularExpression?, _ line: String) -> Bool {
+        guard let regex else { return false }
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        return regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) != nil
+    }
+
+    /// 投影时重复的 `### 0.` 口头规则只保留最新一段里的那一句，不回写已落盘摘要。
+    private static func deduplicateOralRuleSections(_ active: [ResolvedCompaction]) -> [ResolvedCompaction] {
+        guard active.count > 1 else { return active }
+        var owner: [String: Int] = [:]
+        for (idx, resolved) in active.enumerated().reversed() {
+            guard resolved.span.summary.contains("###") else { continue }
+            let lines = resolved.span.summary.components(separatedBy: "\n")
+            var index = 0
+            while index < lines.count {
+                if !lineMatches(oralRuleHeading, lines[index]) {
+                    index += 1
+                    continue
+                }
+                index += 1
+                while index < lines.count && !lineMatches(markdownHeading, lines[index]) {
+                    let norm = normalizeOralRuleLine(lines[index])
+                    if !norm.isEmpty && owner[norm] == nil { owner[norm] = idx }
+                    index += 1
+                }
+            }
+        }
+        return active.enumerated().map { idx, resolved in
+            let summary = resolved.span.summary
+            guard summary.contains("###") else { return resolved }
+            let lines = summary.components(separatedBy: "\n")
+            guard lines.contains(where: { lineMatches(oralRuleHeading, $0) }) else { return resolved }
+            var out: [String] = []
+            var changed = false
+            var index = 0
+            while index < lines.count {
+                let line = lines[index]
+                if !lineMatches(oralRuleHeading, line) {
+                    out.append(line)
+                    index += 1
+                    continue
+                }
+                let heading = line
+                index += 1
+                var kept: [String] = []
+                var hadContent = false
+                while index < lines.count && !lineMatches(markdownHeading, lines[index]) {
+                    let body = lines[index]
+                    let norm = normalizeOralRuleLine(body)
+                    if norm.isEmpty {
+                        if kept.last != "" { kept.append("") }
+                    } else {
+                        hadContent = true
+                        if owner[norm] != idx {
+                            changed = true
+                        } else {
+                            kept.append(body)
+                        }
+                    }
+                    index += 1
+                }
+                while kept.last == "" { kept.removeLast() }
+                if !hadContent {
+                    out.append(heading)
+                } else if !kept.isEmpty {
+                    out.append(heading)
+                    out.append(contentsOf: kept)
+                } else {
+                    changed = true
+                }
+            }
+            guard changed else { return resolved }
+            var span = resolved.span
+            span.summary = out.joined(separator: "\n")
+                .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return ResolvedCompaction(span: span, startRoundIndex: resolved.startRoundIndex, endRoundIndex: resolved.endRoundIndex)
+        }
+    }
+
+    static func xmlAttributeEscape(_ value: String) -> String {
+        var out = ""
+        out.reserveCapacity(value.count)
+        for ch in value {
+            switch ch {
+            case "&": out += "&amp;"
+            case "\"": out += "&quot;"
+            case "<": out += "&lt;"
+            case ">": out += "&gt;"
+            default: out.append(ch)
+            }
+        }
+        return out
     }
 
     // MARK: - Context Stats & Target Selection
@@ -719,10 +1150,12 @@ enum ContextCompaction {
         return recentPreviousSummaries(active: active, beforeRoundIndex: beforeRoundIndex)
     }
 
+    /// 计算当前可见分支的详细上下文统计指标（优先采纳版本一致且比例合理的最新服务端实测 `measuredInput`，否则回退至投影估算值，并判定手动压缩可用性）。
     static func inspectContextStats(
         visibleMessages: [ChatMessage],
         compactions: [CompactionSpan]?,
-        compactionsUpdatedAt: Date? = nil
+        compactionsUpdatedAt: Date? = nil,
+        retryState: CompactionRetryState? = nil
     ) -> ContextStats {
         let rounds = AIClient.contextRounds(visibleMessages)
         let active = resolveActiveCompactions(rounds: rounds, compactions: compactions)
@@ -735,7 +1168,7 @@ enum ContextCompaction {
 
         for item in active {
             summaryTokens += item.span.summaryTokensEstimate
-            compactedRounds += item.span.coveredRounds
+            compactedRounds += item.endRoundIndex - item.startRoundIndex + 1
             let spanTs = item.span.updatedAt.timeIntervalSinceReferenceDate
             if let currentTs = latestCompactionTs {
                 if spanTs > currentTs {
@@ -770,11 +1203,21 @@ enum ContextCompaction {
         }
 
         var latestUsageInput: Int?
+        var latestMeasuredInput: Int?
+        var latestSingleRequestInput: Int?
         for i in stride(from: rounds.count - 1, through: 0, by: -1) {
             let reply = rounds[i].reply
-            if let tokens = reply.usage?.inputTokens, tokens > 0 {
+            if let usage = reply.usage, let tokens = usage.measuredInput {
+                if usage.lastRequestInputTokens != nil { latestSingleRequestInput = tokens }
+                if latestMeasuredInput != nil {
+                    if latestSingleRequestInput != nil { break }
+                    continue
+                }
+                latestMeasuredInput = tokens
                 let newerThanMutation: Bool
-                if let cutoff = compactionCutoffTs {
+                if let version = usage.compactionVersion {
+                    newerThanMutation = version == projectionVersion(compactions)
+                } else if let cutoff = compactionCutoffTs {
                     newerThanMutation = reply.createdAt.timeIntervalSinceReferenceDate > cutoff
                 } else {
                     newerThanMutation = true
@@ -784,12 +1227,15 @@ enum ContextCompaction {
                 if newerThanMutation && consistentWithProjection {
                     latestUsageInput = tokens
                 }
-                break
+                if latestSingleRequestInput != nil { break }
             }
         }
 
         let effectiveTokens = latestUsageInput ?? estimatedProjectedTokens
-        let pressure = min(1.0, Double(effectiveTokens) / Double(displayContextWindowTokens))
+        // The pressure ring and the on-screen estimate must always use the same source.
+        let pressure = min(1.0, Double(estimatedProjectedTokens) / Double(displayContextWindowTokens))
+        let recent = coveredFlags.suffix(protectedTailRounds).reversed().prefix(while: { !$0 }).count
+        let retryCount = retryState?.eligibleRanges(rounds: rounds, active: active).count ?? 0
 
         let tailKeep = manualTailKeep(for: uncompactedCount)
         let protectedStart = max(0, rounds.count - tailKeep)
@@ -808,6 +1254,10 @@ enum ContextCompaction {
             uncompactedTokens: uncompactedTokens,
             effectiveTokens: effectiveTokens,
             estimatedProjectedTokens: estimatedProjectedTokens,
+            latestMeasuredInput: latestMeasuredInput,
+            latestSingleRequestInput: latestSingleRequestInput,
+            recentUncompactedCount: recent,
+            retryableBlockCount: retryCount,
             pressure: pressure,
             canManualCompact: canManualCompact
         )
@@ -825,6 +1275,7 @@ enum ContextCompaction {
             && compactableCount >= autoEmergencyMinCompactableRounds
     }
 
+    /// 选择单次自动或手动压缩的首个待处理轮次目标（保护末尾未压缩轮次，填补前序任何未覆盖空洞）。
     static func selectCompactionTarget(
         visibleMessages: [ChatMessage],
         compactions: [CompactionSpan]?,
@@ -877,6 +1328,7 @@ enum ContextCompaction {
         )
     }
 
+    /// 为发送前自动压缩规划一组最小必要的分块目标列表：模拟逐块压缩后的剩余未压缩轮数与有效 Token 水位，一旦回落到自动触发阈值以下即停止继续切分以节约耗时与额度。
     static func selectAutoCompactionTargets(
         visibleMessages: [ChatMessage],
         compactions: [CompactionSpan]?,
@@ -919,13 +1371,13 @@ enum ContextCompaction {
                     sessionRounds: rounds,
                     activeCompactions: active
                 )
-                let leftover = remaining.count - target.rounds.count
-                if leftover == 1 && target.rounds.count > manualMinCompactableRounds {
+                let balanced = CompactionRules.balancedCount(remaining: remaining.count, proposed: target.rounds.count)
+                if balanced < target.rounds.count {
                     target = buildTarget(
-                        rawSlice: Array(remaining.prefix(target.rounds.count - 1)),
+                        rawSlice: Array(remaining.prefix(balanced)),
                         startOffset: chunkStart,
                         previousSummaries: recentPreviousSummaries(active: active, beforeRoundIndex: chunkStart),
-                        maxRounds: target.rounds.count - 1,
+                        maxRounds: balanced,
                         maxTokens: maxCompactTokensPerSpan,
                         sessionRounds: rounds,
                         activeCompactions: active
@@ -946,6 +1398,7 @@ enum ContextCompaction {
         return targets
     }
 
+    /// 为手动“一键整理全部记忆”规划覆盖受保护尾部之前所有未压缩空洞的完整分块目标列表（每块最多 40 轮 / 32K Token，并用 `balancedCount` 消除碎尾块）。
     static func selectBatchCompactionTargets(
         visibleMessages: [ChatMessage],
         compactions: [CompactionSpan]?
@@ -981,13 +1434,13 @@ enum ContextCompaction {
                     sessionRounds: rounds,
                     activeCompactions: active
                 )
-                let leftover = remaining.count - target.rounds.count
-                if leftover == 1 && target.rounds.count > manualMinCompactableRounds {
+                let balanced = CompactionRules.balancedCount(remaining: remaining.count, proposed: target.rounds.count)
+                if balanced < target.rounds.count {
                     target = buildTarget(
-                        rawSlice: Array(remaining.prefix(target.rounds.count - 1)),
+                        rawSlice: Array(remaining.prefix(balanced)),
                         startOffset: chunkStart,
                         previousSummaries: recentPreviousSummaries(active: active, beforeRoundIndex: chunkStart),
-                        maxRounds: target.rounds.count - 1,
+                        maxRounds: balanced,
                         maxTokens: batchMaxTokensPerSpan,
                         sessionRounds: rounds,
                         activeCompactions: active
@@ -1000,6 +1453,7 @@ enum ContextCompaction {
         return targets
     }
 
+    /// 当单个压缩分块超出模型输入限制时，将其沿轮次中点对半拆分为左右两个子目标以供降级重试。
     static func splitCompactionTarget(_ target: CompactionTarget) -> (CompactionTarget, CompactionTarget)? {
         guard target.rounds.count >= manualMinCompactableRounds * 2 else { return nil }
         let mid = target.rounds.count / 2
@@ -1009,14 +1463,16 @@ enum ContextCompaction {
             startOffset: startOffset,
             previousSummaries: target.previousSummaries,
             maxRounds: mid,
-            maxTokens: Int.max
+            maxTokens: Int.max,
+            forcedScene: target.scene
         )
         let right = buildTarget(
             rawSlice: Array(target.rounds[mid...]),
             startOffset: startOffset + mid,
-            previousSummaries: [],
+            previousSummaries: target.previousSummaries,
             maxRounds: target.rounds.count - mid,
-            maxTokens: Int.max
+            maxTokens: Int.max,
+            forcedScene: target.scene
         )
         return (left, right)
     }
@@ -1029,6 +1485,7 @@ enum ContextCompaction {
         return "\(String(cleaned.prefix(headLen)))\n…（中间省略）…\n\(String(cleaned.suffix(tailLen)))"
     }
 
+    /// 生成用于“携带记忆开启新对话”或复制接力提示词的结构化交接文本（严格控制在 36,000 字符上限内，优先完整保留开篇首段记忆锚点、最近各段记忆与末尾原文衔接轮次）。
     static func buildSessionHandoffText(
         visibleMessages: [ChatMessage],
         compactions: [CompactionSpan]?
@@ -1129,19 +1586,20 @@ enum ContextCompaction {
         return capped
     }
 
-    private static func buildTarget(
+    static func buildTarget(
         rawSlice: [(question: ChatMessage, reply: ChatMessage)],
         startOffset: Int,
         previousSummaries: [CompactionSpan],
         maxRounds: Int = maxCompactRoundsPerSpan,
         maxTokens: Int = maxCompactTokensPerSpan,
         sessionRounds: [(question: ChatMessage, reply: ChatMessage)]? = nil,
-        activeCompactions: [ResolvedCompaction]? = nil
+        activeCompactions: [ResolvedCompaction]? = nil,
+        forcedScene: ConversationScene? = nil
     ) -> CompactionTarget {
         let slice = capCompactionSlice(rawSlice, maxRounds: maxRounds, maxTokens: maxTokens)
         let startRoundNumber = startOffset + 1
         let endRoundNumber = startOffset + slice.count
-        let scene = detectConversationScene(slice, sessionRounds: sessionRounds, activeCompactions: activeCompactions)
+        let scene = forcedScene ?? detectConversationScene(slice, sessionRounds: sessionRounds, activeCompactions: activeCompactions)
         let originalTokensEstimate = slice.reduce(0) { $0 + estimateRoundTokens($1) }
         let title = scene == .creative
             ? "第 \(startRoundNumber)–\(endRoundNumber) 轮剧情记忆"
@@ -1161,8 +1619,10 @@ enum ContextCompaction {
 
     // MARK: - Prompt Formatting & Parsing
 
+    /// 将 `CompactionTarget` 格式化为发给摘要模型的完整用户提示词（包含前序锚点记忆参考、有界提取的本地文档/授权 OCR 文本摘录以及分场景结构化大纲与 `KEYWORDS` 尾注指令）。
     static func formatTranscriptForCompaction(
         _ target: CompactionTarget,
+        includeImageText: Bool = false,
         attachmentTextResolver: ((FileAttachment) -> String?)? = nil
     ) -> String {
         var sections: [String] = []
@@ -1176,24 +1636,33 @@ enum ContextCompaction {
 
         let isOpeningBlock = target.startRoundNumber == 1
         var remainingAttachmentBudget = maxCompactionAttachmentCharsPerChunk
+        var classifiable: [(key: String, name: String)] = []
+        var seenClassifiable = Set<String>()
         let transcript = target.rounds.enumerated().map { idx, round in
             let roundNo = target.startRoundNumber + idx
             let rawUser = round.question.content.trimmingCharacters(in: .whitespacesAndNewlines)
             var attachmentNotes: [String] = []
-            for file in round.question.files {
-                if !file.isImage, let resolver = attachmentTextResolver, remainingAttachmentBudget > 256,
+            for file in round.question.files where file.excludeFromMemory != true {
+                if (!file.isImage || includeImageText), let resolver = attachmentTextResolver, remainingAttachmentBudget > 256,
                    let extracted = resolver(file)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !extracted.isEmpty {
+                    let ext = (file.name as NSString).pathExtension.lowercased()
+                    if !file.isImage && isEligibleRuleOriginal(file, text: extracted) && seenClassifiable.insert(file.id).inserted {
+                        classifiable.append((file.id, file.name))
+                    } else if !file.isImage && docClassifyExcludedExts.contains(ext) {
+                        // 表格和日志不要求模型输出 doc_types。
+                    }
                     let cap = min(maxCompactionAttachmentCharsPerFile, remainingAttachmentBudget)
-                    let clamped = extracted.count <= cap ? extracted : String(extracted.prefix(cap)) + "\n...[已截断]"
+                    let clamped = CompactionRules.excerpt(extracted, limit: cap)
                     remainingAttachmentBudget = max(0, remainingAttachmentBudget - clamped.count)
-                    attachmentNotes.append("【附带文档：《\(file.name)》内容】\n\(clamped)")
+                    let kind = file.isImage ? "图片识别文字，可能有误" : "文档摘录"
+                    attachmentNotes.append("【附带\(kind)《\(file.name)》】\n\(clamped)")
                     continue
                 }
                 if file.isImage {
-                    attachmentNotes.append("【附带图片：《\(file.name)》（原图已随记忆保留，请结合对话记录其中提及的规则或要点）】")
+                    attachmentNotes.append("【附带图片：《\(file.name)》（本段未提供原图及识别文字，只记录对话明确提及的内容）】")
                 } else {
-                    attachmentNotes.append("【附带文档：《\(file.name)》（原文件已随记忆保留，请结合对话记录其中提及的规则或要点）】")
+                    attachmentNotes.append("【附带文档：《\(file.name)》（本段未提供文件正文，只记录对话明确提及的内容）】")
                 }
             }
             var userParts: [String] = []
@@ -1205,6 +1674,26 @@ enum ContextCompaction {
         }.joined(separator: "\n\n")
 
         sections.append("【本次需要整理的对话片段（第 \(target.startRoundNumber)–\(target.endRoundNumber) 轮）】\n\(transcript)")
+        if !classifiable.isEmpty {
+            var previousRuleKeys: [String] = []
+            var seenKeys = Set<String>()
+            for prev in target.previousSummaries {
+                for (key, value) in prev.docTypes ?? [:] where value == "rule_or_persona" || value.hasPrefix("rule_replace:") {
+                    if seenKeys.insert(key).inserted { previousRuleKeys.append(key) }
+                }
+            }
+            let docList = classifiable.map { "- \"\($0.key)\": 《\($0.name)》" }.joined(separator: "\n")
+            let replaceHint = previousRuleKeys.isEmpty
+                ? "；若明确取代本段内更早的同职责规则文档，填 \"rule_replace:<oldKey>\""
+                : "；若某新规则文档明确取代此前规则文档（已有键：\(previousRuleKeys.joined(separator: ", "))），填 \"rule_replace:<oldKey>\""
+            sections.append("""
+            【附带文本文档角色判定（必须在输出的第 1 行单独输出紧凑单行 JSON，不加代码块围栏，第 2 行起输出记忆正文）】
+            待判定文档键列表：
+            \(docList)
+            请在第 1 行输出：{"doc_types": {"<key>": "rule_or_persona|rule_replace:<oldKey>|reference|one_off"}}
+            判定标准：全程生效的人设卡/世界观/格式与写作规则填 "rule_or_persona"\(replaceHint)；后续仍需查阅的参考资料填 "reference"；仅单轮一次性处理的素材填 "one_off"。不要把长规则原文抄进摘要。
+            """)
+        }
 
         if target.scene == .creative {
             let anchorHint = isOpeningBlock
@@ -1212,7 +1701,8 @@ enum ContextCompaction {
                 : "（仅记录本段新增或变更的设定）"
             sections.append("""
             请按以下结构输出整理后的记忆档案（无内容的条目可省略）：
-            ### 0. 硬性格式、篇幅与写作约束（逐条原样保留对话及附件中的对话格式、环境描写、字数/次数限制、视角与禁忌，无论首段或中途补发均禁止省略或改写）
+            ### 0. 明确约束与原文语气
+            仅逐条原样保留明确的格式、量化限制、视角与禁忌。叙述风格、节奏、称谓、情绪和陪伴边界用一小段自然语言与代表性原句说明，避免把文学意象写成命令。
             - ...
             ### 1. 核心设定与人设锚点\(anchorHint)
             - ...
@@ -1234,7 +1724,8 @@ enum ContextCompaction {
                 : "（仅记录本段新增或变更的要求）"
             sections.append("""
             请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：
-            ### 0. 硬性格式、输出规范与约束（逐条原样保留对话及附件中的格式模板、字数/次数限制与禁止项，无论首段或中途补发均禁止省略或改写）
+            ### 0. 明确提出的格式与约束
+            原样保留明确要求的模板、量化限制与禁止项。示例和语气偏好另用自然语言描述，不添加原文中没有的限制。
             - ...
             ### 1. 核心目标与约束偏好\(goalHint)
             - ...
@@ -1253,15 +1744,17 @@ enum ContextCompaction {
         return sections.joined(separator: "\n\n")
     }
 
-    static func parseSummaryAndKeywords(_ raw: String) -> (summary: String, keywords: [String]) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// 从摘要模型输出剥离首行 `doc_types` 与末尾 `<!-- KEYWORDS: ... -->`。JSON 不合法时整段原文保持不动。
+    static func parseSummaryAndKeywords(_ raw: String) -> (summary: String, keywords: [String], docTypes: [String: String]?) {
+        let stripped = stripLeadingDocTypes(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        let trimmed = stripped.body
         guard let regex = keywordsLineRegex,
               let match = regex.firstMatch(in: trimmed, options: [], range: NSRange(trimmed.startIndex..., in: trimmed)),
               match.numberOfRanges >= 2,
               let matchRange = Range(match.range, in: trimmed),
               let captureRange = Range(match.range(at: 1), in: trimmed)
         else {
-            return (trimmed, [])
+            return (trimmed, [], stripped.docTypes)
         }
         let summary = String(trimmed[..<matchRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         let separators = CharacterSet(charactersIn: "、,，/｜|")
@@ -1273,7 +1766,56 @@ enum ContextCompaction {
                 keywords.append(item)
             }
         }
-        return (summary.isEmpty ? trimmed : summary, keywords)
+        return (summary, keywords, stripped.docTypes)
+    }
+
+    private static func stripLeadingDocTypes(_ trimmed: String) -> (body: String, docTypes: [String: String]?) {
+        guard !trimmed.isEmpty else { return (trimmed, nil) }
+        let fence = try? NSRegularExpression(
+            pattern: #"^```(?:json)?\s*\r?\n(\{[^\r\n]*"doc_types"[^\r\n]*\})\r?\n```\s*(?:\r?\n|$)"#,
+            options: [.caseInsensitive]
+        )
+        let candidate: String
+        let rest: String
+        if let fence,
+           let match = fence.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           match.numberOfRanges >= 2,
+           let whole = Range(match.range, in: trimmed),
+           let capture = Range(match.range(at: 1), in: trimmed) {
+            candidate = String(trimmed[capture]).trimmingCharacters(in: .whitespacesAndNewlines)
+            rest = String(trimmed[whole.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            let firstLine: String
+            let remainder: String
+            if let newline = trimmed.firstIndex(of: "\n") {
+                firstLine = String(trimmed[..<newline])
+                remainder = String(trimmed[trimmed.index(after: newline)...])
+            } else {
+                firstLine = trimmed
+                remainder = ""
+            }
+            let first = firstLine.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+            guard first.hasPrefix("{"), first.hasSuffix("}"), first.contains("\"doc_types\"") else {
+                return (trimmed, nil)
+            }
+            candidate = first
+            rest = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let data = candidate.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawMap = object["doc_types"] as? [String: Any] else {
+            return (trimmed, nil)
+        }
+        var docTypes: [String: String] = [:]
+        for (key, value) in rawMap {
+            let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanKey.isEmpty, cleanKey.count <= 256, let text = value as? String else { continue }
+            let cleanValue = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cleanValue != "null", matchesRegex(docTypeValueRegex, in: cleanValue) else { continue }
+            docTypes[cleanKey] = cleanValue
+        }
+        guard !docTypes.isEmpty else { return (trimmed, nil) }
+        return (rest, docTypes)
     }
 
     // MARK: - V1 Pure-Local Zero-Latency Memory Recall (Nuwa E2 Append-Only Dedup)
@@ -1392,6 +1934,7 @@ enum ContextCompaction {
         return cropAroundHit(slice, lowerTerms: lowerTerms, maxLen: maxLen)
     }
 
+    /// 纯本地零网络延迟的 IDF 加权历史原文召回器：当当轮提问包含回忆意图词或命中已压缩跨度关键词时，对已被压缩的历史轮次按逆文档频率打分（跳过尾部未压缩区已召回过的轮次），提取最多 2 轮高相关聚焦原文切片封装为 `<recalled_memory>`。
     static func recallRelevantHistory(
         queryText: String,
         history: [ChatMessage],
@@ -1417,7 +1960,8 @@ enum ContextCompaction {
 
         for item in active {
             for kw in item.span.keywords ?? [] {
-                allKeywords.insert(kw.lowercased())
+                let phrase = RecallIndex.normalize(kw)
+                if !phrase.isEmpty, !recallStopWords.contains(phrase) { allKeywords.insert(phrase) }
             }
             for i in item.startRoundIndex...item.endRoundIndex where i < rounds.count {
                 coveredIndexes.insert(i)
@@ -1428,7 +1972,7 @@ enum ContextCompaction {
                     spanTitle: item.span.title,
                     userText: userText,
                     replyText: replyText,
-                    docLower: "\(userText)\n\(replyText)".lowercased()
+                    docLower: RecallIndex.normalize("\(userText)\n\(replyText)")
                 ))
             }
         }
@@ -1453,15 +1997,11 @@ enum ContextCompaction {
             let range = NSRange(trimmedQuery.startIndex..., in: trimmedQuery)
             return regex.firstMatch(in: trimmedQuery, options: [], range: range) != nil
         }()
-        let queryTerms = extractRecallTerms(trimmedQuery)
+        let matches = RecallIndex.matches(query: trimmedQuery, tail: tailLower, keywords: allKeywords)
+        guard hasIntent || !matches.isEmpty else { return nil }
+        let indexed = Set(matches)
+        let queryTerms = matches + extractRecallTerms(trimmedQuery).filter { !indexed.contains($0.lowercased()) }
         guard !queryTerms.isEmpty else { return nil }
-
-        let hitIndexKeyword = queryTerms.contains { term in
-            let lower = term.lowercased()
-            return allKeywords.contains(lower) && !tailLower.contains(lower)
-        }
-
-        guard hasIntent || hitIndexKeyword else { return nil }
 
         let totalCovered = covered.count
         let maxDf = max(3, Int(floor(Double(totalCovered) * 0.12)))
@@ -1482,12 +2022,13 @@ enum ContextCompaction {
             }
         }
 
-        guard !usefulTerms.isEmpty else { return nil }
+        guard !usefulTerms.isEmpty || !indexed.isEmpty else { return nil }
 
         var scored: [(entry: CoveredEntry, score: Double)] = []
         for entry in covered {
             if alreadyRecalledInTail.contains(entry.roundNumber) { continue }
-            var score = 0.0
+            let direct = matches.contains { RecallIndex.contains(entry.docLower, term: $0) }
+            var score = direct ? 9.0 : 0.0
             for t in usefulTerms where entry.docLower.contains(t.lower) {
                 score += t.weight
             }
@@ -1528,10 +2069,9 @@ enum ContextCompaction {
 
     static func upsertSpan(
         _ span: CompactionSpan,
-        into existing: [CompactionSpan]?,
-        purgeDisabled: Bool = false
+        into existing: [CompactionSpan]?
     ) -> [CompactionSpan] {
-        var list = (existing ?? []).filter { !(purgeDisabled && $0.disabled == true) }
+        var list = existing ?? []
         var cleanSpan = span
         cleanSpan.disabled = nil
         if let idx = list.firstIndex(where: { $0.id == cleanSpan.id }) {

@@ -3,7 +3,14 @@ import ImageIO
 import SwiftUI
 import UIKit
 
-/// Captured photo payload held while reviewing inside the inline camera card before committing or sending.
+/// 模块职责：实现停靠于聊天输入栏下方的圆角实时取景相机与拍后预览确认卡片（`InlineCameraTrayView`）及其后台串行会话控制器（`InlineCameraSessionController`）。
+/// 调用链与依赖：上游由 `ChatComposerView` 在点击拍照按钮时展开；下游依赖系统 `AVFoundation`、`ImageIO`（`CGImageSource` 低内存缩略图直出）、`CameraCapture` 与 `ChatMemoryBudget`。
+/// 核心约束：
+/// 1. 线程与队列严格分离：`AVCaptureSession` 的配置、启停、前后置镜头切换、对焦及拍照委托同步全部串行运行在专用 `sessionQueue` 上；`@Published` UI 状态与拍照票据（`activePhoto` / `permissionRequest`）仅在主队列读写。
+/// 2. 48MP 峰值内存免疫：禁用高分辨率直出并在后台 `autoreleasepool` 中通过 `CGImageSourceCreateThumbnailAtIndex`（`kCGImageSourceShouldCache: false`）直接按设备内存档位解码出上传图（2048/2560px）与预览图（1080/1440px），彻底规避 `UIImage(data:)` 全尺寸位图解压引发的瞬时内存暴涨。
+/// 3. 生命周期联动节能：拍得照片进入预览态、视图消失或应用退至非活跃场景（`scenePhase != .active`）时立即停止 `AVCaptureSession` 释放摄像头硬件。
+
+/// 内嵌相机拍后待确认的图像载荷（含上传用压缩 JPEG 数据与低开销预览 `UIImage`）。
 struct InlineCapturedPhoto: Equatable {
     let id: UUID
     let jpegData: Data
@@ -15,7 +22,7 @@ struct InlineCapturedPhoto: Equatable {
     }
 }
 
-/// Manages `AVCaptureSession` on a dedicated serial queue with low-memory ImageIO downsampling.
+/// 管理 `AVCaptureSession` 串行硬件生命周期、权限请求、前后摄切换、闪光灯循环、点按测光对焦与 `ImageIO` 降采样成像的控制器。
 final class InlineCameraSessionController: NSObject, ObservableObject {
     enum PermissionState: Equatable {
         case checking
@@ -38,7 +45,11 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
     private var videoDeviceInput: AVCaptureDeviceInput?
     private var isConfigured = false
     private var shouldBeRunning = false
-    private var activePhotoHandler: ((InlineCapturedPhoto?) -> Void)?
+    private var capture = CameraCapture() // sessionQueue only
+    // Presentation, permission and ticket state are main-queue only.
+    private var supportsAutoFlash = false
+    private var permissionRequest = UUID()
+    private var activePhoto: (ticket: UUID, handler: (InlineCapturedPhoto?) -> Void)?
 
     override init() {
         super.init()
@@ -50,7 +61,10 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
         hasMultipleCameras = Set(discovery.devices.map(\.position)).count > 1
     }
 
+    /// 校验硬件可用性与视频授权状态，授权通过后自动在后台会话队列配置并启动取景流。
     func prepareAndStart() {
+        let request = UUID()
+        permissionRequest = request
         guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
             DispatchQueue.main.async {
                 self.permissionState = .unavailable
@@ -72,10 +86,9 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 guard let self else { return }
                 DispatchQueue.main.async {
+                    guard self.permissionRequest == request else { return }
                     self.permissionState = granted ? .authorized : .denied
-                }
-                if granted {
-                    self.startSession()
+                    if granted { self.startSession() }
                 }
             }
         case .denied, .restricted:
@@ -89,12 +102,14 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
         }
     }
 
+    /// 异步启动相机预览会话（首次调用时自动完成输入输出绑定）。
     func startSession() {
+        let position = cameraPosition
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.shouldBeRunning = true
             if !self.isConfigured {
-                self.configureSessionLocked(position: self.cameraPosition)
+                self.configureSessionLocked(position: position)
             }
             guard self.isConfigured else { return }
             if !self.session.isRunning {
@@ -103,9 +118,15 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
         }
     }
 
+    /// 立即作废在途权限与拍照票据，并在会话队列异步取消挂起拍摄、停止 `AVCaptureSession`。
     func stopSession() {
+        permissionRequest = UUID()
+        activePhoto = nil
+        isCapturing = false
+        shutterFlashVisible = false
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            self.capture.cancel()
             self.shouldBeRunning = false
             if self.session.isRunning {
                 self.session.stopRunning()
@@ -113,6 +134,7 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
         }
     }
 
+    /// 在前后置广角摄像头之间切换输入源，并同步更新镜像方向与闪光灯支持能力。
     func toggleCameraPosition() {
         let nextPosition: AVCaptureDevice.Position = (cameraPosition == .back) ? .front : .back
         sessionQueue.async { [weak self] in
@@ -135,7 +157,9 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
             self.session.commitConfiguration()
 
             let flashAvail = device.isFlashAvailable && self.photoOutput.supportedFlashModes.contains(.on)
+            let supportsAuto = self.photoOutput.supportedFlashModes.contains(.auto)
             DispatchQueue.main.async {
+                self.supportsAutoFlash = supportsAuto
                 self.cameraPosition = nextPosition
                 self.isFlashSupported = flashAvail
                 if !flashAvail {
@@ -145,18 +169,18 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
         }
     }
 
+    /// 在“关闭 -> 自动（若支持） -> 开启 -> 关闭”之间循环切换闪光灯模式。
     func cycleFlashMode() {
         guard isFlashSupported else {
             flashMode = .off
             return
         }
-        let supported = photoOutput.supportedFlashModes
         let next: AVCaptureDevice.FlashMode
         switch flashMode {
         case .off:
-            next = supported.contains(.auto) ? .auto : (supported.contains(.on) ? .on : .off)
+            next = supportsAutoFlash ? .auto : .on
         case .auto:
-            next = supported.contains(.on) ? .on : .off
+            next = .on
         case .on:
             next = .off
         @unknown default:
@@ -165,11 +189,15 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
         flashMode = next
     }
 
+    /// 触发一次单飞静态照片拍摄，展示 120ms 快门白闪反馈并在完成后回调降采样后的 `InlineCapturedPhoto`。
     func capturePhoto(completion: @escaping (InlineCapturedPhoto?) -> Void) {
         guard !isCapturing else { return }
+        let ticket = UUID()
+        activePhoto = (ticket, completion)
         isCapturing = true
         shutterFlashVisible = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard self?.activePhoto?.ticket == ticket else { return }
             self?.shutterFlashVisible = false
         }
 
@@ -178,11 +206,9 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
         let interfaceOrientation = Self.currentInterfaceOrientation()
 
         sessionQueue.async { [weak self] in
-            guard let self, self.session.isRunning else {
-                DispatchQueue.main.async {
-                    self?.isCapturing = false
-                    completion(nil)
-                }
+            guard let self else { return }
+            guard self.shouldBeRunning, self.session.isRunning else {
+                DispatchQueue.main.async { self.finishPhoto(ticket: ticket, photo: nil) }
                 return
             }
 
@@ -197,11 +223,12 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
             if self.photoOutput.supportedFlashModes.contains(requestedFlash) {
                 settings.flashMode = requestedFlash
             }
-            self.activePhotoHandler = completion
+            self.capture.begin(id: settings.uniqueID, ticket: ticket)
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
     }
 
+    /// 将归一化设备坐标点设置为连续自动对焦与连续自动曝光中心。
     func focus(at devicePoint: CGPoint) {
         sessionQueue.async { [weak self] in
             guard let device = self?.videoDeviceInput?.device else { return }
@@ -254,7 +281,9 @@ final class InlineCameraSessionController: NSObject, ObservableObject {
         isConfigured = true
 
         let flashAvail = device.isFlashAvailable && photoOutput.supportedFlashModes.contains(.on)
+        let supportsAuto = photoOutput.supportedFlashModes.contains(.auto)
         DispatchQueue.main.async {
+            self.supportsAutoFlash = supportsAuto
             self.cameraPosition = actualPosition
             self.isFlashSupported = flashAvail
             if !flashAvail {
@@ -333,17 +362,37 @@ extension InlineCameraSessionController: AVCapturePhotoCaptureDelegate {
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
-        let callback = activePhotoHandler
-        activePhotoHandler = nil
+        let id = photo.resolvedSettings.uniqueID
+        let data = error == nil ? photo.fileDataRepresentation() : nil
+        sessionQueue.async { self.capture.receive(id: id, data: data) }
+    }
 
-        guard error == nil, let rawData = photo.fileDataRepresentation(), !rawData.isEmpty else {
-            DispatchQueue.main.async {
-                self.isCapturing = false
-                callback?(nil)
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: Error?
+    ) {
+        let id = resolvedSettings.uniqueID
+        sessionQueue.async { [weak self] in
+            guard let self, let result = self.capture.finish(id: id, failed: error != nil) else { return }
+            guard let data = result.data, !data.isEmpty else {
+                DispatchQueue.main.async { self.finishPhoto(ticket: result.ticket, photo: nil) }
+                return
             }
-            return
+            self.preparePreview(data, ticket: result.ticket)
         }
+    }
 
+    private func finishPhoto(ticket: UUID, photo: InlineCapturedPhoto?) {
+        guard let pending = activePhoto, pending.ticket == ticket else { return }
+        activePhoto = nil
+        isCapturing = false
+        shutterFlashVisible = false
+        if photo != nil { stopSession() }
+        pending.handler(photo)
+    }
+
+    private func preparePreview(_ rawData: Data, ticket: UUID) {
         let uploadMaxPixel = ChatMemoryBudget.isConstrainedDevice ? 2048 : 2560
         let previewMaxPixel = ChatMemoryBudget.isConstrainedDevice ? 1080 : 1440
 
@@ -388,12 +437,8 @@ extension InlineCameraSessionController: AVCapturePhotoCaptureDelegate {
                 )
             }
 
-            // Pause live capture session while reviewing the frozen photo to save power & RAM.
-            self?.stopSession()
-
-            DispatchQueue.main.async {
-                self?.isCapturing = false
-                callback?(processed)
+            DispatchQueue.main.async { [weak self] in
+                self?.finishPhoto(ticket: ticket, photo: processed)
             }
         }
     }
@@ -401,6 +446,7 @@ extension InlineCameraSessionController: AVCapturePhotoCaptureDelegate {
 
 // MARK: - Preview Layer Representable
 
+/// 将 `AVCaptureVideoPreviewLayer` 桥接至 SwiftUI 并转换点击对焦坐标的预览表面。
 private struct InlineCameraPreviewSurface: UIViewRepresentable {
     let session: AVCaptureSession
     let onTapFocus: (CGPoint, CGPoint) -> Void
@@ -423,6 +469,7 @@ private struct InlineCameraPreviewSurface: UIViewRepresentable {
     }
 }
 
+/// 底层图层直接采用 `AVCaptureVideoPreviewLayer` 的 UIKit 容器视图，负责跟随窗口界面方向同步视频旋转角与点按坐标换算。
 private final class CameraPreviewContainerView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
 
@@ -460,6 +507,7 @@ private final class CameraPreviewContainerView: UIView {
 
 // MARK: - Inline Docked Rounded Camera & Photo Review Card
 
+/// 内嵌于聊天输入区下方的圆角实时相机取景与拍后审核（重拍 / 使用照片）托盘视图，支持顶部抓手下滑关闭与一键跳转全屏系统相机。
 struct InlineCameraTrayView: View {
     @ObservedObject var controller: InlineCameraSessionController
     @Binding var capturedPhoto: InlineCapturedPhoto?
@@ -528,9 +576,7 @@ struct InlineCameraTrayView: View {
         }
         .nuwaOnChange(of: scenePhase) { newPhase in
             if newPhase == .active {
-                if capturedPhoto == nil && controller.permissionState == .authorized {
-                    controller.startSession()
-                }
+                if capturedPhoto == nil { controller.prepareAndStart() }
             } else {
                 controller.stopSession()
             }

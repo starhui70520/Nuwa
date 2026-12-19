@@ -43,6 +43,7 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: Nuwa
+        NuwaICloudContainerIdentifier: $(NUWA_ICLOUD_CONTAINER_IDENTIFIER)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
@@ -178,11 +179,36 @@ targets:
         CODE_SIGNING_ALLOWED: $(NUWA_UITEST_SIGN_ALLOWED)
         SWIFT_EMIT_LOC_STRINGS: NO
 
+  NuwaRecoveryUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: NuwaRecoveryUITests
+    dependencies:
+      - target: Nuwa
+    settings:
+      base:
+        PRODUCT_NAME: NuwaRecoveryUITests
+        PRODUCT_BUNDLE_IDENTIFIER: $(NUWA_UITEST_BUNDLE_ID).recovery
+        TEST_TARGET_NAME: Nuwa
+        GENERATE_INFOPLIST_FILE: YES
+        PROVISIONING_PROFILE_SPECIFIER: ""
+        CODE_SIGN_STYLE: $(NUWA_UITEST_SIGN_STYLE)
+        CODE_SIGN_IDENTITY: $(NUWA_UITEST_SIGN_IDENTITY)
+        CODE_SIGNING_REQUIRED: $(NUWA_UITEST_SIGN_REQUIRED)
+        CODE_SIGNING_ALLOWED: $(NUWA_UITEST_SIGN_ALLOWED)
+        SWIFT_EMIT_LOC_STRINGS: NO
+
   NuwaTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - path: NuwaTests
+        excludes:
+          - Fixtures
+      - path: NuwaTests/Fixtures
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: Nuwa
     settings:
@@ -222,3 +248,13 @@ schemes:
       config: Debug
       targets:
         - name: NuwaTests
+
+  NuwaRecoveryTests:
+    build:
+      targets:
+        Nuwa: [build, test]
+        NuwaRecoveryUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - name: NuwaRecoveryUITests

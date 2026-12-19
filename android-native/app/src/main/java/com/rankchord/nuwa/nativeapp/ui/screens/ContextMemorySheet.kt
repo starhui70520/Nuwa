@@ -43,6 +43,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,6 +70,22 @@ import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import kotlin.math.max
 
+/**
+ * 模块职责：当前活跃对话的“会话设置与上下文记忆管理”半屏抽屉（Session Settings, Context Pressure & Compaction Memory Sheet）。
+ *
+ * 状态流与事件调用链：
+ * - 上游调用方：用户点击聊天顶栏右侧上下文压力环（`ContextStatusRing`）时由 `ChatScreen` 弹出。
+ * - 功能矩阵：
+ *   1. 语音朗读快捷静音/停止开关；
+ *   2. 上下文 Token 水位概览条（投影估算 Token、最近一次真实测量输入 Token、已压缩/未压缩/近期原文轮次分布、未覆盖缺口与超长规则文件告警）及随摘要携带附件管理（[MemoryAttachmentList]）；
+ *   3. 单会话自动压缩开关（角色单聊锁定开启并隐藏开关）；
+ *   4. 跨窗口记忆接力（复制接力词 / 一键新建接力对话）与自选轮次导出入口；
+ *   5. 活跃压缩记忆段落折叠浏览、关键词标签展示、摘要手工校订、单段/全量还原原文及已还原段落的一键撤销恢复，底部常驻手动“立即整理记忆 / 停止整理”操作栏。
+ *
+ * UI线程、手势阻尼与并发约束：
+ * - 滚动容器挂载 [nuwaSheetTopDetent] 二段吸顶阻尼，避免在长记忆列表中滑回顶部时误触关闭半屏弹窗。
+ * - 精确附件体积统计通过 `key(session?.id) + produceState` 在后台线程按需调用 `ChatViewModel.resolvedContextStats` 解析，首帧先以 `timeline.contextStats` 无延迟渲染。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContextMemorySheet(
@@ -84,7 +102,14 @@ fun ContextMemorySheet(
     val session = state.activeSession
     val isCharacterSession = studioState.activeBinding(state.activeSessionId)?.mode == SessionRoleMode.CHARACTER_CHAT
     val timeline = state.activeTimeline
-    val stats = timeline?.contextStats
+    val stats = key(session?.id) {
+        val resolved by produceState(timeline?.contextStats, session) {
+            value = if (session != null && !timeline?.contextStats?.activeCompactions.isNullOrEmpty()) {
+                viewModel.resolvedContextStats(session)
+            } else timeline?.contextStats
+        }
+        resolved
+    }
     val hasSessionContext = session != null && stats != null
     val compactProgress = session?.let { state.compactingProgress[it.id] }
     val isSpeaking = speechState.speakingMessageId != null
@@ -235,7 +260,7 @@ fun ContextMemorySheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     val tokLabel = L10n.t("contextStatusCurrentTokens", locale)
-                        .replace("{tokens}", ContextCompaction.formatTokens(stats.effectiveTokens))
+                        .replace("{tokens}", ContextCompaction.formatTokens(stats.estimatedProjectedTokens))
                     Text(tokLabel, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
 
                     val fillRatio = max(0.04f, stats.pressure.toFloat().coerceIn(0f, 1f))
@@ -255,11 +280,47 @@ fun ContextMemorySheet(
                         )
                     }
 
+                    val measured = stats.lastMeasuredInputTokens?.let { tokens ->
+                        L10n.t("contextStatusMeasured", locale)
+                            .replace("{round}", stats.lastMeasuredRound.toString())
+                            .replace("{tokens}", ContextCompaction.formatTokens(tokens)) +
+                            if (stats.measuredBeforeChange) L10n.t("contextStatusOlder", locale) else ""
+                    } ?: L10n.t("contextStatusMissing", locale)
+                    Text(measured, fontSize = 14.sp, color = palette.labelPrimary)
                     val breakdown = L10n.t("contextStatusBreakdown", locale)
                         .replace("{total}", stats.totalRounds.toString())
                         .replace("{compacted}", stats.compactedRounds.toString())
-                        .replace("{tail}", stats.uncompactedRounds.toString())
+                        .replace("{raw}", stats.uncompactedRounds.toString())
+                        .replace("{tail}", stats.recentOriginalRounds.toString())
                     Text(breakdown, fontSize = 13.sp, color = palette.labelSecondary)
+                    if (stats.uncoveredRoundRanges.isNotEmpty()) {
+                        val ranges = stats.uncoveredRoundRanges.joinToString(", ", limit = 5, truncated = "…") {
+                            if (it.first == it.last) it.first.toString() else "${it.first}–${it.last}"
+                        }
+                        Text(L10n.t("contextStatusGaps", locale).replace("{ranges}", ranges),
+                            fontSize = 13.sp, color = palette.labelSecondary)
+                    }
+                    Text(L10n.t("contextStatusNote", locale)
+                        .replace("{docs}", stats.carriedDocs.toString()).replace("{images}", stats.carriedImages.toString()),
+                        fontSize = 12.sp, color = palette.labelSecondary)
+                    if (stats.activeCompactions.isNotEmpty()) {
+                        if (stats.omittedDocuments + stats.omittedImages > 0 || stats.carriedImages > 0) {
+                            val detail = if (locale == AppLocale.EN_US)
+                                "${stats.omittedDocuments} documents and ${stats.omittedImages} images were not selected. Text summaries cannot read image text. Convert important rules to text."
+                            else "有 ${stats.omittedDocuments} 份文档、${stats.omittedImages} 张图片未随摘要带入。压缩不识别图中文字，重要规则建议转为文本。"
+                            Text(detail, fontSize = 12.sp, color = palette.labelSecondary)
+                        }
+                        if (stats.oversizedRuleDocuments > 0) {
+                            Text(if (locale == AppLocale.EN_US)
+                                "${stats.oversizedRuleDocuments} rule files exceed 80 KiB. Only excerpts may enter the summary."
+                            else "${stats.oversizedRuleDocuments} 份规则文本超过 80 KiB，压缩时可能仅采用摘录，原件不会随摘要重发。",
+                                fontSize = 12.sp, color = palette.labelSecondary)
+                        }
+                        MemoryAttachmentList(
+                            session, viewModel, english = locale == AppLocale.EN_US,
+                            editingEnabled = compactProgress == null && state.streamingSessionId != session.id,
+                        )
+                    }
                 }
 
                 // Card 2: Per-Session Auto-Compact Switch (hidden in Character sessions where compaction is fixed ON)
@@ -293,47 +354,50 @@ fun ContextMemorySheet(
                 }
 
                 // Card 3: Handoff to New Chat + Selective Rounds Export (hidden handoff for single-thread character chat)
-                if (!isCharacterSession) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(palette.cardBg)
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(L10n.t("handoffLabel", locale), fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
-                    val handoffDesc = if (stats.activeCompactions.isNotEmpty()) {
-                        L10n.t("handoffDescWithMemory", locale).replace("{count}", stats.activeCompactions.size.toString())
-                    } else {
-                        L10n.t("handoffDescNoMemory", locale)
-                    }
-                    Text(handoffDesc, fontSize = 12.5.sp, color = palette.labelSecondary, lineHeight = 18.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .nuwaPillSurface(palette)
-                                .clickable {
-                                    viewModel.buildHandoffText(session.id)?.let {
-                                        copyToClipboard(context, it)
-                                        viewModel.showToast(L10n.t("handoffCopiedToast", locale))
-                                    }
+                if (!isCharacterSession || stats.totalRounds > 0) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(palette.cardBg)
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (!isCharacterSession) {
+                            Text(L10n.t("handoffLabel", locale), fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                            val handoffDesc = if (stats.activeCompactions.isNotEmpty()) {
+                                L10n.t("handoffDescWithMemory", locale).replace("{count}", stats.activeCompactions.size.toString())
+                            } else {
+                                L10n.t("handoffDescNoMemory", locale)
+                            }
+                            Text(handoffDesc, fontSize = 12.5.sp, color = palette.labelSecondary, lineHeight = 18.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .nuwaPillSurface(palette)
+                                        .clickable {
+                                            viewModel.buildHandoffText(session.id)?.let {
+                                                copyToClipboard(context, it)
+                                                viewModel.showToast(L10n.t("handoffCopiedToast", locale))
+                                            }
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                                ) {
+                                    Text(L10n.t("handoffCopyBtn", locale), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
                                 }
-                                .padding(horizontal = 14.dp, vertical = 7.dp),
-                        ) {
-                            Text(L10n.t("handoffCopyBtn", locale), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(palette.brand)
-                                .clickable {
-                                    onDismiss()
-                                    viewModel.handoffToNewChat(session.id)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(palette.brand)
+                                        .clickable {
+                                            onDismiss()
+                                            viewModel.handoffToNewChat(session.id)
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                                ) {
+                                    Text(L10n.t("handoffNewChatBtn", locale), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                                 }
-                                .padding(horizontal = 14.dp, vertical = 7.dp),
-                        ) {
-                            Text(L10n.t("handoffNewChatBtn", locale), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            }
                         }
                         if (stats.totalRounds > 0) {
                             Box(
@@ -345,11 +409,10 @@ fun ContextMemorySheet(
                                     }
                                     .padding(horizontal = 14.dp, vertical = 7.dp),
                             ) {
-                                Text("自选导出", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                                Text(if (locale == AppLocale.EN_US) "Export selected turns" else "自选导出", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
                             }
                         }
                     }
-                }
                 }
 
                 // Disabled Compactions Undo Banner

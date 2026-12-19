@@ -1,3 +1,15 @@
+/**
+ * @file VoiceButton.tsx
+ * @description 语音输入状态触发按钮组件（模块职责：根据 `idle` / `recording` / `transcribing` 三态切换声波入口图标、双层呼吸光圈麦克风动效与转写加载态，并在录音中同步渲染计时读秒）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`ChatInput.tsx`（输入框右下角操作区或紧凑手表栏）。
+ * - 下游依赖：`Tooltip`、`useTranslate`、`icons` 及 `VoiceInputStatus` 类型。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 非安全上下文（`disabled === true`）时保留按钮挂载并使用 `aria-disabled` 配合 `Tooltip` 提示用户「语音输入需要 HTTPS」，而非原生 `disabled` 吞掉鼠标悬停事件导致无法看到禁用原因。
+ * - 动态同步 `aria-label`（开始语音/停止录音/取消转写/HTTPS 提示）与 `aria-pressed={recording}`，确保屏幕阅读器准确感知当前录音开关状态。
+ */
 import clsx from 'clsx'
 import { useTranslate } from '../../i18n/index.js'
 import { IconMicFill16, IconMicOutline16, IconVoiceWaveCircle22 } from '../base/icons.js'

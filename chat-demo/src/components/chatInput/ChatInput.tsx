@@ -1,3 +1,16 @@
+/**
+ * @file ChatInput.tsx
+ * @description 核心聊天消息输入与多模态合成器组件（模块职责：统一承载草稿文本自适应输入、文件拖拽/粘贴/选择器上传、移动端最近相册抽屉、深度思考与联网搜索开关、语音转写输入、手表极简模式及消息发送/中止控制）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`Welcome`（新会话首页 `sessionId={null}`）与 `SessionView`（活动会话底部 `sessionId={activeId}`）。
+ * - 下游依赖：`useDrafts` 草稿服务、`useUploads` 附件队列、`useChatStore` 发送/停止动作、`useVoiceInput` / `VoiceButton` / `Spectrum` 语音子系统、`DraftAttachments`、`DragMask` 及 `DeepSeekMigration` 原生相册桥接。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 外层 `ChatInput` 以 `sessionId` 派生 `key` 包裹内层 `Input`：切换会话时强制重建组件实例以释放录音、转写与临时 DOM 状态，而草稿文本与附件由 `useDrafts` 跨挂载保留。
+ * - 通过隐藏 `.mirror` 镜像层同步撑开 `<textarea>` 自适应高度；桌面端细指针环境按 `Enter`（非 IME 组合态且未按 `Shift`）直接发送，粗指针/移动端/原生壳保留 `Enter` 换行。
+ * - 存在排队中、上传中或上传失败的附件时锁定发送按钮（`canSend === false`），确保所有附件就绪后才提交会话快照。
+ */
 import clsx from 'clsx'
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
@@ -20,6 +33,7 @@ import {
   EMPTY_DRAFT,
   getDraft,
   prepareDraftMessage,
+  readDraftPhoto,
   removeDraftAttachment,
   retryDraftAttachment,
   setDraftText,
@@ -31,7 +45,7 @@ import { Tooltip } from '../base/Tooltip.js'
 import { ensureApiKey } from '../settings/settingsDialogState.js'
 import { DragMask, useFileDrop } from './DragMask.js'
 import { showToast } from '../base/toastState.js'
-import { ACCEPT, useUploads } from '../../services/attachments.js'
+import { attachmentAccept, useUploads } from '../../services/attachments.js'
 import { DraftAttachments } from './DraftAttachments.js'
 import { useVoiceInput } from './useVoiceInput.js'
 import { VoiceButton } from './VoiceButton.js'
@@ -45,6 +59,7 @@ export const ChatInput = memo(function ChatInput({ sessionId }: { sessionId: str
   return <Input key={sessionId === null ? 'new' : `session:${sessionId}`} sessionId={sessionId} />
 })
 
+/** 原生桥接返回的最近相册照片缩略图条目结构 */
 type RecentPhotoItem = {
   id: string
   name: string
@@ -52,6 +67,7 @@ type RecentPhotoItem = {
   thumbnail: string
 }
 
+/** 将原生相册读取返回的纯 Base64 字符串解码还原为浏览器 `File` 对象 */
 const base64ToFile = (base64: string, name: string, mimeType: string): File => {
   const binary = atob(base64)
   const bytes = new Uint8Array(binary.length)
@@ -61,6 +77,37 @@ const base64ToFile = (base64: string, name: string, mimeType: string): File => {
   return new File([bytes], name, { type: mimeType || 'image/jpeg' })
 }
 
+/** 检测当前主输入设备是否为触屏等粗指针 */
+const isCoarsePointer = () =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(pointer: coarse)').matches
+
+/**
+ * 草稿附件 ID -> 原生最近相册照片 ID 的跨挂载关联表。
+ * 外层 `ChatInput` 在切换会话时通过 `key` 重建 `Input` 实例，模块级映射配合当前会话 `draft.attachments`
+ * 派生选中态，确保切走再切回仍保留绿勾并可二次点击移除，且在草稿清空/发送后自动回收过期键。
+ */
+const attachmentPhotoIds = new Map<string, string>()
+
+const pruneAttachmentPhotoIds = () => {
+  if (attachmentPhotoIds.size === 0) {
+    return
+  }
+  const liveAttachmentIds = new Set<string>()
+  for (const draftItem of useDrafts.getState().drafts.values()) {
+    for (const item of draftItem.attachments) {
+      liveAttachmentIds.add(item.id)
+    }
+  }
+  for (const attachmentId of attachmentPhotoIds.keys()) {
+    if (!liveAttachmentIds.has(attachmentId)) {
+      attachmentPhotoIds.delete(attachmentId)
+    }
+  }
+}
+
+/** 绑定单个会话（或新对话草稿）生命周期的输入框内部实现组件 */
 const Input = ({ sessionId }: { sessionId: string | null }) => {
   const t = useTranslate()
   const draft = useDrafts((state) => state.drafts.get(sessionId) ?? EMPTY_DRAFT)
@@ -70,6 +117,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   const streaming = useChatStore(
     (state) => sessionId !== null && Object.hasOwn(state.streaming, sessionId)
   )
+  const accept = useSettings(attachmentAccept)
   const thinking = useSettings((state) => state.thinking)
   const importingHistory = useChatStore((state) => state.importingHistory)
   const isMobile = useIsMobile()
@@ -78,9 +126,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   const [attachSheetOpen, setAttachSheetOpen] = useState(false)
   const [recentPhotos, setRecentPhotos] = useState<RecentPhotoItem[]>([])
   const [recentLoading, setRecentLoading] = useState(false)
-  /** 最近相册照片 ID → 已添加到草稿的附件 ID，用于支持再次点击取消选中与双向同步 */
-  const [pickedPhotoMap, setPickedPhotoMap] = useState<Record<string, string>>({})
-  const [pickingPhotoIds, setPickingPhotoIds] = useState<string[]>([])
+  const [, setPhotoSyncTick] = useState(0)
   const search = useSettings((state) => state.search)
   const composerRootRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -91,11 +137,9 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
 
   const isNativeMobile = isNativeAndroid() || isNativeIos()
 
-  // 切换会话时重置最近相册的勾选映射
   useEffect(() => {
-    setPickedPhotoMap({})
-    setPickingPhotoIds([])
-  }, [sessionId])
+    pruneAttachmentPhotoIds()
+  }, [attachments])
 
   // 点击底栏与输入框外的空白区域，或按系统返回键时，收起移动端附件面板
   useEffect(() => {
@@ -119,7 +163,6 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   // 打开移动端附件面板时加载原生最近相册缩略图
   useEffect(() => {
     if (!attachSheetOpen) {
-      setPickingPhotoIds([])
       return
     }
     if (!isMobile || !isNativeMobile) {
@@ -185,6 +228,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   const removeFile = useCallback(
     (id: string) => {
       if (!useChatStore.getState().importingHistory) {
+        attachmentPhotoIds.delete(id)
         removeDraftAttachment(sessionId, id)
       }
     },
@@ -251,7 +295,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
         type="file"
         multiple
         hidden
-        accept={ACCEPT}
+        accept={accept}
         onChange={(event) => {
           acceptFiles(Array.from(event.target.files ?? []))
           event.target.value = ''
@@ -380,7 +424,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
                   !isCompactWatch &&
                   !isNativeAndroid() &&
                   !isNativeIos() &&
-                  !window.matchMedia('(pointer: coarse)').matches &&
+                  !isCoarsePointer() &&
                   event.key === 'Enter' &&
                   !event.shiftKey &&
                   !event.nativeEvent.isComposing
@@ -445,10 +489,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
             placeholder={t('chatInputPlaceholderChat')}
             rows={2}
             enterKeyHint={
-              isMobile ||
-              isNativeAndroid() ||
-              isNativeIos() ||
-              (typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches)
+              isMobile || isNativeAndroid() || isNativeIos() || isCoarsePointer()
                 ? 'enter'
                 : 'send'
             }
@@ -467,10 +508,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
           }}
           onKeyDown={(event) => {
             const enterNewline =
-              isMobile ||
-              isNativeAndroid() ||
-              isNativeIos() ||
-              window.matchMedia('(pointer: coarse)').matches
+              isMobile || isNativeAndroid() || isNativeIos() || isCoarsePointer()
             if (
               !enterNewline &&
               event.key === 'Enter' &&
@@ -610,11 +648,12 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
                     <div key={idx} className={clsx(styles.recentPhotoItem, styles.recentPhotoSkeleton)} />
                   ))
                 : recentPhotos.map((photo) => {
-                    const mappedAttachmentId = pickedPhotoMap[photo.id]
-                    const picked = Boolean(
-                      mappedAttachmentId && attachments.some((item) => item.id === mappedAttachmentId)
+                    const matchedAttachment = attachments.find(
+                      (item) => attachmentPhotoIds.get(item.id) === photo.id
                     )
-                    const picking = pickingPhotoIds.includes(photo.id)
+                    const mappedAttachmentId = matchedAttachment?.id
+                    const picked = Boolean(mappedAttachmentId)
+                    const picking = draft.pendingPhotos?.some((item) => item.photoId === photo.id)
                     return (
                       <button
                         key={photo.id}
@@ -629,37 +668,28 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
                           }
                           if (picked && mappedAttachmentId) {
                             removeFile(mappedAttachmentId)
-                            setPickedPhotoMap((prev) =>
-                              Object.fromEntries(
-                                Object.entries(prev).filter(([key]) => key !== photo.id)
-                              )
-                            )
                             return
                           }
                           if (!ensureApiKey()) {
                             return
                           }
-                          setPickingPhotoIds((prev) => [...prev, photo.id])
-                          void DeepSeekMigration.readRecentPhoto({ id: photo.id })
-                            .then((res) => {
-                              const file = base64ToFile(res.data, res.name, res.mimeType)
-                              const beforeIds = new Set(
-                                getDraft(sessionId).attachments.map((item) => item.id)
-                              )
-                              acceptFiles([file])
-                              const added = getDraft(sessionId).attachments.find(
-                                (item) => !beforeIds.has(item.id)
-                              )
-                              if (added) {
-                                setPickedPhotoMap((prev) => ({ ...prev, [photo.id]: added.id }))
-                              }
-                            })
-                            .catch(() => {
-                              // 读取失败时静默恢复可点击状态
-                            })
-                            .finally(() => {
-                              setPickingPhotoIds((prev) => prev.filter((item) => item !== photo.id))
-                            })
+                          void readDraftPhoto(
+                            sessionId,
+                            photo.id,
+                            async () => {
+                              const result = await DeepSeekMigration.readRecentPhoto({ id: photo.id })
+                              return base64ToFile(result.data, result.name, result.mimeType)
+                            },
+                            () => !useChatStore.getState().importingHistory
+                          ).then(({ attachmentId, error }) => {
+                            if (error) {
+                              showToast({ ...error, type: 'error' })
+                            } else if (attachmentId) {
+                              pruneAttachmentPhotoIds()
+                              attachmentPhotoIds.set(attachmentId, photo.id)
+                              setPhotoSyncTick((tick) => tick + 1)
+                            }
+                          })
                         }}
                       >
                         <img src={photo.thumbnail} alt="" loading="lazy" />

@@ -1,3 +1,15 @@
+/**
+ * @file DraftAttachments.tsx
+ * @description 输入框草稿区待发送附件列表组件（模块职责：按图片缩略图或文档 `FileCard` 分流渲染草稿附件，并独立订阅每个附件的上传进度、错误原因与重试/删除操作）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`ChatInput.tsx`（常规桌面/移动端输入栏与紧凑手表模式输入栏）。
+ * - 下游依赖：`useUploads` 上传任务状态库、`FileCard` 文档卡片、`Tooltip` 与 `icons`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 外层 `DraftAttachments` 使用 `memo` 隔离草稿文本高频输入重绘；内层每项 `AttachmentItem` 按 `item.id` 精准订阅自身 `UploadTask`，避免单文件进度变更触发整排卡片重渲染。
+ * - 区分可重试错误（如网络抖动，展示刷新重试按钮）与不可重试错误（如文件超限或格式不支持，仅展示静态失败原因并高亮删除按钮）。
+ */
 import clsx from 'clsx'
 import { memo } from 'react'
 import { useTranslate } from '../../i18n/index.js'
@@ -8,6 +20,7 @@ import { Tooltip } from '../base/Tooltip.js'
 import { FileCard } from '../files/FileCard.js'
 import styles from './ChatInput.module.css'
 
+/** 上传任务尚未写入 Store 瞬间的兜底上传中状态常量 */
 const UPLOADING: UploadTask = { status: 'uploading' }
 
 /** 列表只随草稿附件变化更新；每张卡片独立订阅自己的上传状态。 */

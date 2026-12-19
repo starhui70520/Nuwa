@@ -1,8 +1,13 @@
+/// 模块职责：纯 Foundation + Apple Compression 实现的跨格式历史备份与通用压缩包导入引擎（`DeepSeekZipImporter`），支持 DeepSeek / Nuwa v3 ZIP（含 ZIP64、单层包裹目录剥离、截断归档本地头抢救）、旧版 `conversations.json`（含截断 JSON 数组顶层对象抢救）、Nuwa v2 JSON 全量归档以及面向聊天草稿的通用 ZIP 文档解包。
+/// 调用链与依赖：1:1 对齐 `chat-demo/src/services/chat/history/toLocal.ts`，由 `ChatStore` 历史导入与附件解包流程以及 `AttachmentStore.extractDocxPlainText` 调用；依赖 `ArchiveZipDirectory`、`ArchiveImportStaging`、`ArchiveAttachments`、`ArchiveMemory` 与 `LegacyConversation`。
+/// 核心约束与不变量：应用级历史导入必须通过 `prepareArchive(_:onProgress:)` 将完整会话流式写入 `ArchiveImportStaging` 并在内存中仅保留 `metadataOnly` 壳结构，防止数十万会话备份撑爆内存；单个 ZIP 条目解压严格受 `maxSingleEntryUncompressedBytes`（4GB 设备 160 MiB / 高配 320 MiB）与 CRC32 校验约束以防 Zip Bomb；纯 JSON 备份不含任何附件字节，导入时必须强制清空 `serverId` 与 `localFileName` 以防越权绑定本机已有路径或远端句柄。
+
 import Compression
 import CryptoKit
 import Foundation
 import zlib
 
+/// 历史备份与 ZIP 归档解析过程中的细粒度用户可读诊断错误。
 enum DeepSeekZipError: LocalizedError {
     case invalidArchive
     case noSessionsFound
@@ -10,6 +15,9 @@ enum DeepSeekZipError: LocalizedError {
     case htmlOrErrorPage
     case unsupportedArchiveFormat(String)
     case truncatedOrCorruptZip
+    case invalidDirectory
+    case incompleteBackup
+    case archiveTooLarge
 
     var errorDescription: String? {
         switch self {
@@ -23,12 +31,19 @@ enum DeepSeekZipError: LocalizedError {
             return "所选文件实际是网页或错误提示页（常见于 DeepSeek 导出下载链接过期后被浏览器存为 .zip）。导出包本身可重复使用，请重新下载完整 ZIP 或使用「一键迁移」。"
         case .unsupportedArchiveFormat(let fmt):
             return "暂不支持 \(fmt) 压缩包，请导入原始 .zip 导出包，或解压后直接导入里面的 conversations.json。"
+        case .invalidDirectory:
+            return "ZIP 目录不完整或不支持此分卷格式，无法确认全部会话。请重新获取完整备份后导入。"
+        case .incompleteBackup:
+            return "备份中的会话或附件不完整，操作已停止。请检查源文件和可用存储空间后重试。"
+        case .archiveTooLarge:
+            return "备份中的单个文件或附件总量超过本机可处理的大小。请拆分文件后重试。"
         case .truncatedOrCorruptZip:
             return "该导出压缩包不完整或已损坏（无法读取尾部目录，常见于下载中断或传输截断）。导出包本身可重复使用，请重新下载完整 ZIP 或使用「一键迁移」。"
         }
     }
 }
 
+/// 归档文件头部魔数与格式探测分类结果（支持识别过期下载被存为 `.zip` 的 HTML 错误页、RAR/7z 及带前导字节的包裹 ZIP）。
 enum ArchiveProbeKind: String {
     case empty
     case zip
@@ -40,6 +55,7 @@ enum ArchiveProbeKind: String {
     case unknown
 }
 
+/// 归档字节流前置嗅探快照（文件分类、字节大小、前 8 字节十六进制魔数及真实 PKZIP 起始偏移）。
 struct ArchiveDataProbe {
     let kind: ArchiveProbeKind
     let sizeBytes: Int
@@ -88,6 +104,7 @@ enum DeepSeekZipImporter {
         data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04
     }
 
+    /// 嗅探输入归档数据的真实容器类型（检测空文件、PKZIP、RAR、7z、跳过 UTF-8 BOM 后的 JSON 或 HTML 报错页，以及前 1MB 内嵌的 PKZIP 头）。
     static func probeArchiveData(_ data: Data) -> ArchiveDataProbe {
         let size = data.count
         guard size > 0 else {
@@ -150,12 +167,6 @@ enum DeepSeekZipImporter {
         return ArchiveDataProbe(kind: .unknown, sizeBytes: size, magicHex: magicHex, zipStartOffset: 0)
     }
 
-    static func formatDiagnostic(url: URL, probe: ArchiveDataProbe) -> String {
-        let rawExt = url.pathExtension.lowercased()
-        let ext = rawExt.isEmpty ? "(none)" : ".\(rawExt.prefix(12))"
-        return "ext=\(ext) size=\(probe.sizeBytes) type=\(probe.kind.rawValue) magic=\(probe.magicHex)"
-    }
-
     /// Parses direct JSON backups (NuwaBackupArchive, unzipped DeepSeek legacy `conversations.json` array,
     /// single DeepSeek v3 `chat_sessions/<id>.json` object, or truncated JSON arrays) with UTF-8 BOM stripping.
     static func parseDirectJsonData(_ data: Data) -> [ChatSession] {
@@ -172,11 +183,25 @@ enum DeepSeekZipImporter {
             return archive.sessions.map { session in
                 var normalized = session
                 normalized.ensureTreeNormalized()
+                // A JSON-only backup carries no file bytes and cannot confer
+                // authority to use this device's local paths or server handles.
+                for i in normalized.messages.indices {
+                    normalized.messages[i].archiveEntryDigest = nil
+                    for j in normalized.messages[i].files.indices {
+                        normalized.messages[i].files[j].serverId = nil
+                        normalized.messages[i].files[j].serverIdScope = nil
+                        normalized.messages[i].files[j].localFileName = nil
+                    }
+                }
+                normalized.archiveAutoCompact = normalized.autoCompact ?? normalized.archiveAutoCompact
+                normalized.autoCompact = nil
+                normalized.compactionRetry = nil
                 return normalized
             }
         }
         // 2. DeepSeek legacy `conversations.json` array (with truncated-array object salvage!)
-        let legacy = parseLegacyConversations(stripped)
+        let dates = ArchiveDateParser()
+        let legacy = parseLegacyConversations(stripped, dates: dates)
         if !legacy.isEmpty {
             return legacy
         }
@@ -184,12 +209,12 @@ enum DeepSeekZipImporter {
         let tmpStaging = FileManager.default.temporaryDirectory.appendingPathComponent("nuwa-json-single-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpStaging) }
         var dummyImages = 0
-        if let single = parseSessionFile(
+        if let single = try? parseSessionFile(
             stripped,
             path: "chat_sessions/direct.json",
             zipData: Data(),
             entriesByPath: [:],
-            staging: tmpStaging,
+            staging: tmpStaging, dates: dates,
             strict: false,
             extractedImagesCount: &dummyImages
         ) {
@@ -242,7 +267,8 @@ enum DeepSeekZipImporter {
     static func extractFilesForChat(
         _ data: Data,
         maxFiles: Int,
-        maxTotalBytes: Int = 64 * 1024 * 1024
+        maxTotalBytes: Int = 64 * 1024 * 1024,
+        policy: AttachmentPolicy = .standard
     ) throws -> ExtractedChatFiles {
         let rawEntries = try readCentralDirectory(from: data)
         let candidateEntries = rawEntries
@@ -278,10 +304,8 @@ enum DeepSeekZipImporter {
             let baseName = (entry.path as NSString).lastPathComponent
             let ext = AttachmentStore.fileExtension(of: baseName)
             let isImgGuess = AttachmentStore.isImageName(baseName)
-            let perFileLimitMB = AttachmentStore.uploadPurpose(fileName: baseName, isImage: isImgGuess) == "user_data"
-                ? AttachmentStore.maxUserDataSizeMB
-                : AttachmentStore.maxSizeMB
-            if entry.uncompressedSize > perFileLimitMB * 1024 * 1024 || totalBytes + entry.uncompressedSize > maxTotalBytes {
+            let perFileLimit = policy.byteLimit(name: baseName, isImage: isImgGuess)
+            if entry.uncompressedSize > perFileLimit || entry.uncompressedSize > maxTotalBytes - totalBytes {
                 skippedOversized += 1
                 continue
             }
@@ -372,9 +396,31 @@ enum DeepSeekZipImporter {
         return looksLikeBackup ? stripped : entries
     }
 
+    /// 解析并封装归档为磁盘暂存批次 `ArchiveImportBatch`（内存中仅驻留剥离消息体的轻量会话元数据列表，供 `ChatStore` 低内存合并入库）。
+    static func prepareArchive(
+        _ data: Data, onProgress: ((_ sessions: Int, _ images: Int) -> Void)? = nil
+    ) throws -> ArchiveImportBatch {
+        let staging = try ArchiveImportStaging()
+        let records = try parseRecords(data, staging: staging, onProgress: onProgress)
+        return try ArchiveImportBatch(records: records, staging: staging.seal())
+    }
+
+    /// Compatibility API for callers explicitly requesting complete in-memory sessions.
+    /// The file and share-link flows always use prepareArchive instead.
     static func parseZipData(
-        _ rawData: Data,
-        onProgress: ((_ sessions: Int, _ images: Int) -> Void)? = nil
+        _ rawData: Data, onProgress: ((_ sessions: Int, _ images: Int) -> Void)? = nil
+    ) throws -> [ChatSession] {
+        let batch = try prepareArchive(rawData, onProgress: onProgress)
+        guard let staging = try batch.staging?.open() else { return batch.records }
+        return try staging.withPublishedImages(to: AttachmentStore.filesDirectory) {
+            try batch.records.map { try staging.materialize($0) }
+        }
+    }
+
+    /// 归档导入主解析流水线：执行格式探测、中央目录读取（针对无 ZIP64 痕迹的截断经典小归档回退至本地头扫描抢救）、附件配额建表、逐会话严格/宽容双模解析并追加至 `ArchiveImportStaging`。
+    private static func parseRecords(
+        _ rawData: Data, staging archive: ArchiveImportStaging,
+        onProgress: ((_ sessions: Int, _ images: Int) -> Void)?
     ) throws -> [ChatSession] {
         let probe = probeArchiveData(rawData)
         switch probe.kind {
@@ -398,11 +444,20 @@ enum DeepSeekZipImporter {
 
         var salvagedFromTruncated = false
         let rawEntries: [ZipEntry]
-        if let cdEntries = try? readCentralDirectory(from: data) {
-            rawEntries = cdEntries
-        } else {
+        var usesZip64 = false
+        do {
+            let directory = try ArchiveZipDirectory.bounds(data)
+            usesZip64 = directory.zip64
+            rawEntries = try readCentralDirectory(from: data, bounds: directory)
+        } catch DeepSeekZipError.truncatedOrCorruptZip {
+            // Preserve recovery of small classic archives without an EOCD. Never
+            // convert a malformed directory or incomplete ZIP64 into partial success.
+            let tail = data.suffix(65_557)
+            guard tail.range(of: Data([0x50, 0x4B, 0x06, 0x06])) == nil,
+                  tail.range(of: Data([0x50, 0x4B, 0x06, 0x07])) == nil
+            else { throw DeepSeekZipError.invalidDirectory }
             let scanned = scanLocalFileHeaders(from: data)
-            guard !scanned.isEmpty else {
+            guard !scanned.isEmpty, scanned.count < Int(UInt16.max) else {
                 throw (probe.kind == .zip || probe.kind == .zipWithPreamble)
                     ? DeepSeekZipError.truncatedOrCorruptZip
                     : DeepSeekZipError.invalidArchive
@@ -411,6 +466,7 @@ enum DeepSeekZipImporter {
             salvagedFromTruncated = true
         }
         let entries = normalizeBackupRootPrefix(rawEntries)
+        let requireComplete = usesZip64 || rawEntries.count >= Int(UInt16.max)
         let manifest = entries.filter { $0.path == "manifest.json" }
         var isV3 = false
         if !manifest.isEmpty {
@@ -430,25 +486,27 @@ enum DeepSeekZipImporter {
                 throw DeepSeekZipError.invalidArchive
             }
         }
+        // Only referenced files require random access. Indexing every session path
+        // as well would duplicate the entire directory on a 300,000-session backup.
         var entriesByNFCPath: [String: ZipEntry] = [:]
-        for entry in entries {
+        var remainingBytes = ArchiveAttachments.totalLimit
+        for entry in entries where entry.path.contains("_files/") && !entry.path.hasSuffix("/") {
             let path = entry.path.precomposedStringWithCanonicalMapping
-            // Skip third-party derivative metadata (e.g. yejian / macOS resource forks) per Android 520f6e2
-            if isIgnoredArchiveJunk(path) || path.hasSuffix("/") {
-                continue
-            }
-            if entriesByNFCPath.updateValue(entry, forKey: path) != nil, isV3, !salvagedFromTruncated {
-                Task { @MainActor in
-                    AppLogStore.shared.record(.warn, source: "zipImport", message: "Duplicate archive entry \(path); keeping latest")
-                }
-            }
+            guard entry.uncompressedSize >= 0, entry.uncompressedSize <= maxSingleEntryUncompressedBytes,
+                  entry.uncompressedSize <= remainingBytes else { throw DeepSeekZipError.archiveTooLarge }
+            remainingBytes -= entry.uncompressedSize
+            guard entriesByNFCPath.updateValue(entry, forKey: path) == nil
+            else { throw DeepSeekZipError.incompleteBackup }
         }
 
-        let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: staging) }
+        let staging = archive.images
+        let dates = ArchiveDateParser()
         var sessions: [ChatSession] = []
+        sessions.reserveCapacity(min(entries.count, 300_000))
+        let progressInterval = max(10, entries.count / 300)
         var imageCount = 0
         var skippedCorruptSessions = 0
+        var recoveredLeniently = false
 
         for entry in entries {
             let path = entry.path
@@ -457,69 +515,64 @@ enum DeepSeekZipImporter {
             }
             let lower = path.lowercased()
             if lower.hasPrefix("chat_sessions/") && lower.hasSuffix(".json") && !lower.contains("_files/") {
+                try Task.checkCancellation()
+                guard entry.uncompressedSize <= maxSingleEntryUncompressedBytes,
+                      entry.compressedSize <= maxSingleEntryUncompressedBytes
+                else { throw DeepSeekZipError.archiveTooLarge }
                 var extractedInSession = 0
-                let parsed: ChatSession? = autoreleasepool {
+                let parsed: ChatSession? = try autoreleasepool {
                     guard let entryData = try? extractEntry(entry, from: data) else { return nil }
-                    if let strictSession = parseSessionFile(
+                    let strict = isV3 && !salvagedFromTruncated
+                    var record = try parseSessionFile(
                         entryData, path: path, zipData: data, entriesByPath: entriesByNFCPath,
-                        staging: staging, strict: isV3 && !salvagedFromTruncated, extractedImagesCount: &extractedInSession
-                    ) {
-                        return strictSession
-                    }
-                    // Lenient fallback so a single malformed field in a v3 session doesn't discard healthy turns
-                    if isV3 && !salvagedFromTruncated {
-                        return parseSessionFile(
+                        staging: staging, dates: dates, strict: strict, extractedImagesCount: &extractedInSession
+                    )
+                    if record == nil, strict, !requireComplete {
+                        // Retain compatibility with older small backups lacking optional tree fields.
+                        recoveredLeniently = true
+                        record = try parseSessionFile(
                             entryData, path: path, zipData: data, entriesByPath: entriesByNFCPath,
-                            staging: staging, strict: false, extractedImagesCount: &extractedInSession
+                            staging: staging, dates: dates, strict: false, extractedImagesCount: &extractedInSession
                         )
                     }
-                    return nil
+                    guard let record else { return nil }
+                    return try archive.append(record)
                 }
                 if let session = parsed {
                     sessions.append(session)
                     imageCount += extractedInSession
-                    if sessions.count % 10 == 0 || extractedInSession > 0 {
+                    if sessions.count.isMultiple(of: progressInterval) {
                         onProgress?(sessions.count, imageCount)
                     }
+                } else if requireComplete {
+                    throw DeepSeekZipError.incompleteBackup
                 } else {
                     skippedCorruptSessions += 1
                 }
             } else if (!isV3 || salvagedFromTruncated) && (lower == "conversations.json" || lower.hasSuffix("/conversations.json")) {
-                if let entryData = try? extractEntry(entry, from: data) {
-                    sessions.append(contentsOf: parseLegacyConversations(entryData))
-                    onProgress?(sessions.count, imageCount)
+                let records = parseLegacyConversations(try extractEntry(entry, from: data), dates: dates)
+                guard !records.isEmpty else { throw DeepSeekZipError.incompleteBackup }
+                for session in records {
+                    sessions.append(try archive.append(session))
                 }
+                onProgress?(sessions.count, imageCount)
             }
         }
-        onProgress?(sessions.count, imageCount)
-
-        if skippedCorruptSessions > 0 || salvagedFromTruncated {
-            let skipped = skippedCorruptSessions
-            let truncated = salvagedFromTruncated
-            Task { @MainActor in
-                AppLogStore.shared.record(
-                    .warn,
-                    source: "zipImport",
-                    message: "Imported \(sessions.count) sessions (skippedCorrupt=\(skipped), salvagedTruncated=\(truncated))"
-                )
-            }
-        }
-        if sessions.isEmpty {
+        let count = sessions.count
+        guard count > 0 else {
+            if skippedCorruptSessions > 0 { throw DeepSeekZipError.incompleteBackup }
             throw DeepSeekZipError.noSessionsFound
         }
-        if FileManager.default.fileExists(atPath: staging.path) {
-            let destination = AttachmentStore.filesDirectory
-            var moved: [URL] = []
-            do {
-                for image in try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil) {
-                    let target = destination.appendingPathComponent(image.lastPathComponent)
-                    if FileManager.default.fileExists(atPath: target.path) { continue }
-                    try FileManager.default.moveItem(at: image, to: target)
-                    moved.append(target)
-                }
-            } catch {
-                for image in moved { try? FileManager.default.removeItem(at: image) }
-                throw error
+        onProgress?(count, imageCount)
+
+        if skippedCorruptSessions > 0 || salvagedFromTruncated || recoveredLeniently {
+            let skipped = skippedCorruptSessions
+            let truncated = salvagedFromTruncated
+            archive.recoveryNote = truncated ? "备份尾部缺失" :
+                (skipped > 0 ? "跳过 \(skipped) 个损坏会话" : "部分会话结构异常")
+            Task { @MainActor in
+                AppLogStore.shared.record(.warn, source: "zipImport",
+                    message: "Recovered \(count) sessions (skippedCorrupt=\(skipped), salvagedTruncated=\(truncated))")
             }
         }
         return sessions
@@ -531,6 +584,7 @@ enum DeepSeekZipImporter {
         rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
     )
 
+    /// 按 UTF-8 -> GB18030 -> ISO-Latin-1 顺序解码 ZIP 条目原始文件名并将反斜杠统一归一化为 `/`。
     private static func decodeZipFileName(_ raw: Data) -> String {
         let decoded = String(data: raw, encoding: .utf8)
             ?? String(data: raw, encoding: gb18030Encoding)
@@ -539,56 +593,40 @@ enum DeepSeekZipImporter {
         return decoded.replacingOccurrences(of: "\\", with: "/")
     }
 
-    private static func readCentralDirectory(from data: Data) throws -> [ZipEntry] {
-        let count = data.count
-        guard count >= 22 else { throw DeepSeekZipError.invalidArchive }
-
-        let searchLimit = max(0, count - 65557)
-        var eocdOffset = -1
-        for i in stride(from: count - 22, through: searchLimit, by: -1) {
-            if readUInt32(data, at: i) == 0x06054b50 {
-                eocdOffset = i
-                break
-            }
-        }
-        guard eocdOffset >= 0 else { throw DeepSeekZipError.invalidArchive }
-
-        let totalEntries = Int(readUInt16(data, at: eocdOffset + 10))
-        let cdOffset = Int(readUInt32(data, at: eocdOffset + 16))
-        guard cdOffset >= 0 && cdOffset < count else { throw DeepSeekZipError.invalidArchive }
-
+    /// 遍历解析 ZIP / ZIP64 中央目录条目列表（兼容早期 Nuwa iOS 导出超过 65,535 条目时的模 65536 计数回绕特征）。
+    private static func readCentralDirectory(
+        from data: Data, bounds: ArchiveZipDirectory.Bounds? = nil
+    ) throws -> [ZipEntry] {
+        let directory = try bounds ?? ArchiveZipDirectory.bounds(data)
         var entries: [ZipEntry] = []
-        var cursor = cdOffset
-        for _ in 0..<totalEntries {
-            guard cursor + 46 <= count, readUInt32(data, at: cursor) == 0x02014b50 else { break }
-            let method = readUInt16(data, at: cursor + 10)
-            let crc32 = readUInt32(data, at: cursor + 16)
-            let compSize = Int(readUInt32(data, at: cursor + 20))
-            let uncompSize = Int(readUInt32(data, at: cursor + 24))
-            let nameLen = Int(readUInt16(data, at: cursor + 28))
-            let extraLen = Int(readUInt16(data, at: cursor + 30))
-            let commentLen = Int(readUInt16(data, at: cursor + 32))
-            let localOffset = Int(readUInt32(data, at: cursor + 42))
-
+        entries.reserveCapacity(min(directory.count, 300_000))
+        var cursor = directory.start
+        while cursor < directory.end {
+            guard cursor <= directory.end - 46, readUInt32(data, at: cursor) == 0x02014B50
+            else { throw DeepSeekZipError.invalidDirectory }
             let nameStart = cursor + 46
-            let nameEnd = nameStart + nameLen
-            guard nameEnd <= count else { break }
+            let nameEnd = nameStart + Int(readUInt16(data, at: cursor + 28))
+            let extraEnd = nameEnd + Int(readUInt16(data, at: cursor + 30))
+            let next = extraEnd + Int(readUInt16(data, at: cursor + 32))
+            guard nameEnd > nameStart, next <= directory.end else { throw DeepSeekZipError.invalidDirectory }
+            let sizes = try ArchiveZipDirectory.entrySizes(data, at: cursor, extra: nameEnd..<extraEnd)
+            let local = sizes.localOffset
+            guard local <= directory.start - 30, sizes.compressed <= directory.start - local - 30
+            else { throw DeepSeekZipError.invalidDirectory }
             let rawName = data.subdata(in: nameStart..<nameEnd)
-            let name = decodeZipFileName(rawName)
-            entries.append(
-                ZipEntry(
-                    path: name,
-                    rawNameData: rawName,
-                    compressionMethod: method,
-                    compressedSize: compSize,
-                    uncompressedSize: uncompSize,
-                    crc32: crc32,
-                    localHeaderOffset: localOffset
-                )
-            )
-            cursor = nameEnd + extraLen + commentLen
+            entries.append(ZipEntry(
+                path: decodeZipFileName(rawName), rawNameData: rawName,
+                compressionMethod: readUInt16(data, at: cursor + 10),
+                compressedSize: sizes.compressed, uncompressedSize: sizes.uncompressed,
+                crc32: readUInt32(data, at: cursor + 16), localHeaderOffset: local
+            ))
+            cursor = next
         }
-        guard entries.count == totalEntries else { throw DeepSeekZipError.invalidArchive }
+        // Only tolerate the exact modulo-65536 signature of old Nuwa iOS archives.
+        // Every byte of the directory must already have parsed successfully.
+        guard entries.count == directory.count || (
+            !directory.zip64 && entries.count > Int(UInt16.max) && entries.count % 65_536 == directory.count
+        ) else { throw DeepSeekZipError.invalidDirectory }
         return entries
     }
 
@@ -645,18 +683,22 @@ enum DeepSeekZipImporter {
 
     /// Hard per-entry decompression ceiling preventing ZIP64 `0xFFFFFFFF` (4.29 GB) headers or zip bombs
     /// from causing instant Jetsam OOM crashes on 4GB devices.
-    private static var maxSingleEntryUncompressedBytes: Int {
+    static var maxSingleEntryUncompressedBytes: Int {
         ChatMemoryBudget.isConstrainedDevice ? 160 * 1024 * 1024 : 320 * 1024 * 1024
     }
 
+    /// 提取并校验单个 ZIP 条目的完整字节流：核对本地头签名、未加密标志、原始文件名字节一致性、单条目体积上限及解压后长度与 CRC32。
     private static func extractEntry(_ entry: ZipEntry, from data: Data) throws -> Data {
         let base = entry.localHeaderOffset
         guard base >= 0,
               entry.compressedSize >= 0,
               entry.uncompressedSize >= 0,
               entry.uncompressedSize <= maxSingleEntryUncompressedBytes,
-              base + 30 <= data.count,
-              readUInt32(data, at: base) == 0x04034b50
+              entry.compressedSize <= maxSingleEntryUncompressedBytes,
+              base <= data.count - 30,
+              readUInt32(data, at: base) == 0x04034b50,
+              readUInt16(data, at: base + 6) & 1 == 0,
+              readUInt16(data, at: base + 8) == entry.compressionMethod
         else {
             throw DeepSeekZipError.invalidArchive
         }
@@ -699,6 +741,14 @@ enum DeepSeekZipImporter {
         targetPathLowercased: String,
         maxBytes: Int = 512 * 1024
     ) -> Data? {
+        extractBoundedEntryResult(from: data, targetPathLowercased: targetPathLowercased, maxBytes: maxBytes)?.data
+    }
+
+    static func extractBoundedEntryResult(
+        from data: Data,
+        targetPathLowercased: String,
+        maxBytes: Int = 512 * 1024
+    ) -> (data: Data, complete: Bool)? {
         guard maxBytes > 0, data.count >= 30 else { return nil }
         let entries: [ZipEntry]
         if let parsed = try? readCentralDirectory(from: data), !parsed.isEmpty {
@@ -725,12 +775,15 @@ enum DeepSeekZipImporter {
         guard payloadStart >= 0, payloadEnd > payloadStart else { return nil }
         let compressed = data.subdata(in: payloadStart..<payloadEnd)
         if entry.compressionMethod == 0 {
-            return compressed.prefix(maxBytes)
+            let complete = compressed.count <= maxBytes
+            let out = complete ? compressed : Data(compressed.prefix(maxBytes))
+            return out.isEmpty ? nil : (out, complete)
         }
         guard entry.compressionMethod == 8 else { return nil }
 
-        // Streaming raw-deflate inflate strictly bounded at `maxBytes`
-        return compressed.withUnsafeBytes { srcBuf -> Data? in
+        // Streaming raw-deflate inflate strictly bounded at `maxBytes` (+1 probe byte to detect truncation).
+        let probeLimit = maxBytes == Int.max ? Int.max : maxBytes + 1
+        return compressed.withUnsafeBytes { srcBuf -> (data: Data, complete: Bool)? in
             guard let srcBase = srcBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
             let dummy = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
             defer { dummy.deallocate() }
@@ -746,14 +799,15 @@ enum DeepSeekZipImporter {
             }
             defer { compression_stream_destroy(&stream) }
 
-            let chunkSize = min(32_768, maxBytes)
+            let chunkSize = min(32_768, probeLimit)
             let chunkBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
             defer { chunkBuf.deallocate() }
 
             var out = Data()
             out.reserveCapacity(min(maxBytes, max(4096, compressed.count * 4)))
-            while out.count < maxBytes {
-                let remaining = maxBytes - out.count
+            var reachedEnd = false
+            while out.count < probeLimit {
+                let remaining = probeLimit - out.count
                 let stepCap = min(chunkSize, remaining)
                 stream.dst_ptr = chunkBuf
                 stream.dst_size = stepCap
@@ -763,19 +817,25 @@ enum DeepSeekZipImporter {
                     out.append(chunkBuf, count: produced)
                 }
                 if status == COMPRESSION_STATUS_END {
+                    reachedEnd = true
                     break
                 }
                 if status != COMPRESSION_STATUS_OK {
-                    return out.isEmpty ? nil : out
+                    return out.isEmpty ? nil : (Data(out.prefix(maxBytes)), false)
                 }
                 if produced == 0 && stream.src_size == 0 {
                     break
                 }
             }
-            return out.isEmpty ? nil : out
+            guard !out.isEmpty else { return nil }
+            if out.count > maxBytes {
+                return (Data(out.prefix(maxBytes)), false)
+            }
+            return (out, reachedEnd)
         }
     }
 
+    /// 按指数扩容策略（上限 `maxSingleEntryUncompressedBytes`）在 `autoreleasepool` 中解压 Raw Deflate 数据块，防止伪造超大 `expectedSize` 一次性预分配数百 MB 缓冲区。
     private static func inflateRawDeflate(_ compressed: Data, expectedSize: Int) throws -> Data {
         let hardLimit = maxSingleEntryUncompressedBytes
         guard expectedSize > 0, expectedSize <= hardLimit, !compressed.isEmpty else {
@@ -832,23 +892,35 @@ enum DeepSeekZipImporter {
 
     // MARK: - V2 DeepSeek Session Parser (Full Branching Tree + All Fragments + Images)
 
-    private static let isoFormatterWithFraction: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
+    /// One parser belongs to one synchronous import. Keep the exact ISO spelling
+    /// as the key, including the offset and fractional seconds. A bounded set is
+    /// enough for repeated timestamps within a page of an Android backup.
+    final class ArchiveDateParser {
+        static let capacity = 128
+        private let fractional = ISO8601DateFormatter()
+        private let seconds = ISO8601DateFormatter()
+        private var recent: [String: Date] = [:]
+        var cachedDateCount: Int { recent.count }
 
-    private static let isoFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
+        init() {
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            seconds.formatOptions = [.withInternetDateTime]
+        }
 
-    private static func parseDate(_ raw: String?) -> Date {
-        guard let raw else { return Date() }
-        return isoFormatterWithFraction.date(from: raw)
-            ?? isoFormatter.date(from: raw)
-            ?? Date()
+        func parse(_ raw: String?) -> Date {
+            guard let raw else { return Date() }
+            let cacheable = raw.utf8.count <= 64
+            if cacheable, let cached = recent[raw] { return cached }
+            guard let date = fractional.date(from: raw) ?? seconds.date(from: raw) else {
+                // Preserve the original current-time fallback for each invalid value.
+                return Date()
+            }
+            if cacheable {
+                if recent.count >= Self.capacity { recent.removeAll(keepingCapacity: true) }
+                recent[raw] = date
+            }
+            return date
+        }
     }
 
     private static func isWebUrl(_ value: String?) -> Bool {
@@ -874,20 +946,22 @@ enum DeepSeekZipImporter {
         return ""
     }
 
-    private static func saveExtractedImage(
-        fileName: String,
-        exportPath: String,
-        zipData: Data,
-        entriesByPath: [String: ZipEntry],
-        staging: URL
-    ) -> (localFileName: String, mimeType: String)? {
-        let normalizedPath = exportPath.precomposedStringWithCanonicalMapping
-        guard let entry = entriesByPath[normalizedPath],
-              let imgData = try? extractEntry(entry, from: zipData),
-              !imgData.isEmpty
-        else { return nil }
+    private struct ImportedFile {
+        let localFileName: String
+        let mimeType: String
+        let size: Int
+        let isImage: Bool
+    }
 
-        let mime = detectImageMime(imgData)
+    /// 从归档中提取会话引用的附件文件，按内容 SHA-256 哈希命名去重写入暂存 `images/` 目录（若正式目录或暂存区已存在同哈希文件则严格校验字节完全相等以防哈希截断或损坏污染）。
+    private static func saveExtractedFile(
+        fileName: String, isImage: Bool, path: String, zipData: Data,
+        entriesByPath: [String: ZipEntry], staging: URL
+    ) throws -> ImportedFile {
+        guard let entry = entriesByPath[path] else { throw DeepSeekZipError.incompleteBackup }
+        let bytes = try extractEntry(entry, from: zipData)
+        guard !bytes.isEmpty else { throw DeepSeekZipError.incompleteBackup }
+        let mime = isImage ? detectImageMime(bytes) : ""
         let ext: String
         switch mime {
         case "image/png": ext = "png"
@@ -895,23 +969,30 @@ enum DeepSeekZipImporter {
         case "image/webp": ext = "webp"
         case "image/jpeg": ext = "jpg"
         default:
-            let origExt = AttachmentStore.fileExtension(of: fileName)
-            ext = origExt.range(of: #"^[A-Za-z0-9]{1,10}$"#, options: .regularExpression) != nil ? origExt : "jpg"
+            let original = AttachmentStore.fileExtension(of: fileName)
+            ext = original.range(of: #"^[A-Za-z0-9]{1,10}$"#, options: .regularExpression) != nil
+                ? original.lowercased() : (isImage ? "jpg" : "bin")
         }
-        let digest = SHA256.hash(data: imgData).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         let localName = "\(digest).\(ext)"
         let localURL = AttachmentStore.filesDirectory.appendingPathComponent(localName)
         let stagedURL = staging.appendingPathComponent(localName)
-        do {
-            if !FileManager.default.fileExists(atPath: localURL.path),
-               !FileManager.default.fileExists(atPath: stagedURL.path) {
-                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-                try imgData.write(to: stagedURL, options: [.atomic])
+        let manager = FileManager.default
+        // Keep a staged copy even when the live digest currently exists. A
+        // deletion can finish while the confirmation sheet is still open.
+        for existing in [localURL, stagedURL] where manager.fileExists(atPath: existing.path) {
+            guard try ArchiveAttachments.validateRegularFile(existing) == bytes.count,
+                  try Data(contentsOf: existing, options: .mappedIfSafe) == bytes else {
+                throw DeepSeekZipError.incompleteBackup
             }
-        } catch {
-            return nil
         }
-        return (localName, mime.isEmpty ? AttachmentStore.inferMimeType(fileName: fileName, isImage: true) : mime)
+        if !manager.fileExists(atPath: stagedURL.path) {
+            try manager.createDirectory(at: staging, withIntermediateDirectories: true)
+            try bytes.write(to: stagedURL, options: [.atomic])
+        }
+        return ImportedFile(localFileName: localName,
+                            mimeType: mime.isEmpty ? AttachmentStore.inferMimeType(fileName: fileName, isImage: isImage) : mime,
+                            size: bytes.count, isImage: isImage)
     }
 
     private static func parseSessionFile(
@@ -920,26 +1001,48 @@ enum DeepSeekZipImporter {
         zipData: Data,
         entriesByPath: [String: ZipEntry],
         staging: URL,
+        dates: ArchiveDateParser,
         strict: Bool,
         extractedImagesCount: inout Int
-    ) -> ChatSession? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawMessages = obj["messages"] as? [[String: Any]]
-        else { return nil }
+    ) throws -> ChatSession? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return try parseSessionObject(
+            obj, source: data, path: path, zipData: zipData, entriesByPath: entriesByPath,
+            staging: staging, dates: dates, strict: strict, extractedImagesCount: &extractedImagesCount
+        )
+    }
+
+    /// 解析单个 v3 会话 JSON 字典：按数字 `id` 升序重建父子分支树、还原全部工具/思考/文件片段、由 `current_message_id` 回溯标记激活分支路径，并调用 `ArchiveMemory.restore` 恢复压缩跨度。
+    private static func parseSessionObject(
+        _ obj: [String: Any],
+        source data: Data,
+        path: String,
+        zipData: Data,
+        entriesByPath: [String: ZipEntry],
+        staging: URL,
+        dates: ArchiveDateParser,
+        strict: Bool,
+        extractedImagesCount: inout Int
+    ) throws -> ChatSession? {
+        guard let rawMessages = obj["messages"] as? [[String: Any]] else { return nil }
 
         let title = (obj["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let createdAt = parseDate(obj["inserted_at"] as? String)
-        let updatedAt = parseDate(obj["updated_at"] as? String)
+        let createdAt = dates.parse(obj["inserted_at"] as? String)
+        let updatedAt = dates.parse(obj["updated_at"] as? String)
         let externalId = obj["id"] as? String
         let isPinned = (obj["pinned"] as? Bool) ?? false
-        let pinnedAt: Date? = (obj["pinned_at"] as? String).map(parseDate) ?? (isPinned ? updatedAt : nil)
-        if strict {
-            guard let externalId, !externalId.isEmpty, !externalId.contains("/"),
-                  path == "chat_sessions/\(externalId).json"
-            else { return nil }
+        let pinnedAt: Date? = (obj["pinned_at"] as? String).map(dates.parse) ?? (isPinned ? updatedAt : nil)
+        if strict, let externalId, !externalId.isEmpty {
+            guard !externalId.contains("/") else { return nil }
+            if path != "chat_sessions/\(externalId).json" {
+                let trimmed = externalId.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.isEmpty || path == "chat_sessions/\(trimmed).json" else { return nil }
+            }
         }
-        let imagePrefix = String(path.dropLast(".json".count)) + "_files/"
-        var importedImages: [String: (localFileName: String, mimeType: String)] = [:]
+        guard let filePrefix = ArchiveAttachments.prefix(forSessionPath: path) else {
+            throw DeepSeekZipError.incompleteBackup
+        }
+        var importedFiles: [String: ImportedFile] = [:]
 
         // Sort ascending by numeric id so parent_id always appears before child (1:1 toLocal.ts buildTree)
         let sortedRaw = rawMessages.sorted { ($0["id"] as? Int ?? 0) < ($1["id"] as? Int ?? 0) }
@@ -949,6 +1052,7 @@ enum DeepSeekZipImporter {
         messages.reserveCapacity(sortedRaw.count)
         parentIndices.reserveCapacity(sortedRaw.count)
         var lastTimestamp: (raw: String, date: Date)?
+        var hasSiblings = false
 
         for raw in sortedRaw {
             guard let numId = raw["id"] as? Int else {
@@ -964,7 +1068,8 @@ enum DeepSeekZipImporter {
                 if let parentIndex {
                     guard (messages[parentIndex].role == .user) != (roleStr == "USER") else { return nil }
                 } else {
-                    guard raw["parent_id"] is NSNull, roleStr == "USER" else { return nil }
+                    // Character sessions can begin with an assistant greeting.
+                    guard raw["parent_id"] is NSNull, roleStr == "USER" || messages.isEmpty else { return nil }
                 }
             }
             let parentUUID = parentIndex.map { messages[$0].id }
@@ -973,7 +1078,7 @@ enum DeepSeekZipImporter {
                 if let lastTimestamp, lastTimestamp.raw == rawDate {
                     insertedAt = lastTimestamp.date
                 } else {
-                    insertedAt = parseDate(rawDate)
+                    insertedAt = dates.parse(rawDate)
                     lastTimestamp = (rawDate, insertedAt)
                 }
             } else {
@@ -993,34 +1098,35 @@ enum DeepSeekZipImporter {
                         for rf in rawFiles {
                             let fid = (rf["id"] as? String) ?? UUID().uuidString
                             let fname = (rf["file_name"] as? String) ?? "file"
-                            let fsize = (rf["file_size"] as? Int) ?? 0
-                            let isImg = (rf["is_image"] as? Bool) ?? AttachmentStore.isImageName(fname)
-                            var localName: String? = nil
-                            var mime = ""
-                            if isImg, let exportPath = rf["export_path"] as? String, exportPath.hasPrefix(imagePrefix) {
-                                if let saved = importedImages[exportPath] ?? saveExtractedImage(
-                                    fileName: fname,
-                                    exportPath: exportPath,
-                                    zipData: zipData,
-                                    entriesByPath: entriesByPath,
-                                    staging: staging
-                                ) {
-                                    importedImages[exportPath] = saved
-                                    localName = saved.localFileName
-                                    mime = saved.mimeType
-                                } else if strict && entriesByPath[exportPath.precomposedStringWithCanonicalMapping] != nil {
-                                    return nil
+                            let fsize = max(0, (rf["file_size"] as? Int) ?? 0)
+                            let isImg = ArchiveMemory.boolean(rf["is_image"]) ?? AttachmentStore.isImageName(fname)
+                            var saved: ImportedFile?
+                            if let rawPath = rf["export_path"] as? String, !rawPath.isEmpty {
+                                guard let pathKey = ArchiveAttachments.normalizedPath(rawPath, prefix: filePrefix),
+                                      externalId.map({ "chat_sessions/\($0.trimmingCharacters(in: .whitespacesAndNewlines))_files/" == filePrefix }) ?? true
+                                else { throw DeepSeekZipError.incompleteBackup }
+                                let copy = try importedFiles[pathKey] ?? saveExtractedFile(
+                                    fileName: fname, isImage: isImg, path: pathKey, zipData: zipData,
+                                    entriesByPath: entriesByPath, staging: staging
+                                )
+                                guard copy.isImage == isImg, isImg || fsize == 0 || fsize == copy.size else {
+                                    throw DeepSeekZipError.incompleteBackup
                                 }
+                                importedFiles[pathKey] = copy
+                                saved = copy
+                            } else if let value = rf["export_path"], !(value is NSNull), !(value is String) {
+                                throw DeepSeekZipError.incompleteBackup
                             }
                             files.append(
                                 FileAttachment(
                                     id: fid,
                                     serverId: nil,
                                     name: fname,
-                                    size: fsize,
+                                    size: saved?.size ?? fsize,
                                     isImage: isImg,
-                                    mimeType: mime,
-                                    localFileName: localName
+                                    mimeType: saved?.mimeType ?? "",
+                                    localFileName: saved?.localFileName,
+                                    excludeFromMemory: ArchiveMemory.boolean(rf["nuwa_exclude_from_memory"]) == true ? true : nil
                                 )
                             )
                         }
@@ -1219,7 +1325,10 @@ enum DeepSeekZipImporter {
             }
 
             if let pIdx = parentIndex {
+                if messages[pIdx].selectedChildId != nil { hasSiblings = true }
                 messages[pIdx].selectedChildId = localId
+            } else if !messages.isEmpty {
+                hasSiblings = true
             }
             indexByNumId[numId] = messages.count
             messages.append(built)
@@ -1240,9 +1349,14 @@ enum DeepSeekZipImporter {
             return nil
         }
 
-        extractedImagesCount = importedImages.count
-        let sessionId = externalId.flatMap(UUID.init(uuidString:)) ?? stableUUID(for: externalId ?? UUID().uuidString)
-        return ChatSession(
+        // Distinct wire statuses can share one local representation. Keep the
+        // original source digest for ambiguous sibling replays.
+        if strict && hasSiblings {
+            messages[0].archiveEntryDigest = Data(SHA256.hash(data: data))
+        }
+        extractedImagesCount = importedFiles.values.filter(\.isImage).count
+        let sessionId = archiveSessionID(externalId)
+        var session = ChatSession(
             id: sessionId,
             title: title,
             rootMessageId: rootId,
@@ -1252,9 +1366,12 @@ enum DeepSeekZipImporter {
             isPinned: isPinned,
             pinnedAt: pinnedAt
         )
+        ArchiveMemory.restore(obj, into: &session, indices: indexByNumId)
+        return session
     }
 
-    private static func parseLegacyConversations(_ data: Data) -> [ChatSession] {
+    /// 解析旧版 `conversations.json` 会话数组（当 JSON 数组尾部截断损坏时自动调用括号平衡扫描器抢救前面完整的会话对象）。
+    private static func parseLegacyConversations(_ data: Data, dates: ArchiveDateParser) -> [ChatSession] {
         let list: [[String: Any]]
         if let parsed = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             list = parsed
@@ -1263,69 +1380,13 @@ enum DeepSeekZipImporter {
             guard !list.isEmpty else { return [] }
         }
         return list.compactMap { conv in
-            let title = (conv["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let createdAt = parseDate(conv["inserted_at"] as? String)
-            let updatedAt = parseDate(conv["updated_at"] as? String)
-            let externalId = conv["id"] as? String
-            guard let mapping = conv["mapping"] as? [String: [String: Any]] else { return nil }
-
-            var ordered: [ChatMessage] = []
-            var cursor = "root"
-            var visited = Set<String>()
-            while !visited.contains(cursor), let node = mapping[cursor] {
-                visited.insert(cursor)
-                if let message = node["message"] as? [String: Any],
-                   let fragments = message["fragments"] as? [[String: Any]] {
-                    var contentParts: [String] = []
-                    var thinkParts: [String] = []
-                    var isUser = false
-                    for frag in fragments {
-                        let type = (frag["type"] as? String ?? "").uppercased()
-                        let text = frag["content"] as? String ?? ""
-                        if type == "REQUEST" { isUser = true; contentParts.append(text) }
-                        else if type == "THINK" { thinkParts.append(text) }
-                        else if type == "RESPONSE" { contentParts.append(text) }
-                    }
-                    let text = contentParts.joined(separator: "\n")
-                    let think = thinkParts.joined(separator: "\n")
-                    if !text.isEmpty || !think.isEmpty {
-                        var blocks: [ReplyBlock] = []
-                        if !isUser {
-                            if !think.isEmpty {
-                                blocks.append(.thinking(id: UUID(), text: think, signature: nil, startedAt: nil, endedAt: nil, elapsedSeconds: nil))
-                            }
-                            if !text.isEmpty {
-                                blocks.append(.text(id: UUID(), text: text, citations: [], isTemplate: false))
-                            }
-                        }
-                        ordered.append(
-                            ChatMessage(
-                                role: isUser ? .user : .assistant,
-                                content: text,
-                                reasoning: think,
-                                blocks: blocks,
-                                createdAt: parseDate(message["inserted_at"] as? String)
-                            )
-                        )
-                    }
-                }
-                if let children = node["children"] as? [String], let next = children.last {
-                    cursor = next
-                } else {
-                    break
-                }
-            }
-
-            let sessionId = externalId.flatMap(UUID.init(uuidString:)) ?? stableUUID(for: externalId ?? UUID().uuidString)
-            var session = ChatSession(
-                id: sessionId,
-                title: title,
-                messages: ordered,
-                createdAt: createdAt,
-                updatedAt: updatedAt
+            guard let session = LegacyConversation.convert(conv) else { return nil }
+            var unused = 0
+            return try? parseSessionObject(
+                session, source: Data(), path: "chat_sessions/legacy.json",
+                zipData: Data(), entriesByPath: [:], staging: FileManager.default.temporaryDirectory,
+                dates: dates, strict: false, extractedImagesCount: &unused
             )
-            session.ensureTreeNormalized()
-            return session
         }
     }
 
@@ -1371,12 +1432,46 @@ enum DeepSeekZipImporter {
         return results
     }
 
-    private static func stableUUID(for string: String) -> UUID {
-        var bytes = [UInt8](repeating: 0, count: 16)
-        for (idx, b) in string.utf8.enumerated() {
-            bytes[idx % 16] ^= b &+ UInt8(idx & 0xFF)
+    /// Canonical cross-client ID for external archives. Never look up an old
+    /// XOR-derived ID: different original IDs may have shared that same key.
+    static func archiveSessionID(_ raw: String?) -> UUID {
+        guard let raw else { return UUID() }
+        if raw.utf8.count == 36, let id = UUID(uuidString: raw) { return id }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return UUID() }
+        if trimmed.utf8.count == 36, let id = UUID(uuidString: trimmed) { return id }
+        var input = Data("nuwa.archive.session/v1\0".utf8)
+        input.append(contentsOf: trimmed.utf8)
+        return archiveUUID(input)
+    }
+
+    /// This key only selects a candidate. ChatStore verifies its tree before
+    /// coalescing. Byte ordering and domain agree with Android ArchiveSessionIdentity.
+    static func archiveBranchID(_ session: ChatSession, attempt: Int) -> UUID {
+        var input = Data("nuwa.archive.branch/v1\0\(session.id.uuidString.lowercased())\0\(attempt)\0".utf8)
+        let signatures: [[UInt8]] = session.messages.map { message in
+            let parts = message.blocks.compactMap { block -> String? in
+                if case .text(_, let text, _, _) = block { return text }
+                return nil
+            }.joined(separator: "\n")
+            let text = message.role == .user || parts.isEmpty ? message.content : parts
+            var data = Data(message.role.rawValue.utf8)
+            data.append(0)
+            data.append(contentsOf: text.utf8)
+            for file in message.files {
+                data.append(contentsOf: "\0\(file.size):\(file.name)".utf8)
+            }
+            return Array(SHA256.hash(data: data))
         }
-        bytes[6] = (bytes[6] & 0x0F) | 0x40
+        for digest in signatures.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+            input.append(contentsOf: digest)
+        }
+        return archiveUUID(input)
+    }
+
+    private static func archiveUUID(_ input: Data) -> UUID {
+        var bytes = Array(SHA256.hash(data: input).prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x80
         bytes[8] = (bytes[8] & 0x3F) | 0x80
         return NSUUID(uuidBytes: bytes) as UUID
     }

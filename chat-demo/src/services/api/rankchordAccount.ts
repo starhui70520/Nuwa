@@ -1,3 +1,13 @@
+/**
+ * 模块职责：RankChord 统一通行证认证与会话生命周期服务，涵盖邮箱验证码登录/自动注册、密码+2FA（TOTP/邮箱）登录、单飞 Refresh Token 轮换、个人资料与头像压缩上传、RankAI 设备托管 Key 换取/吊销及每日签到赠金。
+ * 调用链与依赖：被 `App.tsx`（启动与回前台同步）、引导页、`RankChordAuthForm`、个人资料弹窗及 `rankaiAccount.ts` 调用；依赖 `rankChordSession.ts`（按世代单飞锁）、`nativeBridge.ts`（Android 原生 HTTP 绕过 CORS）、`settings.ts` 与 `balance.ts`。
+ * 核心约束：
+ * - Android 原生端统一走 `DeepSeekMigration.rankChordRequest` 原生 HTTP 通道，Web / iOS 端走 `fetch(..., { redirect: 'error' })`；
+ * - Refresh Token 遵循严格单次轮换防重放协议：`refreshRankChordSession` 结合进程内 `perSessionFlight` 与跨标签页 Web Locks API（`nuwa-rankchord-refresh`）串行化刷新，收到 401 时立即清空本地登录态；
+ * - 并发登录受递增 `loginAttempt` 与 `rcGeneration` 双重保护，过期登录响应一律抛 `409` 丢弃；
+ * - 头像上传前在前端经 Canvas 居中裁剪至 `<= 512x512` 并优先编码为 WebP/JPEG（硬上限 `2 MiB`），以原始二进制请求体（非 multipart）直传。
+ */
+import { perSessionFlight } from '../rankChordSession.js'
 import { showToast } from '../../components/base/toastState.js'
 import { recordAppLog } from '../errorLog.js'
 import { DeepSeekMigration, isNativeAndroid, isNativeIos } from '../nativeBridge.js'
@@ -6,12 +16,14 @@ import {
   hasPersonalRankAIKey,
   isRankAIDailyGrantMode,
   isRankChordSignedIn,
+  isCurrentRankChordSession,
   RANKAI_BASE_URL,
   RANKCHORD_ACCOUNT_ORIGIN,
   RANKCHORD_CLIENT_ID,
   setRankChordAuth,
   setRankChordDailyQuotaMode,
   setRankChordRankAIKey,
+  syncStoredRankChordSession,
   updateRankChordTokens,
   updateRankChordUser,
   useSettings,
@@ -19,12 +31,14 @@ import {
 } from '../settings.js'
 import { refreshBalance } from './balance.js'
 
+/** RankAI 服务端去 `/v1` 后的根源地址（用于 `/v1/app/auth/exchange` 等接口拼接）。 */
 export const RANKAI_ORIGIN = RANKAI_BASE_URL.replace(/\/v1\/?$/i, '')
 const CHECKIN_CACHE_PREFIX = 'rankai_checkin_'
 const PROFILE_SYNC_INTERVAL_MS = 5 * 60_000
 const EXCHANGE_RETRY_COOLDOWN_MS = 60_000
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024
 
+/** RankChord / RankAI 账号体系接口标准异常，携带 HTTP 状态码与业务错误码 `code`。 */
 export class RankChordApiError extends Error {
   constructor(
     readonly status: number,
@@ -36,12 +50,34 @@ export class RankChordApiError extends Error {
   }
 }
 
+/** 断言传入的会话世代 `generation` 仍与当前全局登录世代一致，否则抛出 `409 account_changed`。 */
+export const requireCurrentRankChordSession = (generation: number) => {
+  if (!isCurrentRankChordSession(generation)) {
+    throw new RankChordApiError(409, 'account_changed', '账号状态已变化，请重试')
+  }
+}
+
+let loginAttempt = 0
+
+const startLogin = () => {
+  const attempt = ++loginAttempt
+  const { rcGeneration } = useSettings.getState()
+  return () => {
+    requireCurrentRankChordSession(rcGeneration)
+    if (attempt !== loginAttempt) {
+      throw new RankChordApiError(409, 'login_superseded', '请使用最新的登录请求')
+    }
+  }
+}
+
+/** 发送邮箱验证码接口的返回结构（含有效期与重发冷却秒数）。 */
 export type SendEmailOtpResult = {
   sent: boolean
   expiresIn: number
   cooldownSeconds: number
 }
 
+/** 密码登录结果：无需 2FA 时直接返回用户信息，开启 2FA 时返回 `mfaToken` 与可用验证方式。 */
 export type PasswordLoginResult =
   | {
       mfaRequired: false
@@ -54,6 +90,7 @@ export type PasswordLoginResult =
       maskedEmail: string
     }
 
+/** RankAI 每日签到接口结果结构。 */
 export type RankAIDailyCheckinResult = {
   granted: boolean
   alreadyClaimed: boolean
@@ -63,6 +100,7 @@ export type RankAIDailyCheckinResult = {
   expiresAt: string | null
 }
 
+/** 跨端（Android 原生桥接 / Web Fetch）统一底层 HTTP 响应封装。 */
 export type RawHttpResult = {
   status: number
   body: string
@@ -73,6 +111,7 @@ export type RawHttpResult = {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null
 
+/** 分块将 `Uint8Array` 编码为标准 Base64 字符串（每块 32KB，避免超大数组展开爆调用栈）。 */
 export const bytesToBase64 = (bytes: Uint8Array): string => {
   let binary = ''
   const chunk = 0x8000
@@ -83,6 +122,7 @@ export const bytesToBase64 = (bytes: Uint8Array): string => {
   return btoa(binary)
 }
 
+/** 跨端底层 HTTP 请求执行器：Android 端委托原生插件发起请求以规避 WebView CORS 限制，其余平台使用 `fetch`。 */
 export const rcRawRequest = async (
   url: string,
   options: {
@@ -132,6 +172,7 @@ export const rcRawRequest = async (
       method,
       headers,
       body: fetchBody,
+      redirect: 'error',
     })
     const contentType = response.headers.get('Content-Type') ?? ''
     if (options.responseBase64 && response.ok) {
@@ -156,6 +197,7 @@ export const rcRawRequest = async (
   }
 }
 
+/** 解析 `RawHttpResult` JSON 响应体；非 2xx 状态码提取服务端 `error.code/message` 并抛出 `RankChordApiError`。 */
 export const parseJsonOrThrow = <T>(raw: RawHttpResult): T => {
   let parsed: unknown = null
   if (raw.body.trim()) {
@@ -280,9 +322,11 @@ const applyAuthPayload = (
 }
 
 const postLoginBootstrap = async (): Promise<void> => {
+  const { rcGeneration } = useSettings.getState()
   await exchangeRankAIManagedKey({ silent: true })
+  if (!isCurrentRankChordSession(rcGeneration)) {return}
   await runRankAIDailyCheckin({ silent: false })
-  void refreshBalance({ force: true })
+  if (isCurrentRankChordSession(rcGeneration)) {void refreshBalance({ force: true })}
 }
 
 /** 发送 6 位邮箱登录/注册验证码 */
@@ -310,6 +354,7 @@ export const verifyRankChordEmailOtp = async (
   code: string,
   options?: { activate?: boolean }
 ): Promise<{ user: RankChordAccountUser; isNewUser: boolean }> => {
+  const requireLogin = startLogin()
   const meta = await getDeviceMeta()
   const raw = await rcRawRequest(`${RANKCHORD_ACCOUNT_ORIGIN}/api/v1/auth/email/verify`, {
     method: 'POST',
@@ -322,6 +367,7 @@ export const verifyRankChordEmailOtp = async (
       platform: meta.platform,
     }),
   })
+  requireLogin()
   const data = parseJsonOrThrow<AuthTokenPayload>(raw)
   const result = applyAuthPayload(data, options?.activate !== false)
   void postLoginBootstrap()
@@ -334,6 +380,7 @@ export const loginRankChordPassword = async (
   password: string,
   options?: { activate?: boolean }
 ): Promise<PasswordLoginResult> => {
+  const requireLogin = startLogin()
   const meta = await getDeviceMeta()
   const raw = await rcRawRequest(`${RANKCHORD_ACCOUNT_ORIGIN}/api/v1/auth/password/login`, {
     method: 'POST',
@@ -346,6 +393,7 @@ export const loginRankChordPassword = async (
       platform: meta.platform,
     }),
   })
+  requireLogin()
   const data = parseJsonOrThrow<
     AuthTokenPayload & {
       mfa_required?: boolean
@@ -395,6 +443,7 @@ export const verifyRankChordMfa = async (
   code: string,
   options?: { activate?: boolean }
 ): Promise<{ user: RankChordAccountUser }> => {
+  const requireLogin = startLogin()
   const raw = await rcRawRequest(`${RANKCHORD_ACCOUNT_ORIGIN}/api/v1/auth/mfa/verify`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -404,6 +453,7 @@ export const verifyRankChordMfa = async (
       code: code.trim(),
     }),
   })
+  requireLogin()
   const data = parseJsonOrThrow<AuthTokenPayload>(raw)
   const { user } = applyAuthPayload(data, options?.activate !== false)
   void postLoginBootstrap()
@@ -411,28 +461,44 @@ export const verifyRankChordMfa = async (
 }
 
 /** 单飞互斥锁（Single-Flight Mutex）：严格遵守 Refresh Token 轮换与防重放要求 */
-let refreshFlight: Promise<string | null> | null = null
+const refreshFlight = perSessionFlight<string | null>()
 
+/**
+ * 刷新或复用有效的 RankChord Access Token（距过期 >60s 且非强制时直接返回内存缓存，否则走跨标签单飞锁轮换 Refresh Token）。
+ */
 export const refreshRankChordSession = async (force = false): Promise<string | null> => {
+  // 进入刷新前先采纳兄弟标签页已写入的较新快照；若是同账号例行轮换，会把全新 Access Token 同步进内存。
+  syncStoredRankChordSession()
   const state = useSettings.getState()
-  if (!state.rcRefreshToken) {
+  if (!state.rcRefreshToken || !isCurrentRankChordSession(state.rcGeneration)) {
     return null
   }
   if (!force && state.rcAccessToken && state.rcAccessExpiresAt - Date.now() > 60_000) {
     return state.rcAccessToken
   }
-  if (refreshFlight) {
-    return refreshFlight
-  }
-
-  const refreshToken = state.rcRefreshToken
-  refreshFlight = (async () => {
+  const { rcGeneration, rcRefreshToken: refreshToken } = state
+  const isCurrent = () => isCurrentRankChordSession(rcGeneration) &&
+    useSettings.getState().rcRefreshToken === refreshToken
+  const refresh = async () => {
+    // 跨标签锁排队期间前序标签页可能已完成轮换：先同步快照，若已换成同账号新鲜 Access Token 则直接复用，绝不再拿已作废的 Refresh Token 重放。
+    syncStoredRankChordSession()
+    const latest = useSettings.getState()
+    if (!isCurrentRankChordSession(rcGeneration) || latest.rcLoginId !== state.rcLoginId) {
+      return null
+    }
+    if (latest.rcRefreshToken !== refreshToken) {
+      return latest.rcAccessToken && latest.rcAccessExpiresAt - Date.now() > 60_000
+        ? latest.rcAccessToken
+        : null
+    }
+    if (!isCurrent()) {return null}
     try {
       const raw = await rcRawRequest(`${RANKCHORD_ACCOUNT_ORIGIN}/api/v1/auth/refresh`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refresh_token: refreshToken }),
       })
+      if (!isCurrent()) {return null}
       const data = parseJsonOrThrow<AuthTokenPayload>(raw)
       if (!data.access_token || !data.refresh_token) {
         return null
@@ -450,24 +516,21 @@ export const refreshRankChordSession = async (force = false): Promise<string | n
       })
       return data.access_token
     } catch (error) {
+      if (!isCurrent()) {return null}
       if (error instanceof RankChordApiError && error.status === 401) {
-        recordAppLog('warn', 'rankchord.refresh', `Session invalidated (${error.code})`, error.message)
+        recordAppLog('warn', 'rankchord.refresh', 'Session invalidated')
         clearRankChordAuth()
         return null
       }
-      recordAppLog(
-        'error',
-        'rankchord.refresh',
-        'Refresh token request failed',
-        error instanceof Error ? error.message : String(error)
-      )
+      recordAppLog('error', 'rankchord.refresh', 'Refresh token request failed')
       return null
     }
-  })().finally(() => {
-    refreshFlight = null
-  })
-
-  return refreshFlight
+  }
+  return refreshFlight(rcGeneration, () =>
+    typeof navigator !== 'undefined' && navigator.locks
+      ? navigator.locks.request('nuwa-rankchord-refresh', refresh)
+      : refresh()
+  )
 }
 
 /** 携带 RankChord Access Token 的鉴权请求，遇 401 自动通过单飞锁刷新并重试一次 */
@@ -480,7 +543,9 @@ const rankChordAuthRequest = async <T>(
     binaryBody?: Uint8Array
   } = {}
 ): Promise<T> => {
+  const { rcGeneration } = useSettings.getState()
   let token = await refreshRankChordSession(false)
+  requireCurrentRankChordSession(rcGeneration)
   if (!token) {
     throw new RankChordApiError(401, 'unauthorized', '请重新登录 RankChord 账号')
   }
@@ -495,18 +560,22 @@ const rankChordAuthRequest = async <T>(
     })
 
   let raw = await execute(token)
+  requireCurrentRankChordSession(rcGeneration)
   if (raw.status === 401) {
-    token = await refreshRankChordSession(true)
+    token = await refreshRankChordSession(token === useSettings.getState().rcAccessToken)
+    requireCurrentRankChordSession(rcGeneration)
     if (!token) {
       throw new RankChordApiError(401, 'invalid_refresh_token', '登录态已过期，请重新登录')
     }
     raw = await execute(token)
+    requireCurrentRankChordSession(rcGeneration)
   }
   return parseJsonOrThrow<T>(raw)
 }
 
 /** 拉取最新 RankChord 账号资料并更新本地缓存 */
 export const fetchRankChordMe = async (): Promise<RankChordAccountUser | null> => {
+  const { rcGeneration } = useSettings.getState()
   if (!isRankChordSignedIn()) {
     return null
   }
@@ -515,6 +584,7 @@ export const fetchRankChordMe = async (): Promise<RankChordAccountUser | null> =
     { method: 'GET' }
   )
   const user = parseAccountUser(data?.user ?? data)
+  requireCurrentRankChordSession(rcGeneration)
   updateRankChordUser(user)
   return user
 }
@@ -527,12 +597,14 @@ export const updateRankChordProfile = async (patch: {
   gender_custom?: string
   birthday?: string
 }): Promise<RankChordAccountUser> => {
+  const { rcGeneration } = useSettings.getState()
   const data = await rankChordAuthRequest<unknown>('/api/v1/account/profile', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
   })
   const user = parseAccountUser(isRecord(data) && 'user' in data ? data.user : data)
+  requireCurrentRankChordSession(rcGeneration)
   updateRankChordUser(user)
   return user
 }
@@ -596,23 +668,27 @@ const compressAvatarToBinary = async (
 
 /** 上传新头像（RankChord Account 接受原始图片二进制 Body，非 multipart） */
 export const uploadRankChordAvatar = async (file: File | Blob): Promise<RankChordAccountUser> => {
+  const { rcGeneration } = useSettings.getState()
   const { bytes, contentType } = await compressAvatarToBinary(file)
+  requireCurrentRankChordSession(rcGeneration)
   const data = await rankChordAuthRequest<unknown>('/api/v1/account/avatar', {
     method: 'POST',
     headers: { 'Content-Type': contentType },
     binaryBody: bytes,
   })
   const user = parseAccountUser(isRecord(data) && 'user' in data ? data.user : data)
+  requireCurrentRankChordSession(rcGeneration)
   updateRankChordUser(user)
   return user
 }
 
-let exchangeFlight: Promise<boolean> | null = null
+const exchangeFlight = perSessionFlight<boolean>()
+let lastExchangeGeneration = -1
 let lastExchangeAttemptAt = 0
 
 /**
  * 向 RankAI 后端换取当前设备专属托管 API Key（managed_by_app = "Nuwa"）。
- * 若后端尚未部署 `/v1/app/auth/exchange`（404），静默保持过渡期回退 Key，待后端上线后自动无缝切换。
+ * 交换失败时保持未就绪状态，不使用压缩通道。
  */
 export const exchangeRankAIManagedKey = async (options?: {
   force?: boolean
@@ -621,21 +697,22 @@ export const exchangeRankAIManagedKey = async (options?: {
   if (!isRankChordSignedIn()) {
     return false
   }
-  if (exchangeFlight) {
-    return exchangeFlight
-  }
-  if (!options?.force && Date.now() - lastExchangeAttemptAt < EXCHANGE_RETRY_COOLDOWN_MS) {
-    return hasPersonalRankAIKey()
-  }
-  lastExchangeAttemptAt = Date.now()
-
-  exchangeFlight = (async () => {
+  const { rcGeneration } = useSettings.getState()
+  return exchangeFlight(rcGeneration, async () => {
+    if (!isCurrentRankChordSession(rcGeneration)) {return false}
+    if (!options?.force && lastExchangeGeneration === rcGeneration &&
+      Date.now() - lastExchangeAttemptAt < EXCHANGE_RETRY_COOLDOWN_MS) {
+      return hasPersonalRankAIKey()
+    }
+    lastExchangeGeneration = rcGeneration
+    lastExchangeAttemptAt = Date.now()
     try {
       let token = await refreshRankChordSession(false)
-      if (!token) {
+      if (!token || !isCurrentRankChordSession(rcGeneration)) {
         return false
       }
       const meta = await getDeviceMeta()
+      if (!isCurrentRankChordSession(rcGeneration)) {return false}
       const deviceId = useSettings.getState().rcDeviceId
       const payload = JSON.stringify({
         app_name: 'Nuwa',
@@ -656,16 +733,17 @@ export const exchangeRankAIManagedKey = async (options?: {
         })
 
       let raw = await requestOnce(token)
+      if (!isCurrentRankChordSession(rcGeneration)) {return false}
       if (raw.status === 401) {
-        token = await refreshRankChordSession(true)
-        if (!token) {
+        token = await refreshRankChordSession(token === useSettings.getState().rcAccessToken)
+        if (!token || !isCurrentRankChordSession(rcGeneration)) {
           return false
         }
         raw = await requestOnce(token)
+        if (!isCurrentRankChordSession(rcGeneration)) {return false}
       }
 
       if (raw.status === 404 || raw.status === 405 || raw.status === 501) {
-        // 后端尚未上线托管换取接口，静默保持过渡期回退 Key
         return false
       }
 
@@ -683,22 +761,13 @@ export const exchangeRankAIManagedKey = async (options?: {
         return true
       }
       return false
-    } catch (error) {
-      if (!options?.silent) {
-        recordAppLog(
-          'warn',
-          'rankai.exchange',
-          'Managed key exchange failed',
-          error instanceof Error ? error.message : String(error)
-        )
+    } catch {
+      if (!options?.silent && isCurrentRankChordSession(rcGeneration)) {
+        recordAppLog('warn', 'rankai.exchange', 'Managed key exchange failed')
       }
       return false
     }
-  })().finally(() => {
-    exchangeFlight = null
   })
-
-  return exchangeFlight
 }
 
 /** 退出登录时尽力吊销当前设备的 RankAI 托管 API Key */
@@ -738,7 +807,7 @@ const formatCreditsDisplay = (raw: string | number | undefined): string => {
   return num < 0.01 ? num.toFixed(4).replace(/0+$/, '').replace(/\.$/, '') : num.toFixed(2)
 }
 
-let checkinInFlight = false
+let checkinGeneration: number | undefined
 
 /**
  * 每日首次打开签到与随机赠金（POST /v1/user/checkin）。
@@ -751,7 +820,7 @@ export const runRankAIDailyCheckin = async (options?: {
   silent?: boolean
 }): Promise<RankAIDailyCheckinResult | null> => {
   const state = useSettings.getState()
-  if (!hasPersonalRankAIKey(state) || !state.rcUser?.id || checkinInFlight) {
+  if (!hasPersonalRankAIKey(state) || !state.rcUser?.id || checkinGeneration === state.rcGeneration) {
     return null
   }
   const userId = state.rcUser.id
@@ -772,16 +841,41 @@ export const runRankAIDailyCheckin = async (options?: {
     }
   }
 
-  checkinInFlight = true
+  if (!isCurrentRankChordSession(state.rcGeneration)) {
+    return null
+  }
+  checkinGeneration = state.rcGeneration
   try {
-    const raw = await rcRawRequest(`${RANKAI_ORIGIN}/v1/user/checkin`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({ channel: 'app' }),
-    })
+    const requestCheckin = (managedKey: string) =>
+      rcRawRequest(`${RANKAI_ORIGIN}/v1/user/checkin`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${managedKey}`,
+        },
+        body: JSON.stringify({ channel: 'app' }),
+      })
+
+    let activeKey = apiKey
+    let raw = await requestCheckin(activeKey)
+    if (!isCurrentRankChordSession(state.rcGeneration)) {
+      return null
+    }
+    if (raw.status === 401) {
+      const refreshed = await exchangeRankAIManagedKey({ force: true, silent: true })
+      const nextKey = useSettings.getState().rcRankaiApiKey?.trim() ?? ''
+      if (!refreshed || !nextKey || !isCurrentRankChordSession(state.rcGeneration)) {
+        return null
+      }
+      activeKey = nextKey
+      raw = await requestCheckin(activeKey)
+    }
+    if (
+      !isCurrentRankChordSession(state.rcGeneration) ||
+      (useSettings.getState().rcRankaiApiKey?.trim() ?? '') !== activeKey
+    ) {
+      return null
+    }
     if (raw.status < 200 || raw.status >= 300) {
       return null
     }
@@ -835,11 +929,12 @@ export const runRankAIDailyCheckin = async (options?: {
     // 签到失败静默忽略，不阻塞首页渲染
     return null
   } finally {
-    checkinInFlight = false
+    if (checkinGeneration === state.rcGeneration) {checkinGeneration = undefined}
   }
 }
 
 let lastProfileSyncAt = 0
+let lastProfileGeneration = -1
 
 /** App 启动 / 从后台切回前台时的静默同步：懒补换托管 Key + 每日签到 + 定期同步资料 */
 export const syncRankChordOnActive = async (): Promise<void> => {
@@ -850,10 +945,13 @@ export const syncRankChordOnActive = async (): Promise<void> => {
   if (!state.rcRankaiApiKey) {
     await exchangeRankAIManagedKey({ silent: true })
   }
+  if (!isCurrentRankChordSession(state.rcGeneration)) {return}
   if (hasPersonalRankAIKey()) {
     await runRankAIDailyCheckin({ silent: false })
   }
-  if (Date.now() - lastProfileSyncAt >= PROFILE_SYNC_INTERVAL_MS) {
+  if (!isCurrentRankChordSession(state.rcGeneration)) {return}
+  if (lastProfileGeneration !== state.rcGeneration || Date.now() - lastProfileSyncAt >= PROFILE_SYNC_INTERVAL_MS) {
+    lastProfileGeneration = state.rcGeneration
     lastProfileSyncAt = Date.now()
     void fetchRankChordMe().catch(() => {})
   }

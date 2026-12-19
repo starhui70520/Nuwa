@@ -1,17 +1,24 @@
+/// 模块职责：角色创作与群像剧场核心编排服务（`CharacterCreationService`），涵盖 1v1 角色系统提示词与 IM 多气泡切分、隔离知识视野的子角色对话接口（`invokeCharacterDialogue`）、主控导演 `<call_character>` 协议解析与流式前缀遮罩、以及防记忆磨损的双轨角色记忆提炼器。
+/// 调用链与依赖：1:1 对齐 Android 端角色创作引擎，被 `ChatStore`、`CharacterStudioStore`、`CharacterCardImporter` 调用；底层依赖 `KnowledgeDatabase` 执行权限隔离的 FTS/关键词检索，依赖 `AIClient.streamChat` 与 `DirectorAttempt` 执行大模型流式推理。
+/// 核心约束与不变量：子角色调用严禁传入主会话完整历史或 `.directorOnly` 导演机密设定，仅能注入经 `KnowledgeDatabase` 过滤的该角色可见世界书、专属记忆及导演显式透传的 `<knowledge>`；记忆提炼必须严格保护不可变历史类目（`事件` / `偏好`）不被 `update` 反复改写磨损，可变状态类目通过归一化 `slotKey` 单槽位覆写，关系槽按规范化后的完整目标名精确匹配；导演名册注入置顶记忆与最新状态槽正文；所有工坊后台生成与导演回合必须开启 `requiresStudioFinish = true` 确保仅在流正常结束时才落盘或解析调用标签。
+
 import Foundation
 
+/// 从导演模型首轮输出中解析出的单次 `<call_character>` 子角色调用指令。
 struct ParsedCharacterCall: Equatable, Sendable {
     let characterName: String
     let injectedKnowledge: String
     let promptToCharacter: String
 }
 
+/// 单次隔离角色对话子调用的完整产出（角色回复正文、知识检索命中详情及耗时毫秒数）。
 struct CharacterDialogueOutcome: Sendable {
     let replyText: String
     let retrieval: KnowledgeRetrievalResult
     let elapsedMs: Int64
 }
 
+/// 1v1 角色聊天流式生成期间的多气泡分段投影状态（已封口历史气泡、当前活跃长气泡及“对方正在输入…”指示器开关）。
 struct StreamingCharacterBubbles: Equatable, Sendable {
     let committedBubbles: [String]
     let activeBubble: String?
@@ -26,7 +33,6 @@ struct CharacterLLMConfig: Sendable {
     let secret: String
     let useAccount: Bool
     let modelNonThinking: String
-    let rankAISecret: String
 
     @MainActor
     static func from(_ settings: SettingsStore) -> CharacterLLMConfig {
@@ -36,8 +42,17 @@ struct CharacterLLMConfig: Sendable {
             baseUrl: settings.effectiveBaseUrl,
             secret: settings.activeSecret,
             useAccount: settings.isUsingDeepSeekAccount,
-            modelNonThinking: settings.effectiveModel(thinkingEnabled: false),
-            rankAISecret: settings.activeRankAISecret
+            modelNonThinking: settings.effectiveModel(thinkingEnabled: false)
+        )
+    }
+
+    func backgroundRequest(prompt: String, system: String) -> AIClient.StreamParams {
+        AIClient.StreamParams(
+            history: [], compactions: nil, question: ChatMessage(role: .user, content: prompt), prefixReply: nil,
+            useAccount: useAccount, apiProtocol: apiProtocol, baseUrl: baseUrl, secret: secret, model: modelNonThinking,
+            customSystemPrompt: system, thinkingEnabled: false, searchEnabled: false, wantsTitle: false, latestReminder: nil,
+            omitExtendedFor1M: true, rejectedFileIds: [], imageCap: 0,
+            openAIIncludeThinking: AIClient.shouldIncludeOpenAIThinking(for: baseUrl, model: modelNonThinking)
         )
     }
 }
@@ -53,7 +68,7 @@ enum CharacterCreationService {
         options: [.caseInsensitive]
     )
     private static let nameAttrRegex = try? NSRegularExpression(
-        pattern: #"name\s*=\s*["'「]([^"'」]+)["'」]"#,
+        pattern: #"(?:^|\s)name\s*=\s*(?:"([^"]+)"|'([^']+)'|「([^」]+)」)(?=\s|$)"#,
         options: [.caseInsensitive]
     )
     private static let knowledgeTagRegex = try? NSRegularExpression(
@@ -88,6 +103,7 @@ enum CharacterCreationService {
         pattern: #"^【仅[^】]{1,30}知晓】\s*"#
     )
 
+    /// 检测角色人设或用户最新消息是否显式要求了特定字数、小说笔法、动作心理旁白或长文格式（命中时自动解除默认短句微信口吻限制）。
     static func hasExplicitStyleOrFormatOverride(persona: String, latestUserMessage: String = "") -> Bool {
         if matches(explicitStyleOverrideRegex, in: persona) { return true }
         let trimmedUser = latestUserMessage.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -98,6 +114,7 @@ enum CharacterCreationService {
         return false
     }
 
+    /// 将已完成的角色回复按空行及满足短句条件（2~5 行、无 Markdown 结构语法、每行 ≤80 字）的单换行切分为多条 IM 聊天气泡（完整保留代码块不切碎）。
     static func splitCharacterChatBubbles(_ text: String) -> [String] {
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -167,6 +184,7 @@ enum CharacterCreationService {
         return bubbles.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
+    /// 在流式输出过程中实时计算已稳定封口的前序气泡与尾部未完成状态（短尾行隐藏并展示“正在输入…”动画以避免半句跳字感，未闭合代码围栏或超 85 字长段实时展开）。
     static func splitStreamingCharacterBubbles(_ text: String, isStreaming: Bool) -> StreamingCharacterBubbles {
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -233,6 +251,7 @@ enum CharacterCreationService {
 
     // MARK: - 1. System Prompt & Dynamic Context Prefix
 
+    /// 构建单角色对话或导演子角色演绎的系统提示词（组装角色人设、所属企划、常驻已知世界观、核心置顶记忆、实时演进状态槽位及场景化互动规范）。
     static func buildCharacterSystemPrompt(
         character: CharacterCard,
         group: CreationGroup?,
@@ -312,6 +331,7 @@ enum CharacterCreationService {
         return s
     }
 
+    /// 将当轮动态触发的世界书与唤醒记忆封装为 `<character_context_slice>` 上下文前缀（自动脱敏“机密/秘密”类目标签与 `【仅XXX知晓】` 前缀，避免诱导角色把私密设定当口头禅复读）。
     static func buildDynamicCharacterKnowledgePrefix(
         retrieval: KnowledgeRetrievalResult,
         injectedDirectorKnowledge: String = ""
@@ -352,6 +372,7 @@ enum CharacterCreationService {
 
     // MARK: - 2. Isolated Character Dialogue API
 
+    /// 执行视角隔离的子角色对话接口调用：仅检索该角色有权知晓的世界书与个人记忆，拼装专属上下文向非思考模型获取本色演绎回复。
     static func invokeCharacterDialogue(
         knowledgeDb: KnowledgeDatabase,
         config: CharacterLLMConfig,
@@ -360,6 +381,7 @@ enum CharacterCreationService {
         groupWorldbook: [WorldbookEntry],
         injectedKnowledge: String,
         promptToCharacter: String,
+        dialogueHistory: [ChatMessage] = [],
         onDelta: @escaping @Sendable (String) -> Void
     ) async throws -> CharacterDialogueOutcome {
         let startMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -387,7 +409,7 @@ enum CharacterCreationService {
         userContent += "【当前情境与对手戏输入】\n\(promptToCharacter.trimmingCharacters(in: .whitespacesAndNewlines))"
 
         let params = AIClient.StreamParams(
-            history: [],
+            history: dialogueHistory,
             compactions: nil,
             question: ChatMessage(role: .user, content: userContent),
             prefixReply: nil,
@@ -406,27 +428,10 @@ enum CharacterCreationService {
             imageCap: 0
         )
 
-        var buf = ""
-        for try await ev in AIClient.streamChat(params) {
-            try Task.checkCancellation()
-            switch ev {
-            case .blockStart(_, let block):
-                if case .text(_, let t, _, _) = block, !t.isEmpty {
-                    buf += t
-                    onDelta(buf)
-                }
-            case .textDelta(_, let t):
-                if !t.isEmpty {
-                    buf += t
-                    onDelta(buf)
-                }
-            default:
-                break
-            }
-        }
+        let reply = try await collectSingleShotText(params, onDelta: onDelta)
         let elapsed = max(1, Int64(Date().timeIntervalSince1970 * 1000) - startMs)
         return CharacterDialogueOutcome(
-            replyText: buf.trimmingCharacters(in: .whitespacesAndNewlines),
+            replyText: reply,
             retrieval: retrieval,
             elapsedMs: elapsed
         )
@@ -434,6 +439,7 @@ enum CharacterCreationService {
 
     // MARK: - 3. Creation Director Prompt & `<call_character>` Parser
 
+    /// 构建群像创作主会话（导演统筹 Agent）的系统提示词，注入剧组全员名册、常驻世界书知情范围标注及 `<call_character>` XML 调度协议说明。
     static func buildCreationDirectorSystemPrompt(
         baseSystemPrompt: String,
         group: CreationGroup,
@@ -466,14 +472,14 @@ enum CharacterCreationService {
             s += "【本项目可调用的独立角色对话接口】\n"
             for c in cast {
                 let aliasNote = c.aliases.isEmpty ? "" : "（别名：\(c.aliases.joined(separator: "/"))）"
-                let memNote = c.memories.isEmpty ? "" : "｜已有记忆 \(c.memories.count) 条"
+                let memNote = buildDirectorCastMemoryNote(c.memories)
                 s += "- 角色名：「\(c.name)」\(aliasNote)\(memNote)｜设定摘要：\(String(c.combinedPersona.prefix(240)))\n"
             }
             s += "\n"
             s += """
             【角色对话接口调用协议（重要）】
             当剧情推进、场景描写或用户提问涉及到上述某个（或某几个）角色出场发言、做决策或产生心理/动作反应时（尤其是用户点名或使用 @角色名 时，务必先调用对应角色），请先调用该角色的对话接口获取其本色反应，不要直接越俎代庖替角色编造台词！
-            调用方式：在输出正文前，先严格按以下 XML 格式输出 1～2 个调用块，并在输出完 `</call_character>` 后立即停止本轮输出，等待系统返回 `<character_response>`：
+            调用方式：在输出正文前，先严格按以下 XML 格式输出 1～2 个调用块（确需多人对话时最多 4 个），并在输出完 `</call_character>` 后立即停止本轮输出，等待系统返回 `<character_response>`：
             <call_character name="角色精确名称">
             <knowledge>你选择性透露给该角色的当前环境、前情背景与线索（严禁把该角色不知情的「仅导演机密」透传给角色！）</knowledge>
             <prompt>当前向该角色抛出的具体情境、对手言行或需要TA回应的问题</prompt>
@@ -486,6 +492,59 @@ enum CharacterCreationService {
         return s
     }
 
+    /// 把置顶记忆正文和每个状态槽的最新一条摘进导演名册。没有可摘正文时才退回条数。
+    static func buildDirectorCastMemoryNote(_ memories: [CharacterMemoryEntry], maxBudgetChars: Int = 250) -> String {
+        if memories.isEmpty { return "" }
+        let sorted = memories.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+            return lhs.id > rhs.id
+        }
+        var pinnedSnippets: [String] = []
+        var activeSlotSnippets: [String] = []
+        var seenSlots = Set<String>()
+        for memory in sorted {
+            let cleanText = memory.content
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if cleanText.isEmpty { continue }
+            let normSlot = normalizeSlotKey(memory.slotKey)
+            if !normSlot.isEmpty {
+                if seenSlots.insert(normSlot).inserted {
+                    let slotLabel = memory.slotKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    activeSlotSnippets.append("\(slotLabel):\(String(cleanText.prefix(64)))")
+                }
+            } else if memory.isPinned {
+                pinnedSnippets.append("[\(memory.category)]\(String(cleanText.prefix(72)))")
+            }
+        }
+        let combined = pinnedSnippets + activeSlotSnippets
+        if combined.isEmpty { return "｜已有记忆 \(memories.count) 条" }
+        var note = ""
+        for item in combined {
+            let sep = note.isEmpty ? "" : "；"
+            if note.count + sep.count + item.count > maxBudgetChars {
+                let remaining = maxBudgetChars - note.count - sep.count
+                if remaining >= 16 {
+                    note += sep + String(item.prefix(remaining - 1)) + "…"
+                }
+                break
+            }
+            note += sep + item
+        }
+        if note.isEmpty { return "｜已有记忆 \(memories.count) 条" }
+        return "｜已有记忆 \(memories.count) 条（核心记忆与实时状态：\(note)）"
+    }
+
+    /// 合法 UUID 统一成大写 `uuidString`，其它标识保持去空白后的原文。
+    static func normalizedCharacterId(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let uuid = UUID(uuidString: trimmed) else { return trimmed }
+        return uuid.uuidString
+    }
+
+    /// 将主控导演回合动态召回的世界书条目格式化为 `<worldbook_recalled_context>` 块，并显式附带机密范围警示以防导演误将幕后真相写入 `<knowledge>`。
     static func buildDirectorTurnKnowledgePrefix(_ retrieval: KnowledgeRetrievalResult) -> String {
         let dynamicLore = retrieval.triggeredLore + retrieval.ftsRecalledLore
         guard !dynamicLore.isEmpty else { return "" }
@@ -503,6 +562,7 @@ enum CharacterCreationService {
         return s
     }
 
+    /// 在当前剧组演员表中按不区分大小写的精确姓名（优先）或唯一别名匹配目标角色卡；若存在重名/重别名歧义则返回 `nil`。
     static func matchCharacterInCast(_ rawName: String, cast: [CharacterCard]) -> CharacterCard? {
         let clean = rawName
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -510,18 +570,15 @@ enum CharacterCreationService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !cast.isEmpty else { return nil }
         let lower = clean.lowercased()
-        if let exact = cast.first(where: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower }) {
-            return exact
+        let exact = cast.filter { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower }
+        if !exact.isEmpty { return exact.count == 1 ? exact[0] : nil }
+        let aliases = cast.filter { c in
+            c.aliases.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower }
         }
-        if let alias = cast.first(where: { c in c.aliases.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower } }) {
-            return alias
-        }
-        return cast.first(where: { c in
-            let cn = c.name.lowercased()
-            return cn.contains(lower) || lower.contains(cn)
-        })
+        return aliases.count == 1 ? aliases[0] : nil
     }
 
+    /// 从导演回复文本中解析所有 `<call_character name="...">` XML 调用块及其前置引导正文 `preText`。
     static func extractCharacterCalls(_ rawText: String) -> (preText: String, calls: [ParsedCharacterCall]) {
         guard let regex = callBlockRegex else { return (rawText, []) }
         let fullRange = NSRange(rawText.startIndex..., in: rawText)
@@ -550,14 +607,15 @@ enum CharacterCreationService {
             if !attrName.isEmpty && !prompt.isEmpty {
                 calls.append(ParsedCharacterCall(characterName: attrName, injectedKnowledge: knowledge, promptToCharacter: prompt))
             }
-            if calls.count >= 3 { break }
+
         }
         return (preText, calls)
     }
 
+    /// 在导演首轮流式输出期间截取 `<call_character` 标签（含末尾尚未拼完的残缺前缀如 `<call_`）之前的可见前导文本，防止原始 XML 指令闪烁暴露在聊天界面。
     static func visibleDirectorStreamPrefix(_ rawStreamed: String) -> String {
         let lower = rawStreamed.lowercased()
-        if let fullIdx = lower.range(of: openTagPrefix) {
+        if let fullIdx = rawStreamed.range(of: openTagPrefix, options: .caseInsensitive) {
             return String(rawStreamed[..<fullIdx.lowerBound]).trimTrailingWhitespace()
         }
         let maxCheck = min(openTagPrefix.count - 1, lower.count)
@@ -572,21 +630,96 @@ enum CharacterCreationService {
         return rawStreamed
     }
 
-    static func shouldCutoverToCharacterExecution(_ rawStreamed: String) -> Bool {
-        let lower = rawStreamed.lowercased()
-        guard let lastClose = lower.range(of: closeTag, options: .backwards) else { return false }
-        let afterClose = String(lower[lastClose.upperBound...])
-        if afterClose.contains("<call_") { return false }
-        let trimmedAfter = afterClose.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedAfter.hasPrefix("<") {
-            let prefixSample = String(trimmedAfter.prefix(openTagPrefix.count))
-            if openTagPrefix.hasPrefix(prefixSample) { return false }
+    /// Both director passes must consume the full stream. A complete call tag is
+    /// only a display boundary and cannot hide errors or later role calls.
+    @MainActor
+    @discardableResult
+    static func receiveDirectorResponse(
+        _ request: AIClient.StreamParams,
+        validate: () -> Bool = { true },
+        refresh: (Set<String>, AIClient.StreamParams) async throws -> DirectorContext.Prepared? = { _, _ in nil },
+        onEvent: (AIStreamEvent) throws -> Void
+    ) async throws -> AIClient.StreamParams {
+        var attempt = DirectorAttempt(request)
+        while true {
+            guard validate() else { throw CancellationError() }
+            try Task.checkCancellation()
+            do {
+                for try await event in AIClient.streamChat(attempt.request) {
+                    guard validate() else { throw CancellationError() }
+                    try Task.checkCancellation()
+                    attempt.observe(event)
+                    try onEvent(event)
+                }
+                guard validate() else { throw CancellationError() }
+                try Task.checkCancellation()
+                return attempt.request
+            } catch let error as AIClientError {
+                guard validate() else { throw CancellationError() }
+                try Task.checkCancellation()
+                switch attempt.recover(error) {
+                case .stop: throw error
+                case .retry: continue
+                case .refresh(let ids):
+                    guard let result = try await refresh(ids, attempt.request) else { throw error }
+                    attempt.replaceAttachments(result)
+                }
+            }
         }
-        return trimmedAfter.count > 18
+    }
+
+    /// Parse only after the stream's natural finish.
+    static func completedDirectorPlan(_ text: String) throws -> (preText: String, calls: [ParsedCharacterCall]) {
+        let parsed = extractCharacterCalls(text)
+        let lower = text.lowercased()
+        guard parsed.calls.count <= DirectorContext.maxCalls,
+              lower.components(separatedBy: openTagPrefix).count - 1 == parsed.calls.count,
+              lower.components(separatedBy: closeTag).count - 1 == parsed.calls.count,
+              !lower.contains("<character_response") else { throw StudioResponseError.invalidCall }
+        if parsed.calls.isEmpty {
+            return (try completedNarrative(text), [])
+        }
+        return parsed
+    }
+
+    static func completedNarrative(_ text: String) throws -> String {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw StudioResponseError.incomplete }
+        let lower = clean.lowercased()
+        guard !lower.contains(openTagPrefix), !lower.contains(closeTag),
+              !lower.contains("<character_response"), !lower.contains("</character_response>"),
+              !lower.contains("<call_") else { throw StudioResponseError.invalidCall }
+        return clean
     }
 
     // MARK: - 4. Dual-Track Character Memory Organizer
 
+    static func isCompletedReplyForMemory(_ reply: ChatMessage) -> Bool {
+        guard reply.role == .assistant, reply.status == .done,
+              !reply.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !reply.blocks.contains(where: {
+                  if case .text(_, _, _, true) = $0 { return true }
+                  return false
+              }) else { return false }
+        // Legacy/imported completed replies may predate stop-reason persistence.
+        switch reply.stopReason?.lowercased() {
+        case nil, "end_turn", "stop": return true
+        default: return false
+        }
+    }
+
+    /// Pair before filtering, so an unanswered question cannot be attached to a later answer.
+    static func memoryMessages(_ messages: [ChatMessage]) -> [ChatMessage] {
+        messages.indices.dropLast().flatMap { index -> [ChatMessage] in
+            let question = messages[index], reply = messages[index + 1]
+            guard question.role == .user, question.status == .done,
+                  !question.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  isCompletedReplyForMemory(reply) else { return [] }
+            return [question, reply]
+        }
+    }
+
+    /// 在完整个体对话轮次已结束的前提下调用 LLM 从近期互动片段中提炼新增事件/偏好记忆与可变状态槽位更新。
     static func extractNewCharacterMemories(
         config: CharacterLLMConfig,
         character: CharacterCard,
@@ -638,39 +771,8 @@ enum CharacterCreationService {
         \(tailTranscript)
         """
 
-        let rawJson: String
-        do {
-            rawJson = try await AIClient.generateCompactionSummary(
-                promptText: userPrompt,
-                systemPrompt: systemPrompt,
-                secret: config.rankAISecret
-            )
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            guard config.hasActiveCredential else { return [] }
-            rawJson = try await collectSingleShotText(
-                AIClient.StreamParams(
-                    history: [],
-                    compactions: nil,
-                    question: ChatMessage(role: .user, content: userPrompt),
-                    prefixReply: nil,
-                    useAccount: config.useAccount,
-                    apiProtocol: config.apiProtocol,
-                    baseUrl: config.baseUrl,
-                    secret: config.secret,
-                    model: config.modelNonThinking,
-                    customSystemPrompt: systemPrompt,
-                    thinkingEnabled: false,
-                    searchEnabled: false,
-                    wantsTitle: false,
-                    latestReminder: nil,
-                    omitExtendedFor1M: true,
-                    rejectedFileIds: [],
-                    imageCap: 0
-                )
-            )
-        }
+        guard config.hasActiveCredential else { throw AIClientError.missingConfiguration }
+        let rawJson = try await collectSingleShotText(config.backgroundRequest(prompt: userPrompt, system: systemPrompt))
 
         return parseMemoryMutationsJson(
             rawJson,
@@ -680,28 +782,35 @@ enum CharacterCreationService {
         )
     }
 
-    /// Tier-2 AI Vision fallback: extracts character card fields from a plain screenshot image via active multimodal model.
+    /// Requires the one-shot approval to remain valid across upload, recognition and result delivery.
     static func extractCharacterCardFromImage(
         config: CharacterLLMConfig,
-        imageAttachment: FileAttachment
+        image: Data,
+        validate: CharacterCardImporter.Validate,
+        upload: @Sendable (FileAttachment, AttachmentRequestContext, String) async throws -> String = {
+            try await AIClient.uploadStoredFile($0, context: $1, secret: $2)
+        },
+        recognize: @Sendable (AIClient.StreamParams) async throws -> String = {
+            try await CharacterCreationService.collectSingleShotText($0)
+        }
     ) async throws -> ImportedCharacterDraft? {
+        try await validate()
         guard config.hasActiveCredential else { return nil }
-        var attachment = imageAttachment
+        let (saved, _) = try AttachmentStore.saveLocally(data: image, originalName: "character.png", isImage: true)
+        defer {
+            if let url = AttachmentStore.localURL(for: saved) { try? FileManager.default.removeItem(at: url) }
+        }
+        var attachment = saved
 
         // Anthropic / DeepSeek Account require uploading via /files first to obtain `serverId`.
-        if (config.useAccount || config.apiProtocol == .anthropic) && (attachment.serverId ?? "").isEmpty,
-           let localURL = AttachmentStore.localURL(for: attachment) {
-            let serverId = try await AIClient.uploadFile(
-                fileURL: localURL,
-                fileName: attachment.name,
-                mimeType: attachment.mimeType,
-                purpose: "vision",
-                secret: config.secret,
-                useAccount: config.useAccount,
-                baseUrl: config.baseUrl,
-                apiProtocol: config.apiProtocol
-            )
-            attachment.serverId = serverId
+        let context = AttachmentRequestContext(apiProtocol: config.apiProtocol, useAccount: config.useAccount,
+                                               baseURL: config.baseUrl, secret: config.secret, model: config.modelNonThinking)
+        if (config.useAccount || config.apiProtocol == .anthropic),
+           !AIClient.isServerIdUsable(attachment.serverId, scope: attachment.serverIdScope, currentScope: context.scope) {
+            try await validate()
+            attachment.serverId = try await upload(attachment, context, config.secret)
+            try await validate()
+            attachment.serverIdScope = context.scope
         }
 
         let (sys, usr) = CharacterCardImageCodec.buildVisionExtractionPrompts()
@@ -726,26 +835,42 @@ enum CharacterCreationService {
         )
         params.openAIForceInlineFallback = true
 
-        let raw = try await collectSingleShotText(params)
+        try await validate()
+        let raw = try await recognize(params)
+        try await validate()
         return CharacterCardImageCodec.parseAiVisionCardJson(raw)
     }
 
-    private static func collectSingleShotText(_ params: AIClient.StreamParams) async throws -> String {
+    /// 收集启用了 `requiresStudioFinish` 完整性校验的单轮非思考文本流式输出，任一中途截断或空回复均抛出异常。
+    static func collectSingleShotText(
+        _ request: AIClient.StreamParams,
+        onDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> String {
+        var params = request
+        params.requiresStudioFinish = true
         var out = ""
         for try await ev in AIClient.streamChat(params) {
             try Task.checkCancellation()
             switch ev {
             case .blockStart(_, let block):
-                if case .text(_, let t, _, _) = block, !t.isEmpty { out += t }
+                if case .text(_, let t, _, _) = block, !t.isEmpty {
+                    out += t
+                    onDelta?(out)
+                }
             case .textDelta(_, let t):
                 out += t
+                onDelta?(out)
             default:
                 break
             }
         }
-        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+        try Task.checkCancellation()
+        let reply = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !reply.isEmpty else { throw StudioResponseError.incomplete }
+        return reply
     }
 
+    /// 解析并严格校验记忆提炼模型返回的 JSON 变更数组：拦截机械打卡计数槽位、禁止 `update` 篡改只读 `事件`/`偏好` 历史、去重完全相同的内容并最多采纳前 5 条变更。
     static func parseMemoryMutationsJson(
         _ raw: String,
         characterId: String,
@@ -843,6 +968,7 @@ enum CharacterCreationService {
         return out
     }
 
+    /// 将自由文本状态槽位名归一化为标准槽位键（如 `当前关系阶段`、`专属称呼`、`关系:对<目标>` 等），保证跨轮状态更新精准命中同一槽位。
     static func normalizeSlotKey(_ raw: String) -> String {
         let stripSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "「」【】[]"))
         let clean = raw.components(separatedBy: stripSet).joined()
@@ -862,19 +988,12 @@ enum CharacterCreationService {
         return String(clean.prefix(24))
     }
 
+    /// 判断既有槽位键与新入槽位键在归一化后是否为同一槽。`关系:对` 的目标名必须整段相等，`林晚` 与 `林晚秋` 不算同一人。
     static func slotsMatch(_ existingRaw: String, _ incomingRaw: String) -> Bool {
         let a = normalizeSlotKey(existingRaw)
         let b = normalizeSlotKey(incomingRaw)
         if a.isEmpty || b.isEmpty { return false }
-        if a == b { return true }
-        if a.hasPrefix("关系:对") && b.hasPrefix("关系:对") {
-            let ta = String(a.dropFirst("关系:对".count))
-            let tb = String(b.dropFirst("关系:对".count))
-            if ta.count >= 2 && tb.count >= 2 && (ta.contains(tb) || tb.contains(ta)) {
-                return true
-            }
-        }
-        return false
+        return a == b
     }
 
     // MARK: - Regex Helpers
@@ -887,10 +1006,11 @@ enum CharacterCreationService {
     private static func firstCapture(_ regex: NSRegularExpression?, in text: String) -> String? {
         guard let regex, !text.isEmpty,
               let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              m.numberOfRanges >= 2,
-              let r = Range(m.range(at: 1), in: text)
-        else { return nil }
-        return String(text[r])
+              m.numberOfRanges >= 2 else { return nil }
+        for i in 1..<m.numberOfRanges {
+            if let r = Range(m.range(at: i), in: text) { return String(text[r]) }
+        }
+        return nil
     }
 }
 

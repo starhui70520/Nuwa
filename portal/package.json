@@ -11,10 +11,12 @@
     "build:client": "vite build",
     "build:server": "tsc -p tsconfig.server.json && node -e \"require('fs').copyFileSync('server/seedArticles.json','dist/server/seedArticles.json')\"",
     "start": "NODE_ENV=production node dist/server/index.js",
+    "test": "node --import tsx --test tests/*.test.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json"
   },
   "dependencies": {
     "cors": "^2.8.5",
+    "dompurify": "^3.5.1",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "lucide-react": "^0.475.0",

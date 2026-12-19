@@ -1,12 +1,17 @@
 import Foundation
 
-/// Bidirectional JSON codec for Nuwa Studio packages (Project + Characters + Memories + Worldbook),
-/// Nuwa Full Studio Backup (`nuwa_studio_full_backup_v1`), and SillyTavern World Info / Card JSON.
-/// 100% wire-compatible with Android and HarmonyOS `StudioPackageCodec`.
+/// 模块职责：提供角色工坊单项目包（`nuwa_studio_package_v1`）、工坊全量备份（`nuwa_studio_full_backup_v1`）以及 SillyTavern 世界书 / V1~V3 角色卡 JSON 的双向编解码能力。
+/// 调用链与依赖：上游由 `CharacterStudioStore`、`CharacterCreationSheets` 与 `SettingsView` 的导入导出入口调用；下游依赖 `CharacterCardImageCodec` 及各工坊领域模型（`CreationGroup`、`CharacterCard`、`CharacterMemoryEntry`、`WorldbookEntry`）。
+/// 核心约束：
+/// 1. 跨端协议 100% 兼容：导出的 JSON 字段结构与 Android 及 HarmonyOS 端 `StudioPackageCodec` 严格一致，且不包含设备本地头像路径或会话 ID。
+/// 2. 防误判与容错解析：导入时自动剥离 UTF-8 BOM 与外层 Markdown 代码块围栏，显式拒绝包含 `sessions` 但无工坊字段的普通聊天历史备份包，并将所有世界书优先级钳制在 `0...100`。
 enum StudioPackageCodec {
+    /// 单创作项目导出包格式标识。
     static let formatNuwaV1 = "nuwa_studio_package_v1"
+    /// 角色工坊全量备份格式标识。
     static let formatNuwaFullBackupV1 = "nuwa_studio_full_backup_v1"
 
+    /// 将全部创作项目组、角色卡（含双轨记忆）与按组归类的世界书词条序列化为格式化 JSON 备份文本。
     static func exportAllStudioDataJson(
         groups: [CreationGroup],
         characters: [CharacterCard],
@@ -76,6 +81,7 @@ enum StudioPackageCodec {
         return serializePrettyJson(root)
     }
 
+    /// 将单个创作项目组及其关联角色卡与世界书序列化为 `nuwa_studio_package_v1` JSON 字符串。
     static func exportProjectPackageJson(
         group: CreationGroup,
         characters: [CharacterCard],
@@ -136,6 +142,7 @@ enum StudioPackageCodec {
         return serializePrettyJson(root)
     }
 
+    /// 自动识别并解析裸词条数组、SillyTavern World Info、Nuwa 工坊单项目包/全量备份或单张 SillyTavern 角色卡 JSON；格式不匹配或为空时返回 `nil`。
     static func importProjectOrWorldbookJson(
         _ rawJson: String,
         targetGroupId: String? = nil
@@ -159,7 +166,8 @@ enum StudioPackageCodec {
             let gid = targetGroupId ?? UUID().uuidString
             let entries = parseFlexibleLoreArray(arr, groupId: gid, now: now)
             guard !entries.isEmpty else { return nil }
-            return StudioPackagePayload(group: nil, groups: [], characters: [], worldbook: entries, sourceFormat: "lore_array")
+            let group = targetGroupId == nil ? CreationGroup(id: gid, name: "导入的世界书项目") : nil
+            return StudioPackagePayload(group: group, worldbook: entries, sourceFormat: "lore_array")
         }
 
         guard let root = parsedAny as? [String: Any] else { return nil }

@@ -1,3 +1,19 @@
+/**
+ * @fileoverview 地理位置静态字典数据：中国省市行政区划代码表、ISO 3166-1 地区代码全集与标准名称覆盖表。
+ *
+ * 模块职责：
+ * - 提供省级（`provinceNames`）与地市级（`cityNames`）六位数字代码到中文名称的静态映射；
+ * - 提供支持的全部两位大写国家/地区代码数组 `regionCodes` 及特定地区固定中英文译名 `regionNameOverrides`。
+ *
+ * 调用链与依赖：
+ * - 上游：`./location.ts`；
+ * - 下游：无外部依赖（纯静态常量表）。
+ *
+ * 核心约束：
+ * - 省市代码前两位须严格对齐（用于 `location.ts` 前缀聚合下辖城市），修改代码映射时须保持层级前缀不变量。
+ */
+
+/** 中国省级行政区划六位代码到标准中文名称映射表。 */
 export const provinceNames: Record<string, string> = {
   '110000': '北京市',
   '120000': '天津市',
@@ -35,6 +51,7 @@ export const provinceNames: Record<string, string> = {
   '820000': '澳门特别行政区',
 }
 
+/** 中国地级市/自治州/直辖区县六位代码到标准中文名称映射表。 */
 export const cityNames: Record<string, string> = {
   '110100': '北京市',
   '120100': '天津市',
@@ -430,6 +447,7 @@ export const cityNames: Record<string, string> = {
   '712800': '连江县',
 }
 
+/** 支持选择的 ISO 3166-1 alpha-2 两位国家与地区代码集合。 */
 export const regionCodes: string[] =
   'AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW'.split(
     ' '

@@ -1,3 +1,11 @@
+/**
+ * 模块职责：可复现地拉取、校验、打补丁并交叉构建 HarmonyOS 端侧离线英文流式语音识别依赖包（`sherpa_onnx-2.0.2.har` 含 `arm64-v8a`/`x86_64` 原生库）及 HuggingFace Streaming Zipformer 20M 模型资源。
+ * 调用链与依赖：构建期独立运行（需 Node 22.2+、`curl`、`tar` 及 HarmonyOS `command-line-tools` 中的 `ohpm` 与 `hvigorw`）；产物原子发布至 `harmony/vendor/sherpa_onnx-2.0.2.har` 与 `entry/src/main/resources/rawfile/en-model/*`，供端侧 `HarmonyOfflineEnglish` 离线听写模块加载。
+ * 核心约束：
+ * 1. 供应链强校验：所有上游源码包、预编译 `.so` 动态库与 4 个 ONNX/词表文件均锁定精确 Commit、字节大小与 SHA-256 摘要，强制 `curl --proto =https` 下载且校验通过后才经同目录临时文件原子重命名落盘。
+ * 2. 原生桥接安全校验：注入 HarmonyOS N-API `byte_length` 补丁与离线 CMake `INSTALL_RPATH "$ORIGIN"`，打包后对生成的 HAR 执行 Gzip 归一化并逐段解析 64 位 ELF Program Header / `PT_DYNAMIC`，验证架构机器码、`DT_NEEDED` 依赖完整且运行期搜索路径严禁脱离 `$ORIGIN`。
+ * 3. 构建缓存键同时绑定 SDK 身份信息、宿主平台与本脚本自身全文 SHA-256，本脚本任何改动（含注释）均会触发新的隔离缓存目录。
+ */
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -68,6 +76,7 @@ const modelSources = [
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex')
 
+/** 校验本地文件是否存在、为普通文件且字节长度与 SHA-256 摘要同锁定值完全一致。 */
 async function hashMatches(path, digest, size) {
   try {
     const info = await stat(path)
@@ -78,7 +87,7 @@ async function hashMatches(path, digest, size) {
   }
 }
 
-// Publish each verified file with a rename in the destination directory, including on Windows.
+/** 在目标同级目录创建随机 `.part` 临时文件执行写入准备，成功后原子重命名发布，异常时强制清理残留。 */
 async function atomicFile(path, prepare) {
   await mkdir(dirname(path), { recursive: true })
   const temporary = path + '.' + randomUUID() + '.part'
@@ -90,6 +99,7 @@ async function atomicFile(path, prepare) {
   }
 }
 
+/** 命中缓存或使用强制 HTTPS 的 `curl` 下载锁定资源，并严格核验文件大小与 SHA-256。 */
 async function fetchInput(input) {
   const local = join(cache, 'downloads', input.name)
   if (await hashMatches(local, input.sha256, input.size)) return local
@@ -110,6 +120,7 @@ function tarMember(archive, member) {
   return execFileSync('tar', ['-xOf', archive, member], { maxBuffer: maxTarBytes })
 }
 
+/** 从环境变量候选路径中探测并返回包含 `sdk-pkg.json`、`ohpm` 与 `hvigorw` 的 HarmonyOS 命令行工具链位置。 */
 async function findCli() {
   const candidates = [
     process.env.NUWA_HARMONY_CLI,
@@ -134,8 +145,7 @@ async function findCli() {
   throw new Error('Set NUWA_HARMONY_CLI to the HarmonyOS command-line-tools directory, or initialize its SDK environment')
 }
 
-// The official N-API patch gives HarmonyOS the byte-length output pointer it requires.
-// The source archive is outside Git, so apply the exact hunk even inside a Nuwa worktree.
+/** 向隔离工作区内的 `node-addon-api` 头文件精确应用一次 HarmonyOS `napi_get_arraybuffer_info` 字节长度输出指针补丁。 */
 async function patchAddon(project, addonDir) {
   const patch = await readFile(join(project, 'sherpa_onnx', 'src', 'main', 'cpp', 'my-patch.diff'), 'utf8')
   const oldLine = '  napi_status status = napi_get_arraybuffer_info(_env, _value, &data, nullptr);'
@@ -152,6 +162,7 @@ async function patchAddon(project, addonDir) {
   await writeFile(header, source.replace(oldLine, newLines.join('\n')))
 }
 
+/** 校验 Hvigor 产出的 HAR Gzip 数据（兼容非标头部回退裸流 CRC32/长度核验）并重封装为 OHPM 流式解压兼容的 level-0 Gzip。 */
 function normalizeHar(gzip) {
   let tar
   try {
@@ -174,6 +185,7 @@ function normalizeHar(gzip) {
   return normalized
 }
 
+/** 直接解析无节头（stripped）64 位 ELF 动态库的 Program Header 与动态段，校验 CPU 架构、`$ORIGIN` 相对 RPATH 及必需 `.so` 依赖项。 */
 function verifyBridge(elf, { abi, machine, libs }) {
   const invalid = (reason) => new Error('Invalid native bridge for ' + abi + ': ' + reason)
   if (elf.length < 64 || !elf.subarray(0, 7).equals(Buffer.from([127, 69, 76, 70, 2, 1, 1])) ||
@@ -248,6 +260,7 @@ function verifyBridge(elf, { abi, machine, libs }) {
   }
 }
 
+/** 核验最终 HAR 归档内的 `oh-package.json5` 元数据、各 ABI 预编译核心库 SHA-256 以及自编译 N-API 桥接库 ELF 合法性。 */
 function verifyHar(archive) {
   const manifest = JSON.parse(tarMember(archive, 'package/oh-package.json5'))
   if (manifest.name !== 'sherpa_onnx' || manifest.version !== version) {
@@ -263,6 +276,7 @@ function verifyHar(archive) {
   }
 }
 
+/** 在系统临时目录组装离线 SherpaOnnxHar 工程，执行 `ohpm install` 与 `hvigorw assembleHar` 并输出经校验的规范化 HAR 包。 */
 async function buildHar(cli, archiveOutput, inputs) {
   // The Windows SDK's CMake TryCompile nests object directories deeply.
   const buildRoot = resolve(tmpdir())
@@ -344,6 +358,7 @@ async function buildHar(cli, archiveOutput, inputs) {
   }
 }
 
+/** 准备离线英文语音识别模型与 `sherpa_onnx` HAR 包的主入口流程。 */
 async function main() {
   if (typeof zlib.crc32 !== 'function') throw new Error('Node.js 22.2 or later is required')
   const cli = await findCli()

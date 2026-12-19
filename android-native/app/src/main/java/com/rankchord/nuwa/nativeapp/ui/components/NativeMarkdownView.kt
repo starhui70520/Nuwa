@@ -11,6 +11,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.TextPaint
+import android.text.method.LinkMovementMethod
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
@@ -20,9 +22,11 @@ import android.text.style.StyleSpan
 import android.text.style.SubscriptSpan
 import android.text.style.SuperscriptSpan
 import android.text.style.TypefaceSpan
+import android.text.style.URLSpan
 import android.text.style.UnderlineSpan
 import android.util.TypedValue
 import android.view.MotionEvent
+import android.view.View
 import android.widget.TextView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -53,6 +57,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -71,11 +76,15 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -103,6 +112,24 @@ import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+/**
+ * 模块职责：Nuwa 原生高性能 Markdown 块级/行内解析器、流式前缀增量切分器、纯原生 LaTeX 数学排版转换器、多语言代码语法高亮及双引擎（Compose Text / Classic TextView）视图渲染器。
+ *
+ * 状态流与事件调用链：
+ * - 上游调用方：`ChatTimelineRows`、`LiveReplyRows`、`CharacterMessageRows`、`ReplyProcessView` 调用 [parseMarkdownBlocksCached]、[splitStreamingMarkdownPrefix]、
+ *   [NativeMarkdownView] 与 [RenderNuwaMdBlock]；`TimelineProjection` 在后台线程预热 [parseMarkdownBlocksCached]；低内存时调用 [trimMarkdownMemoryCaches]。
+ * - 下游依赖：共享 [MarkdownDelimiters] 处理数学公式块与嵌套括号链接边界，使用 `NuwaSystemThemeFonts` 直连系统字重渲染。
+ *
+ * UI线程与内存/帧率性能约束：
+ * - 字符预算有界 LRU 缓存（`NuwaMemCache`）：块级 AST（上限 32 万字符）、行内富文本（上限 24 万字符）与代码高亮（上限 12 万字符）均按字符总权重淘汰，
+ *   超长文本（>64K 块 / >16K 代码）自动绕过缓存，杜绝 10 万字长篇小说撑爆 Java 堆内存。
+ * - O(1) 尾部流式增量切分（[splitStreamingMarkdownPrefix]）：将流式增长中的回复在顶层安全空行处切分为不可变 `stablePrefix` 与极短的 `activeTail`，
+ *   历史已完成段落仅解析一次，每帧仅重解析与渐显末尾百余字活跃块，结合 210ms 逐波淡入（`StreamingRevealWave`）实现 120fps 丝滑吐字。
+ * - 双渲染管线兼容：默认走纯 Compose Skia `Text` + `InlineTextContent` 角标气泡；若用户开启系统主题字体兼容开关（`LocalUseClassicTextView`），
+ *   无缝切换至 [ClassicAndroidText]（`SpannableStringBuilder` + 自定义 `CitationBubbleSpan` 触控命中检测）。
+ */
+
+/** 将指定纯文本写入系统剪贴板。 */
 fun copyToClipboard(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     cm.setPrimaryClip(ClipData.newPlainText("Nuwa", text))
@@ -191,6 +218,7 @@ internal fun splitMarkdownSegments(raw: String): List<MdSegment> {
 
 // MARK: - Rich Block Markdown Parser (Headings, Lists, Blockquotes, Tables, Code, Block LaTeX, HR)
 
+/** 不可变块级 Markdown 语法树节点（涵盖标题、段落、引用块、列表项、围栏代码、块级 LaTeX、GFM 表格与水平分割线），供 `LazyColumn` 按 `typeTag` 复用槽位。 */
 @Immutable
 sealed class NuwaMdBlock {
     abstract val typeTag: String
@@ -300,6 +328,7 @@ private val codeHighlightCache = NuwaMemCache<String, AnnotatedString>(
     weightOf = { k, _ -> k.length },
 )
 
+/** 按需收缩或彻底清空进程级 Markdown 块解析、行内富文本与代码语法高亮三组内存缓存。 */
 fun trimMarkdownMemoryCaches(aggressive: Boolean) {
     if (aggressive) {
         markdownBlocksCache.clear()
@@ -312,6 +341,7 @@ fun trimMarkdownMemoryCaches(aggressive: Boolean) {
     }
 }
 
+/** 带线程安全字符权重 LRU 缓存的块级 Markdown 解析入口（超过 64,000 字符的超长文档不入缓存直接解析）。 */
 fun parseMarkdownBlocksCached(rawInput: String): List<NuwaMdBlock> {
     if (rawInput.isEmpty()) return emptyList()
     if (rawInput.length <= 64_000) {
@@ -337,7 +367,7 @@ fun splitStreamingMarkdownPrefix(raw: String): Pair<String, String> {
     var inCode = false
     var fenceChar = ' '
     var fenceLen = 0
-    var inDisplayMath = false
+    var displayCloser: String? = null
     var lastSafeSplit = 0
 
     while (i < n) {
@@ -354,7 +384,7 @@ fun splitStreamingMarkdownPrefix(raw: String): Pair<String, String> {
 
         if (s == e) {
             // Blank line: safe split boundary if outside code fence & display math and next line isn't a table row
-            if (!inCode && !inDisplayMath && nextLineStart < n) {
+            if (!inCode && displayCloser == null && nextLineStart < n) {
                 var ns = nextLineStart
                 while (ns < n && (raw[ns] == ' ' || raw[ns] == '\t')) ns += 1
                 if (ns < n && raw[ns] != '|') {
@@ -366,7 +396,7 @@ fun splitStreamingMarkdownPrefix(raw: String): Pair<String, String> {
         }
 
         val firstCh = raw[s]
-        if (!inCode && !inDisplayMath && (firstCh == '`' || firstCh == '~')) {
+        if (!inCode && displayCloser == null && (firstCh == '`' || firstCh == '~')) {
             var count = 0
             while (s + count < e && raw[s + count] == firstCh) count += 1
             if (count >= 3) {
@@ -393,22 +423,7 @@ fun splitStreamingMarkdownPrefix(raw: String): Pair<String, String> {
         }
 
         if (!inCode) {
-            val trimmedLen = e - s
-            if (!inDisplayMath) {
-                if (trimmedLen >= 2 && raw[s] == '$' && raw[s + 1] == '$') {
-                    val closesSameLine = trimmedLen >= 4 && raw[e - 2] == '$' && raw[e - 1] == '$'
-                    if (!closesSameLine) inDisplayMath = true
-                } else if (trimmedLen >= 2 && raw[s] == '\\' && raw[s + 1] == '[') {
-                    val closesSameLine = trimmedLen >= 4 && raw[e - 2] == '\\' && raw[e - 1] == ']'
-                    if (!closesSameLine) inDisplayMath = true
-                }
-            } else {
-                if ((trimmedLen >= 2 && raw[e - 2] == '$' && raw[e - 1] == '$') ||
-                    (trimmedLen >= 2 && raw[e - 2] == '\\' && raw[e - 1] == ']')
-                ) {
-                    inDisplayMath = false
-                }
-            }
+            displayCloser = MarkdownDelimiters.remainingMath(raw, s, e, displayCloser)
         }
 
         i = nextLineStart
@@ -484,7 +499,7 @@ internal fun cleanCitationTags(raw: String): String =
 internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
     if (rawInput.isEmpty()) return emptyList()
     val cleaned = rawInput.replace("\r\n", "\n").replace('\r', '\n')
-    val lines = cleaned.split('\n')
+    val lines = cleaned.split('\n').toMutableList()
     val result = mutableListOf<NuwaMdBlock>()
     val paraBuf = mutableListOf<String>()
 
@@ -541,37 +556,27 @@ internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
             }
         }
 
-        // Block math $$...$$ or \[...\]
-        if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
-            val isBracket = trimmed.startsWith("\\[")
-            val openTok = if (isBracket) "\\[" else "$$"
-            val closeTok = if (isBracket) "\\]" else "$$"
-            val rest = trimmed.removePrefix(openTok)
-            if (rest.contains(closeTok) && rest.trim().isNotEmpty()) {
-                flushPara()
-                val formula = rest.substringBefore(closeTok).trim()
-                result.add(NuwaMdBlock.MathBlock(formula))
-                i += 1
-                continue
-            } else {
-                flushPara()
-                val mathBuf = mutableListOf<String>()
-                if (rest.isNotBlank()) mathBuf.add(rest)
-                i += 1
-                while (i < lines.size) {
-                    val cur = lines[i]
-                    if (cur.trim().endsWith(closeTok)) {
-                        val before = cur.trim().removeSuffix(closeTok)
-                        if (before.isNotBlank()) mathBuf.add(before)
-                        i += 1
-                        break
-                    }
-                    mathBuf.add(cur)
-                    i += 1
+        val closer = MarkdownDelimiters.mathCloser(trimmed, 0, trimmed.length)
+        if (closer != null) {
+            flushPara()
+            val mathBuf = mutableListOf<String>()
+            var current = trimmed.substring(2)
+            while (true) {
+                val close = MarkdownDelimiters.mathEnd(current, 0, current.length, closer)
+                if (close >= 0) {
+                    mathBuf.add(current.substring(0, close))
+                    val suffix = current.substring(close + closer.length).trimStart()
+                    // Reparse the part after the delimiter so even an adjacent block survives.
+                    if (suffix.isEmpty()) i++ else lines[i] = suffix
+                    break
                 }
-                result.add(NuwaMdBlock.MathBlock(mathBuf.joinToString("\n").trim()))
-                continue
+                mathBuf.add(current)
+                i++
+                if (i == lines.size) break
+                current = lines[i]
             }
+            result.add(NuwaMdBlock.MathBlock(mathBuf.joinToString("\n").trim()))
+            continue
         }
 
         // Horizontal rule
@@ -582,10 +587,10 @@ internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
             continue
         }
 
-        // ATX Heading (# to ####)
+        // ATX Heading (# to ######)
         if (trimmed.startsWith("#")) {
             val level = trimmed.takeWhile { it == '#' }.length
-            if (level in 1..4 && trimmed.length > level && trimmed[level] == ' ') {
+            if (level in 1..6 && trimmed.length > level && trimmed[level] in " \t") {
                 flushPara()
                 result.add(NuwaMdBlock.Heading(level, trimmed.substring(level + 1).trim()))
                 i += 1
@@ -747,16 +752,12 @@ internal fun parseInlineParts(text: String): List<InlinePart> {
         if (c == '[') {
             val closeBracket = text.indexOf(']', i + 1)
             if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
-                val closeParen = text.indexOf(')', closeBracket + 2)
-                if (closeParen > closeBracket + 2) {
-                    val label = text.substring(i + 1, closeBracket)
-                    val url = text.substring(closeBracket + 2, closeParen).trim()
-                    if (url.startsWith("http://") || url.startsWith("https://")) {
-                        flushPlain()
-                        out.add(InlinePart.Link(label, url))
-                        i = closeParen + 1
-                        continue
-                    }
+                val destination = MarkdownDelimiters.link(text, closeBracket + 2)
+                if (destination != null) {
+                    flushPlain()
+                    out.add(InlinePart.Link(text.substring(i + 1, closeBracket), destination.url))
+                    i = destination.next
+                    continue
                 }
             }
         }
@@ -788,6 +789,10 @@ internal fun parseInlineParts(text: String): List<InlinePart> {
 
 // MARK: - Native LaTeX Pretty-Renderer (Greek, Operators, Fractions, Sqrt, Sup/Sub, Colorbox)
 
+/**
+ * 纯原生零 WebView 开销的 LaTeX 数学公式美化转换器：
+ * 支持希腊字母、微积分/集合/逻辑算子、`cases` 分段函数花括号、`pmatrix`/`bmatrix`/`array` 矩阵排版、多层嵌套分式/根式、上下标 Unicode 映射及 `\colorbox`/`\fcolorbox` 高亮卡片提取。
+ */
 object LatexFormatter {
     private val SYMBOLS = mapOf(
         "alpha" to "α", "beta" to "β", "gamma" to "γ", "delta" to "δ", "epsilon" to "ε", "varepsilon" to "ε",
@@ -1000,9 +1005,34 @@ private class ClassicTextState(
     var bold: Boolean? = null,
     var maxLines: Int = -1,
     var selectable: Boolean? = null,
+    var hasLinks: Boolean? = null,
     var onCitationClick: ((Int) -> Unit)? = null,
+    var onOpenUrl: ((String) -> Unit)? = null,
 )
 
+/** 经典原生 `TextView` 模式下的安全 Markdown 超链接 Span：仅放行通过 [MarkdownDelimiters.sanitizeSafeUrl] 校验的 URL 并优先分发给视图绑定的 `onOpenUrl` 回调。 */
+internal class SafeMarkdownUrlSpan(
+    url: String,
+    private val linkColorArgb: Int,
+) : URLSpan(url) {
+    override fun updateDrawState(ds: TextPaint) {
+        super.updateDrawState(ds)
+        ds.color = linkColorArgb
+        ds.isUnderlineText = true
+    }
+
+    override fun onClick(widget: View) {
+        val safe = MarkdownDelimiters.sanitizeSafeUrl(url) ?: return
+        val handler = (widget.tag as? ClassicTextState)?.onOpenUrl
+        if (handler != null) {
+            handler(safe)
+            return
+        }
+        super.onClick(widget)
+    }
+}
+
+/** 基于原生 `android.widget.TextView` 封装的富文本组件（用于深度定制 ROM 字体兼容模式，通过 `ClassicTextState` 脏字段比对避免无效 `setText` 重排，并支持引用气泡角标与行内超链接点击分发）。 */
 @Composable
 fun ClassicAndroidText(
     text: CharSequence,
@@ -1014,6 +1044,7 @@ fun ClassicAndroidText(
     maxLines: Int = Int.MAX_VALUE,
     lineSpacingMultiplier: Float = 1.56f,
     onCitationClick: ((Int) -> Unit)? = null,
+    onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val scale = LocalNuwaFontScale.current
     val argb = color.toArgb()
@@ -1025,7 +1056,7 @@ fun ClassicAndroidText(
                 setTypeface(Typeface.DEFAULT, if (bold) Typeface.BOLD else Typeface.NORMAL)
                 includeFontPadding = false
                 setLineSpacing(0f, lineSpacingMultiplier)
-                applySelectableMode(this, selectable)
+                applySelectableMode(this, selectable, hasLinks = false)
                 if (maxLines < Int.MAX_VALUE) {
                     this.maxLines = maxLines
                     ellipsize = android.text.TextUtils.TruncateAt.END
@@ -1035,13 +1066,16 @@ fun ClassicAndroidText(
                     lineSpacing = lineSpacingMultiplier,
                     maxLines = maxLines,
                     selectable = selectable,
+                    hasLinks = false,
                     onCitationClick = onCitationClick,
+                    onOpenUrl = onOpenUrl,
                 )
             }
         },
         update = { tv ->
             val st = (tv.tag as? ClassicTextState) ?: ClassicTextState().also { tv.tag = it }
             st.onCitationClick = onCitationClick
+            st.onOpenUrl = onOpenUrl
             if (st.bold != bold) {
                 st.bold = bold
                 tv.setTypeface(Typeface.DEFAULT, if (bold) Typeface.BOLD else Typeface.NORMAL)
@@ -1068,9 +1102,12 @@ fun ClassicAndroidText(
                     tv.ellipsize = null
                 }
             }
-            if (st.selectable != selectable) {
+            val hasLinkSpans = text is Spanned &&
+                text.getSpans(0, text.length, URLSpan::class.java).isNotEmpty()
+            if (st.selectable != selectable || st.hasLinks != hasLinkSpans) {
                 st.selectable = selectable
-                applySelectableMode(tv, selectable)
+                st.hasLinks = hasLinkSpans
+                applySelectableMode(tv, selectable, hasLinks = hasLinkSpans)
             }
             if (st.textRef !== text && (text is Spanned || tv.text.toString() != text.toString())) {
                 st.textRef = text
@@ -1117,15 +1154,27 @@ fun ClassicAndroidText(
     )
 }
 
-private fun applySelectableMode(tv: TextView, selectable: Boolean) {
-    tv.setTextIsSelectable(selectable)
-    if (!selectable) {
+private fun applySelectableMode(tv: TextView, selectable: Boolean, hasLinks: Boolean = false) {
+    if (selectable) {
+        tv.setTextIsSelectable(true)
+        if (hasLinks) {
+            tv.linksClickable = true
+        }
+    } else if (hasLinks) {
+        tv.setTextIsSelectable(false)
+        tv.linksClickable = true
+        tv.movementMethod = LinkMovementMethod.getInstance()
+        tv.isLongClickable = false
+    } else {
+        tv.movementMethod = null
+        tv.setTextIsSelectable(false)
         tv.isClickable = false
         tv.isLongClickable = false
         tv.isFocusable = false
     }
 }
 
+/** 根据 `LocalUseClassicTextView` 自动在原生 Compose `Text` 与 [ClassicAndroidText] 之间切换的自适应纯文本组件。 */
 @Composable
 fun AdaptiveNuwaText(
     text: String,
@@ -1169,6 +1218,7 @@ fun AdaptiveNuwaText(
 
 // MARK: - Complete Nuwa Markdown Message View
 
+/** 完整多块 Markdown 消息视图（适合思考片段、折叠卡片或短文本整体渲染，底部可选附带引用来源横滑胶囊条）。 */
 @Composable
 fun NativeMarkdownView(
     markdown: String,
@@ -1197,6 +1247,7 @@ fun NativeMarkdownView(
                     baseTextSizeSp = baseTextSizeSp,
                     textColor = textColor,
                     selectable = selectable,
+                    onOpenUrl = onOpenUrl,
                 )
             }
         }
@@ -1212,6 +1263,7 @@ fun NativeMarkdownView(
     }
 }
 
+/** 渲染单个 [NuwaMdBlock] 块级节点（可直接作为外层聊天时间线 `LazyColumn` 的独立虚拟化子行渲染超长回复）。 */
 @Composable
 fun RenderNuwaMdBlock(
     block: NuwaMdBlock,
@@ -1222,6 +1274,7 @@ fun RenderNuwaMdBlock(
     isStreamingTail: Boolean = false,
     validCitationCount: Int = 0,
     onCitationClick: ((Int) -> Unit)? = null,
+    onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val palette = LocalNuwaPalette.current
     when (block) {
@@ -1242,6 +1295,7 @@ fun RenderNuwaMdBlock(
                 streamingFade = isStreamingTail,
                 validCitationCount = validCitationCount,
                 onCitationClick = onCitationClick,
+                onOpenUrl = onOpenUrl,
             )
         }
 
@@ -1255,6 +1309,7 @@ fun RenderNuwaMdBlock(
                 streamingFade = isStreamingTail,
                 validCitationCount = validCitationCount,
                 onCitationClick = onCitationClick,
+                onOpenUrl = onOpenUrl,
             )
         }
 
@@ -1292,6 +1347,7 @@ fun RenderNuwaMdBlock(
                     streamingFade = isStreamingTail,
                     validCitationCount = validCitationCount,
                     onCitationClick = onCitationClick,
+                    onOpenUrl = onOpenUrl,
                 )
             }
         }
@@ -1320,6 +1376,7 @@ fun RenderNuwaMdBlock(
                     streamingFade = isStreamingTail,
                     validCitationCount = validCitationCount,
                     onCitationClick = onCitationClick,
+                    onOpenUrl = onOpenUrl,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1351,6 +1408,7 @@ fun RenderNuwaMdBlock(
                 selectable = selectable,
                 validCitationCount = validCitationCount,
                 onCitationClick = onCitationClick,
+                onOpenUrl = onOpenUrl,
             )
         }
 
@@ -1375,11 +1433,25 @@ internal fun InlineMarkdownText(
     streamingFade: Boolean = false,
     validCitationCount: Int = 0,
     onCitationClick: ((Int) -> Unit)? = null,
+    onOpenUrl: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
     val context = LocalContext.current
+    val fallbackUriHandler = LocalUriHandler.current
+    val safeUriHandler = remember(onOpenUrl, fallbackUriHandler) {
+        object : UriHandler {
+            override fun openUri(uri: String) {
+                val safe = MarkdownDelimiters.sanitizeSafeUrl(uri) ?: return
+                if (onOpenUrl != null) {
+                    onOpenUrl(safe)
+                } else {
+                    runCatching { fallbackUriHandler.openUri(safe) }
+                }
+            }
+        }
+    }
     val effectiveLineHeightMult = if (classicUi) 1.75f else 1.62f
     val effectiveStreamingFade = streamingFade && !classicUi
     if (useClassicTextView) {
@@ -1396,6 +1468,7 @@ internal fun InlineMarkdownText(
             selectable = selectable,
             lineSpacingMultiplier = if (classicUi) 1.64f else 1.56f,
             onCitationClick = onCitationClick,
+            onOpenUrl = onOpenUrl,
         )
     } else if (effectiveStreamingFade) {
         val built = remember(raw, palette.isDark, bold, validCitationCount) {
@@ -1468,26 +1541,9 @@ internal fun InlineMarkdownText(
             }
         }
 
-        Text(
-            text = displayText,
-            inlineContent = inlineContentMap,
-            modifier = modifier.fillMaxWidth(),
-            color = textColor,
-            fontSize = baseTextSizeSp.sp,
-            lineHeight = (baseTextSizeSp * effectiveLineHeightMult).sp,
-            fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
-            fontFamily = if (bold) NuwaSystemThemeFonts.bold else NuwaSystemThemeFonts.regular,
-        )
-    } else {
-        val built = remember(raw, palette.isDark, bold, validCitationCount) {
-            buildInlineAnnotatedWithCitations(raw, palette, bold, validCitationCount, useCache = true)
-        }
-        val inlineContentMap = remember(built.citationNumbers, palette.isDark, classicUi, onCitationClick) {
-            buildCitationInlineContentMap(built.citationNumbers, palette, classicUi, onCitationClick)
-        }
-        val textNode: @Composable () -> Unit = {
+        CompositionLocalProvider(LocalUriHandler provides safeUriHandler) {
             Text(
-                text = built.annotated,
+                text = displayText,
                 inlineContent = inlineContentMap,
                 modifier = modifier.fillMaxWidth(),
                 color = textColor,
@@ -1496,6 +1552,27 @@ internal fun InlineMarkdownText(
                 fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
                 fontFamily = if (bold) NuwaSystemThemeFonts.bold else NuwaSystemThemeFonts.regular,
             )
+        }
+    } else {
+        val built = remember(raw, palette.isDark, bold, validCitationCount) {
+            buildInlineAnnotatedWithCitations(raw, palette, bold, validCitationCount, useCache = true)
+        }
+        val inlineContentMap = remember(built.citationNumbers, palette.isDark, classicUi, onCitationClick) {
+            buildCitationInlineContentMap(built.citationNumbers, palette, classicUi, onCitationClick)
+        }
+        val textNode: @Composable () -> Unit = {
+            CompositionLocalProvider(LocalUriHandler provides safeUriHandler) {
+                Text(
+                    text = built.annotated,
+                    inlineContent = inlineContentMap,
+                    modifier = modifier.fillMaxWidth(),
+                    color = textColor,
+                    fontSize = baseTextSizeSp.sp,
+                    lineHeight = (baseTextSizeSp * effectiveLineHeightMult).sp,
+                    fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
+                    fontFamily = if (bold) NuwaSystemThemeFonts.bold else NuwaSystemThemeFonts.regular,
+                )
+            }
         }
         if (selectable) SelectionContainer { textNode() } else textNode()
     }
@@ -1675,6 +1752,7 @@ private fun MarkdownTableView(
     selectable: Boolean = false,
     validCitationCount: Int = 0,
     onCitationClick: ((Int) -> Unit)? = null,
+    onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
@@ -1710,6 +1788,7 @@ private fun MarkdownTableView(
                                 selectable = selectable,
                                 validCitationCount = validCitationCount,
                                 onCitationClick = onCitationClick,
+                                onOpenUrl = onOpenUrl,
                             )
                         }
                     }
@@ -1736,6 +1815,7 @@ private fun MarkdownTableView(
                                     selectable = selectable,
                                     validCitationCount = validCitationCount,
                                     onCitationClick = onCitationClick,
+                                    onOpenUrl = onOpenUrl,
                                 )
                             }
                         }
@@ -1773,6 +1853,7 @@ private fun MarkdownTableView(
                             selectable = selectable,
                             validCitationCount = validCitationCount,
                             onCitationClick = onCitationClick,
+                            onOpenUrl = onOpenUrl,
                         )
                     }
                 }
@@ -1795,6 +1876,7 @@ private fun MarkdownTableView(
                                 selectable = selectable,
                                 validCitationCount = validCitationCount,
                                 onCitationClick = onCitationClick,
+                                onOpenUrl = onOpenUrl,
                             )
                         }
                     }
@@ -1804,6 +1886,7 @@ private fun MarkdownTableView(
     }
 }
 
+/** 消息底部的横向可滚动引用链接胶囊条。 */
 @Composable
 fun CitationChipsStrip(
     citations: List<TextCitation>,
@@ -2093,8 +2176,13 @@ private fun buildInlineSpanned(
             )
             is InlinePart.Link -> {
                 sb.append(part.label)
-                sb.setSpan(ForegroundColorSpan(brandArgb), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                sb.setSpan(UnderlineSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                val safeUrl = MarkdownDelimiters.sanitizeSafeUrl(part.url)
+                if (safeUrl != null && sb.length > start) {
+                    sb.setSpan(SafeMarkdownUrlSpan(safeUrl, brandArgb), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else if (sb.length > start) {
+                    sb.setSpan(ForegroundColorSpan(brandArgb), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(UnderlineSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
             }
         }
     }
@@ -2203,7 +2291,20 @@ private fun buildInlineAnnotatedWithCitations(
                 )
                 is InlinePart.Link -> {
                     append(part.label)
-                    addStyle(SpanStyle(color = palette.brandText, textDecoration = TextDecoration.Underline), start, length)
+                    val linkStyle = SpanStyle(color = palette.brandText, textDecoration = TextDecoration.Underline)
+                    val safeUrl = MarkdownDelimiters.sanitizeSafeUrl(part.url)
+                    if (safeUrl != null && length > start) {
+                        addLink(
+                            LinkAnnotation.Url(
+                                url = safeUrl,
+                                styles = TextLinkStyles(style = linkStyle),
+                            ),
+                            start,
+                            length,
+                        )
+                    } else if (length > start) {
+                        addStyle(linkStyle, start, length)
+                    }
                 }
             }
         }

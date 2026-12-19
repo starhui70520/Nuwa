@@ -1,3 +1,15 @@
+/**
+ * @file MobileHeader.tsx
+ * @description 移动端极简对称顶部导航栏组件（模块职责：左置侧边栏抽屉呼出按钮，中置带上下文四色压力状态点的会话标题/设置胶囊，右置一键新建对话按钮）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`Welcome.tsx`（无活动会话首页）与 `SessionView.tsx`（活动会话页，传入标题与双击回顶回调）。
+ * - 下游依赖：`openMobileSider`（`mobileSiderState.ts`）、`newChat` / `useChatStore`、`getSessionPressureLevel` / `SessionSettingsModal`（`ContextStatus.tsx`）与 `icons`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 单双击手势消歧：当存在 `onTitleDoubleTap`（活动会话页）时，中心胶囊采用 260ms 时间窗区分单击（打开 `SessionSettingsModal`）与双击（触发 `MessageList` 快速回到首条消息）；组件卸载时清理挂起定时器防内存泄漏。
+ * - 压缩脉动反馈：后台正在执行上下文压缩（`compacting === true`）时，标题左侧压力圆点附加呼吸闪烁类名 `statusDotPulsing`。
+ */
 import clsx from 'clsx'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
@@ -8,6 +20,7 @@ import { openMobileSider } from '../sider/mobileSiderState.js'
 import { getSessionPressureLevel, SessionSettingsModal } from './ContextStatus.js'
 import styles from './MobileHeader.module.css'
 
+/** 区分中心标题胶囊单击（打开设置）与双击（滚回顶部）的判定时间窗口（毫秒） */
 const DOUBLE_TAP_WINDOW_MS = 260
 
 /**

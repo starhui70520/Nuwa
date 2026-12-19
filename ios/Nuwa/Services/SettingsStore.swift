@@ -2,12 +2,22 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// 模块职责：集中管理 iOS 客户端全局偏好设置、三通道鉴权状态（RankChord/RankAI 免费通道、DeepSeek 网页账号、自定义 API Key）、凭据代数隔离、余额刷新调度及自适应视效/字号缩放。
+/// 调用链与依赖：作为核心 `@EnvironmentObject` / `@ObservedObject` 注入全应用视图树（`ChatView`、`SettingsView`、`OnboardingView` 等）及网络/语音/记忆服务；下游依赖 `CredentialVault`、`RankChordRefreshCoordinator`、`ProviderRouting`、`AIClient` 与 `UserDefaults`。
+/// 核心约束：
+/// 1. 主线程单源真值（`@MainActor`）：所有 `@Published` 状态变更均在主 actor 串行执行，敏感 Token / API Key 持久化于 `CredentialVault`（Keychain），普通开关持久化于 `UserDefaults`。
+/// 2. 凭据与账号代数隔离：切换/登出服务商通道必递增 `providerGeneration` 并自动重置外部代付压缩与自动角色记忆授权开关；切换/登出 RankChord 账号必递增 `rankChordGeneration` 并联动 `refreshCoordinator.invalidate()`，阻断在途异步请求跨账号写回。
+/// 3. 自适应性能降级：`effectiveVisualTier` 在 `.auto` 模式下综合设备内存约束（`ChatMemoryBudget.isConstrainedDevice`）、系统低电量模式与辅助功能“降低透明度”动态切换至 `.smooth` 流畅渲染档位。
+
+/// 当前激活的模型鉴权通道模式。
 enum AuthMode: String, Codable {
+    case unselected
     case deepseekAccount = "deepseek-account"
     case rankaiFree = "rankai-free"
     case apiKey = "api-key"
 }
 
+/// 应用界面与提示词语言环境枚举。
 enum AppLocale: String, Codable, CaseIterable, Identifiable {
     case zhCN = "zh-CN"
     case enUS = "en-US"
@@ -21,6 +31,7 @@ enum AppLocale: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 语音朗读（TTS）音色偏好选项。
 enum TtsVoiceOption: String, Codable, CaseIterable, Identifiable {
     case stella
     case tide
@@ -34,6 +45,7 @@ enum TtsVoiceOption: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 线程安全持有并在析构时自动注销 `NotificationCenter` 观察者令牌的辅助容器。
 private final class SettingsNotificationObserverBag: @unchecked Sendable {
     private let lock = NSLock()
     private var tokens: [NSObjectProtocol] = []
@@ -55,10 +67,19 @@ private final class SettingsNotificationObserverBag: @unchecked Sendable {
     }
 }
 
+/// 全局设置、多通道凭据路由与系统环境自适应状态仓库。
 @MainActor
 final class SettingsStore: ObservableObject {
     private enum Keys {
         static let apiKeyAccount = "nuwa_api_key"
+        static let profile = "nuwa_provider_profile_v2"
+        static let account = "nuwa_rc_session_v2"
+        static let accountSignedOut = "nuwa.rcSignedOut"
+        static let accountRecordStored = "nuwa.rcRecordStored"
+        static let providerRecordStored = "nuwa.providerRecordStored"
+        static let legacyFreeNoticeHandled = "nuwa.legacyFreeNoticeHandled"
+        static let providerSignedOut = "nuwa.providerSignedOut"
+        static let deepSeekSignedOut = "nuwa.deepSeekSignedOut"
         static let dshTokenAccount = "nuwa_dsh_token"
         static let rcAccessTokenAccount = "nuwa_rc_access_token"
         static let rcRefreshTokenAccount = "nuwa_rc_refresh_token"
@@ -86,6 +107,9 @@ final class SettingsStore: ObservableObject {
         static let speechEngine = "nuwa.speechEngine"
         static let icloudAutoBackup = "nuwa.icloudAutoBackup"
         static let autoCompactEnabled = "nuwa.autoCompactEnabled"
+        static let allowCompactionImageText = "nuwa.allowCompactionImageText"
+        static let allowExternalCompaction = "nuwa.allowExternalCompaction"
+        static let allowAutomaticCharacterMemory = "nuwa.allowAutomaticCharacterMemory"
         static let location = "nuwa.location"
         static let locale = "nuwa.locale"
         static let themePreference = "nuwa.themePreference"
@@ -96,9 +120,19 @@ final class SettingsStore: ObservableObject {
         static let cachedBalance = "nuwa.cachedBalance"
     }
 
+    let defaults: UserDefaults
+    typealias BalanceLoader = (String, Bool, String, AppLocale) async -> AccountBalance?
+    private let balanceLoader: BalanceLoader
+    private let clearBrowserSession: @MainActor () -> Void
+    private let vault: CredentialVault
+    private var balanceRequest = UUID()
+    @Published private(set) var rankChordGeneration = UUID()
+    @Published private(set) var providerGeneration = UUID()
+    let refreshCoordinator = RankChordRefreshCoordinator()
+
     static let fontSizeOptions: [Double] = [12, 14, 16, 18, 20, 22]
 
-    /// 内置 RankAI 接口配置（免费上下文压缩 + 限时免费 DeepSeek 额度）
+    /// The bundled credential funds sponsored compaction only.
     nonisolated static let rankAIBaseUrl = "https://api.rankai.rankchord.com/v1"
     nonisolated static let rankAIModel = "deepseek-v4.1-flash"
     nonisolated static let rankAIKey = "chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc"
@@ -106,150 +140,125 @@ final class SettingsStore: ObservableObject {
     nonisolated static let rankChordClientId = "nuwa-app"
 
     @Published var authMode: AuthMode {
-        didSet { UserDefaults.standard.set(authMode.rawValue, forKey: Keys.authMode) }
-    }
-
-    @Published var dshToken: String {
-        didSet { KeychainStore.save(dshToken.trimmingCharacters(in: .whitespacesAndNewlines), account: Keys.dshTokenAccount) }
-    }
-
-    @Published var dshAccountLabel: String {
-        didSet { UserDefaults.standard.set(dshAccountLabel, forKey: Keys.dshAccountLabel) }
-    }
-
-    @Published var rcAccessToken: String {
-        didSet { KeychainStore.save(rcAccessToken.trimmingCharacters(in: .whitespacesAndNewlines), account: Keys.rcAccessTokenAccount) }
-    }
-
-    @Published var rcRefreshToken: String {
-        didSet { KeychainStore.save(rcRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines), account: Keys.rcRefreshTokenAccount) }
-    }
-
-    @Published var rcAccessExpiresAt: TimeInterval {
-        didSet { UserDefaults.standard.set(rcAccessExpiresAt, forKey: Keys.rcAccessExpiresAt) }
-    }
-
-    @Published var rcSessionId: String {
-        didSet { UserDefaults.standard.set(rcSessionId, forKey: Keys.rcSessionId) }
-    }
-
-    @Published var rcUser: RankChordAccountUser? {
         didSet {
-            if let rcUser, let data = try? JSONEncoder().encode(rcUser) {
-                UserDefaults.standard.set(data, forKey: Keys.rcUser)
-            } else {
-                UserDefaults.standard.removeObject(forKey: Keys.rcUser)
-            }
+            defaults.set(authMode.rawValue, forKey: Keys.authMode)
+            if oldValue != authMode { invalidateProvider() }
         }
     }
 
-    @Published var rcRankaiApiKey: String {
-        didSet { KeychainStore.save(rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines), account: Keys.rcRankaiApiKeyAccount) }
+    @Published private(set) var dshToken: String
+
+    @Published var dshAccountLabel: String {
+        didSet { defaults.set(dshAccountLabel, forKey: Keys.dshAccountLabel) }
     }
 
-    @Published var rcRankaiKeyId: String {
-        didSet { UserDefaults.standard.set(rcRankaiKeyId, forKey: Keys.rcRankaiKeyId) }
-    }
-
-    @Published var legacyRankAIFreeNotice: Bool = false
-
-    @Published var rcDailyQuotaMode: String {
-        didSet { UserDefaults.standard.set(rcDailyQuotaMode, forKey: Keys.rcDailyQuotaMode) }
-    }
-
+    @Published private(set) var rankChord: RankChordSession
+    var rcAccessToken: String { rankChord.access }
+    var rcRefreshToken: String { rankChord.refresh }
+    var rcAccessExpiresAt: TimeInterval { rankChord.expiresAt }
+    var rcUser: RankChordAccountUser? { rankChord.user }
+    var rcRankaiApiKey: String { rankChord.managedKey }
+    var rcDailyQuotaMode: String { rankChord.quotaMode }
+    @Published private(set) var legacyRankAIFreeNotice: Bool = false
     let rcDeviceId: String
 
-    @Published var apiKey: String {
-        didSet { KeychainStore.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), account: Keys.apiKeyAccount) }
-    }
-
-    @Published var apiProtocol: ApiProtocol {
-        didSet { UserDefaults.standard.set(apiProtocol.rawValue, forKey: Keys.apiProtocol) }
-    }
-
-    @Published var apiBaseUrl: String {
-        didSet { UserDefaults.standard.set(apiBaseUrl, forKey: Keys.apiBaseUrl) }
-    }
-
-    @Published var apiModel: String {
-        didSet { UserDefaults.standard.set(apiModel, forKey: Keys.apiModel) }
-    }
+    @Published private(set) var providerProfile: ProviderProfile
+    var apiKey: String { providerProfile.key }
+    var apiProtocol: ApiProtocol { providerProfile.api }
+    var apiBaseUrl: String { providerProfile.baseURL }
+    var apiModel: String { providerProfile.model }
 
     @Published var migrationPromptHandled: Bool {
-        didSet { UserDefaults.standard.set(migrationPromptHandled, forKey: Keys.migrationPromptHandled) }
+        didSet { defaults.set(migrationPromptHandled, forKey: Keys.migrationPromptHandled) }
     }
 
     @Published var hasUsedOneClickMigration: Bool {
-        didSet { UserDefaults.standard.set(hasUsedOneClickMigration, forKey: Keys.oneClickMigrationUsed) }
+        didSet { defaults.set(hasUsedOneClickMigration, forKey: Keys.oneClickMigrationUsed) }
     }
 
     @Published var showMigrationPrompt: Bool = false
 
     @Published var thinkingEnabled: Bool {
-        didSet { UserDefaults.standard.set(thinkingEnabled, forKey: Keys.thinkingEnabled) }
+        didSet { defaults.set(thinkingEnabled, forKey: Keys.thinkingEnabled) }
     }
 
     @Published var searchEnabled: Bool {
-        didSet { UserDefaults.standard.set(searchEnabled, forKey: Keys.searchEnabled) }
+        didSet { defaults.set(searchEnabled, forKey: Keys.searchEnabled) }
     }
 
     @Published var ttsMuted: Bool {
-        didSet { UserDefaults.standard.set(ttsMuted, forKey: Keys.ttsMuted) }
+        didSet { defaults.set(ttsMuted, forKey: Keys.ttsMuted) }
     }
     @Published var hapticFeedbackEnabled: Bool {
-        didSet { UserDefaults.standard.set(hapticFeedbackEnabled, forKey: Keys.hapticFeedbackEnabled) }
+        didSet { defaults.set(hapticFeedbackEnabled, forKey: Keys.hapticFeedbackEnabled) }
     }
 
     @Published var alwaysExpandThinking: Bool {
-        didSet { UserDefaults.standard.set(alwaysExpandThinking, forKey: Keys.alwaysExpandThinking) }
+        didSet { defaults.set(alwaysExpandThinking, forKey: Keys.alwaysExpandThinking) }
     }
 
     @Published var pullUpNewChatEnabled: Bool {
-        didSet { UserDefaults.standard.set(pullUpNewChatEnabled, forKey: Keys.pullUpNewChatEnabled) }
+        didSet { defaults.set(pullUpNewChatEnabled, forKey: Keys.pullUpNewChatEnabled) }
     }
 
     @Published var ttsVoice: TtsVoiceOption {
-        didSet { UserDefaults.standard.set(ttsVoice.rawValue, forKey: Keys.ttsVoice) }
+        didSet { defaults.set(ttsVoice.rawValue, forKey: Keys.ttsVoice) }
     }
 
     @Published var speechEngine: SpeechEngineOption {
-        didSet { UserDefaults.standard.set(speechEngine.rawValue, forKey: Keys.speechEngine) }
+        didSet { defaults.set(speechEngine.rawValue, forKey: Keys.speechEngine) }
     }
 
     @Published var icloudAutoBackup: Bool {
-        didSet { UserDefaults.standard.set(icloudAutoBackup, forKey: Keys.icloudAutoBackup) }
+        didSet { defaults.set(icloudAutoBackup, forKey: Keys.icloudAutoBackup) }
+    }
+
+    @Published var allowCompactionImageText: Bool {
+        didSet { defaults.set(allowCompactionImageText, forKey: Keys.allowCompactionImageText) }
+    }
+
+    @Published var allowExternalCompaction: Bool {
+        didSet {
+            defaults.set(allowExternalCompaction, forKey: Keys.allowExternalCompaction)
+            if !allowExternalCompaction { allowCompactionImageText = false }
+        }
+    }
+
+    @Published var allowAutomaticCharacterMemory: Bool {
+        didSet { defaults.set(allowAutomaticCharacterMemory, forKey: Keys.allowAutomaticCharacterMemory) }
     }
 
     @Published var autoCompactEnabled: Bool {
-        didSet { UserDefaults.standard.set(autoCompactEnabled, forKey: Keys.autoCompactEnabled) }
+        didSet { defaults.set(autoCompactEnabled, forKey: Keys.autoCompactEnabled) }
     }
 
     @Published var location: UserLocation? {
         didSet {
             if let location, let data = try? JSONEncoder().encode(location) {
-                UserDefaults.standard.set(data, forKey: Keys.location)
+                defaults.set(data, forKey: Keys.location)
             } else {
-                UserDefaults.standard.removeObject(forKey: Keys.location)
+                defaults.removeObject(forKey: Keys.location)
             }
         }
     }
 
     @Published var locale: AppLocale {
-        didSet { UserDefaults.standard.set(locale.rawValue, forKey: Keys.locale) }
+        didSet { defaults.set(locale.rawValue, forKey: Keys.locale) }
     }
 
     @Published var themePreference: ThemePreference {
-        didSet { UserDefaults.standard.set(themePreference.rawValue, forKey: Keys.themePreference) }
+        didSet { defaults.set(themePreference.rawValue, forKey: Keys.themePreference) }
     }
 
     @Published var visualEffectMode: VisualEffectMode {
-        didSet { UserDefaults.standard.set(visualEffectMode.rawValue, forKey: Keys.visualEffectMode) }
+        didSet { defaults.set(visualEffectMode.rawValue, forKey: Keys.visualEffectMode) }
     }
 
     @Published private(set) var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published private(set) var isReduceTransparency: Bool = UIAccessibility.isReduceTransparencyEnabled
     @Published private(set) var systemFontScale: Double = SettingsStore.computeSystemFontScale(UIApplication.shared.preferredContentSizeCategory)
 
+    /// 根据系统动态字号类别计算基准 16pt 字体的缩放倍率（钳制在 `0.80...1.45` 安全区间）。
     nonisolated static func computeSystemFontScale(_ category: UIContentSizeCategory) -> Double {
         let traits = UITraitCollection(preferredContentSizeCategory: category)
         let scaled = Double(UIFontMetrics.default.scaledValue(for: 16.0, compatibleWith: traits))
@@ -273,11 +282,11 @@ final class SettingsStore: ObservableObject {
     }
 
     @Published var chatFontSize: Double {
-        didSet { UserDefaults.standard.set(chatFontSize, forKey: Keys.chatFontSize) }
+        didSet { defaults.set(chatFontSize, forKey: Keys.chatFontSize) }
     }
 
     @Published var followSystemFontSize: Bool {
-        didSet { UserDefaults.standard.set(followSystemFontSize, forKey: Keys.followSystemFontSize) }
+        didSet { defaults.set(followSystemFontSize, forKey: Keys.followSystemFontSize) }
     }
 
     var effectiveChatFontSize: Double {
@@ -292,7 +301,7 @@ final class SettingsStore: ObservableObject {
     }
 
     @Published var systemPrompt: String {
-        didSet { UserDefaults.standard.set(systemPrompt, forKey: Keys.systemPrompt) }
+        didSet { defaults.set(systemPrompt, forKey: Keys.systemPrompt) }
     }
 
     @Published var accountBalance: AccountBalance?
@@ -301,35 +310,50 @@ final class SettingsStore: ObservableObject {
     private var lastBalanceRefreshAt: Date?
     private let notificationBag = SettingsNotificationObserverBag()
 
-    init() {
-        let defaults = UserDefaults.standard
-        let loadedToken = KeychainStore.load(account: Keys.dshTokenAccount) ?? ""
-        let loadedKey = KeychainStore.load(account: Keys.apiKeyAccount) ?? ""
-        let loadedRcAccess = KeychainStore.load(account: Keys.rcAccessTokenAccount) ?? ""
-        let loadedRcRefresh = KeychainStore.load(account: Keys.rcRefreshTokenAccount) ?? ""
-        let loadedRcRankaiKey = KeychainStore.load(account: Keys.rcRankaiApiKeyAccount) ?? ""
-        let loadedRcUser: RankChordAccountUser?
-        if let userData = defaults.data(forKey: Keys.rcUser),
-           let decoded = try? JSONDecoder().decode(RankChordAccountUser.self, from: userData),
-           !decoded.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            loadedRcUser = decoded
-        } else {
-            loadedRcUser = nil
-        }
-
+    /// 从 `UserDefaults` 与 `CredentialVault` 恢复设置与多通道凭据（兼容旧版独立键值迁移），清理无归属的旧余额缓存并注册系统低电量/透明度/字号通知监听。
+    init(defaults: UserDefaults = .standard, vault: CredentialVault = .device,
+         clearBrowserSession: @escaping @MainActor () -> Void = { DeepSeekBrowserSession.clear() },
+         balanceLoader: @escaping BalanceLoader = AIClient.fetchBalance) {
+        self.clearBrowserSession = clearBrowserSession
+        self.balanceLoader = balanceLoader
+        self.defaults = defaults
+        self.vault = vault
+        let loadedToken = defaults.bool(forKey: Keys.deepSeekSignedOut) ? "" : (vault.load(Keys.dshTokenAccount) ?? "")
+        let providerAPI = ApiProtocol(rawValue: defaults.string(forKey: Keys.apiProtocol) ?? "") ?? .anthropic
+        let savedProfile = vault.readRecord(ProviderProfile.self, account: Keys.profile)
+        if savedProfile.present { defaults.set(true, forKey: Keys.providerRecordStored) }
+        let useLegacyKey = !defaults.bool(forKey: Keys.providerRecordStored)
+            && !defaults.bool(forKey: Keys.providerSignedOut)
+        var profile = savedProfile.value ?? ProviderProfile(
+            api: providerAPI, baseURL: ProviderRouting.baseURL(defaults.string(forKey: Keys.apiBaseUrl) ?? "", api: providerAPI),
+            model: defaults.string(forKey: Keys.apiModel) ?? "deepseek-flash",
+            key: useLegacyKey ? (vault.load(Keys.apiKeyAccount) ?? "") : ""
+        )
+        if defaults.bool(forKey: Keys.providerSignedOut) { profile.key = "" }
+        providerProfile = profile
         dshToken = loadedToken
-        apiKey = loadedKey
-        dshAccountLabel = defaults.string(forKey: Keys.dshAccountLabel) ?? ""
-        rcAccessToken = loadedRcAccess
-        rcRefreshToken = loadedRcRefresh
-        rcAccessExpiresAt = defaults.double(forKey: Keys.rcAccessExpiresAt)
-        rcSessionId = defaults.string(forKey: Keys.rcSessionId) ?? ""
-        rcUser = loadedRcUser
-        rcRankaiApiKey = loadedRcRankaiKey
-        rcRankaiKeyId = defaults.string(forKey: Keys.rcRankaiKeyId) ?? ""
-        let storedQuotaMode = (defaults.string(forKey: Keys.rcDailyQuotaMode) ?? "unlimited")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        rcDailyQuotaMode = storedQuotaMode.isEmpty ? "unlimited" : storedQuotaMode
+        let loadedAccountLabel = defaults.string(forKey: Keys.dshAccountLabel) ?? ""
+        dshAccountLabel = loadedAccountLabel
+
+        var account = RankChordSession()
+        if !defaults.bool(forKey: Keys.accountSignedOut) {
+            let stored = vault.readRecord(RankChordSession.self, account: Keys.account)
+            if stored.present { defaults.set(true, forKey: Keys.accountRecordStored) }
+            if let saved = stored.value {
+                account = saved
+            } else if !defaults.bool(forKey: Keys.accountRecordStored),
+                      let data = defaults.data(forKey: Keys.rcUser),
+                      let user = try? JSONDecoder().decode(RankChordAccountUser.self, from: data) {
+                // Older installations wrote these values separately. Require a fresh
+                // exchange rather than reusing a key with unverifiable ownership.
+                account.user = user
+                account.access = vault.load(Keys.rcAccessTokenAccount) ?? ""
+                account.refresh = vault.load(Keys.rcRefreshTokenAccount) ?? ""
+                account.expiresAt = 0
+                account.sessionId = defaults.string(forKey: Keys.rcSessionId) ?? ""
+            }
+        }
+        rankChord = account.signedIn ? account : RankChordSession()
 
         if let existingDevId = defaults.string(forKey: Keys.rcDeviceId), !existingDevId.isEmpty {
             rcDeviceId = existingDevId
@@ -339,38 +363,31 @@ final class SettingsStore: ObservableObject {
             rcDeviceId = created
         }
 
-        let storedAuthMode = AuthMode(rawValue: defaults.string(forKey: Keys.authMode) ?? "")
+        let previous = defaults.string(forKey: Keys.authMode)
+        let previouslyPersonal = defaults.bool(forKey: Keys.accountRecordStored)
+            || defaults.bool(forKey: Keys.accountSignedOut)
+            || defaults.object(forKey: Keys.rcUser) != nil
+            || defaults.object(forKey: Keys.rcSessionId) != nil
         let hasToken = !loadedToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasKey = !loadedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasRc = (!loadedRcRefresh.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !loadedRcAccess.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            && loadedRcUser != nil
-        legacyRankAIFreeNotice = (storedAuthMode == .rankaiFree && !hasRc)
-        if let storedAuthMode {
-            if storedAuthMode == .rankaiFree && hasRc {
-                authMode = .rankaiFree
-            } else if storedAuthMode == .deepseekAccount && hasToken {
-                authMode = .deepseekAccount
-            } else if storedAuthMode == .apiKey && hasKey {
-                authMode = .apiKey
-            } else if hasRc {
-                authMode = .rankaiFree
-            } else if hasToken {
-                authMode = .deepseekAccount
-            } else {
-                authMode = .apiKey
-            }
-        } else {
-            if hasRc {
-                authMode = .rankaiFree
-            } else {
-                authMode = hasToken ? .deepseekAccount : .apiKey
-            }
+        let hasKey = !profile.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let identifiableKey = savedProfile.value != nil
+            || !(defaults.string(forKey: Keys.apiBaseUrl) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let uncertain = defaults.bool(forKey: Keys.accountSignedOut)
+            || defaults.bool(forKey: Keys.providerSignedOut)
+            || defaults.bool(forKey: Keys.deepSeekSignedOut)
+            || (previouslyPersonal && !account.signedIn)
+            || (!hasToken && !loadedAccountLabel.isEmpty)
+            || (hasKey && !identifiableKey)
+            || (!hasKey && (defaults.bool(forKey: Keys.providerRecordStored)
+                || defaults.object(forKey: Keys.apiBaseUrl) != nil))
+        let storedAuthMode = AuthMode.restored(raw: previous, rankChord: account.signedIn,
+                                               deepSeek: hasToken, apiKey: hasKey, uncertain: uncertain)
+        authMode = storedAuthMode
+        if previous == nil && (hasToken || hasKey || account.signedIn) {
+            defaults.set(storedAuthMode.rawValue, forKey: Keys.authMode)
         }
-        // Default to DeepSeek Anthropic protocol + deepseek-flash matching Android v0.1.31
-        apiProtocol = ApiProtocol(rawValue: defaults.string(forKey: Keys.apiProtocol) ?? "") ?? .anthropic
-        apiBaseUrl = defaults.string(forKey: Keys.apiBaseUrl) ?? "https://api.deepseek.com"
-        apiModel = defaults.string(forKey: Keys.apiModel) ?? "deepseek-flash"
+        legacyRankAIFreeNotice = storedAuthMode == .rankaiFree && !previouslyPersonal
+            && !account.signedIn && !defaults.bool(forKey: Keys.legacyFreeNoticeHandled)
         migrationPromptHandled = defaults.bool(forKey: Keys.migrationPromptHandled)
         hasUsedOneClickMigration = defaults.bool(forKey: Keys.oneClickMigrationUsed)
         thinkingEnabled = defaults.object(forKey: Keys.thinkingEnabled) as? Bool ?? false
@@ -381,8 +398,12 @@ final class SettingsStore: ObservableObject {
         pullUpNewChatEnabled = defaults.object(forKey: Keys.pullUpNewChatEnabled) as? Bool ?? true
         ttsVoice = TtsVoiceOption(rawValue: defaults.string(forKey: Keys.ttsVoice) ?? "") ?? .stella
         speechEngine = SpeechEngineOption(rawValue: defaults.string(forKey: Keys.speechEngine) ?? "") ?? .auto
-        icloudAutoBackup = defaults.bool(forKey: Keys.icloudAutoBackup)
+        icloudAutoBackup = CloudBackupPolicy.configuredContainer != nil && defaults.bool(forKey: Keys.icloudAutoBackup)
+        if CloudBackupPolicy.configuredContainer == nil { defaults.removeObject(forKey: Keys.icloudAutoBackup) }
         autoCompactEnabled = defaults.bool(forKey: Keys.autoCompactEnabled)
+        allowCompactionImageText = defaults.bool(forKey: Keys.allowCompactionImageText)
+        allowExternalCompaction = defaults.bool(forKey: Keys.allowExternalCompaction)
+        allowAutomaticCharacterMemory = defaults.bool(forKey: Keys.allowAutomaticCharacterMemory)
         if let locData = defaults.data(forKey: Keys.location),
            let decodedLoc = try? JSONDecoder().decode(UserLocation.self, from: locData) {
             location = decodedLoc
@@ -397,10 +418,8 @@ final class SettingsStore: ObservableObject {
         followSystemFontSize = defaults.bool(forKey: Keys.followSystemFontSize)
         systemPrompt = defaults.string(forKey: Keys.systemPrompt) ?? ""
 
-        if let balData = defaults.data(forKey: Keys.cachedBalance),
-           let cached = try? JSONDecoder().decode(AccountBalance.self, from: balData) {
-            accountBalance = cached
-        }
+        // The old cache had no owner identifier. Never display it after a restart.
+        defaults.removeObject(forKey: Keys.cachedBalance)
 
         if !NuwaUITestMode.isStressTestEnabled && hasActiveCredential && !migrationPromptHandled {
             showMigrationPrompt = true
@@ -462,9 +481,7 @@ final class SettingsStore: ObservableObject {
     }
 
     var isRankChordSignedIn: Bool {
-        let hasToken = !rcRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !rcAccessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return hasToken && !(rcUser?.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        rankChord.signedIn
     }
 
     var hasPersonalRankAIKey: Bool {
@@ -484,11 +501,6 @@ final class SettingsStore: ObservableObject {
         )
     }
 
-    var activeRankAISecret: String {
-        let personal = rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        return personal.isEmpty ? Self.rankAIKey : personal
-    }
-
     var isUsingDeepSeekAccount: Bool {
         authMode == .deepseekAccount && !dshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -498,13 +510,17 @@ final class SettingsStore: ObservableObject {
     }
 
     var activeSecret: String {
-        if isUsingDeepSeekAccount {
-            return dshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch authMode {
+        case .unselected: return ""
+        case .deepseekAccount: return dshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .rankaiFree: return hasPersonalRankAIKey ? rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        case .apiKey: return apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if isUsingRankAIFree {
-            return activeRankAISecret
-        }
-        return apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var speechRoute: SpeechRoute? {
+        SpeechRoute(engine: speechEngine, usesAPIKey: authMode == .apiKey, api: apiProtocol,
+                    baseURL: apiBaseUrl, secret: activeSecret)
     }
 
     var hasActiveCredential: Bool {
@@ -515,23 +531,34 @@ final class SettingsStore: ObservableObject {
     var isConfigured: Bool { hasActiveCredential }
 
     var effectiveBaseUrl: String {
-        if isUsingDeepSeekAccount {
-            return "https://api.deepseek.com"
+        switch authMode {
+        case .unselected: return ""
+        case .deepseekAccount: return AIClient.deepSeekOrigin
+        case .rankaiFree: return Self.rankAIBaseUrl
+        case .apiKey: return ProviderRouting.baseURL(apiBaseUrl, api: apiProtocol)
         }
-        if isUsingRankAIFree {
-            return Self.rankAIBaseUrl
-        }
-        return apiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var effectiveProtocol: ApiProtocol {
-        if isUsingDeepSeekAccount { return .anthropic }
-        if isUsingRankAIFree { return .openai }
-        return apiProtocol
+        switch authMode {
+        case .unselected, .rankaiFree: return .openai
+        case .deepseekAccount: return .anthropic
+        case .apiKey: return apiProtocol
+        }
     }
 
     var isDeepSeekOfficial: Bool {
-        effectiveBaseUrl.lowercased().contains("api.deepseek.com")
+        ProviderRouting.isDeepSeek(effectiveBaseUrl)
+    }
+
+    /// 当前激活通道是否属于 RankAI 钱包计费/免费体系（用于充值路由至应用内 RankAI 余额页）。
+    var isRankAIChannelActive: Bool {
+        isUsingRankAIFree || (authMode == .apiKey && AIClient.isRankAIHost(effectiveBaseUrl))
+    }
+
+    /// 当前激活通道是否属于 DeepSeek 官方平台体系（用于充值路由至 `platform.deepseek.com/top_up`）。
+    var isDeepSeekChannelActive: Bool {
+        isUsingDeepSeekAccount || (authMode == .apiKey && AIClient.isDeepSeekHost(effectiveBaseUrl))
     }
 
     var effectiveModel: String {
@@ -539,32 +566,17 @@ final class SettingsStore: ObservableObject {
     }
 
     func effectiveModel(thinkingEnabled isThinking: Bool) -> String {
-        if isUsingDeepSeekAccount {
-            return "deepseek-flash"
+        switch authMode {
+        case .unselected: return ""
+        case .deepseekAccount: return "deepseek-flash"
+        case .rankaiFree: return Self.rankAIModel
+        case .apiKey:
+            return ProviderRouting.model(apiModel, api: apiProtocol, baseURL: effectiveBaseUrl, thinking: isThinking)
         }
-        if isUsingRankAIFree {
-            return Self.rankAIModel
-        }
-        let trimmed = apiModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if effectiveProtocol == .openai && isThinking && isDeepSeekOfficial && (trimmed.isEmpty || trimmed == "deepseek-chat") {
-            return "deepseek-reasoner"
-        }
-        if !trimmed.isEmpty {
-            return trimmed
-        }
-        switch effectiveProtocol {
-        case .anthropic: return "deepseek-flash"
-        case .gemini: return AIClient.defaultGeminiModel
-        case .openai: return "deepseek-chat"
-        }
-    }
-
-    /// Model used for context compaction summaries (always routed to built-in RankAI free endpoint).
-    var compactionModel: String {
-        Self.rankAIModel
     }
 
     var profileDisplayName: String {
+        guard hasActiveCredential else { return locale == .enUS ? "Select a provider" : "请选择渠道" }
         if isUsingDeepSeekAccount {
             return dshAccountLabel.isEmpty ? "DeepSeek API 账号" : dshAccountLabel
         }
@@ -577,140 +589,183 @@ final class SettingsStore: ObservableObject {
     }
 
     func dismissLegacyRankAIFreeNotice() {
+        defaults.set(true, forKey: Keys.legacyFreeNoticeHandled)
         legacyRankAIFreeNotice = false
-        if !isRankChordSignedIn && authMode != .rankaiFree {
-            UserDefaults.standard.set(authMode.rawValue, forKey: Keys.authMode)
-        }
     }
 
     func completeAuthentication() {
-        legacyRankAIFreeNotice = false
-        if !migrationPromptHandled {
-            showMigrationPrompt = true
+        dismissLegacyRankAIFreeNotice()
+        if !migrationPromptHandled { showMigrationPrompt = true }
+        guard hasActiveCredential else { return }
+        let expected = providerGeneration
+        Task { [weak self] in
+            guard let self, self.providerGeneration == expected else { return }
+            await self.refreshBalance(force: true)
         }
-        Task { await refreshBalance(force: true) }
     }
 
-    func signInDeepSeekAccount(token: String, label: String?) {
-        dshToken = token
+    /// 保存 DeepSeek 账号登录凭据并切换当前激活通道为 `.deepseekAccount`。
+    @discardableResult
+    func signInDeepSeekAccount(token: String, label: String?, expected: UUID? = nil) -> Bool {
+        guard expected == nil || expected == providerGeneration else { return false }
+        let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, vault.save(value, Keys.dshTokenAccount) else { return false }
+        defaults.removeObject(forKey: Keys.deepSeekSignedOut)
+        invalidateProvider()
+        dshToken = value
         dshAccountLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "DeepSeek API 账号"
         authMode = .deepseekAccount
         completeAuthentication()
+        return true
     }
 
+    /// 清理 WebView 会话 Cookie、从凭据库抹除 DeepSeek Token 并使当前服务商代数失效。
     func signOutDeepSeekAccount() {
+        clearBrowserSession()
+        defaults.set(true, forKey: Keys.deepSeekSignedOut)
+        _ = vault.save("", Keys.dshTokenAccount)
+        invalidateProvider()
         dshToken = ""
         dshAccountLabel = ""
-        if authMode == .deepseekAccount {
-            let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            authMode = (!hasKey && isRankChordSignedIn) ? .rankaiFree : .apiKey
-        }
         accountBalance = nil
-        UserDefaults.standard.removeObject(forKey: Keys.cachedBalance)
+        defaults.removeObject(forKey: Keys.cachedBalance)
     }
 
-    func applyRankChordAuth(
-        accessToken: String,
-        refreshToken: String,
-        expiresIn: Int,
-        sessionId: String?,
-        user: RankChordAccountUser,
-        activate: Bool = true
-    ) {
-        let sameUser = rcUser?.id == user.id
-        rcAccessToken = accessToken
-        rcRefreshToken = refreshToken
-        rcAccessExpiresAt = Date().timeIntervalSince1970 + Double(max(60, expiresIn))
-        if let sessionId, !sessionId.isEmpty {
-            rcSessionId = sessionId
+    /// 递增 `providerGeneration`、撤销跨通道外部压缩/自动记忆隐私开关并取消所有在途余额查询任务。
+    private func invalidateProvider() {
+        providerGeneration = UUID()
+        allowExternalCompaction = false
+        allowCompactionImageText = false
+        allowAutomaticCharacterMemory = false
+        balanceRequest = UUID()
+        postReplyBalanceTask?.cancel()
+        postReplyBalanceTask = nil
+        accountBalance = nil
+        isLoadingBalance = false
+        lastBalanceRefreshAt = nil
+    }
+
+    private func invalidateAccount() {
+        rankChordGeneration = UUID()
+        refreshCoordinator.invalidate()
+        if authMode == .rankaiFree { invalidateProvider() }
+    }
+
+    private func discardLegacyAccount() {
+        for key in [Keys.rcAccessTokenAccount, Keys.rcRefreshTokenAccount, Keys.rcRankaiApiKeyAccount] {
+            _ = vault.save("", key)
         }
-        rcUser = user
-        if !sameUser {
-            rcRankaiApiKey = ""
-            rcRankaiKeyId = ""
-            rcDailyQuotaMode = "unlimited"
+        for key in [Keys.rcUser, Keys.rcSessionId, Keys.rcRankaiKeyId, Keys.rcAccessExpiresAt, Keys.rcDailyQuotaMode] {
+            defaults.removeObject(forKey: key)
         }
+    }
+
+    private func commitAccount(_ account: RankChordSession) throws {
+        try vault.commit(account, account: Keys.account)
+        defaults.set(true, forKey: Keys.accountRecordStored)
+    }
+
+    /// 校验指定 RankChord 账号代数仍有效、处于已登录态且当前任务未取消，否则抛出 `CancellationError`。
+    func requireAccount(_ generation: UUID) throws {
+        guard rankChordGeneration == generation, isRankChordSignedIn, !Task.isCancelled else { throw CancellationError() }
+    }
+
+    /// 原子提交新登录的 RankChord 会话凭据，清理遗留单键存储并按 `activate` 参数决定是否立即切至 `.rankaiFree` 通道。
+    func applyRankChordAuth(_ result: RankChordAuthOutcome, activate: Bool, expected: UUID) throws {
+        guard !Task.isCancelled, expected == rankChordGeneration else { throw CancellationError() }
+        let next = RankChordSession(
+            access: result.accessToken, refresh: result.refreshToken,
+            expiresAt: Date().timeIntervalSince1970 + Double(max(60, result.expiresIn)),
+            sessionId: result.sessionId ?? "", user: result.user
+        )
+        guard next.signedIn else { throw AIClientError.missingConfiguration }
+        try commitAccount(next)
+        defaults.removeObject(forKey: Keys.accountSignedOut)
+        discardLegacyAccount()
+        invalidateAccount()
+        rankChord = next
+        dismissLegacyRankAIFreeNotice()
         if activate {
             authMode = .rankaiFree
             completeAuthentication()
         }
     }
 
-    func updateRankChordTokens(
-        accessToken: String,
-        refreshToken: String,
-        expiresIn: Int,
-        sessionId: String?,
-        user: RankChordAccountUser?
-    ) {
-        rcAccessToken = accessToken
-        rcRefreshToken = refreshToken
-        rcAccessExpiresAt = Date().timeIntervalSince1970 + Double(max(60, expiresIn))
-        if let sessionId, !sessionId.isEmpty {
-            rcSessionId = sessionId
-        }
-        if let user {
-            rcUser = user
-        }
+    /// 在校验账号代数与原 `refreshToken` / 用户 ID 一致的前提下原子更新刷新后的双 Token。
+    func updateRankChordTokens(_ result: RankChordAuthOutcome, expected: UUID, refreshToken: String) throws {
+        try requireAccount(expected)
+        guard rcRefreshToken == refreshToken, rcUser?.id == result.user.id else { throw CancellationError() }
+        var next = rankChord
+        next.access = result.accessToken
+        next.refresh = result.refreshToken
+        next.expiresAt = Date().timeIntervalSince1970 + Double(max(60, result.expiresIn))
+        if let session = result.sessionId, !session.isEmpty { next.sessionId = session }
+        next.user = result.user
+        try commitAccount(next)
+        rankChord = next
+        if defaults.object(forKey: Keys.rcUser) != nil { discardLegacyAccount() }
     }
 
-    func setRankChordRankAIKey(apiKey: String, keyId: String?, dailyQuotaMode: String?) {
-        rcRankaiApiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        rcRankaiKeyId = keyId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let mode = dailyQuotaMode?.trimmingCharacters(in: .whitespacesAndNewlines), !mode.isEmpty {
-            rcDailyQuotaMode = mode
-        }
+    func updateRankChordUser(_ user: RankChordAccountUser, expected: UUID) throws {
+        try requireAccount(expected)
+        guard user.id == rcUser?.id else { throw CancellationError() }
+        var next = rankChord
+        next.user = user
+        try commitAccount(next)
+        rankChord = next
+    }
+
+    /// 写入当前设备交换得到的托管 RankAI API Key 与配额模式；若当前激活免费通道且密钥发生变更则推进 `providerGeneration`。
+    func setRankChordRankAIKey(apiKey: String, keyId: String?, dailyQuotaMode: String?, expected: UUID) throws {
+        try requireAccount(expected)
+        var next = rankChord
+        next.managedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        next.managedKeyId = keyId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let mode = dailyQuotaMode?.trimmingCharacters(in: .whitespacesAndNewlines), !mode.isEmpty { next.quotaMode = mode }
+        try commitAccount(next)
+        if isUsingRankAIFree, next.managedKey != rcRankaiApiKey { invalidateProvider() }
+        rankChord = next
     }
 
     func updateRankChordDailyQuotaMode(_ mode: String) {
         let clean = mode.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = clean.isEmpty ? "unlimited" : clean
-        if rcDailyQuotaMode != target {
-            rcDailyQuotaMode = target
-        }
+        guard target != rcDailyQuotaMode, isRankChordSignedIn else { return }
+        var next = rankChord
+        next.quotaMode = target
+        guard (try? commitAccount(next)) != nil else { return }
+        rankChord = next
     }
 
+    /// 清除本地 RankChord 账号会话与凭据库记录，并使账号代数失效。
     func clearRankChordAuthLocal() {
-        rcAccessToken = ""
-        rcRefreshToken = ""
-        rcAccessExpiresAt = 0
-        rcSessionId = ""
-        rcUser = nil
-        rcRankaiApiKey = ""
-        rcRankaiKeyId = ""
-        rcDailyQuotaMode = "unlimited"
-        if authMode == .rankaiFree {
-            let hasToken = !dshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            authMode = hasToken ? .deepseekAccount : .apiKey
-        }
-        accountBalance = nil
-        UserDefaults.standard.removeObject(forKey: Keys.cachedBalance)
+        invalidateAccount()
+        defaults.set(true, forKey: Keys.accountSignedOut)
+        discardLegacyAccount()
+        _ = vault.save("", Keys.account)
+        rankChord = RankChordSession()
+        dismissLegacyRankAIFreeNotice()
     }
 
     @discardableResult
     func enableRankAIFree() -> Bool {
-        guard isRankChordSignedIn else { return false }
-        authMode = .rankaiFree
-        accountBalance = nil
-        UserDefaults.standard.removeObject(forKey: Keys.cachedBalance)
-        Task { await refreshBalance(force: true) }
-        return true
+        guard hasPersonalRankAIKey else { return false }
+        return selectSavedChannel(.rankaiFree)
     }
 
     func disableRankAIFree() {
-        let hasToken = !dshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        authMode = hasToken ? .deepseekAccount : .apiKey
-        Task { await refreshBalance(force: true) }
+        if authMode == .rankaiFree { authMode = .unselected }
     }
 
+    /// 退出并抹除本地所有通道（RankChord、DeepSeek 账号及自定义 API Key）的登录凭据，回到 `.unselected` 状态。
     func signOutAll() {
-        Task { await RankChordAccountService.logout(settings: self) }
-        dshToken = ""
-        dshAccountLabel = ""
-        apiKey = ""
-        authMode = .apiKey
-        accountBalance = nil
-        UserDefaults.standard.removeObject(forKey: Keys.cachedBalance)
+        RankChordAccountService.logout(settings: self)
+        signOutDeepSeekAccount()
+        defaults.set(true, forKey: Keys.providerSignedOut)
+        _ = vault.save("", Keys.apiKeyAccount)
+        _ = vault.save("", Keys.profile)
+        providerProfile.key = ""
+        authMode = .unselected
     }
 
     func dismissMigrationPrompt() {
@@ -718,12 +773,20 @@ final class SettingsStore: ObservableObject {
         showMigrationPrompt = false
     }
 
-    func applyPreset(_ preset: ProviderPreset) {
-        apiProtocol = preset.apiProtocol
-        apiBaseUrl = preset.baseUrl
-        apiModel = preset.defaultModel
+    /// 将验证通过的自定义服务商配置与 API Key 原子写入凭据库并切换至 `.apiKey` 通道。
+    func installAPIKey(_ key: String, api: ApiProtocol, baseURL: String, model: String) throws {
+        let profile = ProviderProfile(api: api, baseURL: ProviderRouting.baseURL(baseURL, api: api), model: model, key: key)
+        try vault.commit(profile, account: Keys.profile)
+        defaults.set(true, forKey: Keys.providerRecordStored)
+        defaults.removeObject(forKey: Keys.providerSignedOut)
+        _ = vault.save("", Keys.apiKeyAccount)
+        invalidateProvider()
+        providerProfile = profile
+        authMode = .apiKey
+        dismissLegacyRankAIFreeNotice()
     }
 
+    /// 按当前激活通道拉取最新账户余额（非强制刷新具有 15 秒节流，且通过 `balanceRequest` UUID 丢弃过期并发响应）。
     func refreshBalance(force: Bool = false) async {
         guard !NuwaUITestMode.isStressTestEnabled else { return }
         guard hasActiveCredential else {
@@ -734,33 +797,29 @@ final class SettingsStore: ObservableObject {
             accountBalance = nil
             return
         }
-        if authMode == .apiKey && apiProtocol == .gemini {
+        if authMode == .apiKey && (apiProtocol == .gemini || ProviderRouting.isAnthropic(effectiveBaseUrl)) {
             accountBalance = nil
             return
         }
         if !force, let last = lastBalanceRefreshAt, Date().timeIntervalSince(last) < 15 {
             return
         }
+        let request = UUID()
+        balanceRequest = request
         isLoadingBalance = true
-        defer { isLoadingBalance = false }
+        defer { if balanceRequest == request { isLoadingBalance = false } }
         lastBalanceRefreshAt = Date()
-        let result = await AIClient.fetchBalance(
-            secret: activeSecret,
-            useAccount: isUsingDeepSeekAccount,
-            baseUrl: effectiveBaseUrl,
-            locale: locale
-        )
+        let result = await balanceLoader(activeSecret, isUsingDeepSeekAccount, effectiveBaseUrl, locale)
+        guard balanceRequest == request, !Task.isCancelled else { return }
         if let mode = result?.dailyQuotaMode, !mode.isEmpty, isUsingRankAIFree {
             updateRankChordDailyQuotaMode(mode)
         }
         accountBalance = result
-        if let result, let data = try? JSONEncoder().encode(result) {
-            UserDefaults.standard.set(data, forKey: Keys.cachedBalance)
-        }
     }
 
     private var postReplyBalanceTask: Task<Void, Never>?
 
+    /// 在一轮对话回复完成后调度延迟双次余额刷新（2.5s 首刷 + 12s 二次补刷），覆盖服务端异步结算延迟。
     func schedulePostReplyBalanceRefresh() {
         postReplyBalanceTask?.cancel()
         postReplyBalanceTask = Task {

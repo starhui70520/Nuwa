@@ -6,12 +6,22 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * 模块职责：地理位置省市目录数据、旧版 WebView 6 位 GB2260 行政区划码兼容解析器与 `latest_reminder` 环境提示串构造/归一化工具。
+ * 调用链与依赖：被位置设置界面、[ProviderRequests.currentText] 与 [AiStreamClient.executeAnthropicStream] 调用。
+ * 核心约束：无缝兼容从旧版 WebView 升级继承的数字行政区划码（如 `440300` -> `深圳市`），防止向模型发送原始数字代码；
+ * 同时将跨端导入历史中的 `iOS` 平台标识归一化为 `App` 以提升前缀缓存命中率。
+ */
+
+/** 国家或地区选项模型。 */
 data class LocationRegion(val code: String, val zh: String, val en: String) {
     fun label(locale: AppLocale): String = if (locale == AppLocale.EN_US) en else zh
 }
 
+/** 中国省级行政区及其下辖常见城市列表模型。 */
 data class LocationProvince(val name: String, val cities: List<String>)
 
+/** 静态地区名录与对话时空环境提醒（`latest_reminder`）格式化器。 */
 object LocationCatalog {
     private const val REMINDER_PLATFORM = "App"
 
@@ -114,6 +124,7 @@ object LocationCatalog {
         return clean
     }
 
+    /** 将 [UserLocation] 解析为当前界面语言下的可读地名（自动翻译旧版 GB2260 数字编码）。 */
     fun displayName(location: UserLocation?, locale: AppLocale): String {
         if (location == null) return if (locale == AppLocale.ZH_CN) "未设置" else "Not set"
         if (location.region == "CN" && locale == AppLocale.ZH_CN) {
@@ -124,6 +135,7 @@ object LocationCatalog {
         return location.region
     }
 
+    /** 生成五元组格式的时空环境提醒字符串：`yyyy-MM-dd,星期,地名,App,语言`。 */
     fun createLatestReminder(
         locale: AppLocale,
         location: UserLocation?,
@@ -137,6 +149,7 @@ object LocationCatalog {
         return listOf(dateStr, weekday, locName, REMINDER_PLATFORM, langName).joinToString(",")
     }
 
+    /** 将跨端导入记录中的平台字段（如 `iOS`）归一化为统一的 `App` 标识。 */
     fun normalizeLatestReminder(reminder: String): String {
         val fields = reminder.split(",").toMutableList()
         if (fields.size == 5 && fields[3] == "iOS") {

@@ -1,10 +1,15 @@
+/// 模块职责：将 `ChatMessage` 持久化的原始流式 `ReplyBlock` 序列投影为面向 UI 渲染的只读视图模型（`ReplyPresentation`），负责配对乱序到达的工具调用与结果、合并同类搜索/网页操作步骤、编号去重引用来源并将裸角标 `[N]` 转换为 `[citation:N]` 徽标。
+/// 调用链与依赖：1:1 对齐 `chat-demo/src/services/chat/view.ts`（`buildReplyView` 与 `convertInlineNumericCitations`），输入为 `ChatModels.swift` 中的 `ChatMessage`，输出供消息气泡、深度思考折叠面板、搜索来源抽屉及复制/TTS 纯文本读取。
+/// 核心约束与不变量：此投影严禁反写回 `ChatMessage`；工具结果按 `toolUseId` 配对但步骤位置必须锚定在发起调用的位置；裸数字角标 `[N]` 转换必须严格跳过围栏代码块、行内代码、标识符下标（如 `arr[1]`）与 Markdown 链接（`[1](url)` / `[1]:`）。
+
 import Foundation
 
-/// A display-only projection. Tool results may arrive after another call; pair by tool ID,
-/// but keep the steps at the position of their calls, as in chat-demo's buildReplyView.
+/// 助手消息的只读展示层投影模型：聚合思考过程、工具前导语（preamble）、搜索/读网页步骤折叠流、Markdown 正文与去角标纯文本。
 struct ReplyPresentation {
+    /// 单个工具步骤的运行状态。
     enum Status { case active, done, failed }
 
+    /// 合并后的联网搜索步骤视图模型（区分普通搜索、深度搜索与图片搜索）。
     struct Search {
         let kind: String
         var queries: [String]
@@ -14,6 +19,7 @@ struct ReplyPresentation {
         var deep: Bool { kind == "deep_search" || kind == "deep_image_search" }
         var images: Bool { kind == "image_search" || kind == "deep_image_search" }
 
+        /// 将同类型的后续搜索查询词与结果去重合并到当前搜索步骤中，并按“任一活跃则活跃”规则聚合状态。
         mutating func merge(_ other: Search) {
             queries += other.queries
             var seen = Set(results.map(\.url))
@@ -23,6 +29,7 @@ struct ReplyPresentation {
         }
     }
 
+    /// 网页打开/阅读/页内查找的单条页面状态项。
     struct Page: Identifiable {
         let id: UUID
         let label: String
@@ -30,8 +37,10 @@ struct ReplyPresentation {
         let status: Status
     }
 
+    /// 服务端网页工具的具体动作分类。
     enum PageAction: String { case open = "open_page", find = "find_in_page", read = "read_link" }
 
+    /// 深度思考与联网过程折叠区内的单个时间线步骤。
     struct Step: Identifiable {
         enum Body {
             case thought(String), preamble(String), search(Search), pages(PageAction, [Page])
@@ -52,6 +61,7 @@ struct ReplyPresentation {
     let stopped: Bool
     var processing: Bool { isStreaming && answer.isEmpty }
 
+    /// 按 URL 去重并分配稳定 1-based 引用序号（`[1..N]`）的内部来源注册表，后续同 URL 条目会自动补全缺失标题、摘要与站点图标。
     private final class SourceRegistry {
         var list: [WebSearchResultItem] = []
         private var indexByUrl: [String: Int] = [:]
@@ -86,6 +96,7 @@ struct ReplyPresentation {
         }
     }
 
+    /// 从单条 `ChatMessage` 构建完整的展示层投影：处理拒答短路、收集工具结果映射、注册搜索来源、拼接思考/工具步骤与最终回答角标。
     init(_ message: ChatMessage) {
         isStreaming = message.isStreaming
         stopped = message.status == .stopped
@@ -310,15 +321,15 @@ struct ReplyPresentation {
 
     private static let citationTagRegex = try? NSRegularExpression(pattern: "\\[citation:\\d+\\]")
 
+    /// 从复制/朗读用的纯文本中剥离所有 `[citation:N]` 内部标记。
     private static func stripCitationTags(_ input: String) -> String {
         guard input.contains("[citation:"), let regex = citationTagRegex else { return input }
         let range = NSRange(input.startIndex..., in: input)
         return regex.stringByReplacingMatches(in: input, range: range, withTemplate: "")
     }
 
-    /// Mirrors `chat-demo/src/services/chat/view.ts#convertInlineNumericCitations`:
-    /// Converts bare `[N]` (`1 <= N <= maxIndex`) outside code fences, inline code, identifiers,
-    /// and Markdown links into `[citation:N]` badges, and strips them from plain copy/TTS text.
+    /// 严格镜像 `chat-demo/src/services/chat/view.ts#convertInlineNumericCitations`：
+    /// 将围栏代码块、行内反引号、变量下标及 Markdown 链接以外的裸引用 `[N]`（`1 <= N <= maxIndex`，支持连续 `[1] [2]`）转换为 `[citation:N]` 徽标语法，并在 `plain` 输出中同步剔除。
     static func convertInlineNumericCitations(_ input: String, maxIndex: Int) -> (markdown: String, plain: String) {
         guard maxIndex > 0, input.contains("[") else { return (input, input) }
         let chars = Array(input)

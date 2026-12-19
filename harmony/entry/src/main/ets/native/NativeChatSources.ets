@@ -1,5 +1,14 @@
+/**
+ * 模块职责：解析并聚合 AI 流式回复（SSE `content_block_*` 事件）中的联网搜索工具结果、网页抓取元数据与正文引用角标（Citations）。
+ * 调用链与依赖：上游由 `NativeReplyStream.ets` 在消费 SSE 数据帧时逐条调用 `apply(rawSseData)`，并由 `NativeChatStorage.ets`、`NativeMarkdown.ets` 及信源面板消费 `NativeChatSource` / `NativeChatCitation`；下游仅依赖 `@kit.ArkTS` 的 `url` 标准库校验 URL。
+ * 核心约束：
+ * 1. URL 安全边界：仅允许无用户名/密码凭证、无控制字符与反斜杠、长度 <= 4096 的 `http:` / `https:` 地址。
+ * 2. 资源上限保护：单条 SSE 事件上限 4 MiB，信源总数上限 256，工具块上限 1024，文本块上限 4096，防止恶意或异常流撑爆内存。
+ * 3. 编号对齐约束：与 Android 端保持一致，优先按 `server_tool_use` 调用顺序为工具返回的信源分配 1-based `index`，随后合并续写前序信源，最后分配纯角标引用的信源（工具信源到达后可能触发既有角标重编号）。
+ */
 import { url } from '@kit.ArkTS';
 
+/** 单条联网检索或网页阅读信源的标准化展示模型。 */
 export interface NativeChatSource {
   index: number;
   url: string;
@@ -12,6 +21,7 @@ export interface NativeChatSource {
   searchOrder?: number;
 }
 
+/** 正文字符偏移量到信源 1-based 编号的引用角标锚点。 */
 export interface NativeChatCitation {
   offset: number;
   sourceIndex: number;
@@ -47,6 +57,7 @@ interface RawWebPage {
 
 interface RawToolInput {
   action?: string;
+  query?: string;
   queries?: string[];
   url?: string;
   pattern?: string;
@@ -98,6 +109,7 @@ interface CitationText {
   length: number;
   lastContentEnd: number;
   seeds: Map<string, SourceSeed>;
+  offsets: Map<string, number>;
 }
 
 interface SourcesView {
@@ -111,6 +123,9 @@ const MAX_TOOL_BLOCKS = 1_024;
 const MAX_TEXT_BLOCKS = 4_096;
 const SEARCH_KINDS = ['search', 'deep_search', 'image_search', 'deep_image_search'];
 
+/**
+ * 严格校验并解析候选信源 URL，拒绝非 HTTP(S)、超长、含控制字符/反斜杠或内嵌账号密码的地址。
+ */
 function parseSourceUrl(value?: string | null): url.URL | undefined {
   if (typeof value !== 'string') {
     return undefined;
@@ -131,10 +146,16 @@ function parseSourceUrl(value?: string | null): url.URL | undefined {
   return undefined;
 }
 
+/**
+ * 校验并返回安全的信源 URL 字符串；若地址不合法则返回空字符串。
+ */
 export function safeNativeSourceUrl(value?: string | null): string {
   return parseSourceUrl(value) && typeof value === 'string' ? value.trim() : '';
 }
 
+/**
+ * 从信源列表中筛选出属于搜索结果（`searchResult === true`）的条目，并按 `searchOrder` 升序排列。
+ */
 export function nativeSearchResults(sources: NativeChatSource[]): NativeChatSource[] {
   return sources.filter((source: NativeChatSource): boolean => source.searchResult)
     .sort((left: NativeChatSource, right: NativeChatSource): number =>
@@ -177,6 +198,19 @@ function citationSeed(citation?: RawCitation): SourceSeed | undefined {
 
 function validToolId(id?: string): boolean {
   return typeof id === 'string' && id.length > 0 && id.length <= 160;
+}
+
+function emptyToolInput(input?: RawToolInput): boolean {
+  if (!input) return true;
+  if (Object.keys(input).length === 0) return true;
+  return input.action === 'search' && Array.isArray(input.queries) && input.queries.length === 0 &&
+    typeof input.query !== 'string' && !input.url && !input.pattern;
+}
+
+function toolIdentity(block: RawBlock): boolean {
+  return validToolId(block.id) &&
+    (block.name === 'deepseek_web_search' || block.name === 'deepseek_read_url') &&
+    (SEARCH_KINDS.includes(block.kind ?? '') || block.kind === 'read_link');
 }
 
 function toolUse(block: RawBlock): boolean {
@@ -251,6 +285,7 @@ function setCitation(block: CitationText, citation: SourceSeed): boolean {
   if (!previous && block.seeds.size >= MAX_SOURCES) {
     return false;
   }
+  if (!previous) block.offsets.set(citation.url, block.length);
   block.seeds.set(citation.url, citation);
   return true;
 }
@@ -303,6 +338,10 @@ function sameView(a: SourcesView, b: SourcesView): boolean {
       citation.offset === b.citations[index].offset && citation.sourceIndex === b.citations[index].sourceIndex);
 }
 
+/**
+ * 流式会话回复的信源与角标状态机。
+ * 支持断点续写（传入前序 `previousSources`、`previousCitations` 与 `previousTextLength`）并在每次有效变更后重算一致的信源编号视图。
+ */
 export class NativeChatSources {
   private readonly calls = new Map<string, string>();
   private readonly results = new Map<string, ToolResults>();
@@ -314,6 +353,9 @@ export class NativeChatSources {
   private lastCitedBlock: number = -1;
   private view: SourcesView = { sources: [], citations: [] };
 
+  /**
+   * 构造信源聚合器；若当前流是截断续写，则以前序信源、角标与正文长度为基准偏移。
+   */
   constructor(previousSources: NativeChatSource[] = [], previousCitations: NativeChatCitation[] = [],
     previousTextLength: number = 0) {
     this.previousSources = previousSources;
@@ -321,6 +363,11 @@ export class NativeChatSources {
     this.previousTextLength = previousTextLength;
   }
 
+  /**
+   * 消费单帧 SSE JSON 数据，更新内部工具结果或文本引用状态。
+   * @param rawSseData 原始 SSE `data:` JSON 字符串
+   * @returns 当外部可见的信源列表或角标偏移发生变化时返回 `true`，否则返回 `false`
+   */
   apply(rawSseData: string): boolean {
     if (!rawSseData || rawSseData.length > MAX_EVENT_LENGTH) {
       return false;
@@ -349,6 +396,7 @@ export class NativeChatSources {
     }
   }
 
+  /** 返回当前已聚合信源列表的浅拷贝快照，防止调用方原地修改内部视图。 */
   snapshot(): NativeChatSource[] {
     return this.view.sources.map((source: NativeChatSource): NativeChatSource => ({
       index: source.index,
@@ -363,6 +411,7 @@ export class NativeChatSources {
     }));
   }
 
+  /** 返回当前正文引用角标锚点列表的浅拷贝快照。 */
   citationSnapshot(): NativeChatCitation[] {
     return this.view.citations.map((item: NativeChatCitation): NativeChatCitation => ({
       offset: item.offset,
@@ -374,9 +423,10 @@ export class NativeChatSources {
     if (block.type === 'text') {
       return this.startText(index, block);
     }
-    if (block.type === 'server_tool_use' && block.id && block.kind && toolUse(block) &&
+    if (block.type === 'server_tool_use' && block.id && block.kind && toolIdentity(block) &&
+      (toolUse(block) || emptyToolInput(block.input)) &&
       (this.calls.has(block.id) || this.calls.size < MAX_TOOL_BLOCKS)) {
-      this.calls.set(block.id, block.kind);
+      this.calls.set(block.id, block.kind ?? '');
       return this.results.has(block.id) && this.publish();
     }
     if (block.tool_use_id && (this.results.has(block.tool_use_id) || this.results.size < MAX_TOOL_BLOCKS)) {
@@ -395,6 +445,7 @@ export class NativeChatSources {
     }
     const block: CitationText = {
       order: this.texts.length, length: 0, lastContentEnd: 0, seeds: new Map<string, SourceSeed>(),
+      offsets: new Map<string, number>(),
     };
     appendText(block, event.text);
     this.texts.push(block);
@@ -438,21 +489,8 @@ export class NativeChatSources {
     const citations: NativeChatCitation[] = [];
     const byUrl = new Map<string, NativeChatSource>();
     let nextSearchOrder = 0;
-    // Android assigns tool-result indices in call order before assigning citation-only indices.
-    this.calls.forEach((kind: string, id: string): void => {
-      const result = this.results.get(id);
-      if (result && result.kind === kind) {
-        for (const seed of result.seeds) {
-          register(sources, byUrl, seed, result.searchResult);
-          const source = byUrl.get(seed.url);
-          if (result.searchResult && source && source.searchOrder === undefined) {
-            source.searchOrder = nextSearchOrder;
-            nextSearchOrder += 1;
-          }
-        }
-      }
-    });
-    // Tool sources can reorder the full reply's numbering, including the earlier citations.
+    // FL-12：续写时首段已落定的来源必须保持原有下标（1..P），新段落的工具来源只能追加在它们之后，
+    // 否则首段正文里已经写死的 [citation:N] 会整体错链到新来源，旧来源也会被重新编号后丢失原引用。
     const previousIndexes = new Map<number, number>();
     for (const source of this.previousSources) {
       const seed = sourceSeed(source.url, source.title, source.publishedAt, {
@@ -466,6 +504,21 @@ export class NativeChatSources {
       const existing = byUrl.get(source.url);
       if (existing && existing.searchOrder === undefined) existing.searchOrder = nextSearchOrder++;
     }
+    // Android assigns tool-result indices in call order before assigning citation-only indices；
+    // 本段新工具来源在旧来源之后按调用顺序继续追加编号。
+    this.calls.forEach((kind: string, id: string): void => {
+      const result = this.results.get(id);
+      if (result && result.kind === kind) {
+        for (const seed of result.seeds) {
+          register(sources, byUrl, seed, result.searchResult);
+          const source = byUrl.get(seed.url);
+          if (result.searchResult && source && source.searchOrder === undefined) {
+            source.searchOrder = nextSearchOrder;
+            nextSearchOrder += 1;
+          }
+        }
+      }
+    });
     for (const citation of this.previousCitations) {
       const index = previousIndexes.get(citation.sourceIndex);
       if (index !== undefined) citations.push({ offset: citation.offset, sourceIndex: index });
@@ -475,7 +528,8 @@ export class NativeChatSources {
       text.seeds.forEach((seed: SourceSeed): void => {
         const index = register(sources, byUrl, seed, false);
         if (index > 0) {
-          citations.push({ offset: textOffset + text.lastContentEnd, sourceIndex: index });
+          const at = text.offsets.get(seed.url) ?? text.lastContentEnd;
+          citations.push({ offset: textOffset + at, sourceIndex: index });
         }
       });
       textOffset += text.length;

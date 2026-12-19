@@ -1,33 +1,46 @@
+/**
+ * 模块职责：统一编排 HarmonyOS 原生系统级分享（System Share）、文件打开接入（ViewData）、Markdown 导出，以及鸿蒙专属近场/空间交互（碰一碰分享 Knock Share、隔空手势传送 Gestures Share、碰一碰直传接收 Data Receive）与跨设备协同媒体落盘。
+ * 调用链与依赖：
+ * - 上游由 `EntryAbility.ets`（解析外部传入 `Want`）、聊天页/侧边栏分享导出操作、记忆面板自选轮次导出及窗口级近场分享生命周期调用；
+ * - 下游依赖 `@kit.ShareKit`（`systemShare`、`harmonyShare`）、`@kit.CoreFileKit`（`fileIo`、`fileUri`、`picker`）、`NativeChatBackup.ets`、`NativeShareInbox.ets`、`NativeConversation.ets` 与 `NativeFileSystem.ets`。
+ * 核心约束：
+ * 1. 入站安全沙箱隔离：所有外部传入或碰一碰接收的 URI 均经 `NativeShareInbox`（`incomingFileUri` / `newKnockInbox`）校验或拷入受管收件箱目录；接收异常或未成功移交 UI 队列时立即调用 `releaseShareInbox` 释放临时目录。
+ * 2. 导出缓存自清理：生成到 `cacheDir/nuwa-share` 的临时 `.zip` / `.md` 分享文件在每次新导出时异步清理超过 1 小时（`SHARE_CLEANUP_AGE_MS`）的陈旧文件。
+ * 3. API 版本渐进增强：碰一碰发送支持 API 12+（空内容提示区分 API 22 `clarifyNonShare` 与 API 15 `reject`），隔空传送与碰一碰直传接收仅在 `sdkApiVersion >= 20` 且存在有效 `windowId` 时动态注册。
+ */
 import { common, Want } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { harmonyShare, systemShare } from '@kit.ShareKit';
-import { NativeChatBackup } from './NativeChatBackup';
+import { NativeChatBackup, NATIVE_BACKUP_UNREADABLE_CONVERSATION } from './NativeChatBackup';
 import { NativeConversation, visibleMessages } from './NativeConversation';
 import { ensureNativeDirectory } from './NativeFileSystem';
 import { triggerNativeHaptic } from './NativeImmersiveUI';
+import { incomingFileUri, newCollaborationFile, newKnockInbox, releaseShareInbox } from './NativeShareInbox';
 import { NativeLocale } from './NativeLocation';
 
+/** `AppStorage` 中用于唤醒 UI 层消费新入站分享载荷的单调递增序列号键名。 */
 export const NUWA_INCOMING_SHARE_SEQ_KEY: string = 'nuwa_incoming_share_seq';
 const SHARE_EXPORT_DIR: string = 'nuwa-share';
-const KNOCK_INBOX_DIR: string = 'nuwa-knock-inbox';
-const COLLAB_INBOX_DIR: string = 'nuwa-collab';
 const SHARE_CLEANUP_AGE_MS: number = 60 * 60 * 1000;
 const DEEPSEEK_SHARE_URL_PATTERN = /https?:\/\/(?:[a-z0-9-]+\.)*deepseek\.com\/(?:a\/chat\/s|share)\/[A-Za-z0-9_-]+/i;
 
+/** 从系统分享、打开方式、碰一碰或跨设备协同解析出的标准化入站载荷。 */
 export interface NativeIncomingSharePayload {
   text: string;
   uris: string[];
   archiveUri: string;
   shareLinkUrl: string;
   source: 'share' | 'open' | 'knock' | 'collaboration';
+  inbox?: string;
 }
 
-let pendingIncomingPayloads: NativeIncomingSharePayload[] = [];
+const pendingIncomingPayloads: NativeIncomingSharePayload[] = [];
 let incomingSequence: number = 0;
 
+/** 将非空的入站分享载荷推入待处理队列，并递增 `AppStorage` 序列号通知主界面。 */
 export function publishIncomingSharePayload(payload: NativeIncomingSharePayload): void {
   if (!payload.text.trim() && payload.uris.length === 0 && !payload.archiveUri && !payload.shareLinkUrl) {
     return;
@@ -37,11 +50,9 @@ export function publishIncomingSharePayload(payload: NativeIncomingSharePayload)
   AppStorage.setOrCreate<number>(NUWA_INCOMING_SHARE_SEQ_KEY, incomingSequence);
 }
 
-export function takePendingIncomingSharePayloads(): NativeIncomingSharePayload[] {
-  if (pendingIncomingPayloads.length === 0) return [];
-  const items = pendingIncomingPayloads;
-  pendingIncomingPayloads = [];
-  return items;
+/** 按先进先出顺序弹出下一条待处理的入站分享载荷。 */
+export function nextIncomingShare(): NativeIncomingSharePayload | undefined {
+  return pendingIncomingPayloads.shift();
 }
 
 function isArchiveFileUri(uri: string): boolean {
@@ -55,18 +66,19 @@ function extractDeepSeekShareUrl(text: string): string {
 }
 
 function collectSharedRecords(data: systemShare.SharedData,
-  source: 'share' | 'open' | 'knock' | 'collaboration'): NativeIncomingSharePayload | null {
+  source: 'share' | 'knock', ownBundle: string, inbox?: string): NativeIncomingSharePayload | null {
   const texts: string[] = [];
   const uris: string[] = [];
   let archiveUri = '';
   for (const record of data.getRecords()) {
-    if (record.uri) {
-      if (!archiveUri && (isArchiveFileUri(record.uri) ||
+    const uri = incomingFileUri(record.uri ?? '', ownBundle, inbox);
+    if (uri) {
+      if (!archiveUri && (isArchiveFileUri(uri) ||
         record.utd === uniformTypeDescriptor.UniformDataType.ZIP_ARCHIVE ||
         record.utd === 'com.rankchord.nuwa.session')) {
-        archiveUri = record.uri;
-      } else if (!uris.includes(record.uri)) {
-        uris.push(record.uri);
+        archiveUri = uri;
+      } else if (!uris.includes(uri)) {
+        uris.push(uri);
       }
     }
     if (record.content && record.content.trim()) {
@@ -86,12 +98,14 @@ function collectSharedRecords(data: systemShare.SharedData,
     uris: uris,
     archiveUri: archiveUri,
     shareLinkUrl: shareLinkUrl,
-    source: source,
+    source: source, inbox: inbox,
   };
 }
 
-/** Parse incoming System Share (sendData) or Open-With (viewData) Want into a structured payload. */
-export async function parseIncomingShareWant(want: Want): Promise<NativeIncomingSharePayload | null> {
+/**
+ * 解析系统分享（`ohos.want.action.sendData`）或文件打开方式（`ohos.want.action.viewData`）传入的 `Want`，提取文本、DeepSeek 分享链接、普通附件 URI 与 `.zip`/`.nuwa` 归档 URI。
+ */
+export async function parseIncomingShareWant(want: Want, ownBundle: string): Promise<NativeIncomingSharePayload | null> {
   const action = want.action ?? '';
   const isSendData = action === 'ohos.want.action.sendData';
   const isViewData = action === 'ohos.want.action.viewData';
@@ -102,7 +116,7 @@ export async function parseIncomingShareWant(want: Want): Promise<NativeIncoming
   if (isSendData) {
     try {
       const sharedData = await systemShare.getSharedData(want);
-      const parsed = collectSharedRecords(sharedData, 'share');
+      const parsed = collectSharedRecords(sharedData, 'share', ownBundle);
       if (parsed) return parsed;
     } catch {
       // Fall back to direct URI inspection below.
@@ -111,7 +125,8 @@ export async function parseIncomingShareWant(want: Want): Promise<NativeIncoming
 
   const uris: string[] = [];
   let archiveUri = '';
-  const appendUri = (candidate: string): void => {
+  const appendUri = (value: string): void => {
+    const candidate = incomingFileUri(value, ownBundle);
     if (!candidate) return;
     if (!archiveUri && isArchiveFileUri(candidate)) {
       archiveUri = candidate;
@@ -175,11 +190,15 @@ async function cleanupStaleShareExports(dir: string): Promise<void> {
   }
 }
 
+/**
+ * 将单条会话导出为临时 ZIP 归档文件并封装为 HarmonyOS `systemShare.SharedData` 对象。
+ */
 export async function buildSessionShareData(
   context: common.UIAbilityContext,
   backup: NativeChatBackup,
   session: NativeConversation,
-  locale: NativeLocale
+  locale: NativeLocale,
+  checkCurrent?: () => boolean
 ): Promise<systemShare.SharedData> {
   const baseDir = (context.cacheDir || context.filesDir) + '/' + SHARE_EXPORT_DIR;
   await ensureNativeDirectory(baseDir);
@@ -188,7 +207,7 @@ export async function buildSessionShareData(
   const displayTitle = session.title.trim() || (locale === 'en-US' ? 'Nuwa Chat' : 'Nuwa 对话');
   const fileName = 'Nuwa-' + sanitizeShareFileName(displayTitle) + '-' + util.generateRandomUUID(true).slice(0, 8) + '.zip';
   const filePath = baseDir + '/' + fileName;
-  await backup.exportSessionToPath(context, session, filePath, locale);
+  await backup.exportSessionsToPath(context, [session], filePath, locale, undefined, checkCurrent);
 
   const messageCount = visibleMessages(session).length;
   const description = locale === 'en-US'
@@ -204,14 +223,15 @@ export async function buildSessionShareData(
   });
 }
 
-/** Present HarmonyOS native System Share sheet (Huawei Share / WeChat / QQ / SuperHub / Save). */
+/** 将单条会话打包为 ZIP 并调起鸿蒙原生系统分享面板（支持华为分享、微信、QQ、中转站、保存到文件等）。 */
 export async function shareSessionWithSystemPanel(
   context: common.UIAbilityContext,
   backup: NativeChatBackup,
   session: NativeConversation,
-  locale: NativeLocale
+  locale: NativeLocale,
+  checkCurrent?: () => boolean
 ): Promise<void> {
-  const data = await buildSessionShareData(context, backup, session, locale);
+  const data = await buildSessionShareData(context, backup, session, locale, checkCurrent);
   const controller = new systemShare.ShareController(data);
   triggerNativeHaptic('light');
   await controller.show(context, {
@@ -220,14 +240,22 @@ export async function shareSessionWithSystemPanel(
   });
 }
 
+/** 将一条或多条选中的会话导出为 ZIP 合集（按需加载 `unloaded` 正文，遇损坏会话快速失败）并调起系统分享面板。 */
 export async function shareSessionsWithSystemPanel(
   context: common.UIAbilityContext,
   backup: NativeChatBackup,
   sessions: NativeConversation[],
-  locale: NativeLocale
+  locale: NativeLocale,
+  loadBody?: (id: string) => Promise<NativeConversation>,
+  checkCurrent?: () => boolean
 ): Promise<void> {
   if (sessions.length === 1) {
-    await shareSessionWithSystemPanel(context, backup, sessions[0], locale);
+    const row = sessions[0];
+    const session = row.unloaded && loadBody ? await loadBody(row.id) : row;
+    if (session.id !== row.id || session.unreadable || session.unloaded) {
+      throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
+    }
+    await shareSessionWithSystemPanel(context, backup, session, locale, checkCurrent);
     return;
   }
   const baseDir = (context.cacheDir || context.filesDir) + '/' + SHARE_EXPORT_DIR;
@@ -239,7 +267,7 @@ export async function shareSessionsWithSystemPanel(
     : `Nuwa 对话合集（${sessions.length} 个）`;
   const fileName = 'Nuwa-Batch-' + sessions.length.toString() + '-' + util.generateRandomUUID(true).slice(0, 8) + '.zip';
   const filePath = baseDir + '/' + fileName;
-  await backup.exportSessionsToPath(context, sessions, filePath, locale);
+  await backup.exportSessionsToPath(context, sessions, filePath, locale, loadBody, checkCurrent);
 
   const data = new systemShare.SharedData({
     utd: uniformTypeDescriptor.UniformDataType.ZIP_ARCHIVE,
@@ -267,6 +295,9 @@ async function writeFullBuffer(fd: number, buffer: ArrayBuffer): Promise<void> {
   }
 }
 
+/**
+ * 将给定的 Markdown 文本导出为 `.md` 文件：支持通过系统分享面板发送（`viaShare === true`）或调起系统文件选择器保存到用户指定路径。
+ */
 export async function exportMarkdownDocument(
   context: common.UIAbilityContext,
   title: string,
@@ -328,6 +359,7 @@ export async function exportMarkdownDocument(
   return true;
 }
 
+/** 近场分享协调器向宿主页面查询上下文、当前窗口 ID 及待分享活跃会话的回调接口。 */
 export interface NativeProximityShareProvider {
   getContext: () => common.UIAbilityContext;
   getLocale: () => NativeLocale;
@@ -337,10 +369,10 @@ export interface NativeProximityShareProvider {
 }
 
 /**
- * Coordinates HarmonyOS-exclusive proximity & spatial sharing:
- * - Knock Share (碰一碰分享, API 12+)
- * - Gestures Share / Grab & Drop (隔空传送, API 20+)
- * - Sandbox Data Receive (碰一碰直传接收, API 20+)
+ * 鸿蒙原生近场与空间分享生命周期协调器：
+ * - 碰一碰分享（`knockShare`，API 12+）
+ * - 隔空抓放传送（`gesturesShare`，API 20+）
+ * - 碰一碰沙箱直传接收（`dataReceive`，API 20+）
  */
 export class NativeProximityShareCoordinator {
   private readonly backup: NativeChatBackup;
@@ -390,26 +422,33 @@ export class NativeProximityShareCoordinator {
   }
 
   private async receiveFromTarget(target: harmonyShare.ReceivableTarget): Promise<void> {
+    let dir = '';
+    let handedOff = false;
     try {
       const context = this.provider.getContext();
-      const dir = (context.cacheDir || context.filesDir) + '/' + KNOCK_INBOX_DIR + '/' + util.generateRandomUUID(true);
-      await ensureNativeDirectory(dir);
+      dir = await newKnockInbox(context);
       const locale = this.provider.getLocale();
       await target.receive(fileUri.getUriFromPath(dir), {
         onDataReceived: (sharedData: systemShare.SharedData): void => {
-          const parsed = collectSharedRecords(sharedData, 'knock');
+          const parsed = collectSharedRecords(sharedData, 'knock', context.abilityInfo.bundleName, dir);
           if (parsed) {
+            handedOff = true;
             publishIncomingSharePayload(parsed);
             triggerNativeHaptic('medium');
+          } else if (!handedOff) {
+            void releaseShareInbox(dir);
           }
         },
         onResult: (code: harmonyShare.ShareResultCode): void => {
           if (code === harmonyShare.ShareResultCode.SHARE_SUCCESS) {
             this.provider.onSharedToast(locale === 'en-US' ? 'Received via Harmony Share' : '已通过碰一碰接收内容');
+          } else if (!handedOff) {
+            void releaseShareInbox(dir);
           }
         },
       });
     } catch {
+      if (!handedOff) await releaseShareInbox(dir);
       await target.reject(harmonyShare.ReceivableErrorCode.NO_RECEIVABLE_ERROR).catch(() => {});
     }
   }
@@ -495,26 +534,35 @@ function detectCollaborationExtension(bytes: Uint8Array, bufferType: string): st
   return bufferType.includes('pdf') ? '.pdf' : '.jpg';
 }
 
-/** Save a cross-device photo / scanned document buffer received from ServiceCollaborationKit to a local URI. */
+/** 跨设备协同拍照/扫描落盘后的本地沙箱文件 URI 与绝对路径。 */
+export interface NativeCollaborationFile {
+  uri: string;
+  path: string;
+}
+
+/**
+ * 根据魔数嗅探跨设备协同回传的媒体二进制缓冲区格式（PNG/JPG/GIF/WEBP/PDF），原子落盘至受管收件箱并返回其文件 URI。
+ */
 export async function saveCollaborationBufferToUri(
   context: common.UIAbilityContext,
   bufferType: string,
   buffer: ArrayBuffer
-): Promise<string> {
+): Promise<NativeCollaborationFile> {
   if (!buffer || buffer.byteLength <= 0) {
     throw new Error('Empty collaboration media buffer');
   }
-  const dir = (context.cacheDir || context.filesDir) + '/' + COLLAB_INBOX_DIR;
-  await ensureNativeDirectory(dir);
-  const bytes = new Uint8Array(buffer);
-  const ext = detectCollaborationExtension(bytes, bufferType);
-  const path = dir + '/collab-' + util.generateRandomUUID(true) + ext;
-  const file = await fileIo.open(path, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+  const path = await newCollaborationFile(context, detectCollaborationExtension(new Uint8Array(buffer), bufferType));
   try {
-    await writeFullBuffer(file.fd, buffer);
-    await fileIo.fsync(file.fd);
-  } finally {
-    await fileIo.close(file);
+    const file = await fileIo.open(path, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+    try {
+      await writeFullBuffer(file.fd, buffer);
+      await fileIo.fsync(file.fd);
+    } finally {
+      await fileIo.close(file);
+    }
+    return { uri: fileUri.getUriFromPath(path), path: path };
+  } catch (error) {
+    await releaseShareInbox(path);
+    throw error as Error;
   }
-  return fileUri.getUriFromPath(path);
 }

@@ -1,3 +1,10 @@
+/**
+ * 模块职责：使用 `@rspack/core` 将 `legacy-migration-entry.ts` 编译打包为独立零分块 ES2019 浏览器脚本，连同宿主 `index.html` 暂存至 `rawfile/web/` 供旧版 WebView 数据迁移使用。
+ * 调用链与依赖：构建期由 Node 执行；借用 `chat-demo` 的 `@rspack/core` 编译同目录 `./legacy-migration-entry.ts`（及其引用的 `chat-demo` 历史归档模块），在 `harmony/.cache/stage-legacy-migration/` 中暂存验证后写入 `entry/src/main/resources/rawfile/web/`。
+ * 核心约束：
+ * 1. 必须禁用代码分割与运行时分块（`splitChunks: false`、`runtimeChunk: false`、`chunkLoading: false`），并强制校验输出目录仅含单一 `legacy-migration.js` 文件。
+ * 2. 目标语法锁定 `es2019` 以兼容旧系统 WebView 内核，临时构建目录在 `finally` 中确保清理。
+ */
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -18,6 +25,7 @@ const INDEX_HTML =
   '<body><script src="legacy-migration.js"></script></body>\n' +
   '</html>\n'
 
+/** 执行 Rspack 生产构建将迁移入口编译为指定目录下的单文件 Web bundle。 */
 function compile(outputPath) {
   return new Promise((resolve, reject) => {
     rspack({

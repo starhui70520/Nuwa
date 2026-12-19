@@ -1,15 +1,39 @@
-import { url, util } from '@kit.ArkTS';
+/**
+ * 模块职责：HarmonyOS 原生多协议大模型流式对话 HTTP 客户端（`NativeChatClient`），统一封装 OpenAI Chat Completions、DeepSeek 账号/兼容 Anthropic Messages、Anthropic 官方 Claude `/v1/messages` 及 Google Gemini `streamGenerateContent` 四种流式协议的请求序列化、能力协商缓存、图像裁剪与错误语义归类。
+ * 调用链与依赖：
+ * - 上游：由 `pages/NativeChat.ets`（主对话流、标题生成、历史摘要压缩）与 `NativeCharacterVision.ets`（AI 识图建卡）调用；
+ * - 下游：依赖 `@kit.NetworkKit`（`http.requestInStream`）、`./NativeStreamLifecycle`（SSE 帧生命周期状态机）、`./NativeReplyStream`、`./NativeAnthropicApi`、`./NativeApiCredential`、`./NativeWireImages`、`./NativeReadLinks` 与 `./NativeReplyPrefill`。
+ * 核心约束：
+ * 1. 单客户端单在途流互斥：每次 `send()` 启动前自动 `cancel()` 上一任流式请求并递增 `operation` 代数；在 `onClose` 中确保 `request.destroy()` 释放底层 socket；
+ * 2. 凭据脱敏与传输边界：带密钥或账号令牌的远程请求强制 HTTPS 且 `maxRedirects: 0`；无密钥局域网 OpenAI 请求强制 `usingProxy: false` 直连；构造 `NativeModelError` 时必须调用 `redactCredentials` 将错误文本中的 `apiKey`/`accountToken` 掩码为 `••••` 并截断至 240 字符；
+ * 3. 协议自适应降级缓存：按端点与模型缓存 OpenAI 文件块风格（`deepseek-flat` / `openai-nested` / `unsupported`）、联网搜索工具形态及 `thinking` 字段支持度（RankAI 负缓存 TTL 2 分钟，其余端点 10 分钟）；当第三方 OpenAI 网关在未吐字前拒绝 `stream_options.include_usage`（HTTP 400/422）时自动透明重试无 `stream_options` 请求；
+ * 4. 请求图片硬上限：`limitNativeRequestImages` 从最新用户消息向前倒序保留最多 `600` 张图片，被裁掉全部图片的空文本消息自动补占位符 `'[图片]'` 保持轮次合法。
+ */
+import { NativeFileOrigin, NativeRejectedImage, NativeWireImages } from './NativeWireImages';
+import {
+  buildNativeClaudeRequest, NativeAnthropicMode, NativeClaudeRequest, resolveNativeAnthropicEndpoint,
+  resolveNativeAnthropicMode, setOfficialAnthropicHeaders,
+} from './NativeAnthropicApi';
+import { url } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { allowsKeylessNativeApi } from './NativeApiCredential';
-import { NativeMessageUsage } from './NativeConversation';
 import { NativeReadLink } from './NativeReadLinks';
-import { NativePrefillBlock } from './NativeReplyPrefill';
+import { nativeReplyPrefillBlocks, NativePrefillBlock } from './NativeReplyPrefill';
+import type { NativeModelErrorKind, NativeReplyOutcome, ReplyDeltaCallback } from './NativeReplyStream';
+import { NativeStreamLifecycle } from './NativeStreamLifecycle';
+import type { NativeStreamFailure, NativeStreamObserver } from './NativeStreamLifecycle';
 
+export type { NativeModelErrorKind, NativeReplyOutcome };
+
+/** OpenAI 兼容协议中引用已上传文件 ID 的两种 JSON 结构风格（DeepSeek 扁平 `file_id` vs OpenAI 嵌套 `file.file_id`）。 */
 export type NativeOpenAIFileBlockStyle = 'deepseek-flat' | 'openai-nested';
+/** 端点对 OpenAI 文件内容块的支持能力状态。 */
 export type NativeOpenAIFileCapability = 'unknown' | NativeOpenAIFileBlockStyle | 'unsupported';
+/** OpenAI 兼容协议下的联网搜索参数注入方式。 */
 export type NativeOpenAISearchMode = 'deepseek-tools' | 'openai-web-search-options' | 'none';
 
+/** 单条消息关联的已上传文件、内联 DataURL 图片或内联纯文本附件引用。 */
 export interface NativeChatFileRef {
   serverId: string;
   isImage: boolean;
@@ -18,23 +42,18 @@ export interface NativeChatFileRef {
   name?: string;
 }
 
+/** 发送至 `NativeChatClient` 的协议无关标准化历史/当前消息结构。 */
 export interface NativeChatMessage {
   role: string;
   content: string;
   files?: NativeChatFileRef[];
+  /** 与 `files` 下标一一对应的内部来源追踪元数据，仅用于定位被服务端拒绝的图片，绝不序列化进请求体。 */
+  fileOrigins?: NativeFileOrigin[];
   readLinks?: NativeReadLink[];
   prefillBlocks?: NativePrefillBlock[];
 }
 
-export interface NativeReplyOutcome {
-  stopReason: string;
-  canPrefill: boolean;
-  thinkingSignature: string;
-  prefillBlocks?: NativePrefillBlock[];
-  title?: string;
-  usage?: NativeMessageUsage;
-}
-
+/** 续写（Continue / Prefill）场景下附加在消息末尾的助手前缀文本、思考链与签名块。 */
 export interface NativeReplyPrefill {
   text: string;
   reasoning: string;
@@ -42,11 +61,12 @@ export interface NativeReplyPrefill {
   blocks?: NativePrefillBlock[];
 }
 
-type ReplyDeltaCallback = (content: string, reasoning: string, outcome?: NativeReplyOutcome) => void;
-
+/** Google Gemini 官方默认 API 根地址。 */
 export const DEFAULT_GEMINI_BASE_URL: string = 'https://generativelanguage.googleapis.com';
+/** Google Gemini 默认模型名称。 */
 export const DEFAULT_GEMINI_MODEL: string = 'gemini-flash-latest';
 
+/** 单次模型对话流式请求的完整路由、鉴权、系统提示词与扩展功能开关配置。 */
 export interface NativeChatConfig {
   baseUrl: string;
   apiKey: string;
@@ -55,11 +75,15 @@ export interface NativeChatConfig {
   protocol?: 'openai' | 'anthropic' | 'gemini';
   /** OAuth token for the official DeepSeek App account endpoint; never used as an API key. */
   accountToken?: string;
+  /** 渠道身份。`deepseek-account` / `rankai-free` 即使地址异常也按 DeepSeek 扩展网关处理。 */
+  authMode?: string;
   system?: string;
   thinking?: boolean;
   search?: boolean;
   prefill?: NativeReplyPrefill;
   omitExtended?: boolean;
+  /** A sponsored operation can require a single attempt even on compatibility errors. */
+  allowUsageFallback?: boolean;
   requestTitle?: boolean;
   openAIFileBlockStyle?: NativeOpenAIFileBlockStyle;
   openAISearchMode?: NativeOpenAISearchMode;
@@ -96,110 +120,20 @@ interface OpenAIThinkingOption {
 interface OpenAIWebSearchOptions {
 }
 
+interface OpenAIStreamOptions {
+  include_usage: boolean;
+}
+
 interface ChatRequestBody {
+  stream_options?: OpenAIStreamOptions;
   model: string;
   messages: OpenAIChatMessage[];
   stream: boolean;
+  /** DeepSeek 兼容网关的 Chat Prefix Completion 开关：仅当末尾为续写助手前缀时置 true。 */
+  prefix?: boolean;
   thinking?: OpenAIThinkingOption;
   tools?: AnthropicTool[];
   web_search_options?: OpenAIWebSearchOptions;
-}
-
-interface OpenAISearchSourceItem {
-  url?: string;
-  title?: string | null;
-  snippet?: string | null;
-  content?: string | null;
-  site_name?: string | null;
-  site_icon?: string | null;
-  favicon?: string | null;
-  page_age?: string | null;
-  published_at?: string | null;
-  date?: string | null;
-}
-
-interface OpenAIServerToolAction {
-  type?: string;
-  action?: string;
-  queries?: string[];
-  query?: string;
-  url?: string;
-  pattern?: string;
-}
-
-interface OpenAIServerToolCall {
-  index?: number;
-  id?: string;
-  type?: string;
-  name?: string;
-  kind?: string;
-  status?: string;
-  action?: OpenAIServerToolAction;
-  queries?: string[];
-  query?: string;
-  url?: string;
-  sources?: OpenAISearchSourceItem[];
-  results?: OpenAISearchSourceItem[];
-}
-
-interface OpenAIServerToolEvent {
-  type?: string;
-  status?: string;
-  kind?: string;
-  call?: OpenAIServerToolCall;
-  sources?: OpenAISearchSourceItem[];
-  results?: OpenAISearchSourceItem[];
-}
-
-interface OpenAIUrlCitation {
-  url?: string;
-  title?: string | null;
-}
-
-interface OpenAIAnnotation {
-  url?: string;
-  title?: string | null;
-  url_citation?: OpenAIUrlCitation;
-}
-
-interface ChatDelta {
-  content?: string | null;
-  reasoning_content?: string | null;
-  reasoning?: string | null;
-  server_tool_calls?: OpenAIServerToolCall[];
-  annotations?: OpenAIAnnotation[];
-}
-
-interface ChatChoice {
-  finish_reason?: string | null;
-  delta?: ChatDelta;
-  server_tool_event?: OpenAIServerToolEvent;
-}
-
-interface ChatError {
-  message?: string;
-}
-
-interface OpenAIPromptTokensDetails {
-  cached_tokens?: number;
-}
-
-interface OpenAIChunkUsage {
-  prompt_tokens?: number;
-  completion_tokens?: number;
-  prompt_cache_hit_tokens?: number;
-  prompt_tokens_details?: OpenAIPromptTokensDetails;
-}
-
-interface ChatChunk {
-  choices?: ChatChoice[];
-  error?: ChatError;
-  message?: string;
-  usage?: OpenAIChunkUsage;
-  server_tool_event?: OpenAIServerToolEvent;
-  server_tool_calls?: OpenAIServerToolCall[];
-  search_results?: Array<string | OpenAISearchSourceItem>;
-  citations?: Array<string | OpenAISearchSourceItem>;
 }
 
 interface GeminiInlineData {
@@ -238,192 +172,6 @@ interface GeminiRequestBody {
   systemInstruction?: GeminiContent;
   generationConfig?: GeminiGenerationConfig;
   tools?: GeminiTool[];
-}
-
-interface GeminiGroundingWeb {
-  uri?: string;
-  title?: string;
-}
-
-interface GeminiGroundingChunk {
-  web?: GeminiGroundingWeb;
-}
-
-interface GeminiGroundingMetadata {
-  webSearchQueries?: string[];
-  groundingChunks?: GeminiGroundingChunk[];
-}
-
-interface GeminiCandidate {
-  content?: GeminiContent;
-  finishReason?: string;
-  groundingMetadata?: GeminiGroundingMetadata;
-}
-
-interface GeminiPromptFeedback {
-  blockReason?: string;
-}
-
-interface GeminiErrorBody {
-  message?: string;
-  status?: string;
-  code?: number;
-}
-
-interface GeminiUsageMetadata {
-  promptTokenCount?: number;
-  candidatesTokenCount?: number;
-  thoughtsTokenCount?: number;
-  cachedContentTokenCount?: number;
-}
-
-interface GeminiResponseChunk {
-  candidates?: GeminiCandidate[];
-  promptFeedback?: GeminiPromptFeedback;
-  error?: GeminiErrorBody;
-  message?: string;
-  usageMetadata?: GeminiUsageMetadata;
-}
-
-interface SyntheticThinkingBlock {
-  type: 'thinking';
-  thinking: string;
-  signature: string;
-}
-
-interface SyntheticThinkingDelta {
-  type: 'thinking_delta';
-  thinking: string;
-}
-
-interface SyntheticSearchInput {
-  action: 'search';
-  queries: string[];
-}
-
-interface SyntheticSearchCallBlock {
-  type: 'server_tool_use';
-  id: string;
-  name: 'deepseek_web_search';
-  kind: 'search';
-  input: SyntheticSearchInput;
-}
-
-interface SyntheticSearchResultItem {
-  type: 'web_search_result';
-  url: string;
-  title: string;
-  snippet: string | null;
-  site_name: string | null;
-  site_icon: string | null;
-  page_age: string | null;
-}
-
-interface SyntheticSearchResultBlock {
-  type: 'web_search_tool_result';
-  tool_use_id: string;
-  kind: 'search';
-  content: SyntheticSearchResultItem[];
-}
-
-interface SyntheticStartEvent {
-  type: 'content_block_start';
-  index: number;
-  content_block: SyntheticThinkingBlock | SyntheticSearchCallBlock | SyntheticSearchResultBlock;
-}
-
-interface SyntheticDeltaEvent {
-  type: 'content_block_delta';
-  index: number;
-  delta: SyntheticThinkingDelta;
-}
-
-interface SyntheticStopEvent {
-  type: 'content_block_stop';
-  index: number;
-}
-
-interface SyntheticMessageStopEvent {
-  type: 'message_stop';
-}
-
-interface AnthropicEventDelta {
-  type?: string;
-  text?: string;
-  thinking?: string;
-  signature?: string;
-  stop_reason?: string | null;
-  title?: string;
-  partial_json?: string;
-  citation?: AnthropicCitation;
-}
-
-interface AnthropicEventError {
-  message?: string;
-}
-
-interface AnthropicStartedBlock {
-  type?: string;
-  text?: string;
-  thinking?: string;
-  signature?: string;
-  id?: string;
-  name?: string;
-  kind?: string;
-  input?: AnthropicToolInput;
-  content?: Object;
-  tool_use_id?: string;
-}
-
-interface OpenAnthropicBlock {
-  kind: string;
-  prefillIndex: number;
-}
-
-interface AnthropicToolInput {
-  action?: string;
-  queries?: string[];
-  url?: string;
-  pattern?: string;
-}
-
-interface AnthropicFetchResultBlock {
-  type?: string;
-  error_code?: string;
-  url?: string;
-  content?: AnthropicFetchDocument;
-  published_at?: string | null;
-}
-
-interface AnthropicFetchDocument {
-  title?: string | null;
-}
-
-interface AnthropicCitation {
-  type?: string;
-  url?: string;
-  title?: string | null;
-}
-
-interface AnthropicUsage {
-  input_tokens?: number;
-  cache_creation_input_tokens?: number;
-  cache_read_input_tokens?: number;
-  output_tokens?: number;
-}
-
-interface AnthropicStartedMessage {
-  usage?: AnthropicUsage;
-}
-
-interface AnthropicDeltaEvent {
-  type?: string;
-  index?: number;
-  delta?: AnthropicEventDelta;
-  content_block?: AnthropicStartedBlock;
-  error?: AnthropicEventError;
-  message?: Object;
-  usage?: AnthropicUsage;
 }
 
 interface AnthropicThinking {
@@ -516,12 +264,14 @@ interface AnthropicTitle {
   enabled: boolean;
 }
 
-const DEEPSEEK_ACCOUNT_ORIGIN: string = 'https://api.deepseek.com';
+export const DEEPSEEK_ACCOUNT_ORIGIN: string = 'https://api.deepseek.com';
 const DEFAULT_DEEPSEEK_SYSTEM: string = '该助手为DeepSeek，由深度求索公司创造。';
-const MAX_ERROR_BODY_BYTES: number = 8192;
-const MAX_BYTES_AWAITING_HEADERS: number = 1024 * 1024;
-const ANTHROPIC_STOP_REASONS: Set<string> = new Set<string>(['end_turn', 'max_tokens', 'tool_use', 'refusal']);
-const ANTHROPIC_SEARCH_KINDS: Set<string> = new Set<string>(['search', 'deep_search', 'image_search', 'deep_image_search']);
+/**
+ * 续写（Continue / Prefill）在模型协议要求“末尾必须是用户轮次”时追加的合成用户指令：
+ * 标准 Anthropic 思考模式禁止 assistant prefill 结尾，OpenAI 兼容端点与 Gemini 也需要明确的续写引导轮。
+ */
+export const NATIVE_CONTINUATION_PROMPT: string =
+  'Continue seamlessly from the exact point where your previous response stopped. Do not repeat any text already written, and do not add any preamble.';
 const RANKAI_UNSUPPORTED_TTL_MS: number = 2 * 60 * 1000;
 const DEFAULT_UNSUPPORTED_TTL_MS: number = 10 * 60 * 1000;
 
@@ -565,20 +315,33 @@ function normalizeEndpointCacheKey(rawUrl: string): string {
   }
 }
 
+/** 判断目标 URL 主机是否为 DeepSeek 官方 `api.deepseek.com`。 */
 export function isDeepSeekOfficialNativeHost(rawUrl: string): boolean {
   return normalizeHostName(rawUrl) === 'api.deepseek.com';
 }
 
+/** 判断目标 URL 主机是否为 RankAI 官方或其子域名。 */
 export function isRankAINativeHost(rawUrl: string): boolean {
   const host = normalizeHostName(rawUrl);
   return host === 'rankai.rankchord.com' || host.endsWith('.rankai.rankchord.com');
 }
 
+/** 判断目标 URL 主机是否为 OpenAI 官方 `api.openai.com` 或 `.openai.com`。 */
 export function isOpenAIOfficialNativeHost(rawUrl: string): boolean {
   const host = normalizeHostName(rawUrl);
   return host === 'api.openai.com' || host.endsWith('.openai.com');
 }
 
+/**
+ * 判断 OpenAI 兼容端点是否支持 DeepSeek 系 `prefix: true` 前缀补全。
+ * 仅 DeepSeek 官方与 RankAI 扩展网关声明支持该扩展字段；其余第三方 OpenAI 兼容端点不得上送该字段，
+ * 应改用追加合成 `user` 续写轮次，避免被严格网关以未知参数拒绝。
+ */
+export function supportsNativeOpenAIPrefixCompletion(baseUrl: string): boolean {
+  return isDeepSeekOfficialNativeHost(baseUrl) || isRankAINativeHost(baseUrl);
+}
+
+/** 查询指定 Base URL 缓存的 OpenAI 文件内容块能力（DeepSeek/RankAI 默认 `deepseek-flat`，其余未探测端点返回 `unknown`）。 */
 export function getNativeOpenAIFileCapability(baseUrl: string): NativeOpenAIFileCapability {
   const key = normalizeEndpointCacheKey(baseUrl);
   const cached = openAIFileCapCache.get(key);
@@ -594,6 +357,7 @@ export function getNativeOpenAIFileCapability(baseUrl: string): NativeOpenAIFile
   return 'unknown';
 }
 
+/** 更新指定端点的 OpenAI 文件内容块支持能力缓存（`unsupported` 带过期时间以允许服务端后续恢复）。 */
 export function setNativeOpenAIFileCapability(baseUrl: string, capability: NativeOpenAIFileCapability): void {
   const key = normalizeEndpointCacheKey(baseUrl);
   if (capability === 'unknown') {
@@ -606,6 +370,7 @@ export function setNativeOpenAIFileCapability(baseUrl: string, capability: Nativ
   openAIFileCapCache.set(key, { capability, expiresAt });
 }
 
+/** 清除单个端点或全局的 OpenAI 文件能力探测缓存。 */
 export function clearNativeOpenAIFileCapability(baseUrl?: string): void {
   if (baseUrl) {
     openAIFileCapCache.delete(normalizeEndpointCacheKey(baseUrl));
@@ -618,6 +383,7 @@ function modelCacheKey(baseUrl: string, model: string): string {
   return `${normalizeEndpointCacheKey(baseUrl)}::${model.trim().toLowerCase()}`;
 }
 
+/** 查询指定端点与模型当前应采用的 OpenAI 联网搜索参数模式。 */
 export function getNativeOpenAISearchMode(baseUrl: string, model: string): NativeOpenAISearchMode {
   const key = modelCacheKey(baseUrl, model);
   const cached = openAISearchModeCache.get(key);
@@ -636,6 +402,7 @@ export function getNativeOpenAISearchMode(baseUrl: string, model: string): Nativ
   return model.trim().toLowerCase().includes('deepseek') ? 'deepseek-tools' : 'openai-web-search-options';
 }
 
+/** 写入指定端点与模型的 OpenAI 联网搜索模式缓存（降级为 `none` 时附带 TTL）。 */
 export function setNativeOpenAISearchMode(baseUrl: string, model: string, mode: NativeOpenAISearchMode): void {
   const key = modelCacheKey(baseUrl, model);
   const expiresAt = mode === 'none'
@@ -644,6 +411,7 @@ export function setNativeOpenAISearchMode(baseUrl: string, model: string, mode: 
   openAISearchModeCache.set(key, { mode, expiresAt });
 }
 
+/** 当服务端报 schema 错误拒绝当前联网搜索参数时，计算下一个尚未尝试的兼容回退模式。 */
 export function nextNativeOpenAISearchFallback(current: NativeOpenAISearchMode, tried: Set<NativeOpenAISearchMode>,
   baseUrl: string): NativeOpenAISearchMode {
   if (current === 'deepseek-tools' && !tried.has('openai-web-search-options') && !isDeepSeekOfficialNativeHost(baseUrl)) {
@@ -655,6 +423,7 @@ export function nextNativeOpenAISearchFallback(current: NativeOpenAISearchMode, 
   return 'none';
 }
 
+/** 判断在 OpenAI 协议请求体中是否应附带 DeepSeek 扩展的 `thinking: { type }` 字段。 */
 export function shouldIncludeNativeOpenAIThinking(baseUrl: string, model: string): boolean {
   if (!isDeepSeekOfficialNativeHost(baseUrl) && !isRankAINativeHost(baseUrl)) {
     return false;
@@ -670,15 +439,18 @@ export function shouldIncludeNativeOpenAIThinking(baseUrl: string, model: string
   return true;
 }
 
+/** 标记该端点与模型在 TTL 窗口内不支持 OpenAI `thinking` 顶层扩展字段。 */
 export function markNativeOpenAIThinkingUnsupported(baseUrl: string, model: string): void {
   const exp = Date.now() + (isRankAINativeHost(baseUrl) ? RANKAI_UNSUPPORTED_TTL_MS : DEFAULT_UNSUPPORTED_TTL_MS);
   openAIThinkingUnsupportedCache.set(modelCacheKey(baseUrl, model), exp);
 }
 
-export type NativeModelErrorKind = 'http' | 'stream' | 'network' | 'interrupted' | 'protocol';
-
+/** 单次模型对话上下文最多携带的图片总数上限。 */
 export const MAX_NATIVE_REQUEST_IMAGES: number = 600;
 
+/**
+ * 从最近一轮用户消息向前倒序统计并裁剪超限历史图片，保留非图片附件与并行 `fileOrigins` 对齐；未超限时零拷贝原样返回。
+ */
 export function limitNativeRequestImages(messages: NativeChatMessage[],
   maxImages: number = MAX_NATIVE_REQUEST_IMAGES): NativeChatMessage[] {
   let remaining = Math.max(0, maxImages);
@@ -691,6 +463,8 @@ export function limitNativeRequestImages(messages: NativeChatMessage[],
       continue;
     }
     const kept: NativeChatFileRef[] = [];
+    const origins: NativeFileOrigin[] = [];
+    const sources = message.fileOrigins?.length === message.files.length ? message.fileOrigins : undefined;
     let droppedInMessage = false;
     for (let j = message.files.length - 1; j >= 0; j--) {
       const file = message.files[j];
@@ -698,12 +472,14 @@ export function limitNativeRequestImages(messages: NativeChatMessage[],
         if (remaining > 0) {
           remaining -= 1;
           kept.push(file);
+          if (sources) origins.push(sources[j]);
         } else {
           droppedInMessage = true;
           changed = true;
         }
       } else {
         kept.push(file);
+        if (sources) origins.push(sources[j]);
       }
     }
     if (!droppedInMessage) {
@@ -715,6 +491,7 @@ export function limitNativeRequestImages(messages: NativeChatMessage[],
         role: message.role,
         content: content,
         files: kept,
+        fileOrigins: sources ? origins.reverse() : undefined,
         readLinks: message.readLinks,
         prefillBlocks: message.prefillBlocks,
       };
@@ -723,6 +500,10 @@ export function limitNativeRequestImages(messages: NativeChatMessage[],
   return changed ? result : messages;
 }
 
+/**
+ * 经过凭据脱敏与服务端错误文本特征识别的结构化模型调用异常：
+ * 自动归类上下文超长、失效 `file_id`、被拒单图索引、图片数量上限以及搜索/思考/文件块 schema 不兼容标记，驱动上层自动降级重试。
+ */
 export class NativeModelError extends Error {
   readonly kind: NativeModelErrorKind;
   readonly status: number;
@@ -730,9 +511,10 @@ export class NativeModelError extends Error {
   readonly inputLimit: boolean;
   readonly invalidFile: boolean;
   readonly fileIds: string[];
-  readonly imageMessageIndex: number;
-  readonly imageBlockIndex: number;
+  readonly rejectedImage?: NativeRejectedImage;
+  readonly receivedEvent: boolean;
   readonly maxImagesLimit: number;
+  readonly sentImageCount: number;
   readonly searchParamRejected: boolean;
   readonly geminiSearchQuotaRejected: boolean;
   readonly thinkingParamRejected: boolean;
@@ -740,7 +522,8 @@ export class NativeModelError extends Error {
   readonly modelFileUnsupported: boolean;
 
   constructor(message: string, status: number, receivedContent: boolean, apiKey: string, accountToken: string,
-    kind: NativeModelErrorKind = status === 0 ? 'network' : 'http') {
+    kind: NativeModelErrorKind = status === 0 ? 'network' : 'http',
+    wire?: NativeWireImages, receivedEvent: boolean = false) {
     super(redactCredentials(message, apiKey, accountToken));
     this.kind = kind;
     this.status = status;
@@ -748,11 +531,11 @@ export class NativeModelError extends Error {
     this.inputLimit = /user input too long.*exceeds max 32768 tokens/i.test(message);
     this.invalidFile = (status === 400 || status === 422) && /file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id/i.test(message);
     this.fileIds = this.invalidFile ? Array.from(new Set(message.match(/file-(?:api|rk)-[\w-]+|\bfile-[a-zA-Z0-9_-]{12,}\b/g) ?? [])) : [];
-    const image = /messages\.(\d+)\.content\.(\d+):.*(?:unsupported image|invalid image|image is too large|too large to process)/i.exec(message);
-    this.imageMessageIndex = image ? Number(image[1]) : -1;
-    this.imageBlockIndex = image ? Number(image[2]) : -1;
+    this.receivedEvent = receivedEvent;
+    this.rejectedImage = kind === 'http' ? wire?.rejection(message, status) : undefined;
     const tooMany = /Too many images:\s*max\s+(\d+)\s+images/i.exec(message);
     const parsedMax = tooMany ? Number.parseInt(tooMany[1], 10) : -1;
+    this.sentImageCount = wire?.imageCount() ?? 0;
     this.maxImagesLimit = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : -1;
     const isClientSchemaErr = status === 400 || status === 422;
     this.searchParamRejected = isClientSchemaErr && !this.invalidFile &&
@@ -767,17 +550,17 @@ export class NativeModelError extends Error {
   }
 }
 
-class ChatStreamError extends Error {
-  readonly kind: NativeModelErrorKind;
-
-  constructor(kind: NativeModelErrorKind, message: string) {
-    super(message);
-    this.kind = kind;
-  }
-}
-
 function hasPrefillContent(prefill: NativeReplyPrefill, thinking: boolean): boolean {
   return !!prefill.text.trim() || (thinking && !!prefill.reasoning.trim());
+}
+
+/**
+ * 判断当前配置是否走标准第三方 Anthropic 兼容代理（非 DeepSeek/RankAI 扩展网关、非官方直连）：
+ * 该路径优先把图片/PDF/纯文本作为 `/v1/messages` 标准内联内容发送，而不强制依赖 `/v1/files`。
+ */
+export function isStandardNativeAnthropicProxy(config: NativeChatConfig): boolean {
+  if (config.accountToken?.trim() || config.protocol !== 'anthropic') return false;
+  return resolveNativeAnthropicMode(config.baseUrl, config.accountToken, config.authMode) === 'standard_proxy';
 }
 
 function anthropicPrefillContent(prefill: NativeReplyPrefill, thinking: boolean): AnthropicContentBlock[] {
@@ -814,8 +597,67 @@ function anthropicPrefillContent(prefill: NativeReplyPrefill, thinking: boolean)
   return hasContent ? content.filter((block: AnthropicContentBlock): boolean => block.type !== 'text' || block.text !== '') : [];
 }
 
+interface StandardAnthropicPrefill {
+  signedBlocks: AnthropicContentBlock[];
+  fallbackText: string;
+}
+
+/**
+ * 构造标准 Anthropic 续写前缀：只有全部非空 thinking 块都带有真实非空 signature 且 thinking 已开启时，
+ * 才按标准 assistant content blocks 发送 `thinking + signature + text`；否则安全回退为纯文本前缀并关闭 thinking。
+ */
+function standardAnthropicPrefill(prefill: NativeReplyPrefill | undefined,
+  thinkingRequested: boolean): StandardAnthropicPrefill {
+  const result: StandardAnthropicPrefill = { signedBlocks: [], fallbackText: '' };
+  if (!prefill) return result;
+  const blocks: NativePrefillBlock[] = prefill.blocks ??
+    nativeReplyPrefillBlocks(prefill.text, prefill.reasoning, prefill.thinkingSignature);
+  const thinkingBlocks: AnthropicContentBlock[] = [];
+  const textParts: string[] = [];
+  const fallbackThinkingParts: string[] = [];
+  let compatible = true;
+  let hadNonEmptyThinking = false;
+  for (const block of blocks) {
+    if (block.type === 'thinking') {
+      if (!block.text.trim()) continue;
+      hadNonEmptyThinking = true;
+      fallbackThinkingParts.push(block.text.trim());
+      const signature = typeof block.signature === 'string' ? block.signature : '';
+      if (!signature.trim()) {
+        compatible = false;
+        continue;
+      }
+      thinkingBlocks.push({ type: 'thinking', thinking: block.text, signature: signature });
+    } else if (block.type === 'text') {
+      if (block.text !== '') textParts.push(block.text);
+    } else {
+      compatible = false;
+    }
+  }
+  if (thinkingRequested && compatible && hadNonEmptyThinking && thinkingBlocks.length > 0) {
+    result.signedBlocks = thinkingBlocks.slice();
+    const text = textParts.join('');
+    if (text) result.signedBlocks.push({ type: 'text', text: text });
+    return result;
+  }
+  let fallback = textParts.join('');
+  if (!fallback && blocks.length === 0) fallback = prefill.text;
+  if (!fallback && fallbackThinkingParts.length > 0) {
+    fallback = '<thinking>\n' + fallbackThinkingParts.join('\n\n') + '\n</thinking>';
+  }
+  if (!fallback && prefill.blocks === undefined) fallback = prefill.text;
+  result.fallbackText = fallback;
+  return result;
+}
+
+/**
+ * 判断 DeepSeek 账号或 DeepSeek 扩展网关是否需开启扩展模式（高安全级别、`deepseek_read_url`/`deepseek_web_search` 工具与自动标题）。
+ * 官方直连与标准代理不注入这些私有字段。
+ */
 export function usesExtendedNativeRequest(config: NativeChatConfig, messages: NativeChatMessage[]): boolean {
-  if (config.omitExtended || (!config.accountToken && config.protocol !== 'anthropic')) {
+  if (config.omitExtended) return false;
+  const anthropicMode = resolveNativeAnthropicMode(config.baseUrl, config.accountToken, config.authMode);
+  if (!config.accountToken && (config.protocol !== 'anthropic' || anthropicMode !== 'deepseek_ext')) {
     return false;
   }
   const prompt = messages[messages.length - 1];
@@ -823,111 +665,7 @@ export function usesExtendedNativeRequest(config: NativeChatConfig, messages: Na
     !config.search && !/https?:\/\//i.test(prompt.content));
 }
 
-function httpErrorMessage(bytes: Uint8Array, fallback: string): string {
-  const response = util.TextDecoder.create('utf-8').decodeToString(bytes).trim();
-  try {
-    const parsed: Object = JSON.parse(response) as Object;
-    const body: ChatChunk | undefined = Array.isArray(parsed)
-      ? (parsed as ChatChunk[])[0]
-      : (parsed as ChatChunk);
-    const message = body?.error?.message ?? body?.message;
-    if (typeof message === 'string' && message.trim()) {
-      return message;
-    }
-  } catch {
-    // Plain text error bodies from compatible providers are meaningful as well.
-  }
-  return response || fallback;
-}
-
-function successfulStatus(status: number): boolean {
-  return status >= 200 && status < 300;
-}
-
-interface StreamResponseHead {
-  status: number;
-  stream: boolean;
-  interim: boolean;
-}
-
-function streamResponseHead(header: Object): StreamResponseHead {
-  const fields = header as Record<string, string>;
-  let status = 0;
-  let stream = false;
-  let interim = false;
-  for (const key of Object.keys(fields)) {
-    const name = key.toLowerCase();
-    if (name === 'content-type') {
-      stream = typeof fields[key] === 'string' && fields[key].split(';')[0].trim().toLowerCase() === 'text/event-stream';
-      continue;
-    }
-    // NetStack inserts the HTTP status line as a key. Some versions report it as Status-Line instead.
-    const line = name === 'status-line' ? fields[key] : key;
-    const match = /^HTTP\/[\d.]+\s+(\d{3})\b/i.exec(line);
-    if (!match) continue;
-    const code = Number(match[1]);
-    if (code < 200 || /\bconnection established\b/i.test(line)) {
-      interim = true;
-    } else {
-      status = code;
-    }
-  }
-  return { status, stream, interim: interim && !status };
-}
-
-function isRecord(value: Object | null | undefined): boolean {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function nullableString(value?: string | null): boolean {
-  return value == null || typeof value === 'string';
-}
-
-function validAnthropicToolInput(input?: AnthropicToolInput): boolean {
-  if (!input || !isRecord(input)) return false;
-  switch (input.action) {
-    case 'search':
-      return Array.isArray(input.queries) && input.queries.every((query: string): boolean => typeof query === 'string');
-    case 'open_page':
-    case 'read_link':
-      return typeof input.url === 'string';
-    case 'find_in_page':
-      return typeof input.url === 'string' && typeof input.pattern === 'string';
-    default:
-      // The timeline also handles input_json_delta when a provider starts with an empty input object.
-      return Object.keys(input).length === 0;
-  }
-}
-
-function validAnthropicFetchResult(content?: Object): boolean {
-  if (!isRecord(content)) return false;
-  const result = content as AnthropicFetchResultBlock;
-  if (result.type === 'web_fetch_tool_result_error') return typeof result.error_code === 'string';
-  return result.type === 'web_fetch_result' && typeof result.url === 'string' &&
-    isRecord(result.content) && nullableString(result.content?.title) && nullableString(result.published_at);
-}
-
-function validAnthropicStart(block: AnthropicStartedBlock): boolean {
-  if (!isRecord(block)) return false;
-  switch (block.type) {
-    case 'text': return typeof block.text === 'string';
-    case 'thinking': return typeof block.thinking === 'string';
-    case 'tool_use': return true;
-    case 'server_tool_use':
-      return typeof block.id === 'string' &&
-        (block.kind === 'read_link' || ANTHROPIC_SEARCH_KINDS.has(block.kind ?? '')) &&
-        (block.name === 'deepseek_web_search' || block.name === 'deepseek_read_url') &&
-        validAnthropicToolInput(block.input);
-    case 'web_search_tool_result':
-      return typeof block.tool_use_id === 'string' && ANTHROPIC_SEARCH_KINDS.has(block.kind ?? '') &&
-        Array.isArray(block.content);
-    case 'web_fetch_tool_result':
-      return typeof block.tool_use_id === 'string' && (block.kind === 'read_link' || block.kind === 'deep_search') &&
-        validAnthropicFetchResult(block.content);
-    default: return false;
-  }
-}
-
+/** 将错误文本中可能回显的 `apiKey` 与 `accountToken` 替换为掩码并限制最大长度，防止敏感凭据写入 UI 或反馈日志。 */
 function redactCredentials(message: string, apiKey: string, accountToken: string): string {
   let safeMessage = message;
   if (apiKey) {
@@ -939,28 +677,7 @@ function redactCredentials(message: string, apiKey: string, accountToken: string
   return safeMessage.slice(0, 240);
 }
 
-function resolveAnthropicEndpoint(baseUrl: string): string {
-  let endpoint: url.URL;
-  try {
-    endpoint = url.URL.parseURL(baseUrl.trim());
-  } catch {
-    throw new Error('请输入有效的服务器地址');
-  }
-  if ((endpoint.protocol !== 'https:' && endpoint.protocol !== 'http:') ||
-    !endpoint.hostname || endpoint.username || endpoint.password || endpoint.hash) {
-    throw new Error('请输入不含账号、密码或片段的 HTTP 或 HTTPS 地址');
-  }
-  if (endpoint.protocol !== 'https:') {
-    throw new Error('Anthropic 兼容服务地址必须使用 HTTPS');
-  }
-  let path = endpoint.pathname.replace(/\/+$/, '');
-  if (!path.endsWith('/anthropic/v1/messages')) {
-    path = `${path.replace(/\/(?:anthropic(?:\/v1)?|v1)$/i, '')}/anthropic/v1/messages`;
-  }
-  endpoint.pathname = path;
-  return endpoint.href;
-}
-
+/** 校验并规范化 Google Gemini SSE 流式生成端点 URL（强制 HTTPS，默认版本 `/v1beta`，拼接 `:streamGenerateContent?alt=sse`）。 */
 function resolveGeminiStreamEndpoint(baseUrl: string, model: string): string {
   let endpoint: url.URL;
   try {
@@ -997,6 +714,25 @@ function parseDataUrlInlineData(dataUrl: string): GeminiInlineData | null {
   return { mimeType: match[1].trim(), data: match[2].trim() };
 }
 
+/**
+ * 对齐底层协议序列化器的真实发送能力，校验单个 `NativeChatFileRef` 在当前渠道协议下是否具备可发送的 `serverId`、`dataUrl` 或 `inlineText`。
+ */
+export function canSendNativeFileRef(config: NativeChatConfig, file: NativeChatFileRef): boolean {
+  const hasServerId = !!file.serverId?.trim();
+  const hasInlineData = !!file.dataUrl && parseDataUrlInlineData(file.dataUrl) !== null;
+  if (config.accountToken || config.protocol === 'anthropic') {
+    if (hasServerId) return true;
+    const standardAnthropic = !config.accountToken && config.protocol === 'anthropic' &&
+      resolveNativeAnthropicMode(config.baseUrl, config.accountToken, config.authMode) !== 'deepseek_ext';
+    if (standardAnthropic) return hasInlineData || !!file.inlineText?.trim();
+    return file.isImage && hasInlineData;
+  }
+  if (config.protocol === 'gemini') {
+    return file.dataUrl ? hasInlineData : !!file.inlineText?.trim();
+  }
+  return hasServerId || (file.isImage ? hasInlineData : !!file.inlineText?.trim());
+}
+
 function appendGeminiContent(contents: GeminiContent[], role: 'user' | 'model', parts: GeminiPart[]): void {
   if (!parts.length) {
     return;
@@ -1011,6 +747,7 @@ function appendGeminiContent(contents: GeminiContent[], role: 'user' | 'model', 
   contents.push({ role: role, parts: parts.slice() });
 }
 
+/** 校验并规范化 OpenAI Chat Completions 端点 URL（携带密钥时强制 HTTPS，自动补齐 `/v1/chat/completions` 或 `/chat/completions`）。 */
 function resolveChatEndpoint(baseUrl: string, authenticated: boolean): string {
   let endpoint: url.URL;
   try {
@@ -1032,787 +769,6 @@ function resolveChatEndpoint(baseUrl: string, authenticated: boolean): string {
     endpoint.pathname = path;
   }
   return endpoint.href;
-}
-
-class ChatStream {
-  private readonly decoder: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-  private readonly lineBreak: RegExp = /\r\n|\r|\n/g;
-  private firstText: boolean = true;
-  private pendingLine: string = '';
-  private eventName: string = '';
-  private dataLines: string[] = [];
-  private readonly openBlocks = new Map<number, OpenAnthropicBlock>();
-  private readonly prefillBlocks: NativePrefillBlock[] = [];
-  private done: boolean = false;
-  receivedContent: boolean = false;
-  private outcome: NativeReplyOutcome = { stopReason: '', canPrefill: true, thinkingSignature: '' };
-  private readonly onDelta: ReplyDeltaCallback;
-  private readonly protocol: 'openai' | 'anthropic' | 'gemini';
-  private readonly onAnthropicEvent?: (data: string, outcome: NativeReplyOutcome) => void;
-  private readonly onTitle?: (title: string) => void;
-  private geminiNextBlockIndex: number = 0;
-  private geminiThinkingBlockIndex: number = -1;
-  private geminiSearchCount: number = 0;
-  private readonly geminiEmittedQueries: Set<string> = new Set<string>();
-  private readonly geminiEmittedSourceUrls: Set<string> = new Set<string>();
-  private openAINextBlockIndex: number = 0;
-  private openAIThinkingBlockIndex: number = -1;
-  private openAISyntheticToolSeq: number = 0;
-  private openAIEmittedSynthetic: boolean = false;
-  private readonly openAISeenToolUseIds: Set<string> = new Set<string>();
-  private readonly openAIEmittedToolResultIds: Set<string> = new Set<string>();
-  private readonly openAIFallbackSources: SyntheticSearchResultItem[] = [];
-  private readonly openAIFallbackIndexByUrl: Map<string, number> = new Map<string, number>();
-  private readonly openAICollectedAnnotations: SyntheticSearchResultItem[] = [];
-
-  constructor(onDelta: ReplyDeltaCallback,
-    protocol: 'openai' | 'anthropic' | 'gemini' = 'openai', onAnthropicEvent?: (data: string, outcome: NativeReplyOutcome) => void,
-    onTitle?: (title: string) => void) {
-    this.onAnthropicEvent = onAnthropicEvent;
-    this.onTitle = onTitle;
-    this.onDelta = onDelta;
-    this.protocol = protocol;
-  }
-
-  push(bytes: ArrayBuffer): void {
-    this.appendText(this.decoder.decodeToString(new Uint8Array(bytes), { stream: true }));
-  }
-
-  end(): NativeReplyOutcome {
-    this.appendText(this.decoder.decodeToString(new Uint8Array(0), { stream: false }));
-    if (this.pendingLine.endsWith('\r')) {
-      this.readLine(this.pendingLine.slice(0, -1));
-      this.pendingLine = '';
-    } else if (this.protocol === 'gemini' && this.pendingLine) {
-      this.readLine(this.pendingLine);
-      this.pendingLine = '';
-    }
-    if (this.protocol === 'gemini' && this.dataLines.length && !this.done) {
-      const lines = this.dataLines;
-      const eventName = this.eventName;
-      this.dataLines = [];
-      this.eventName = '';
-      this.dispatch(lines.join('\n'), eventName);
-    }
-    if (this.protocol === 'anthropic') {
-      if (!this.done && !this.outcome.stopReason) {
-        throw new ChatStreamError('interrupted', '');
-      }
-    } else if (this.protocol === 'gemini') {
-      this.finishGemini();
-    } else {
-      this.finishOpenAI();
-    }
-    return this.currentOutcome();
-  }
-
-  currentOutcome(): NativeReplyOutcome {
-    const current: NativeReplyOutcome = {
-      stopReason: this.outcome.stopReason,
-      canPrefill: this.outcome.canPrefill,
-      thinkingSignature: this.outcome.thinkingSignature,
-      prefillBlocks: this.outcome.stopReason === 'refusal' ? [] : this.prefillBlocks.slice(),
-      title: this.outcome.title,
-      usage: this.outcome.usage
-        ? {
-            inputTokens: this.outcome.usage.inputTokens,
-            outputTokens: this.outcome.usage.outputTokens,
-            cachedInputTokens: this.outcome.usage.cachedInputTokens,
-          }
-        : undefined,
-    };
-    return current;
-  }
-
-  private recordUsage(inputTokens: number, outputTokens: number, cachedInputTokens?: number): void {
-    const prevInput = this.outcome.usage?.inputTokens ?? 0;
-    const prevOutput = this.outcome.usage?.outputTokens ?? 0;
-    const prevCached = this.outcome.usage?.cachedInputTokens;
-    const nextInput = Number.isSafeInteger(inputTokens) && inputTokens > 0 ? inputTokens : prevInput;
-    const nextOutput = Number.isSafeInteger(outputTokens) && outputTokens > 0 ? outputTokens : prevOutput;
-    const hasValidCached = cachedInputTokens !== undefined && Number.isSafeInteger(cachedInputTokens) && cachedInputTokens >= 0;
-    const nextCached: number | undefined = hasValidCached && (cachedInputTokens > 0 || nextInput > 0)
-      ? cachedInputTokens
-      : prevCached;
-    if (nextInput > 0 || nextOutput > 0 || (nextCached !== undefined && nextCached > 0)) {
-      this.outcome.usage = {
-        inputTokens: nextInput,
-        outputTokens: nextOutput,
-        cachedInputTokens: nextCached,
-      };
-    }
-  }
-
-  private emitAnthropicEvent(data: string): void {
-    this.onAnthropicEvent?.(data, this.currentOutcome());
-  }
-
-  private closeOpenAIThinkingBlock(): void {
-    if (this.openAIThinkingBlockIndex < 0) {
-      return;
-    }
-    const stopEvent: SyntheticStopEvent = {
-      type: 'content_block_stop',
-      index: this.openAIThinkingBlockIndex,
-    };
-    this.openAIThinkingBlockIndex = -1;
-    this.emitAnthropicEvent(JSON.stringify(stopEvent));
-  }
-
-  private parseOpenAISourceEntry(raw: string | OpenAISearchSourceItem): SyntheticSearchResultItem | null {
-    if (typeof raw === 'string') {
-      const trimmed = raw.trim();
-      if (!/^https?:\/\//i.test(trimmed)) return null;
-      return {
-        type: 'web_search_result',
-        url: trimmed,
-        title: trimmed,
-        snippet: null,
-        site_name: null,
-        site_icon: null,
-        page_age: null,
-      };
-    }
-    const urlStr = typeof raw.url === 'string' ? raw.url.trim() : '';
-    if (!urlStr) return null;
-    const titleStr = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : urlStr;
-    const snippetRaw = typeof raw.snippet === 'string' && raw.snippet.trim()
-      ? raw.snippet.trim()
-      : (typeof raw.content === 'string' && raw.content.trim() ? raw.content.trim() : null);
-    const siteNameRaw = typeof raw.site_name === 'string' && raw.site_name.trim() ? raw.site_name.trim() : null;
-    const siteIconRaw = typeof raw.site_icon === 'string' && raw.site_icon.trim()
-      ? raw.site_icon.trim()
-      : (typeof raw.favicon === 'string' && raw.favicon.trim() ? raw.favicon.trim() : null);
-    const pageAgeRaw = typeof raw.page_age === 'string' && raw.page_age.trim()
-      ? raw.page_age.trim()
-      : (typeof raw.published_at === 'string' && raw.published_at.trim()
-        ? raw.published_at.trim()
-        : (typeof raw.date === 'string' && raw.date.trim() ? raw.date.trim() : null));
-    return {
-      type: 'web_search_result',
-      url: urlStr,
-      title: titleStr,
-      snippet: snippetRaw,
-      site_name: siteNameRaw,
-      site_icon: siteIconRaw,
-      page_age: pageAgeRaw,
-    };
-  }
-
-  private recordOpenAIFallbackSource(item: SyntheticSearchResultItem): void {
-    const existingIdx = this.openAIFallbackIndexByUrl.get(item.url);
-    if (existingIdx !== undefined) {
-      const prev = this.openAIFallbackSources[existingIdx];
-      this.openAIFallbackSources[existingIdx] = {
-        type: 'web_search_result',
-        url: prev.url,
-        title: prev.title === prev.url && item.title ? item.title : prev.title,
-        snippet: prev.snippet ?? item.snippet,
-        site_name: prev.site_name ?? item.site_name,
-        site_icon: prev.site_icon ?? item.site_icon,
-        page_age: prev.page_age ?? item.page_age,
-      };
-      return;
-    }
-    this.openAIFallbackIndexByUrl.set(item.url, this.openAIFallbackSources.length);
-    this.openAIFallbackSources.push(item);
-  }
-
-  private emitOpenAISearchPair(callId: string, queries: string[], items: SyntheticSearchResultItem[], emitResult: boolean): void {
-    this.receivedContent = true;
-    this.closeOpenAIThinkingBlock();
-    if (!this.openAISeenToolUseIds.has(callId)) {
-      this.openAISeenToolUseIds.add(callId);
-      const callIndex = this.openAINextBlockIndex++;
-      const searchInput: SyntheticSearchInput = { action: 'search', queries: queries };
-      const callBlock: SyntheticSearchCallBlock = {
-        type: 'server_tool_use',
-        id: callId,
-        name: 'deepseek_web_search',
-        kind: 'search',
-        input: searchInput,
-      };
-      const callStart: SyntheticStartEvent = { type: 'content_block_start', index: callIndex, content_block: callBlock };
-      const callStop: SyntheticStopEvent = { type: 'content_block_stop', index: callIndex };
-      this.openAIEmittedSynthetic = true;
-      this.emitAnthropicEvent(JSON.stringify(callStart));
-      this.emitAnthropicEvent(JSON.stringify(callStop));
-    }
-    if (emitResult && !this.openAIEmittedToolResultIds.has(callId)) {
-      this.openAIEmittedToolResultIds.add(callId);
-      const resultIndex = this.openAINextBlockIndex++;
-      const resultBlock: SyntheticSearchResultBlock = {
-        type: 'web_search_tool_result',
-        tool_use_id: callId,
-        kind: 'search',
-        content: items,
-      };
-      const resultStart: SyntheticStartEvent = { type: 'content_block_start', index: resultIndex, content_block: resultBlock };
-      const resultStop: SyntheticStopEvent = { type: 'content_block_stop', index: resultIndex };
-      this.openAIEmittedSynthetic = true;
-      this.emitAnthropicEvent(JSON.stringify(resultStart));
-      this.emitAnthropicEvent(JSON.stringify(resultStop));
-    }
-  }
-
-  private handleOpenAIServerToolEvent(ev: OpenAIServerToolEvent | undefined, directCall: OpenAIServerToolCall | undefined,
-    forceComplete: boolean): void {
-    const call: OpenAIServerToolCall | undefined = directCall ?? ev?.call;
-    if (!call) return;
-    const explicitId = typeof call.id === 'string' ? call.id.trim() : '';
-    const callIdx = typeof call.index === 'number' && call.index >= 0 ? Math.floor(call.index) : -1;
-    const toolId = explicitId || (callIdx >= 0 ? `srvtoolu_oai_${callIdx}` : `srvtoolu_oai_${this.openAISyntheticToolSeq++}`);
-    const actionType = ((call.action?.type ?? call.action?.action ?? '')).toLowerCase();
-    if (actionType === 'read_link' || actionType === 'open_page' || actionType === 'find_in_page' ||
-      call.name === 'deepseek_read_url' || call.type === 'deepseek_read_url') {
-      return;
-    }
-    const queries: string[] = [];
-    const rawQueries = call.action?.queries ?? call.queries ?? [];
-    for (const q of rawQueries) {
-      if (typeof q === 'string' && q.trim() && !queries.includes(q.trim())) {
-        queries.push(q.trim());
-      }
-    }
-    const singleQuery = call.action?.query ?? call.query;
-    if (typeof singleQuery === 'string' && singleQuery.trim() && !queries.includes(singleQuery.trim())) {
-      queries.push(singleQuery.trim());
-    }
-    const rawSources = call.sources ?? call.results ?? ev?.sources ?? ev?.results;
-    const evType = typeof ev?.type === 'string' ? ev.type.toLowerCase() : '';
-    const effectiveComplete = forceComplete || evType === 'call_completed';
-    const rawStatus = (typeof call.status === 'string' && call.status.trim()
-      ? call.status.trim()
-      : (typeof ev?.status === 'string' ? ev.status.trim() : '')).toLowerCase();
-    const status = !rawStatus && effectiveComplete ? 'completed' : rawStatus;
-    const parsedItems: SyntheticSearchResultItem[] = [];
-    if (Array.isArray(rawSources)) {
-      for (const entry of rawSources) {
-        const parsed = this.parseOpenAISourceEntry(entry);
-        if (parsed) parsedItems.push(parsed);
-      }
-    }
-    const shouldEmitResult = status === 'completed' || status === 'failed' || parsedItems.length > 0;
-    this.emitOpenAISearchPair(toolId, queries, parsedItems, shouldEmitResult);
-  }
-
-  private finishOpenAI(): void {
-    this.closeOpenAIThinkingBlock();
-    if (this.openAIEmittedToolResultIds.size === 0) {
-      if (this.openAIFallbackSources.length === 0 && this.openAICollectedAnnotations.length > 0) {
-        for (const ann of this.openAICollectedAnnotations) {
-          this.recordOpenAIFallbackSource(ann);
-        }
-      }
-      if (this.openAIFallbackSources.length > 0) {
-        const synthId = `srvtoolu_oai_synth_${this.openAISyntheticToolSeq++}`;
-        this.emitOpenAISearchPair(synthId, [], this.openAIFallbackSources.slice(), true);
-      }
-    }
-    if (this.openAIEmittedSynthetic) {
-      const stopMsg: SyntheticMessageStopEvent = { type: 'message_stop' };
-      this.emitAnthropicEvent(JSON.stringify(stopMsg));
-    }
-    this.done = true;
-    if (!this.outcome.stopReason) this.outcome.stopReason = 'end_turn';
-  }
-
-  private closeGeminiThinkingBlock(): void {
-    if (this.geminiThinkingBlockIndex < 0) {
-      return;
-    }
-    const stopEvent: SyntheticStopEvent = {
-      type: 'content_block_stop',
-      index: this.geminiThinkingBlockIndex,
-    };
-    this.geminiThinkingBlockIndex = -1;
-    this.emitAnthropicEvent(JSON.stringify(stopEvent));
-  }
-
-  private finishGemini(): void {
-    this.closeGeminiThinkingBlock();
-    const stopMsg: SyntheticMessageStopEvent = { type: 'message_stop' };
-    this.emitAnthropicEvent(JSON.stringify(stopMsg));
-    this.finishOpenAI();
-  }
-
-  private appendOpenAIPrefill(type: 'text' | 'thinking', text: string): void {
-    if (!text) return;
-    const index = this.prefillBlocks.length - 1;
-    const previous = this.prefillBlocks[index];
-    if (previous?.type === type) {
-      this.prefillBlocks[index] = { type, text: previous.text + text, signature: previous.signature };
-    } else {
-      this.prefillBlocks.push({ type, text, signature: type === 'thinking' ? '' : undefined });
-    }
-  }
-
-  completed(): boolean {
-    return this.done;
-  }
-
-  // Match the Web client's SSE framing, including a CRLF split across chunks.
-  private appendText(text: string): void {
-    if (this.firstText && text) {
-      text = text.replace(/^\uFEFF/, '');
-      this.firstText = false;
-    }
-    this.pendingLine += text;
-    let lineStart = 0;
-    this.lineBreak.lastIndex = 0;
-    let match = this.lineBreak.exec(this.pendingLine);
-    while (match && !this.done) {
-      if (match[0] === '\r' && this.lineBreak.lastIndex === this.pendingLine.length) {
-        break;
-      }
-      this.readLine(this.pendingLine.slice(lineStart, match.index));
-      lineStart = this.lineBreak.lastIndex;
-      match = this.lineBreak.exec(this.pendingLine);
-    }
-    this.pendingLine = this.done ? '' : this.pendingLine.slice(lineStart);
-  }
-
-  private readLine(line: string): void {
-    if (!line) {
-      const lines = this.dataLines;
-      const eventName = this.eventName;
-      this.dataLines = [];
-      this.eventName = '';
-      if (lines.length) {
-        this.dispatch(lines.join('\n'), eventName);
-      }
-      return;
-    }
-    const colon = line.indexOf(':');
-    const field = colon < 0 ? line : line.slice(0, colon);
-    let value = colon < 0 ? '' : line.slice(colon + 1);
-    if (value.startsWith(' ')) {
-      value = value.slice(1);
-    }
-    if (field === 'data') {
-      this.dataLines.push(value);
-    } else if (field === 'event') {
-      this.eventName = value;
-    }
-  }
-
-  private dispatch(data: string, eventName: string): void {
-    if (this.protocol === 'anthropic') {
-      this.dispatchAnthropic(data, eventName);
-      return;
-    }
-    if (this.protocol === 'gemini') {
-      this.dispatchGemini(data, eventName);
-      return;
-    }
-    if (data.trim() === '[DONE]') {
-      this.finishOpenAI();
-      return;
-    }
-    let chunk: ChatChunk;
-    try {
-      chunk = JSON.parse(data) as ChatChunk;
-    } catch {
-      if (eventName === 'error') {
-        throw new ChatStreamError('stream', data || '服务端报告了流式错误');
-      }
-      return;
-    }
-    if (!isRecord(chunk)) {
-      return;
-    }
-    if (chunk.error || eventName === 'error') {
-      const message = chunk.error?.message ?? chunk.message;
-      throw new ChatStreamError('stream', typeof message === 'string' && message ? message : '服务端报告了流式错误');
-    }
-    if (chunk.usage) {
-      const cachedRaw = chunk.usage.prompt_tokens_details?.cached_tokens ?? chunk.usage.prompt_cache_hit_tokens;
-      const cached = typeof cachedRaw === 'number' && cachedRaw > 0 ? cachedRaw : undefined;
-      this.recordUsage(chunk.usage.prompt_tokens ?? 0, chunk.usage.completion_tokens ?? 0, cached);
-    }
-    if (chunk.server_tool_event) {
-      this.handleOpenAIServerToolEvent(chunk.server_tool_event, undefined, false);
-    }
-    if (Array.isArray(chunk.server_tool_calls)) {
-      for (const call of chunk.server_tool_calls) {
-        this.handleOpenAIServerToolEvent(undefined, call, true);
-      }
-    }
-    if (Array.isArray(chunk.search_results)) {
-      for (const entry of chunk.search_results) {
-        const parsed = this.parseOpenAISourceEntry(entry);
-        if (parsed) this.recordOpenAIFallbackSource(parsed);
-      }
-    }
-    if (Array.isArray(chunk.citations)) {
-      for (const entry of chunk.citations) {
-        const parsed = this.parseOpenAISourceEntry(entry);
-        if (parsed) this.recordOpenAIFallbackSource(parsed);
-      }
-    }
-    const choice = chunk.choices?.[0];
-    if (choice?.server_tool_event) {
-      this.handleOpenAIServerToolEvent(choice.server_tool_event, undefined, false);
-    }
-    const finish = choice?.finish_reason;
-    if (finish) {
-      this.outcome.stopReason = finish === 'length' ? 'max_tokens' : finish === 'content_filter' ? 'refusal' : 'end_turn';
-    }
-    const delta = choice?.delta;
-    const serverCalls = delta?.server_tool_calls;
-    if (Array.isArray(serverCalls)) {
-      for (const call of serverCalls) {
-        this.handleOpenAIServerToolEvent(undefined, call, true);
-      }
-    }
-    const annotations = delta?.annotations;
-    if (Array.isArray(annotations)) {
-      for (const ann of annotations) {
-        const u = (ann.url_citation?.url ?? ann.url ?? '').trim();
-        if (u) {
-          const t = (ann.url_citation?.title ?? ann.title ?? '').trim() || u;
-          this.openAICollectedAnnotations.push({
-            type: 'web_search_result',
-            url: u,
-            title: t,
-            snippet: null,
-            site_name: null,
-            site_icon: null,
-            page_age: null,
-          });
-        }
-      }
-    }
-    const content = typeof delta?.content === 'string' ? delta.content : '';
-    const reasoningValue = delta?.reasoning_content ?? delta?.reasoning;
-    const reasoning = typeof reasoningValue === 'string' ? reasoningValue : '';
-    if (reasoning) {
-      if (this.openAIThinkingBlockIndex < 0) {
-        this.openAIThinkingBlockIndex = this.openAINextBlockIndex++;
-        const startBlock: SyntheticThinkingBlock = { type: 'thinking', thinking: '', signature: '' };
-        const startEvent: SyntheticStartEvent = {
-          type: 'content_block_start',
-          index: this.openAIThinkingBlockIndex,
-          content_block: startBlock,
-        };
-        this.openAIEmittedSynthetic = true;
-        this.emitAnthropicEvent(JSON.stringify(startEvent));
-      }
-      const deltaPayload: SyntheticThinkingDelta = { type: 'thinking_delta', thinking: reasoning };
-      const deltaEvent: SyntheticDeltaEvent = {
-        type: 'content_block_delta',
-        index: this.openAIThinkingBlockIndex,
-        delta: deltaPayload,
-      };
-      this.emitAnthropicEvent(JSON.stringify(deltaEvent));
-    }
-    if (content) {
-      this.closeOpenAIThinkingBlock();
-    }
-    if (content || reasoning) {
-      this.receivedContent = true;
-      this.appendOpenAIPrefill('thinking', reasoning);
-      this.appendOpenAIPrefill('text', content);
-      this.onDelta(content, reasoning, this.currentOutcome());
-    }
-  }
-
-  private dispatchGemini(data: string, eventName: string): void {
-    if (data.trim() === '[DONE]') {
-      this.finishGemini();
-      return;
-    }
-    let chunk: GeminiResponseChunk;
-    try {
-      chunk = JSON.parse(data) as GeminiResponseChunk;
-    } catch {
-      if (eventName === 'error') {
-        throw new ChatStreamError('stream', data || '服务端报告了流式错误');
-      }
-      return;
-    }
-    if (!isRecord(chunk)) {
-      return;
-    }
-    if (chunk.error || eventName === 'error') {
-      const message = chunk.error?.message ?? chunk.message;
-      throw new ChatStreamError('stream', typeof message === 'string' && message ? message : '服务端报告了流式错误');
-    }
-    if (chunk.usageMetadata) {
-      const cand = chunk.usageMetadata.candidatesTokenCount ?? 0;
-      const thought = chunk.usageMetadata.thoughtsTokenCount ?? 0;
-      const cachedRaw = chunk.usageMetadata.cachedContentTokenCount;
-      const cached = typeof cachedRaw === 'number' && cachedRaw > 0 ? cachedRaw : undefined;
-      this.recordUsage(
-        chunk.usageMetadata.promptTokenCount ?? 0,
-        cand + thought,
-        cached
-      );
-    }
-    if (chunk.promptFeedback?.blockReason && (!chunk.candidates || chunk.candidates.length === 0)) {
-      this.outcome.stopReason = 'refusal';
-      this.onDelta('', '', this.currentOutcome());
-      return;
-    }
-    const candidate = chunk.candidates?.[0];
-    if (!candidate) {
-      return;
-    }
-    const parts = candidate.content?.parts ?? [];
-    for (const part of parts) {
-      if (typeof part.text !== 'string' || !part.text) {
-        continue;
-      }
-      if (part.thought === true) {
-        this.receivedContent = true;
-        if (this.geminiThinkingBlockIndex < 0) {
-          this.geminiThinkingBlockIndex = this.geminiNextBlockIndex++;
-          const startBlock: SyntheticThinkingBlock = { type: 'thinking', thinking: '', signature: '' };
-          const startEvent: SyntheticStartEvent = {
-            type: 'content_block_start',
-            index: this.geminiThinkingBlockIndex,
-            content_block: startBlock,
-          };
-          this.emitAnthropicEvent(JSON.stringify(startEvent));
-        }
-        const deltaPayload: SyntheticThinkingDelta = { type: 'thinking_delta', thinking: part.text };
-        const deltaEvent: SyntheticDeltaEvent = {
-          type: 'content_block_delta',
-          index: this.geminiThinkingBlockIndex,
-          delta: deltaPayload,
-        };
-        this.emitAnthropicEvent(JSON.stringify(deltaEvent));
-        this.appendOpenAIPrefill('thinking', part.text);
-        this.onDelta('', part.text, this.currentOutcome());
-      } else {
-        this.closeGeminiThinkingBlock();
-        this.receivedContent = true;
-        this.appendOpenAIPrefill('text', part.text);
-        this.onDelta(part.text, '', this.currentOutcome());
-      }
-    }
-    const grounding = candidate.groundingMetadata;
-    if (grounding) {
-      const newQueries: string[] = [];
-      for (const query of grounding.webSearchQueries ?? []) {
-        const trimmed = typeof query === 'string' ? query.trim() : '';
-        if (trimmed && !this.geminiEmittedQueries.has(trimmed)) {
-          this.geminiEmittedQueries.add(trimmed);
-          newQueries.push(trimmed);
-        }
-      }
-      const newResults: SyntheticSearchResultItem[] = [];
-      for (const item of grounding.groundingChunks ?? []) {
-        const uri = typeof item.web?.uri === 'string' ? item.web.uri.trim() : '';
-        if (!uri || !/^https?:\/\//i.test(uri) || this.geminiEmittedSourceUrls.has(uri)) {
-          continue;
-        }
-        this.geminiEmittedSourceUrls.add(uri);
-        const title = typeof item.web?.title === 'string' && item.web.title.trim() ? item.web.title.trim() : uri;
-        newResults.push({
-          type: 'web_search_result',
-          url: uri,
-          title: title,
-          snippet: null,
-          site_name: null,
-          site_icon: null,
-          page_age: null,
-        });
-      }
-      if (newQueries.length > 0 || newResults.length > 0) {
-        this.closeGeminiThinkingBlock();
-        this.geminiSearchCount += 1;
-        const callId = `gemini-search-${this.geminiSearchCount}`;
-        const callIndex = this.geminiNextBlockIndex++;
-        const searchInput: SyntheticSearchInput = {
-          action: 'search',
-          queries: newQueries.length > 0 ? newQueries : ['Google Search'],
-        };
-        const callBlock: SyntheticSearchCallBlock = {
-          type: 'server_tool_use',
-          id: callId,
-          name: 'deepseek_web_search',
-          kind: 'search',
-          input: searchInput,
-        };
-        const callStart: SyntheticStartEvent = {
-          type: 'content_block_start',
-          index: callIndex,
-          content_block: callBlock,
-        };
-        const callStop: SyntheticStopEvent = { type: 'content_block_stop', index: callIndex };
-        this.emitAnthropicEvent(JSON.stringify(callStart));
-        this.emitAnthropicEvent(JSON.stringify(callStop));
-
-        const resultIndex = this.geminiNextBlockIndex++;
-        const resultBlock: SyntheticSearchResultBlock = {
-          type: 'web_search_tool_result',
-          tool_use_id: callId,
-          kind: 'search',
-          content: newResults,
-        };
-        const resultStart: SyntheticStartEvent = {
-          type: 'content_block_start',
-          index: resultIndex,
-          content_block: resultBlock,
-        };
-        const resultStop: SyntheticStopEvent = { type: 'content_block_stop', index: resultIndex };
-        this.emitAnthropicEvent(JSON.stringify(resultStart));
-        this.emitAnthropicEvent(JSON.stringify(resultStop));
-      }
-    }
-    const finish = candidate.finishReason;
-    if (finish) {
-      if (finish === 'MAX_TOKENS') {
-        this.outcome.stopReason = 'max_tokens';
-      } else if (finish === 'SAFETY' || finish === 'RECITATION' || finish === 'BLOCKLIST' ||
-        finish === 'PROHIBITED_CONTENT' || finish === 'SPII' || finish === 'IMAGE_SAFETY') {
-        this.outcome.stopReason = 'refusal';
-        this.onDelta('', '', this.currentOutcome());
-      } else {
-        this.outcome.stopReason = 'end_turn';
-      }
-    }
-  }
-
-  private dispatchAnthropic(data: string, eventName: string): void {
-    let event: AnthropicDeltaEvent;
-    try {
-      event = JSON.parse(data) as AnthropicDeltaEvent;
-    } catch {
-      if (eventName === 'error') throw new ChatStreamError('stream', data);
-      return;
-    }
-    if (typeof event?.error?.message === 'string') {
-      throw new ChatStreamError('stream', event.error.message);
-    }
-    if (eventName === 'error') {
-      throw new ChatStreamError('stream', data);
-    }
-    if (!isRecord(event)) return;
-    if (event.type === 'error') {
-      throw new ChatStreamError('stream',
-        typeof event.message === 'string' && event.message ? event.message : '服务端报告了流式错误');
-    }
-    if (event.type === 'message_stop') {
-      this.done = true;
-      this.openBlocks.clear();
-      this.emitAnthropicEvent(data);
-      return;
-    }
-    const delta = event.delta;
-    if (event.type === 'message_delta') {
-      if (event.usage) {
-        const cacheRead = event.usage.cache_read_input_tokens;
-        const inTok = (event.usage.input_tokens ?? 0) +
-          (event.usage.cache_creation_input_tokens ?? 0) +
-          (cacheRead ?? 0);
-        this.recordUsage(inTok, event.usage.output_tokens ?? 0, cacheRead);
-      }
-      const reason = delta?.stop_reason;
-      if (typeof reason === 'string' && ANTHROPIC_STOP_REASONS.has(reason)) {
-        this.outcome.stopReason = reason;
-        if (!this.outcome.title && (reason === 'end_turn' || reason === 'max_tokens') &&
-          typeof delta?.title === 'string') {
-          const title = delta.title.trim();
-          if (title) {
-            this.outcome.title = title;
-            this.onTitle?.(title);
-          }
-        }
-        this.emitAnthropicEvent(data);
-      }
-      return;
-    }
-    if (event.type === 'message_start') {
-      if (isRecord(event.message)) {
-        const started = event.message as AnthropicStartedMessage;
-        if (started.usage) {
-          const cacheRead = started.usage.cache_read_input_tokens;
-          const inTok = (started.usage.input_tokens ?? 0) +
-            (started.usage.cache_creation_input_tokens ?? 0) +
-            (cacheRead ?? 0);
-          this.recordUsage(inTok, started.usage.output_tokens ?? 0, cacheRead);
-        }
-        this.emitAnthropicEvent(data);
-      }
-      return;
-    }
-    const index = event.index ?? -1;
-    if (!Number.isSafeInteger(index) || index < 0) return;
-    switch (event.type) {
-      case 'content_block_start': {
-        const block = event.content_block;
-        if (block && validAnthropicStart(block)) {
-          this.startAnthropicBlock(index, block, data);
-        }
-        break;
-      }
-      case 'content_block_delta':
-        if (delta) this.applyAnthropicDelta(index, delta, data);
-        break;
-      case 'content_block_stop':
-        if (this.openBlocks.delete(index)) this.emitAnthropicEvent(data);
-        break;
-    }
-  }
-
-  private startAnthropicBlock(index: number, block: AnthropicStartedBlock, data: string): void {
-    this.receivedContent = true;
-    const open: OpenAnthropicBlock = { kind: block.type ?? '', prefillIndex: -1 };
-    if (block.type === 'thinking') {
-      this.outcome.thinkingSignature = typeof block.signature === 'string' ? block.signature : '';
-      open.prefillIndex = this.prefillBlocks.length;
-      this.prefillBlocks.push({ type: 'thinking', text: block.thinking ?? '', signature: this.outcome.thinkingSignature });
-    } else if (block.type === 'text') {
-      open.prefillIndex = this.prefillBlocks.length;
-      this.prefillBlocks.push({ type: 'text', text: block.text ?? '' });
-    } else {
-      this.outcome.canPrefill = false;
-      if (block.type !== 'tool_use') this.prefillBlocks.push({ type: 'separator', text: '' });
-    }
-    this.openBlocks.set(index, open);
-    this.emitAnthropicEvent(data);
-    if (block.type === 'text') {
-      if (block.text) this.onDelta(block.text, '');
-    } else if (block.type === 'thinking') {
-      if (block.thinking) this.onDelta('', block.thinking);
-    }
-  }
-
-  private applyAnthropicDelta(index: number, delta: AnthropicEventDelta, data: string): void {
-    const open = this.openBlocks.get(index);
-    if (!open) return;
-    if (open.kind === 'text') {
-      if (delta.type === 'text_delta' && typeof delta.text === 'string') {
-        const previous = this.prefillBlocks[open.prefillIndex];
-        this.prefillBlocks[open.prefillIndex] = { type: 'text', text: previous.text + delta.text };
-        this.emitAnthropicEvent(data);
-        if (delta.text) this.onDelta(delta.text, '');
-      } else if (delta.type === 'citations_delta' && delta.citation?.type === 'web_search_result_location' &&
-        typeof delta.citation.url === 'string' &&
-        nullableString(delta.citation.title)) {
-        this.emitAnthropicEvent(data);
-      }
-    } else if (open.kind === 'thinking') {
-      const previous = this.prefillBlocks[open.prefillIndex];
-      if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
-        this.prefillBlocks[open.prefillIndex] = {
-          type: 'thinking', text: previous.text + delta.thinking, signature: previous.signature,
-        };
-        this.emitAnthropicEvent(data);
-        if (delta.thinking) this.onDelta('', delta.thinking);
-      } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
-        this.outcome.thinkingSignature += delta.signature;
-        this.prefillBlocks[open.prefillIndex] = {
-          type: 'thinking', text: previous.text, signature: (previous.signature ?? '') + delta.signature,
-        };
-        this.emitAnthropicEvent(data);
-      }
-    } else if (open.kind === 'server_tool_use' && delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
-      this.emitAnthropicEvent(data);
-    }
-  }
 }
 
 interface AssistantTextRange {
@@ -1861,6 +817,7 @@ function appendReadLink(blocks: AnthropicBlock[], link: NativeReadLink): void {
   blocks.push(call, result);
 }
 
+/** 将历史助手消息中的文本区间与 `deepseek_read_url` 网页阅读工具调用/结果记录按偏移还原为 Anthropic 内容块序列。 */
 function historicalAssistantBlocks(message: NativeChatMessage, links: NativeReadLink[]): AnthropicBlock[] | undefined {
   const ordered = historicalAssistantRanges(message);
   if (!ordered && !links.length) return undefined;
@@ -1891,7 +848,9 @@ function openAIAssistantText(blocks: AnthropicBlock[]): string {
   return text.join('\n');
 }
 
-function anthropicMessage(message: NativeChatMessage): AnthropicChatMessage {
+/** 将单条标准化 `NativeChatMessage` 序列化为 Anthropic `messages` 元素，并向 `NativeWireImages` 登记在线图片位置。 */
+function anthropicMessage(message: NativeChatMessage, wire: NativeWireImages,
+  allowInlineAttachments: boolean = false): AnthropicChatMessage {
   if (message.role === 'assistant') {
     return { role: 'assistant', content: historicalAssistantBlocks(message, message.readLinks ?? []) ?? message.content };
   }
@@ -1899,15 +858,28 @@ function anthropicMessage(message: NativeChatMessage): AnthropicChatMessage {
     return { role: message.role, content: message.content };
   }
   const blocks: AnthropicContentBlock[] = [];
-  for (const file of message.files) {
-    if (file.isImage && !file.serverId && file.dataUrl) {
+  const inlineTexts: string[] = [];
+  for (let i = 0; i < message.files.length; i++) {
+    const file = message.files[i];
+    const origin = message.fileOrigins?.length === message.files.length ? message.fileOrigins[i] : undefined;
+    if (!file.serverId && file.dataUrl) {
       const inlineData = parseDataUrlInlineData(file.dataUrl);
       if (inlineData) {
-        blocks.push({
-          type: 'image',
-          source: { type: 'base64', media_type: inlineData.mimeType, data: inlineData.data },
-        });
-        continue;
+        if (file.isImage) {
+          blocks.push({
+            type: 'image',
+            source: { type: 'base64', media_type: inlineData.mimeType, data: inlineData.data },
+          });
+          wire.register(blocks[blocks.length - 1], origin);
+          continue;
+        }
+        if (allowInlineAttachments && inlineData.mimeType.trim().toLowerCase() === 'application/pdf') {
+          blocks.push({
+            type: 'document',
+            source: { type: 'base64', media_type: 'application/pdf', data: inlineData.data },
+          });
+          continue;
+        }
       }
     }
     if (file.serverId) {
@@ -1915,26 +887,62 @@ function anthropicMessage(message: NativeChatMessage): AnthropicChatMessage {
         type: file.isImage ? 'image' : 'document',
         source: { type: 'file', file_id: file.serverId },
       });
+      if (file.isImage) wire.register(blocks[blocks.length - 1], origin);
+    } else if (allowInlineAttachments && !file.isImage && file.inlineText) {
+      inlineTexts.push(file.inlineText);
     }
   }
-  if (message.content) {
-    blocks.push({ type: 'text', text: message.content });
+  const combinedText = inlineTexts.length > 0
+    ? (message.content ? `${inlineTexts.join('\n\n')}\n\n${message.content}` : inlineTexts.join('\n\n'))
+    : message.content;
+  if (combinedText) {
+    blocks.push({ type: 'text', text: combinedText });
   }
-  return { role: message.role, content: blocks.length > 0 ? blocks : message.content };
+  return { role: message.role, content: blocks.length > 0 ? blocks : combinedText };
 }
 
+/**
+ * 多协议流式大模型对话客户端：管理活跃 SSE 连接生命周期、OpenAI `include_usage` 兼容性回退以及增量文本/事件/标题回调分发。
+ */
 export class NativeChatClient {
-  private settleRequest?: (error?: Error | NativeModelError) => void;
+  private operation: number = 0;
+  private active?: NativeStreamLifecycle;
 
+  /** 递增操作代数并立即中止当前在途的 SSE 流式 HTTP 请求。 */
   cancel(): void {
-    this.settleRequest?.();
+    this.operation++;
+    this.active?.cancel();
   }
 
+  /**
+   * 发起单轮流式模型请求；若第三方 OpenAI 兼容网关因不支持 `stream_options.include_usage` 在吐字前返回 400/422，自动剥离该字段透明重试一次。
+   */
   async send(config: NativeChatConfig, messages: NativeChatMessage[],
     onDelta: ReplyDeltaCallback,
     onAnthropicEvent?: (data: string, outcome: NativeReplyOutcome) => void,
     onTitle?: (title: string) => void): Promise<NativeReplyOutcome> {
     this.cancel();
+    const operation = this.operation;
+    try {
+      return await this.sendOnce(config, messages, true, onDelta, onAnthropicEvent, onTitle);
+    } catch (error) {
+      if (operation === this.operation && config.allowUsageFallback !== false &&
+        !config.accountToken && (config.protocol ?? 'openai') === 'openai' &&
+        error instanceof NativeModelError && error.kind === 'http' && !error.receivedContent &&
+        !error.receivedEvent && !error.rejectedImage &&
+        (error.status === 400 || error.status === 422) && /\b(?:stream_options|include_usage)\b/i.test(error.message) &&
+        /unsupported|not supported|not allowed|not permitted|unknown|unrecognized|unexpected|invalid|extra_forbidden|extra inputs|不支持|无法识别/i.test(error.message)) {
+        return this.sendOnce(config, messages, false, onDelta, onAnthropicEvent, onTitle);
+      }
+      throw error instanceof Error ? error : new Error('模型请求失败');
+    }
+  }
+
+  /** 执行单次底层协议端点解析、请求体构造、图片坐标捕获与 `http.requestInStream` 流式传输。 */
+  private async sendOnce(config: NativeChatConfig, messages: NativeChatMessage[], includeUsage: boolean,
+    onDelta: ReplyDeltaCallback,
+    onAnthropicEvent?: (data: string, outcome: NativeReplyOutcome) => void,
+    onTitle?: (title: string) => void): Promise<NativeReplyOutcome> {
     const apiKey = config.apiKey.trim();
     const accountToken = config.accountToken?.trim() ?? '';
     const protocol: 'openai' | 'anthropic' | 'gemini' = accountToken ? 'anthropic' : (config.protocol ?? 'openai');
@@ -1942,10 +950,14 @@ export class NativeChatClient {
     if (!model) {
       throw new Error('请输入模型名称');
     }
+    const anthropicMode: NativeAnthropicMode | '' = protocol === 'anthropic'
+      ? resolveNativeAnthropicMode(accountToken ? DEEPSEEK_ACCOUNT_ORIGIN : config.baseUrl, accountToken, config.authMode)
+      : '';
+    const standardAnthropic = anthropicMode === 'official' || anthropicMode === 'standard_proxy';
     const endpoint = accountToken
       ? `${DEEPSEEK_ACCOUNT_ORIGIN}/anthropic/v1/messages`
       : protocol === 'anthropic'
-        ? resolveAnthropicEndpoint(config.baseUrl)
+        ? resolveNativeAnthropicEndpoint(config.baseUrl, 'messages', accountToken, config.authMode)
       : protocol === 'gemini'
         ? resolveGeminiStreamEndpoint(config.baseUrl, model)
       : resolveChatEndpoint(config.baseUrl, !!apiKey);
@@ -1965,12 +977,46 @@ export class NativeChatClient {
     if (accountToken) {
       headers['x-dsh-auth-token'] = accountToken;
     } else if (apiKey) {
-      if (protocol === 'anthropic') headers['x-api-key'] = apiKey;
+      if (standardAnthropic) setOfficialAnthropicHeaders(headers, apiKey);
+      else if (protocol === 'anthropic') headers['x-api-key'] = apiKey;
       else if (protocol === 'gemini') headers['x-goog-api-key'] = apiKey;
       else headers['authorization'] = `Bearer ${apiKey}`;
     }
-    let body: ChatRequestBody | AnthropicRequestBody | GeminiRequestBody;
-    if (protocol === 'anthropic') {
+    const wire = new NativeWireImages(protocol === 'gemini');
+    let body: ChatRequestBody | AnthropicRequestBody | GeminiRequestBody | NativeClaudeRequest<AnthropicChatMessage>;
+    if (standardAnthropic) {
+      const turns: AnthropicChatMessage[] = [];
+      for (const message of messages) {
+        if (message.role === 'user') {
+          if (message.files?.some((file: NativeChatFileRef): boolean => !!file.serverId)) {
+            headers['anthropic-beta'] = 'files-api-2025-04-14';
+          }
+          turns.push(anthropicMessage(message, wire, true));
+        } else if (message.role === 'assistant' && message.content) {
+          // Carry the text, never a tool invocation or signature belonging to a different provider.
+          turns.push({ role: 'assistant', content: message.content });
+        }
+      }
+      const prefillInfo = standardAnthropicPrefill(config.prefill, config.thinking === true);
+      let thinkingEnabled = config.thinking === true;
+      let standardPrefillSent = false;
+      if (prefillInfo.signedBlocks.length > 0) {
+        turns.push({ role: 'assistant', content: prefillInfo.signedBlocks });
+        standardPrefillSent = true;
+      } else if (prefillInfo.fallbackText) {
+        turns.push({ role: 'assistant', content: prefillInfo.fallbackText });
+        // Plain-text prefill stays incompatible with extended thinking; never send unsigned thinking blocks.
+        thinkingEnabled = false;
+        standardPrefillSent = true;
+      }
+      // FL-04：标准 Anthropic 开启 Extended Thinking 时禁止以 assistant 轮次收尾（否则 HTTP 400）。
+      // 对齐 Web `buildAnthropicBody`，凡已写入续写前缀，一律在其后追加合成 user 续写指令轮。
+      if (standardPrefillSent) {
+        turns.push({ role: 'user', content: [{ type: 'text', text: NATIVE_CONTINUATION_PROMPT }] });
+      }
+      body = buildNativeClaudeRequest<AnthropicChatMessage>(model, turns, config.system,
+        thinkingEnabled, config.search === true && !config.omitExtended);
+    } else if (protocol === 'anthropic') {
       const tools: AnthropicTool[] = [
         { type: 'deepseek_read_url', name: 'deepseek_read_url' },
       ];
@@ -1981,7 +1027,8 @@ export class NativeChatClient {
         headers['anthropic-beta'] = 'files-api-2025-04-14';
       }
       const extended = usesExtendedNativeRequest(config, messages);
-      const anthropicMessages = messages.map<AnthropicChatMessage>(anthropicMessage);
+      const anthropicMessages = messages.map<AnthropicChatMessage>((message: NativeChatMessage): AnthropicChatMessage =>
+        anthropicMessage(message, wire));
       const prefill = config.prefill;
       const blocks = prefill ? anthropicPrefillContent(prefill, config.thinking === true) : [];
       if (blocks.length) anthropicMessages.push({ role: 'assistant', content: blocks });
@@ -2001,11 +1048,15 @@ export class NativeChatClient {
         if (message.role === 'user') {
           const parts: GeminiPart[] = [];
           const inlineTexts: string[] = [];
-          for (const file of message.files ?? []) {
+          const files = message.files ?? [];
+          const origins = message.fileOrigins?.length === files.length ? message.fileOrigins : undefined;
+          for (let i = 0; i < files.length; i++) {
+            const file = files[i];
             if (file.dataUrl) {
               const inlineData = parseDataUrlInlineData(file.dataUrl);
               if (inlineData) {
                 parts.push({ inlineData: inlineData });
+                if (file.isImage) wire.register(parts[parts.length - 1], origins?.[i]);
               }
             } else if (file.inlineText) {
               inlineTexts.push(file.inlineText);
@@ -2033,6 +1084,8 @@ export class NativeChatClient {
           openAIAssistantText(anthropicPrefillContent(prefill, config.thinking === true));
         if (text) {
           appendGeminiContent(contents, 'model', [{ text: text }]);
+          // FL-06：Gemini generateContent 要求 contents 以 user 轮次结尾，model 前缀后必须追加续写引导轮。
+          appendGeminiContent(contents, 'user', [{ text: NATIVE_CONTINUATION_PROMPT }]);
         }
       }
       const geminiBody: GeminiRequestBody = {
@@ -2067,7 +1120,10 @@ export class NativeChatClient {
         if (message.role === 'user') {
           const mediaParts: OpenAIContentPart[] = [];
           const inlineTexts: string[] = [];
-          for (const file of message.files ?? []) {
+          const files = message.files ?? [];
+          const origins = message.fileOrigins?.length === files.length ? message.fileOrigins : undefined;
+          for (let i = 0; i < files.length; i++) {
+            const file = files[i];
             if (file.serverId) {
               if (fileStyle === 'openai-nested') {
                 const nested: OpenAIFileRefNested = { file_id: file.serverId };
@@ -2075,9 +1131,11 @@ export class NativeChatClient {
               } else {
                 mediaParts.push({ type: 'file', file_id: file.serverId });
               }
+              if (file.isImage) wire.register(mediaParts[mediaParts.length - 1], origins?.[i]);
             } else if (file.isImage && file.dataUrl) {
               const imgUrl: OpenAIImageUrl = { url: file.dataUrl };
               mediaParts.push({ type: 'image_url', image_url: imgUrl });
+              wire.register(mediaParts[mediaParts.length - 1], origins?.[i]);
             } else if (file.inlineText) {
               inlineTexts.push(file.inlineText);
             }
@@ -2103,11 +1161,21 @@ export class NativeChatClient {
         }
       }
       const prefill = config.prefill;
+      let trailingAssistantPrefill = false;
       if (prefill) {
         const text = prefill.blocks === undefined ?
           (hasPrefillContent(prefill, config.thinking === true) ? prefill.text : '') :
           openAIAssistantText(anthropicPrefillContent(prefill, config.thinking === true));
-        if (text) openAIMessages.push({ role: 'assistant', content: text });
+        if (text) {
+          openAIMessages.push({ role: 'assistant', content: text });
+          trailingAssistantPrefill = true;
+        }
+      }
+      // FL-05：DeepSeek 兼容网关使用 `prefix: true` 原生前缀补全；其余 OpenAI 兼容端点不能以 assistant 结尾，
+      // 改为在前缀后追加合成 user 续写轮次（仍保留 assistant 前缀供模型无缝衔接）。
+      const openAIPrefixMode = trailingAssistantPrefill && supportsNativeOpenAIPrefixCompletion(config.baseUrl);
+      if (trailingAssistantPrefill && !openAIPrefixMode) {
+        openAIMessages.push({ role: 'user', content: NATIVE_CONTINUATION_PROMPT });
       }
       const includeThinking = config.openAIIncludeThinking !== undefined
         ? config.openAIIncludeThinking
@@ -2118,6 +1186,8 @@ export class NativeChatClient {
         messages: openAIMessages,
         stream: true,
       };
+      if (openAIPrefixMode) chatBody.prefix = true;
+      if (includeUsage) chatBody.stream_options = { include_usage: true };
       if (includeThinking) {
         const thinkingOption: OpenAIThinkingOption = { type: config.thinking ? 'enabled' : 'disabled' };
         chatBody.thinking = thinkingOption;
@@ -2134,6 +1204,17 @@ export class NativeChatClient {
       }
       body = chatBody;
     }
+    if (protocol === 'gemini') {
+      const rows = (body as GeminiRequestBody).contents;
+      for (let i = 0; i < rows.length; i++) wire.capture(i, rows[i].parts);
+    } else if (protocol === 'anthropic') {
+      const rows = (body as AnthropicRequestBody | NativeClaudeRequest<AnthropicChatMessage>).messages;
+      for (let i = 0; i < rows.length; i++) wire.capture(i, rows[i].content);
+    } else {
+      const rows = (body as ChatRequestBody).messages;
+      for (let i = 0; i < rows.length; i++) wire.capture(i, rows[i].content);
+    }
+    wire.releaseParts();
     const options: http.HttpRequestOptions = {
       method: http.RequestMethod.POST,
       header: headers,
@@ -2146,145 +1227,34 @@ export class NativeChatClient {
     };
     const request = http.createHttp();
     return new Promise<NativeReplyOutcome>((resolve, reject) => {
-      const settle = (error?: Error | NativeModelError): void => {
-        if (this.settleRequest !== settle) {
-          return;
-        }
-        this.settleRequest = undefined;
-        try {
-          request.destroy();
-        } catch {
-          // Destruction can race with the system closing the connection.
-        }
-        if (error) {
-          reject(error);
-        } else {
-          resolve(stream.currentOutcome());
-        }
-      };
-      const stream = new ChatStream((content: string, reasoning: string, outcome?: NativeReplyOutcome): void => {
-        if (this.settleRequest === settle) {
-          if (outcome) onDelta(content, reasoning, outcome);
-          else onDelta(content, reasoning);
-        }
-      }, protocol, (data: string, outcome: NativeReplyOutcome): void => {
-        if (this.settleRequest === settle) onAnthropicEvent?.(data, outcome);
-      }, (title: string): void => {
-        if (this.settleRequest === settle && config.requestTitle) {
-          onTitle?.(title);
-        }
-      });
-      const errorBody = new Uint8Array(MAX_ERROR_BODY_BYTES);
-      let errorBodyLength = 0;
-      let streamError: ChatStreamError | undefined;
-      let responseHead: StreamResponseHead | undefined;
-      let pendingChunks: ArrayBuffer[] = [];
-      let pendingBytes = 0;
-      let overflowed = false;
-      const fail = (kind: NativeModelErrorKind, message: string, status: number,
-        receivedContent: boolean = stream.receivedContent): void => {
-        settle(new NativeModelError(message, status, receivedContent, apiKey, accountToken, kind));
-      };
-      const failHttp = (status: number): void => {
-        const message = httpErrorMessage(errorBody.subarray(0, errorBodyLength), `服务端请求失败 (HTTP ${status})`);
-        fail('http', message, status, false);
-      };
-      const consume = (bytes: ArrayBuffer): void => {
-        if (this.settleRequest !== settle || streamError || !responseHead?.stream ||
-          (responseHead.status !== 0 && !successfulStatus(responseHead.status))) {
-          return;
-        }
-        try {
-          stream.push(bytes);
-          if (stream.completed() && successfulStatus(responseHead.status)) {
-            settle();
-          }
-        } catch (error) {
-          streamError = error instanceof ChatStreamError ? error :
-            new ChatStreamError('protocol', error instanceof Error ? error.message : '无法读取模型回复');
-          if (successfulStatus(responseHead.status)) {
-            fail(streamError.kind, streamError.message, responseHead.status);
-          }
-        }
-      };
-      this.settleRequest = settle;
-      try {
-        request.on('headersReceive', (headers: Object): void => {
-          if (this.settleRequest !== settle || !isRecord(headers)) return;
-          const head = streamResponseHead(headers);
-          if (head.interim) return;
-          responseHead = head;
-          if (head.stream && overflowed) {
-            streamError = new ChatStreamError('protocol', '无法读取模型回复');
-          }
-          for (const bytes of pendingChunks) consume(bytes);
-          pendingChunks = [];
-          pendingBytes = 0;
-        });
-        request.on('dataReceive', (bytes: ArrayBuffer): void => {
-          if (this.settleRequest !== settle) {
-            return;
-          }
-          const copied = Math.min(MAX_ERROR_BODY_BYTES - errorBodyLength, bytes.byteLength);
-          if (copied > 0) {
-            errorBody.set(new Uint8Array(bytes, 0, copied), errorBodyLength);
-            errorBodyLength += copied;
-          }
-          if (responseHead) {
-            consume(bytes);
-          } else if (!overflowed) {
-            pendingBytes += bytes.byteLength;
-            if (pendingBytes <= MAX_BYTES_AWAITING_HEADERS) {
-              pendingChunks.push(bytes);
-            } else {
-              overflowed = true;
-              pendingChunks = [];
-            }
-          }
-        });
-        request.requestInStream(endpoint, options).then((status: number): void => {
-          if (this.settleRequest !== settle) {
-            return;
-          }
-          if (!successfulStatus(status)) {
-            failHttp(status);
-            return;
-          }
-          if (!responseHead?.stream) {
-            const message = httpErrorMessage(errorBody.subarray(0, errorBodyLength), '服务器未返回流式回复');
-            fail('protocol', message, status, false);
-            return;
-          }
-          if (streamError) {
-            fail(streamError.kind, streamError.message, status);
-            return;
-          }
+      const observer: NativeStreamObserver = {
+        onDelta,
+        onEvent: onAnthropicEvent,
+        onTitle: config.requestTitle ? onTitle : undefined,
+        onClose: (outcome: NativeReplyOutcome, failure?: NativeStreamFailure): void => {
+          this.active = undefined;
           try {
-            stream.end();
-            settle();
-          } catch (error) {
-            const message = error instanceof Error ? error.message : '无法读取模型回复';
-            const kind = error instanceof ChatStreamError ? error.kind : 'protocol';
-            fail(kind, message, status);
+            request.destroy();
+          } catch {
+            // Destruction can race with the system closing the connection.
           }
-        }, (error: BusinessError): void => {
-          if (this.settleRequest !== settle) return;
-          const status = responseHead?.status ?? 0;
-          if (status !== 0 && !successfulStatus(status)) {
-            failHttp(status);
-          } else if (streamError) {
-            fail(streamError.kind, streamError.message, status);
-          } else if (responseHead?.stream && stream.completed()) {
-            // A valid terminal frame already ended the reply. NetStack may report a later socket reset.
-            settle();
-          } else if (responseHead) {
-            fail('protocol', error.message || '无法读取模型回复', status);
+          if (failure) {
+            reject(new NativeModelError(failure.message, failure.status, failure.receivedContent, apiKey, accountToken,
+              failure.kind, wire, failure.receivedEvent));
           } else {
-            fail('network', `无法连接模型服务 (${error.code})`, 0);
+            resolve(outcome);
           }
-        });
+        },
+      };
+      const stream = new NativeStreamLifecycle(protocol, observer);
+      this.active = stream;
+      try {
+        request.on('headersReceive', (headers: Object): void => stream.headers(headers));
+        request.on('dataReceive', (bytes: ArrayBuffer): void => stream.data(bytes));
+        request.requestInStream(endpoint, options).then((status: number): void => stream.finish(status),
+          (error: BusinessError): void => stream.disconnect(error.code, error.message));
       } catch {
-        settle(new Error('无法发起模型请求'));
+        stream.failedToStart();
       }
     });
   }

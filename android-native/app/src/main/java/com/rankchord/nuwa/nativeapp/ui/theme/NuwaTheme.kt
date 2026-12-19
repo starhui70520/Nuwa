@@ -85,7 +85,21 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Exact Nuwa visual design tokens matching `GlassModifier.swift` & `chat-demo/src/app/theme.css`.
+ * 模块职责：Nuwa 跨风格（现代毛玻璃 / v0.1 经典 WebView）视觉设计令牌、系统主题字体桥接、设备性能分级、弹性按压触感与抽屉/半屏手势物理模型。
+ *
+ * 状态流与事件调用链：
+ * - 根部提供方：[NuwaNativeTheme] 读取 `AppSettings` 并监听系统省电广播，向整棵 Compose 树注入 [LocalNuwaPalette]、[LocalNuwaFontScale]、
+ *   [LocalNuwaVisualTier]、[LocalNuwaClassicUi] 及自定义字号 `LocalDensity`。
+ * - 下游消费方：全局屏幕、弹窗（需包裹 [NuwaProvideFontScale] 恢复字号缩放）、侧边栏与下拉关闭抽屉（消费 [NuwaGesturePhysics] 与 [nuwaSheetTopDetent]）。
+ *
+ * UI线程、手势阻尼与重组性能约束：
+ * - [NuwaSystemThemeFonts] 直接包装运行时 `Typeface.DEFAULT`（兼容国产 ROM 主题商店替换字体），实现 120fps 纯 Skia 渲染而无需降级至 `AndroidView(TextView)`。
+ * - [NuwaDevicePerf] 在低内存设备（< 5.2 GiB RAM）、系统省电模式或关闭系统动画时自动切换为 [NuwaVisualTier.SMOOTH]，停用多层渐变阴影与按压弹簧动画以保帧率。
+ * - [NuwaBrandLogoCache] 与 `DeepSeekBrandLogoCache` 采用进程级降采样位图缓存，避免每次打开抽屉在主线程重复解码 4MB 原图并规避极端低内存下 `painterResource` 空指针崩溃。
+ */
+
+/**
+ * Nuwa 全局调色板不可变设计令牌（对齐 iOS `GlassModifier.swift` 与 Web 端 `theme.css`）。
  */
 @Immutable
 data class NuwaPalette(
@@ -287,15 +301,15 @@ val NuwaClassicDarkPalette = NuwaDarkPalette.copy(
     glassShadow = Color(0x38000000),
 )
 
+/** 根据当前深浅色布尔值与新版/经典版 UI 风格解析对应的全局 [NuwaPalette]。 */
 internal fun resolveNuwaPalette(darkTheme: Boolean, uiStyle: UiStyle): NuwaPalette = when (uiStyle) {
     UiStyle.MODERN -> if (darkTheme) NuwaDarkPalette else NuwaLightPalette
     UiStyle.CLASSIC -> if (darkTheme) NuwaClassicDarkPalette else NuwaClassicLightPalette
 }
 
 /**
- * Wraps the active runtime `android.graphics.Typeface.DEFAULT` (which Flyme/HyperOS/ColorOS/OriginOS
- * theme engines patch with the user's chosen theme-store font) directly into native Compose FontFamilies.
- * Renders straight on Skia Canvas at 120fps with ZERO AndroidView/TextView overhead.
+ * 系统运行时默认字体族封装（兼容 Flyme / HyperOS / ColorOS / OriginOS 等系统级主题字体注入），
+ * 按字重懒加载原生 Compose [FontFamily]，直接在 Skia Canvas 绘制，零 `TextView` 桥接开销。
  */
 object NuwaSystemThemeFonts {
     val regular: FontFamily by lazy { FontFamily(Typeface.DEFAULT) }
@@ -363,10 +377,14 @@ val LocalUseClassicTextView = staticCompositionLocalOf { false }
 val LocalNuwaVisualTier = compositionLocalOf { NuwaVisualTier.VISUAL }
 val LocalNuwaClassicUi = compositionLocalOf { false }
 
+/**
+ * 设备硬件档位与动画/省电环境探测器，用于自动决定流畅档（`SMOOTH`）或视觉特效档（`VISUAL`）。
+ */
 object NuwaDevicePerf {
     @Volatile
     private var cachedConstrainedHardware: Boolean? = null
 
+    /** 检测设备是否为低内存机型（`isLowRamDevice` 或物理总内存小于约 5.2 GiB），结果在进程内缓存。 */
     fun isConstrainedHardware(context: Context): Boolean {
         cachedConstrainedHardware?.let { return it }
         val result = runCatching {
@@ -395,6 +413,7 @@ object NuwaDevicePerf {
         !ValueAnimator.areAnimatorsEnabled()
     }.getOrDefault(false)
 
+    /** 综合用户显式特效偏好、硬件内存受限状态、系统省电模式及系统动画总开关计算当前生效的视觉层级。 */
     fun resolveVisualTier(
         mode: VisualEffectMode,
         isConstrainedHardware: Boolean,
@@ -412,6 +431,7 @@ object NuwaDevicePerf {
     }
 }
 
+/** 根据上下文窗口占用率（0.0 ~ 1.0+）映射四档语义警示色（绿 -> 黄 -> 橙 -> 红）。 */
 fun contextPressureColor(pressure: Double): Color = when {
     pressure >= 0.90 -> Color(0xFFEF4444)
     pressure >= 0.75 -> Color(0xFFF97316)
@@ -419,6 +439,9 @@ fun contextPressureColor(pressure: Double): Color = when {
     else -> Color(0xFF22C55E)
 }
 
+/**
+ * Nuwa 毛玻璃拟态表面修饰符：在视觉档渲染高光垂直渐变与柔和投影；在流畅档降级为纯色半透明填充零阴影以降低 GPU 过度绘制。
+ */
 fun Modifier.nuwaGlassSurface(
     palette: NuwaPalette,
     shape: Shape = CircleShape,
@@ -468,8 +491,9 @@ fun Modifier.nuwaGlassSurface(
 }
 
 /**
- * Elastic spring press & rebound modifier matching iOS `NuwaTactileButtonStyle` (`1b3d8c4`):
- * guarantees visible press-down (`105ms` minimum hold) and crisp spring rebound even on <50ms quick taps.
+ * 弹性弹簧按压与回弹触感修饰符（对齐 iOS `NuwaTactileButtonStyle`）：
+ * 在 `PointerEventPass.Initial` 监听按下与抬起，对极短促轻点保证至少 45ms（最少补足 16ms）的可见下压保持时间后再触发高刚度弹簧回弹；
+ * 在 `SMOOTH` 流畅档或系统关闭动画时自动退化为零开销空修饰符。
  */
 fun Modifier.nuwaTactilePress(
     enabled: Boolean = true,
@@ -514,15 +538,24 @@ fun Modifier.nuwaTactilePress(
                 awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 releaseJob?.cancel()
                 pressStartMs = android.os.SystemClock.uptimeMillis()
+                var handedOffToReleaseJob = false
                 visualPressed = true
-                val up = waitForUpOrCancellation(pass = PointerEventPass.Initial)
-                if (up == null) {
-                    visualPressed = false
-                } else {
-                    val elapsed = (android.os.SystemClock.uptimeMillis() - pressStartMs).coerceAtLeast(0L)
-                    val remaining = (45L - elapsed).coerceAtLeast(16L)
-                    releaseJob = scope.launch {
-                        delay(remaining)
+                try {
+                    val up = waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                    if (up != null) {
+                        val elapsed = (android.os.SystemClock.uptimeMillis() - pressStartMs).coerceAtLeast(0L)
+                        val remaining = (45L - elapsed).coerceAtLeast(16L)
+                        releaseJob = scope.launch {
+                            try {
+                                delay(remaining)
+                            } finally {
+                                visualPressed = false
+                            }
+                        }
+                        handedOffToReleaseJob = true
+                    }
+                } finally {
+                    if (!handedOffToReleaseJob) {
                         visualPressed = false
                     }
                 }
@@ -530,6 +563,7 @@ fun Modifier.nuwaTactilePress(
         }
 }
 
+/** 组合 [nuwaTactilePress] 弹簧缩放反馈与无默认涟漪 `clickable` 的通用触感点击修饰符。 */
 fun Modifier.nuwaTactileClickable(
     enabled: Boolean = true,
     pressedScale: Float = 0.91f,
@@ -549,6 +583,7 @@ fun Modifier.nuwaTactileClickable(
         )
 }
 
+/** 胶囊按钮/标签通用表面修饰符（支持默认态、高亮选中态与危险警示态的填充及描边切换）。 */
 fun Modifier.nuwaPillSurface(
     palette: NuwaPalette,
     selected: Boolean = false,
@@ -572,6 +607,7 @@ fun Modifier.nuwaPillSurface(
         .border(borderWidth, borderColor, shape)
 }
 
+/** 聊天列表顶部与底部边缘羽化遮罩，使滚动消息自然隐入背景色。 */
 @Composable
 fun NuwaEdgeFade(
     topToBottom: Boolean,
@@ -616,9 +652,8 @@ fun NuwaEdgeFade(
 }
 
 /**
- * Re-applies `LocalNuwaFontScale` to `LocalDensity` inside any `Dialog`, `ModalBottomSheet`,
- * or `DropdownMenu` window, because Android's `DialogLayout` / `PopupLayout` resets
- * `LocalDensity` back to the system default.
+ * 在 `Dialog`、`ModalBottomSheet` 或 `DropdownMenu` 独立窗口内重新将 [LocalNuwaFontScale] 注入 `LocalDensity`，
+ * 修复 Android 原生 `DialogLayout` / `PopupLayout` 将子窗口 `fontScale` 重置回系统默认值的问题。
  */
 @Composable
 fun NuwaProvideFontScale(content: @Composable () -> Unit) {
@@ -631,14 +666,12 @@ fun NuwaProvideFontScale(content: @Composable () -> Unit) {
 }
 
 /**
- * Shared gesture settle physics for drawers and bottom sheets.
- * Pure, deterministic helpers so real-device feel stays snappy, inertial, and unit-testable.
+ * 侧边栏抽屉与下拉半屏弹窗共享的确定性手势吸附物理判定器（纯函数设计，便于单元测试与真机手感调校）。
  */
 object NuwaGesturePhysics {
     /**
-     * Decides whether the horizontal sidebar drawer should settle OPEN (true) or CLOSED (false).
-     * Supports brisk inertial flicks in both directions (including mid-drag reversals) and
-     * asymmetric slow-drag thresholds so closing never requires dragging all the way to the edge.
+     * 判定水平侧边抽屉松手后应吸附为打开（`true`）还是关闭（`false`）。
+     * 支持双向快速惯性轻拂（含拖拽中途反向折返）以及非对称慢拖阈值（从打开态关闭仅需拉动 22%，从关闭态拉开需 28%）。
      */
     fun shouldDrawerSettleOpen(
         startedOpen: Boolean,
@@ -663,7 +696,8 @@ object NuwaGesturePhysics {
     }
 
     /**
-     * Decides whether a pull-down bottom sheet should DISMISS (true) or SNAP BACK (false).
+     * 判定可下拉关闭的底部弹窗松手后应关闭（`true`）还是回弹吸顶（`false`）。
+     * 向上主动轻拂（`< -320 dp/s`）始终取消关闭；向下轻拂（`> 260 dp/s`）立即关闭；慢速拖拽下拉超过 16% 高度即顺滑关闭。
      */
     fun shouldSheetDismiss(
         currentProgress: Float,
@@ -684,10 +718,9 @@ object NuwaGesturePhysics {
 }
 
 /**
- * Two-stage (iOS-style) top detent for scrollable content inside any bottom sheet:
- * - Dragging or flinging from scrolled content (>16dp) back up to the top catches cleanly at the top
- *   without pulling down or dismissing the sheet.
- * - Starting a fresh downward swipe while already at/near the top hands off smoothly to dismiss.
+ * 底部弹窗内可滚动列表的二段式吸顶阻尼修饰符（iOS 风格 Top Detent）：
+ * - 当用户在单次手势中已发生超过 16dp 的内容内部滚动时，向上滑回顶部会在顶点稳稳刹停，吃掉剩余向下越界滚动与惯性 Fling，防止误关弹窗；
+ * - 当列表已处于顶部静止状态并重新发起下拉手势时，不消费向下偏移量，顺畅交由父级 Sheet 执行跟手下拉关闭。
  */
 fun Modifier.nuwaSheetTopDetent(): Modifier = composed {
     val latchPx = with(LocalDensity.current) { 16.dp.toPx() }
@@ -735,6 +768,7 @@ fun Modifier.nuwaSheetTopDetent(): Modifier = composed {
         .nestedScroll(connection)
 }
 
+/** 应用根主题容器：动态监听省电模式广播、应用深浅色与现代/经典调色板、管控自定义字体缩放密度并注入 Material3 主题。 */
 @Composable
 fun NuwaNativeTheme(
     settings: AppSettings,
@@ -881,6 +915,7 @@ private object NuwaBrandLogoCache {
     }
 }
 
+/** Nuwa 品牌 Logo 组件（优先展示进程级降采样缓存位图，解码异常或极端低内存时优雅降级为品牌色首字母徽标）。 */
 @Composable
 fun NuwaBrandLogoImage(
     contentDescription: String?,
@@ -937,6 +972,7 @@ private object DeepSeekBrandLogoCache {
     }
 }
 
+/** DeepSeek 品牌 Logo 组件（带进程级降采样位图缓存与首字母降级兜底）。 */
 @Composable
 fun DeepSeekLogoImage(
     contentDescription: String?,

@@ -1,7 +1,7 @@
 package com.rankchord.nuwa.nativeapp.network
 
 import android.os.Build
-import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import com.rankchord.nuwa.nativeapp.data.AccountProfileCodec
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.RankChordAccountUser
@@ -23,6 +23,15 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
+/**
+ * 模块职责：RankChord 统一通行证（`account.rankchord.com`）认证、两步验证（MFA）、Access/Refresh Token 互斥续期、个人资料与头像更新、托管 RankAI API Key 兑换、每日签到及 DeepSeek 开放平台退登客户端。
+ * 调用链与依赖：被 `ChatViewModel`、登录抽屉与个人资料抽屉调用，依赖 [AccountProfileCodec] 解析用户对象，并通过 [PlatformAuthActivity.applyPlatformClientHeaders] 对接 DeepSeek 平台退登协议头。
+ * 核心约束：
+ * 1. `refreshToken` 通过协程 `Mutex`（`refreshMutex`）严格串行化并发续期请求，避免多个并发 401 请求重复消耗单次有效的 Refresh Token 导致整个会话被服务端吊销；仅在刷新接口明确返回 HTTP 401 时才触发 `onAuthInvalid` 清空本地登录态（网络波动直接抛错保留登录态）。
+ * 2. 托管 RankAI Key 兑换（`exchangeManagedRankAIKey`）与用户资料同步（`fetchMe`）分别受 `exchangeMutex`（60 秒节流）与 `lastProfileSync`（5 分钟节流）保护，且返回前校验 `rcUser.id` 未发生切号竞态。
+ */
+
+/** 通行证登录或令牌刷新成功后的完整认证载荷。 */
 data class RankChordAuthResult(
     val accessToken: String,
     val refreshToken: String,
@@ -32,29 +41,34 @@ data class RankChordAuthResult(
     val user: RankChordAccountUser,
 )
 
+/** 密码登录触发两步验证（TOTP / 邮箱验证码）时的挑战凭证。 */
 data class RankChordMfaChallenge(
     val mfaToken: String,
     val methods: List<String>,
     val maskedEmail: String,
 )
 
+/** 密码登录结果代数类型：直接通过认证或需继续完成 MFA 二次验证。 */
 sealed class PasswordLoginOutcome {
     data class Authenticated(val auth: RankChordAuthResult) : PasswordLoginOutcome()
     data class MfaRequired(val challenge: RankChordMfaChallenge) : PasswordLoginOutcome()
 }
 
+/** 邮箱验证码发送结果（含有效期与重发冷却秒数）。 */
 data class EmailSendCodeResult(
     val sent: Boolean,
     val expiresIn: Int,
     val cooldownSeconds: Int,
 )
 
+/** 用通行证 Access Token 向 RankAI 网关换取设备绑定托管 API Key 的响应结果。 */
 data class ManagedKeyExchangeResult(
     val apiKey: String,
     val keyId: String,
     val dailyQuotaMode: String,
 )
 
+/** RankAI 每日首次登录签到赠金结果模型。 */
 data class DailyCheckinResult(
     val granted: Boolean,
     val alreadyClaimed: Boolean,
@@ -64,20 +78,28 @@ data class DailyCheckinResult(
     val expiresAt: String?,
 )
 
+/** 通行证 API 业务与网络结构化异常。 */
 class RankChordApiException(val code: String?, message: String, val httpStatus: Int = 0) : Exception(message)
 
-class RankChordAccountService {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .build()
+/** RankChord 通行证与托管渠道密钥生命周期服务。 */
+class RankChordAccountService internal constructor(
+    clientFactory: () -> OkHttpClient,
+) {
+    constructor() : this({
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .build()
+    })
 
-    private val jsonType = "application/json; charset=utf-8".toMediaType()
+    private val client by lazy(clientFactory)
+
+    private val jsonType by lazy { "application/json; charset=utf-8".toMediaType() }
     private val refreshMutex = Mutex()
     private val exchangeMutex = Mutex()
-    private var lastExchangeAttemptMs = 0L
-    private var lastProfileSyncMs = 0L
+    private var lastExchangeAttempt: Pair<String, Long>? = null
+    @Volatile private var lastProfileSync: Pair<String, Long>? = null
 
     private fun deviceName(): String {
         val m = Build.MANUFACTURER.orEmpty().trim()
@@ -119,12 +141,12 @@ class RankChordAccountService {
         val json = postJson("$ACCOUNT_ORIGIN/api/v1/auth/password/login", body)
         if (json.optBoolean("mfa_required", false)) {
             val arr = json.optJSONArray("methods")
-            val methods = if (arr != null) List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() } else listOf("totp")
+            val methods = if (arr != null) List(arr.length()) { arr.optNullableString(it).orEmpty() }.filter { it.isNotBlank() } else listOf("totp")
             PasswordLoginOutcome.MfaRequired(
                 RankChordMfaChallenge(
-                    mfaToken = json.optString("mfa_token", ""),
+                    mfaToken = json.optNullable("mfa_token").orEmpty(),
                     methods = methods.ifEmpty { listOf("totp") },
-                    maskedEmail = json.optString("masked_email", ""),
+                    maskedEmail = json.optNullable("masked_email").orEmpty(),
                 )
             )
         } else {
@@ -150,6 +172,9 @@ class RankChordAccountService {
         parseAuthPayload(postJson("$ACCOUNT_ORIGIN/api/v1/auth/mfa/verify", body))
     }
 
+    /**
+     * 协程互斥地获取有效 Access Token：距离过期大于 60 秒且非强制刷新时直接复用缓存；否则使用 Refresh Token 换新并回调持久化。
+     */
     suspend fun refreshToken(
         settingsProvider: () -> AppSettings,
         onRefreshed: (RankChordAuthResult) -> Unit,
@@ -162,7 +187,7 @@ class RankChordAccountService {
             return@withLock s.rcAccessToken
         }
         val refresh = s.rcRefreshToken.trim()
-        if (refresh.isEmpty()) return@withLock s.rcAccessToken.takeIf { it.isNotBlank() }
+        if (refresh.isEmpty()) return@withLock s.rcAccessToken.takeIf { !force && it.isNotBlank() && s.rcAccessExpiresAtSec > nowSec }
         withContext(Dispatchers.IO) {
             try {
                 val body = JSONObject().put("refresh_token", refresh)
@@ -217,11 +242,14 @@ class RankChordAccountService {
         force: Boolean = false,
     ): RankChordAccountUser? {
         val now = System.currentTimeMillis()
-        if (!force && now - lastProfileSyncMs < 300_000L) return null
+        val owner = settingsProvider().rcUser?.id ?: return null
+        if (!force && lastProfileSync?.let { it.first == owner && now - it.second in 0L until 300_000L } == true) return null
         val json = authedRequest("GET", "$ACCOUNT_ORIGIN/api/v1/account/me", null, settingsProvider, onRefreshed, onAuthInvalid)
-        lastProfileSyncMs = now
         val userObj = json.optJSONObject("user") ?: json
-        return SettingsPrefs.decodeUser(userObj.toString())
+        val user = AccountProfileCodec.decodeUser(userObj.toString()) ?: return null
+        if (user.id != owner || settingsProvider().rcUser?.id != owner) return null
+        lastProfileSync = owner to now
+        return user
     }
 
     suspend fun updateProfile(
@@ -233,7 +261,7 @@ class RankChordAccountService {
         val body = JSONObject().put("nickname", nickname.trim())
         val json = authedRequest("PATCH", "$ACCOUNT_ORIGIN/api/v1/account/profile", body, settingsProvider, onRefreshed, onAuthInvalid)
         val userObj = json.optJSONObject("user") ?: json
-        return SettingsPrefs.decodeUser(userObj.toString())
+        return AccountProfileCodec.decodeUser(userObj.toString())
             ?: throw RankChordApiException(null, "资料解析失败")
     }
 
@@ -254,7 +282,7 @@ class RankChordAccountService {
                 .header("Content-Type", "image/jpeg")
                 .post(jpegBytes.toRequestBody("image/jpeg".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { res ->
+            executeHttp(req).use { res ->
                 val raw = res.body?.string().orEmpty()
                 if (res.code == 401 && attempt == 0) {
                     token = refreshToken(settingsProvider, onRefreshed, onAuthInvalid, force = true)
@@ -264,13 +292,14 @@ class RankChordAccountService {
                 if (!res.isSuccessful) throw parseApiError(raw, res.code)
                 val obj = JSONObject(raw)
                 val userObj = obj.optJSONObject("user") ?: obj
-                return@withContext SettingsPrefs.decodeUser(userObj.toString())
+                return@withContext AccountProfileCodec.decodeUser(userObj.toString())
                     ?: throw RankChordApiException(null, "头像更新结果解析失败")
             }
         }
         throw RankChordApiException("unauthorized", "登录状态已过期，请重新登录", 401)
     }
 
+    /** 用当前通行证令牌向 RankAI 网关兑换或轮换当前设备绑定的个人托管 API Key（带互斥锁与 60 秒冷却保护）。 */
     suspend fun exchangeManagedRankAIKey(
         settingsProvider: () -> AppSettings,
         onRefreshed: (RankChordAuthResult) -> Unit,
@@ -278,10 +307,10 @@ class RankChordAccountService {
         force: Boolean = false,
     ): ManagedKeyExchangeResult? = exchangeMutex.withLock {
         val now = System.currentTimeMillis()
-        if (!force && now - lastExchangeAttemptMs < 60_000L) return@withLock null
-        lastExchangeAttemptMs = now
         val s = settingsProvider()
+        val owner = s.rcUser?.id ?: return@withLock null
         if (!s.isRankChordSignedIn) return@withLock null
+        if (!force && lastExchangeAttempt?.let { it.first == owner && now - it.second in 0L until 60_000L } == true) return@withLock null
         withContext(Dispatchers.IO) {
             var token = refreshToken(settingsProvider, onRefreshed, onAuthInvalid, force = false)
                 ?: return@withContext null
@@ -299,22 +328,26 @@ class RankChordAccountService {
                     .header("Content-Type", "application/json")
                     .post(body.toString().toRequestBody(jsonType))
                     .build()
-                client.newCall(req).execute().use { res ->
+                executeHttp(req).use { res ->
                     val raw = res.body?.string().orEmpty()
                     if (res.code == 401 && attempt == 0) {
                         token = refreshToken(settingsProvider, onRefreshed, onAuthInvalid, force = true)
-                            ?: return@withContext null
+                            ?: run {
+                                lastExchangeAttempt = owner to System.currentTimeMillis()
+                                return@withContext null
+                            }
                         return@use
                     }
+                    lastExchangeAttempt = owner to System.currentTimeMillis()
                     if (res.code in setOf(404, 405, 501)) return@withContext null
                     if (!res.isSuccessful) return@withContext null
                     val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext null
-                    val apiKey = obj.optString("api_key", "").trim()
+                    val apiKey = obj.optNullable("api_key")?.trim().orEmpty()
                     if (apiKey.isEmpty()) return@withContext null
                     return@withContext ManagedKeyExchangeResult(
                         apiKey = apiKey,
-                        keyId = obj.optString("key_id", ""),
-                        dailyQuotaMode = obj.optString("app_daily_quota_mode", "unlimited").ifBlank { "unlimited" },
+                        keyId = obj.optNullable("key_id").orEmpty(),
+                        dailyQuotaMode = obj.optNullable("app_daily_quota_mode")?.takeIf { it.isNotBlank() } ?: "unlimited",
                     )
                 }
             }
@@ -338,10 +371,10 @@ class RankChordAccountService {
                 DailyCheckinResult(
                     granted = o.optBoolean("granted", false),
                     alreadyClaimed = o.optBoolean("already_claimed", false) || o.optBoolean("already_checked_in", false),
-                    mode = o.optString("mode", "unlimited"),
-                    grantDate = o.optString("grant_date", beijingDateString()),
-                    grantedCredits = o.opt("granted_credits")?.toString().orEmpty(),
-                    expiresAt = if (o.has("expires_at") && !o.isNull("expires_at")) o.optString("expires_at") else null,
+                    mode = o.optNullable("mode") ?: "unlimited",
+                    grantDate = o.optNullable("grant_date") ?: beijingDateString(),
+                    grantedCredits = o.optNullable("granted_credits").orEmpty(),
+                    expiresAt = o.optNullable("expires_at"),
                 )
             }
         }.getOrNull()
@@ -431,17 +464,17 @@ class RankChordAccountService {
     }
 
     private fun parseAuthPayload(o: JSONObject): RankChordAuthResult {
-        val access = o.optString("access_token", "").trim()
-        val refresh = o.optString("refresh_token", "").trim()
+        val access = o.optNullable("access_token")?.trim().orEmpty()
+        val refresh = o.optNullable("refresh_token")?.trim().orEmpty()
         val expiresIn = o.optLong("expires_in", 900L)
         val userObj = o.optJSONObject("user") ?: throw RankChordApiException(null, "未返回用户信息")
-        val user = SettingsPrefs.decodeUser(userObj.toString())
+        val user = AccountProfileCodec.decodeUser(userObj.toString())
             ?: throw RankChordApiException(null, "用户信息解析失败")
         return RankChordAuthResult(
             accessToken = access,
             refreshToken = refresh,
             expiresAtSec = (System.currentTimeMillis() / 1000L) + expiresIn,
-            sessionId = o.optString("session_id", ""),
+            sessionId = o.optNullable("session_id").orEmpty(),
             isNewUser = o.optBoolean("is_new_user", false),
             user = user,
         )
@@ -450,9 +483,9 @@ class RankChordAccountService {
     private fun parseApiError(raw: String, status: Int): RankChordApiException {
         val obj = runCatching { JSONObject(raw) }.getOrNull()
         val errObj = obj?.optJSONObject("error")
-        val code = errObj?.optString("code", "")?.takeIf { it.isNotBlank() }
-        val msg = errObj?.optString("message", "")?.takeIf { it.isNotBlank() }
-            ?: obj?.optString("message", "")?.takeIf { it.isNotBlank() }
+        val code = errObj?.optNullable("code")?.takeIf { it.isNotBlank() }
+        val msg = errObj?.optNullable("message")?.takeIf { it.isNotBlank() }
+            ?: obj?.optNullable("message")?.takeIf { it.isNotBlank() }
             ?: "请求失败（HTTP $status）"
         val friendly = when (code) {
             "password_not_set" -> "该账号尚未设置密码，请改用邮箱验证码登录"

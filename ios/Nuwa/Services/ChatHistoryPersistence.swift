@@ -1,14 +1,106 @@
+/// 模块职责：Nuwa 聊天历史 SQLite WAL 持久化引擎（`ChatHistoryPersistence`）与物理隔离的百万级消息倒排全文检索引擎（`SearchTokenizer` / `SearchIndexStore`），提供旧版 `sessions.json` 自动抢救迁移、元数据目录表（`session_catalog`）双线程分批极速冷启动加载、基于 64 位修订号的增量落盘、预写删除清理日志（`history_cleanup`）以及零主库锁竞争的 CJK 二元分词 FTS4 搜索。
+/// 调用链与依赖：主库实例由 `ChatStore` 的串行持久化队列独占持有；`SearchIndexStore` 维护独立的 `nuwa_search_index.sqlite3` 并通过 `SearchCancellationToken` 支持 `sqlite3_interrupt` C 层毫秒级查询打断；依赖 `HistoryRecord`、`HistoryCleanup`、`ContextCompaction` 与 `SessionCatalogDecoder`。
+/// 核心约束与不变量：`ChatHistoryPersistence` 实例方法严禁跨线程并发调用；内存中对未激活会话仅保留轻量目录元数据与 8 字节 `savedRevisions` 以消除 4GB 设备双倍内存峰值（流式中途检查点写入必须通过 `forcedDirtyIDs` 清除 `savedRevisions` 以确保终态必落盘）；物理删除本地附件前必须在同一 SQLite 事务内写入 `history_cleanup` 且在扫描引用时确认全表 JSON 完整未损坏，杜绝因单行损坏误删仍在使用的附件。
+
 import Foundation
 import SQLite3
 
-// Owned exclusively by ChatStore's serial persistence queue.
+/// 由 `ChatStore` 串行持久化队列独占持有的会话历史 SQLite 存储与生命周期管理器。
 final class ChatHistoryPersistence {
-    private var savedMetadata: [UUID: ChatSession] = [:]
+    /// Every varying field of ChatSession.metadataOnly except the dictionary key.
+    /// Keep exact equality, without storing empty message and compaction state
+    /// in both the committed and pending dictionaries for every catalog row.
+    private struct SavedMetadata: Equatable {
+        let title: String
+        let rootMessageId: UUID?
+        let createdAt: Date
+        let updatedAt: Date
+        let pinnedAt: Date?
+        let isPinned: Bool
+
+        init(_ session: ChatSession) {
+            title = session.title
+            rootMessageId = session.rootMessageId
+            createdAt = session.createdAt
+            updatedAt = session.updatedAt
+            pinnedAt = session.pinnedAt
+            isPinned = session.isPinned
+        }
+    }
+
+    private var savedMetadata: [UUID: SavedMetadata] = [:]
     /// Tracks only a lightweight 8-byte revision per resident session instead of retaining a full
     /// duplicate copy of every loaded mega-conversation in RAM (prevents 2x memory spike on 4GB devices).
     private var savedRevisions: [UUID: UInt64] = [:]
 
-    func load(legacyURL: URL) throws -> [ChatSession] {
+    /// 冷启动目录解码并发策略：低内存（≤4GB）或单核设备走串行解码，高配多核设备采用双 Worker 有界并发解码。
+    enum CatalogDecoding: Int {
+        case serial = 1
+        case paired = 2
+
+        static func preferred(
+            constrainedMemory: Bool = ChatMemoryBudget.isConstrainedDevice,
+            activeProcessors: Int = ProcessInfo.processInfo.activeProcessorCount
+        ) -> CatalogDecoding {
+            constrainedMemory || activeProcessors < 2 ? .serial : .paired
+        }
+    }
+
+    let catalogDecoding: CatalogDecoding
+
+    init(catalogDecoding: CatalogDecoding = .preferred()) {
+        self.catalogDecoding = catalogDecoding
+    }
+
+    /// SQLite and all fallback reads stay on the persistence queue. A worker
+    /// receives only an immutable copy of metadata, never SQLite-owned memory.
+    private struct CatalogRow: Sendable {
+        let key: String?
+        let data: Data?
+
+        func decode(using decoder: JSONDecoder) -> ChatSession? {
+            autoreleasepool {
+                guard let data, let session = SessionCatalogDecoder.decode(data)
+                    ?? (try? decoder.decode(HistoryRecord.self, from: data).session.metadataOnly) else { return nil }
+                // A valid blob under the wrong UUID would hide its own session
+                // and duplicate another row. Recover via the durable payload.
+                if let key, let id = UUID(uuidString: key), id != session.id { return nil }
+                return session
+            }
+        }
+    }
+
+    /// Synchronous, bounded fork/join. Each worker uses its own decoder. Only
+    /// the finished arrays are shared, published under lock, then read in order
+    /// after concurrentPerform rejoins both workers.
+    private final class CatalogBatch: @unchecked Sendable {
+        private let rows: [CatalogRow]
+        private let lock = NSLock()
+        private var finished: [[ChatSession?]] = [[], []]
+
+        init(rows: [CatalogRow]) { self.rows = rows }
+
+        func decode() -> [[ChatSession?]] {
+            DispatchQueue.concurrentPerform(iterations: 2) { worker in
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                let start = worker * rows.count / 2
+                let end = (worker + 1) * rows.count / 2
+                var local: [ChatSession?] = []
+                local.reserveCapacity(end - start)
+                for index in start..<end {
+                    local.append(rows[index].decode(using: decoder))
+                }
+                lock.lock()
+                finished[worker] = local
+                lock.unlock()
+            }
+            return finished
+        }
+    }
+
+    /// 打开或首次迁移初始化会话数据库（自动从旧版 `sessions.json` 逐条抢救去重升迁至 v1 表结构，校验并增量修复 `session_catalog` 触发器缓存，最后流式分批解码全部会话轻量目录元数据）。
+    func load(legacyURL: URL, phase: ((String) -> Void)? = nil) throws -> [ChatSession] {
         let db = try Database(url: Self.databaseURL(for: legacyURL))
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -56,6 +148,7 @@ final class ChatHistoryPersistence {
 
         // Exports read a consistent snapshot without blocking history saves.
         try db.run("PRAGMA journal_mode = WAL")
+        try db.run("CREATE TABLE IF NOT EXISTS history_cleanup (id TEXT PRIMARY KEY NOT NULL, manifest BLOB NOT NULL)")
 
         // The catalog is a rebuildable cache, leaving the v1 payloads usable by older builds.
         try db.transaction {
@@ -67,6 +160,7 @@ final class ChatHistoryPersistence {
                     BEGIN DELETE FROM session_catalog WHERE id = \(record).id; END
                     """)
             }
+            phase?("schema")
             let missing = try db.statement("""
                 SELECT s.rowid FROM sessions s LEFT JOIN session_catalog c ON c.id = s.id WHERE c.id IS NULL
                 """) { statement in
@@ -78,9 +172,10 @@ final class ChatHistoryPersistence {
                     rows.append(sqlite3_column_int64(statement, 0))
                 }
             }
+            phase?("catalog_check")
             try db.statement("""
                 INSERT OR REPLACE INTO session_catalog (id, metadata)
-                SELECT id, json_set(json_remove(CAST(payload AS TEXT), '$.messages', '$.compactions', '$.compactionsUpdatedAt', '$.autoCompact'), '$.messages', json('[]'))
+                SELECT id, json_set(json_remove(CAST(payload AS TEXT), '$.messages', '$.compactions', '$.compactionsUpdatedAt', '$.compactionRetry', '$.autoCompact'), '$.messages', json('[]'))
                 FROM sessions WHERE rowid = ?
                 """) { statement in
                 for row in missing {
@@ -100,34 +195,66 @@ final class ChatHistoryPersistence {
                 }
             }
         }
+        phase?("catalog_repair")
         var corruptCatalogSkipped = 0
         let loaded: [ChatSession] = try db.statement("SELECT id, metadata FROM session_catalog") { statement in
-            var sessions = [ChatSession]()
-            while true {
-                let result = sqlite3_step(statement)
-                if result == SQLITE_DONE { return sessions }
-                try db.check(result, expecting: SQLITE_ROW)
-                let idText = sqlite3_column_text(statement, 0).map { String(cString: $0) }
-                let decodedSession: ChatSession? = autoreleasepool {
-                    if let bytes = sqlite3_column_blob(statement, 1) {
-                        let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 1)))
-                        if let session = try? decoder.decode(ChatSession.self, from: data) {
-                            return session.metadataOnly
-                        }
-                    }
-                    if let idText, let uuid = UUID(uuidString: idText),
-                       let rescued = try? Self.readSession(uuid, from: db) {
-                        return rescued.metadataOnly
-                    }
-                    return nil
-                }
-                if let session = decodedSession {
+            var sessions: [ChatSession] = []
+            var batch: [CatalogRow] = []
+            var batchBytes = 0
+            let maxBytes = 512 * 1024
+            let maxRows = 1_024
+
+            func append(_ session: ChatSession?, key: String?) {
+                if let session {
                     sessions.append(session)
+                } else if let key, let id = UUID(uuidString: key),
+                          let restored = try? Self.readSession(id, from: db) {
+                    sessions.append(restored.metadataOnly)
                 } else {
                     corruptCatalogSkipped += 1
                 }
             }
+
+            func consume() {
+                guard !batch.isEmpty else { return }
+                if batch.count < 256 {
+                    for row in batch { append(row.decode(using: decoder), key: row.key) }
+                } else {
+                    var offset = 0
+                    for chunk in CatalogBatch(rows: batch).decode() {
+                        for session in chunk {
+                            append(session, key: batch[offset].key)
+                            offset += 1
+                        }
+                    }
+                }
+                batch.removeAll(keepingCapacity: true)
+                batchBytes = 0
+            }
+
+            while true {
+                let result = sqlite3_step(statement)
+                if result == SQLITE_DONE {
+                    consume()
+                    return sessions
+                }
+                try db.check(result, expecting: SQLITE_ROW)
+                let count = Int(sqlite3_column_bytes(statement, 1))
+                if batchBytes + count >= maxBytes { consume() }
+                let row = CatalogRow(
+                    key: sqlite3_column_text(statement, 0).map { String(cString: $0) },
+                    data: sqlite3_column_blob(statement, 1).map { Data(bytes: $0, count: count) }
+                )
+                if catalogDecoding == .serial || count >= maxBytes {
+                    append(row.decode(using: decoder), key: row.key)
+                } else {
+                    batch.append(row)
+                    batchBytes += count
+                    if batch.count >= maxRows { consume() }
+                }
+            }
         }
+        phase?("catalog_read_decode")
         if corruptCatalogSkipped > 0 {
             let skipped = corruptCatalogSkipped
             Task { @MainActor in
@@ -136,18 +263,22 @@ final class ChatHistoryPersistence {
         }
         // The schema version prevents re-importing the old snapshot even if cleanup fails.
         try? FileManager.default.removeItem(at: legacyURL)
-        savedMetadata = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        // Avoid materializing a second full (UUID, ChatSession) tuple array on launch.
+        savedMetadata = Dictionary(loaded.lazy.map { ($0.id, SavedMetadata($0)) }, uniquingKeysWith: { first, _ in first })
         savedRevisions = [:]
+        phase?("metadata_cache")
         return loaded
     }
 
+    /// 基于会话元数据相等性与 64 位内容修订号（`revisions`）筛选变更集，在单个 `BEGIN IMMEDIATE` 事务内增量写入 `sessions` 与 `session_catalog`（支持直接透传已校验 CRC 的归档暂存原始切片）。
     func save(
         _ sessions: [ChatSession],
         revisions: [UUID: UInt64],
         forcedDirtyIDs: Set<UUID> = [],
-        legacyURL: URL
+        legacyURL: URL,
+        archivePayload: ((UUID) throws -> Data?)? = nil
     ) throws {
-        let next = Dictionary(sessions.map { ($0.id, $0.metadataOnly) }, uniquingKeysWith: { _, latest in latest })
+        let next = Dictionary(sessions.lazy.map { ($0.id, SavedMetadata($0)) }, uniquingKeysWith: { _, latest in latest })
         let changed = sessions.filter { session in
             if forcedDirtyIDs.contains(session.id) { return true }
             if session.hasLoadedMessages {
@@ -161,7 +292,7 @@ final class ChatHistoryPersistence {
         if !changed.isEmpty || !removed.isEmpty {
             let db = try Database(url: Self.databaseURL(for: legacyURL))
             try db.transaction {
-                try write(changed, removing: removed, to: db, updateCatalog: true)
+                try write(changed, removing: removed, to: db, updateCatalog: true, archivePayload: archivePayload)
             }
         }
         savedMetadata = next
@@ -179,6 +310,137 @@ final class ChatHistoryPersistence {
         }
     }
 
+    /// 在删除会话的同一主库事务中收集被删会话引用的全部本地附件文件名并持久化写入 `history_cleanup` 待清理清单，确保提交后再安全推进物理文件与二级索引清理。
+    func commitDeletion(
+        sessionIDs: Set<UUID>, clearAll: Bool, localFileNames: Set<String>, legacyURL: URL
+    ) throws -> HistoryCleanup {
+        let db = try Database(url: Self.databaseURL(for: legacyURL))
+        var work = HistoryCleanup(sessionIDs: sessionIDs, localFileNames: localFileNames, clearAll: clearAll)
+        try db.transaction {
+            if clearAll {
+                try db.statement("SELECT id FROM sessions") { stmt in
+                    while true {
+                        let code = sqlite3_step(stmt)
+                        if code == SQLITE_DONE { break }
+                        try db.check(code, expecting: SQLITE_ROW)
+                        if let text = sqlite3_column_text(stmt, 0), let id = UUID(uuidString: String(cString: text)) {
+                            work.sessionIDs.insert(id)
+                        }
+                    }
+                }
+                work.localFileNames.formUnion(try Self.referencedFiles(db))
+                try db.run("DELETE FROM sessions")
+                try db.run("DELETE FROM session_catalog")
+            } else {
+                // Even an unloaded session may be the final owner of a file.
+                work.localFileNames.formUnion(try Self.referencedFiles(db, only: sessionIDs))
+                try write([], removing: Array(sessionIDs), to: db)
+            }
+            let data = try JSONEncoder().encode(work)
+            try db.statement("INSERT INTO history_cleanup (id, manifest) VALUES (?, ?)") { stmt in
+                try db.check(sqlite3_bind_text(stmt, 1, work.id.uuidString, -1, Self.transient))
+                try data.withUnsafeBytes { raw in
+                    try db.check(sqlite3_bind_blob(stmt, 2, raw.baseAddress, Int32(raw.count), Self.transient))
+                }
+                try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
+            }
+        }
+        for id in work.sessionIDs {
+            savedMetadata.removeValue(forKey: id)
+            savedRevisions.removeValue(forKey: id)
+        }
+        return work
+    }
+
+    private static func referencedFiles(_ db: Database, only ids: Set<UUID>? = nil) throws -> Set<String> {
+        if ids?.isEmpty == true { return [] }
+        let filter = ids == nil ? "" : "WHERE s.id = ?"
+        return try db.statement("""
+            SELECT DISTINCT CASE WHEN f.type = 'object' THEN json_extract(f.value, '$.localFileName') END
+            FROM sessions s,
+                 json_each(CASE WHEN json_valid(CAST(s.payload AS TEXT)) THEN CAST(s.payload AS TEXT) ELSE '{}' END, '$.messages') m,
+                 json_each(CASE WHEN m.type = 'object' THEN m.value ELSE '{}' END, '$.files') f
+            \(filter)
+            """) { stmt in
+            var files = Set<String>()
+            func collect() throws {
+                while true {
+                    let code = sqlite3_step(stmt)
+                    if code == SQLITE_DONE { return }
+                    try db.check(code, expecting: SQLITE_ROW)
+                    if let text = sqlite3_column_text(stmt, 0) {
+                        let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(stmt, 0)))
+                        files.insert(String(decoding: bytes, as: UTF8.self))
+                    }
+                }
+            }
+            if let ids {
+                for id in ids {
+                    try db.check(sqlite3_reset(stmt))
+                    try db.check(sqlite3_bind_text(stmt, 1, id.uuidString, -1, Self.transient))
+                    try collect()
+                }
+            } else {
+                try collect()
+            }
+            return files
+        }
+    }
+
+    /// 扫描当前主库所有存活会话仍在引用的本地附件文件名全集（若检测到任何一行 JSON 载荷损坏则抛出异常中止物理垃圾回收，宁留孤儿文件绝不误删有效附件）。
+    func referencedLocalFiles(legacyURL: URL) throws -> Set<String> {
+        let db = try Database(url: Self.databaseURL(for: legacyURL))
+        // A damaged payload may still own an attachment. Do not authorize
+        // physical deletion from an incomplete reference scan.
+        try db.statement("""
+            SELECT 1 FROM sessions
+            WHERE CASE WHEN json_valid(CAST(payload AS TEXT))
+                       THEN COALESCE(json_type(CAST(payload AS TEXT), '$.messages'), '') != 'array'
+                       ELSE 1 END
+            LIMIT 1
+            """) { stmt in
+            let code = sqlite3_step(stmt)
+            guard code != SQLITE_ROW else { throw CocoaError(.fileReadCorruptFile) }
+            try db.check(code, expecting: SQLITE_DONE)
+        }
+        return try Self.referencedFiles(db)
+    }
+
+    /// 读取待重放的 `history_cleanup` 任务队列，并自动剔除已被重新导入或仍被当前存活会话引用的会话 ID 与附件文件名。
+    func pendingCleanup(legacyURL: URL) throws -> [HistoryCleanup] {
+        let db = try Database(url: Self.databaseURL(for: legacyURL))
+        var pending = try db.statement("SELECT manifest FROM history_cleanup ORDER BY rowid") { stmt in
+            var pending: [HistoryCleanup] = []
+            while true {
+                let code = sqlite3_step(stmt)
+                if code == SQLITE_DONE { return pending }
+                try db.check(code, expecting: SQLITE_ROW)
+                guard let bytes = sqlite3_column_blob(stmt, 0) else { throw CocoaError(.fileReadCorruptFile) }
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+                pending.append(try JSONDecoder().decode(HistoryCleanup.self, from: data))
+            }
+        }
+        if !pending.isEmpty {
+            let surviving = Set(savedMetadata.keys)
+            let inUse = pending.contains { !$0.localFileNames.isEmpty } ? try Self.referencedFiles(db) : []
+            for i in pending.indices {
+                pending[i].sessionIDs.subtract(surviving)
+                pending[i].localFileNames.subtract(inUse)
+            }
+        }
+        return pending
+    }
+
+    /// 在物理文件与关联二级库清理完毕后，从 `history_cleanup` 表移除对应任务记录。
+    func acknowledgeCleanup(_ id: UUID, legacyURL: URL) throws {
+        let db = try Database(url: Self.databaseURL(for: legacyURL))
+        try db.statement("DELETE FROM history_cleanup WHERE id = ?") { stmt in
+            try db.check(sqlite3_bind_text(stmt, 1, id.uuidString, -1, Self.transient))
+            try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
+        }
+    }
+
+    /// 以 `PASSIVE` 非阻塞模式对主会话库执行 WAL 检查点刷盘。
     func checkpointWalPassive(legacyURL: URL) {
         if let db = try? Database(url: Self.databaseURL(for: legacyURL)) {
             _ = try? db.run("PRAGMA wal_checkpoint(PASSIVE)")
@@ -208,6 +470,7 @@ final class ChatHistoryPersistence {
         return salvaged
     }
 
+    /// 仅保留当前单驻留活跃会话的已保存修订号（配合内存卸载释放其余会话的修订号条目）。
     func retainSavedRevision(for id: UUID?) {
         if let id, let rev = savedRevisions[id] {
             savedRevisions = [id: rev]
@@ -216,6 +479,7 @@ final class ChatHistoryPersistence {
         }
     }
 
+    /// 全局批量更新或禁用所有磁盘会话的上下文压缩开关与压缩跨度（当用户在隐私设置中关闭外部压缩授权时调用）。
     func updateAllCompactions(clearSpans: Bool, legacyURL: URL) throws -> Int {
         let db = try Database(url: Self.databaseURL(for: legacyURL))
         var changedCount = 0
@@ -229,6 +493,7 @@ final class ChatHistoryPersistence {
                 let ids: [String] = try db.statement("""
                     SELECT id FROM sessions
                     WHERE json_type(CAST(payload AS TEXT), '$.compactions') IS NOT NULL
+                       OR json_type(CAST(payload AS TEXT), '$.compactionRetry') IS NOT NULL
                        OR json_type(CAST(payload AS TEXT), '$.autoCompact') IS NOT NULL
                     """) { statement in
                     var out: [String] = []
@@ -250,19 +515,19 @@ final class ChatHistoryPersistence {
                                     sqlite3_clear_bindings(readStmt)
                                 }
                                 try db.check(sqlite3_bind_text(readStmt, 1, id, -1, Self.transient))
-                                guard sqlite3_step(readStmt) == SQLITE_ROW,
-                                      let bytes = sqlite3_column_blob(readStmt, 0)
-                                else { return }
+                                try db.check(sqlite3_step(readStmt), expecting: SQLITE_ROW)
+                                guard let bytes = sqlite3_column_blob(readStmt, 0) else { throw CocoaError(.fileReadCorruptFile) }
                                 let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(readStmt, 0)))
-                                guard var session = try? decoder.decode(ChatSession.self, from: data) else { return }
+                                var session = try decoder.decode(HistoryRecord.self, from: data).session
                                 let res = ContextCompaction.disableAllSpans(in: session.compactions)
-                                if session.autoCompact == true || res.disabledCount > 0 {
+                                if session.autoCompact == true || res.disabledCount > 0 || session.compactionRetry != nil {
                                     session.autoCompact = false
+                                    session.compactionRetry = nil
                                     if res.disabledCount > 0 {
                                         session.compactions = res.spans
                                         session.compactionsUpdatedAt = now
                                     }
-                                    let encoded = try encoder.encode(session)
+                                    let encoded = try encoder.encode(HistoryRecord(session))
                                     try encoded.withUnsafeBytes { buffer in
                                         defer {
                                             sqlite3_reset(updateStmt)
@@ -294,12 +559,14 @@ final class ChatHistoryPersistence {
         return changedCount
     }
 
+    /// 按需从只读连接加载单个会话的完整消息树与压缩跨度，并登记其初始驻留修订号。
     func loadSession(_ id: UUID, revision: UInt64, legacyURL: URL) throws -> ChatSession {
         let session = try Self.withSessionLoader(legacyURL: legacyURL) { read in try read(id) }
         savedRevisions = [id: revision]
         return session
     }
 
+    /// 打开只读数据库连接（可选开启一致性读事务快照供全量导出使用），向闭包提供按 ID 读取完整归一化会话的加载器。
     static func withSessionLoader<T>(
         legacyURL: URL, consistentSnapshot: Bool = false,
         _ body: ((_ id: UUID) throws -> ChatSession) throws -> T
@@ -365,7 +632,7 @@ final class ChatHistoryPersistence {
                           let bytes = sqlite3_column_blob(stmt, 0)
                     else { return }
                     let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
-                    guard let session = try? decoder.decode(ChatSession.self, from: data) else { return }
+                    guard let session = try? decoder.decode(HistoryRecord.self, from: data).session else { return }
                     if session.messages.contains(where: {
                         $0.content.localizedCaseInsensitiveContains(query)
                             || $0.reasoning.localizedCaseInsensitiveContains(query)
@@ -380,7 +647,11 @@ final class ChatHistoryPersistence {
 
     static func readRawSessionJSON(_ id: UUID, legacyURL: URL) -> String? {
         guard let db = try? Database(url: databaseURL(for: legacyURL), readOnly: true) else { return nil }
-        return try? db.statement("SELECT payload FROM sessions WHERE id = ?") { statement in
+        return readRawSessionJSON(id, from: db)
+    }
+
+    fileprivate static func readRawSessionJSON(_ id: UUID, from db: Database) -> String? {
+        try? db.statement("SELECT payload FROM sessions WHERE id = ?") { statement in
             try db.check(sqlite3_bind_text(statement, 1, id.uuidString, -1, transient))
             guard sqlite3_step(statement) == SQLITE_ROW,
                   let bytes = sqlite3_column_blob(statement, 0)
@@ -417,7 +688,7 @@ final class ChatHistoryPersistence {
                 try db.check(result, expecting: SQLITE_ROW)
                 guard let bytes = sqlite3_column_blob(statement, 0) else { throw CocoaError(.fileReadCorruptFile) }
                 let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
-                return restored(try decoder.decode(ChatSession.self, from: data))
+                return restored(try decoder.decode(HistoryRecord.self, from: data).session)
             }
         }
     }
@@ -425,19 +696,23 @@ final class ChatHistoryPersistence {
     private static func restored(_ session: ChatSession) -> ChatSession {
         var restored = session
         restored.ensureTreeNormalized()
+        restored.compactions = restored.compactions?.map(ContextCompaction.withCurrentEstimate)
         for index in restored.messages.indices where restored.messages[index].isStreaming {
             restored.messages[index].status = .stopped
         }
         return restored
     }
 
-    private static func databaseURL(for legacyURL: URL) -> URL {
+    fileprivate static func databaseURL(for legacyURL: URL) -> URL {
         legacyURL.deletingPathExtension().appendingPathExtension("sqlite3")
     }
 
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    private func write(_ changed: [ChatSession], removing: [UUID], to db: Database, updateCatalog: Bool = false) throws {
+    private func write(
+        _ changed: [ChatSession], removing: [UUID], to db: Database, updateCatalog: Bool = false,
+        archivePayload: ((UUID) throws -> Data?)? = nil
+    ) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let transient = Self.transient
@@ -445,26 +720,31 @@ final class ChatHistoryPersistence {
         try db.statement("INSERT OR REPLACE INTO sessions (id, payload) VALUES (?, ?)") { statement in
             for record in changed {
                 try autoreleasepool {
-                    let session: ChatSession
+                    let data: Data
                     if record.hasLoadedMessages {
-                        session = record
+                        data = try encoder.encode(HistoryRecord(record))
+                    } else if let staged = try archivePayload?(record.id) {
+                        // Already encoded with the same date strategy and CRC-checked
+                        // by the archive reader. The surrounding transaction is unchanged.
+                        data = staged
                     } else {
+                        let original: ChatSession
                         do {
-                            var loaded = try Self.readSession(record.id, from: db)
-                            loaded.applyMetadata(from: record)
-                            session = loaded
+                            original = try Self.readSession(record.id, from: db)
                         } catch {
-                            // CRITICAL SAFETY GUARD: never overwrite an unreadable/corrupt payload with an empty shell
-                            // and never fail the batch for healthy sessions. Keep original blob intact; catalog updates below.
+                            // A strict archive transaction must not commit an empty catalog shell.
+                            if archivePayload != nil { throw error }
                             let sid = record.id.uuidString
                             Task { @MainActor in
                                 AppLogStore.shared.record(.warn, source: "chatPersistence.write", message: "Preserved original payload for unreadable metadata-only session \(sid)")
                             }
                             return
                         }
+                        var loaded = original
+                        loaded.applyMetadata(from: record)
+                        data = try encoder.encode(HistoryRecord(loaded))
                     }
-                    try db.check(sqlite3_bind_text(statement, 1, session.id.uuidString, -1, transient))
-                    let data = try encoder.encode(session)
+                    try db.check(sqlite3_bind_text(statement, 1, record.id.uuidString, -1, transient))
                     try data.withUnsafeBytes { buffer in
                         // SQLITE_STATIC avoids copying the BLOB; clear the binding before the buffer expires.
                         defer {
@@ -481,7 +761,7 @@ final class ChatHistoryPersistence {
             try db.statement("INSERT OR REPLACE INTO session_catalog (id, metadata) VALUES (?, ?)") { statement in
                 for session in changed {
                     try db.check(sqlite3_bind_text(statement, 1, session.id.uuidString, -1, transient))
-                    let data = try encoder.encode(session.metadataOnly)
+                    let data = try encoder.encode(HistoryRecord(session.metadataOnly))
                     try data.withUnsafeBytes { bytes in
                         try db.check(sqlite3_bind_blob64(statement, 2, bytes.baseAddress, UInt64(bytes.count), transient))
                     }
@@ -500,6 +780,7 @@ final class ChatHistoryPersistence {
     }
 }
 
+    /// 轻量级 SQLite3 C API RAII 连接封装（5 秒忙碌等待超时，支持预编译语句自动 `finalize` 与 `BEGIN IMMEDIATE` 显式事务回滚）。
 private final class Database {
     let handle: OpaquePointer
 
@@ -555,6 +836,7 @@ private final class Database {
 
 // MARK: - Extreme-Scale Inverted Full-Text Search Engine (FTS4 content="" + order=desc)
 
+/// 全文搜索单条会话命中结果（含匹配消息 ID、轮次号、是否为标题命中及带高亮区间的上下文摘要片段）。
 struct SearchHit: Equatable, Sendable {
     let sessionId: UUID
     let messageId: UUID?
@@ -566,18 +848,21 @@ struct SearchHit: Equatable, Sendable {
     let updatedAt: TimeInterval
 }
 
+/// 经全角转半角、大小写折叠与 CJK 二元切分后的结构化搜索查询表达式。
 struct ParsedSearchQuery: Equatable, Sendable {
     let raw: String
     let clauses: [String]
     let ftsMatchExpr: String?
 }
 
+/// 从匹配正文中截取出的单行预览摘要及首处命中词的高亮字符起止下标。
 struct ExtractedSnippet: Equatable, Sendable {
     let text: String
     let highlightStart: Int
     let highlightEnd: Int
 }
 
+/// 面向中英混合长文本的零外部依赖搜索分词、FTS4 查询编译、高亮片段抽取及免整包反序列化单消息 JSON 提取器。
 enum SearchTokenizer {
     private static let maxTokensPerDoc = 12_000
     private static let maxAsciiTokenLen = 32
@@ -617,6 +902,9 @@ enum SearchTokenizer {
     }
 
     static func normalizeForMatch(_ text: String) -> String {
+        // ASCII lowercasing is identical to normalizeScalar on this subset.
+        // Preserve the scalar path for mixed scripts and full-width forms.
+        if text.utf8.allSatisfy({ $0 < 0x80 }) { return text.lowercased() }
         var out = String.UnicodeScalarView()
         out.reserveCapacity(text.unicodeScalars.count)
         for s in text.unicodeScalars {
@@ -694,6 +982,7 @@ enum SearchTokenizer {
         return tokens.joined(separator: " ")
     }
 
+    /// 将用户输入查询词拆分为最多 8 个空白分隔子句并编译为 SQLite FTS4 `MATCH` 布尔前缀/二元语法表达式。
     static func parseQuery(_ raw: String) -> ParsedSearchQuery? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -775,15 +1064,17 @@ enum SearchTokenizer {
         radiusAfter: Int = 36
     ) -> ExtractedSnippet? {
         guard !rawText.isEmpty, !clauses.isEmpty else { return nil }
+        // Most titles in a large history are misses. Do not expand them into
+        // two Character buffers per keystroke before rejecting the first clause.
+        let normStr = normalizeForMatch(rawText)
+        guard let first = clauses.first, let firstRange = normStr.range(of: first) else { return nil }
         let rawChars = Array(rawText)
-        let normChars = Array(normalizeForMatch(rawText))
-        guard normChars.count == rawChars.count else {
+        guard normStr.count == rawChars.count else {
             return extractSnippetFallback(rawText, clauses: clauses, radiusBefore: radiusBefore, radiusAfter: radiusAfter)
         }
-        let normStr = String(normChars)
-        var bestPos = Int.max
-        var bestLen = 0
-        for clause in clauses {
+        var bestPos = normStr.distance(from: normStr.startIndex, to: firstRange.lowerBound)
+        var bestLen = first.count
+        for clause in clauses.dropFirst() {
             guard let range = normStr.range(of: clause) else { return nil }
             let pos = normStr.distance(from: normStr.startIndex, to: range.lowerBound)
             if pos < bestPos {
@@ -791,7 +1082,6 @@ enum SearchTokenizer {
                 bestLen = clause.count
             }
         }
-        guard bestPos != Int.max else { return nil }
         let rawStart = max(0, bestPos - radiusBefore)
         let rawEnd = min(rawChars.count, bestPos + bestLen + radiusAfter)
 
@@ -933,6 +1223,7 @@ enum SearchTokenizer {
         return (count & 1) == 1
     }
 
+    /// 计算字符串 UTF-8 字节序列的确定性 64 位 FNV-1a 哈希值（跨进程稳定，绝不随 Swift `Hasher` 随机种子变化）。
     static func stableHash64(_ text: String) -> Int64 {
         var h: UInt64 = 0xcbf29ce484222325
         for byte in text.utf8 {
@@ -943,7 +1234,7 @@ enum SearchTokenizer {
     }
 }
 
-/// C-layer SQLite query cancellation token (`sqlite3_interrupt`).
+/// 线程安全的 SQLite C 层查询中断令牌：在锁保护下绑定连接句柄并调用 `sqlite3_interrupt`，保证 `detach()` 解除绑定后数据库关闭绝不发生悬垂指针访问。
 final class SearchCancellationToken: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
@@ -974,11 +1265,9 @@ final class SearchCancellationToken: @unchecked Sendable {
     func cancel() {
         lock.lock()
         cancelled = true
-        let activeHandle = handle
+        // detach() must not close the database between the pointer read and interrupt.
+        if let handle { sqlite3_interrupt(handle) }
         lock.unlock()
-        if let activeHandle {
-            sqlite3_interrupt(activeHandle)
-        }
     }
 }
 
@@ -1044,28 +1333,53 @@ final class SearchIndexStore: @unchecked Sendable {
         initialized = true
     }
 
+    /// One transaction per bounded batch, preserving the old single-request API.
+    /// A failed row or cancellation rolls back the entire batch, including timestamps.
+    func indexSessionsIncrementalSync(_ sessions: [ChatSession]) throws -> Int {
+        try writeQueue.sync { try indexBatchLocked(sessions) { $0 } }
+    }
+
     @discardableResult
     func indexSessionIncrementalSync(_ session: ChatSession) -> Int {
-        writeQueue.sync {
-            do {
-                let db = try Database(url: indexURL)
-                try ensureSchema(db)
-                return try indexSessionLocked(session, db: db)
-            } catch {
-                return 0
-            }
-        }
+        (try? indexSessionsIncrementalSync([session])) ?? 0
     }
 
     func indexSessionIncrementalAsync(_ session: ChatSession) {
         writeQueue.async { [weak self] in
-            guard let self else { return }
-            do {
-                let db = try Database(url: self.indexURL)
-                try self.ensureSchema(db)
-                _ = try self.indexSessionLocked(session, db: db)
-            } catch {}
+            _ = try? self?.indexBatchLocked([session], load: { $0 })
         }
+    }
+
+    /// Backfill from committed rows. Use one payload connection and one index transaction
+    /// for a small burst, while retaining only one fully decoded conversation at a time.
+    @discardableResult
+    func backfillSessionsSync(_ ids: ArraySlice<UUID>) throws -> Int {
+        try writeQueue.sync {
+            try ChatHistoryPersistence.withSessionLoader(legacyURL: legacyURL) { read in
+                try indexBatchLocked(ids) { id in try? read(id) }
+            }
+        }
+    }
+
+    private func indexBatchLocked<Batch: Collection>(
+        _ items: Batch, load: (Batch.Element) -> ChatSession?
+    ) throws -> Int {
+        guard !items.isEmpty else { return 0 }
+        try Task.checkCancellation()
+        let db = try Database(url: indexURL)
+        try ensureSchema(db)
+        var inserted = 0
+        try db.transaction {
+            for item in items {
+                try Task.checkCancellation()
+                inserted += try autoreleasepool {
+                    guard let session = load(item) else { return 0 }
+                    return try indexSessionLocked(session, db: db)
+                }
+            }
+            try Task.checkCancellation()
+        }
+        return inserted
     }
 
     func indexSessionTitleOnlyAsync(sessionId: UUID, title: String, updatedAt: TimeInterval) {
@@ -1079,56 +1393,48 @@ final class SearchIndexStore: @unchecked Sendable {
         }
     }
 
-    func markSessionsDeletedAsync(_ ids: [UUID]) {
-        guard !ids.isEmpty else { return }
-        writeQueue.async { [weak self] in
-            guard let self else { return }
-            do {
-                let db = try Database(url: self.indexURL)
-                try self.ensureSchema(db)
-                try db.transaction {
-                    try db.statement("UPDATE search_docs SET active = 0 WHERE session_id = ? AND active = 1") { stmt in
-                        for id in ids {
-                            sqlite3_reset(stmt)
-                            sqlite3_clear_bindings(stmt)
-                            try db.check(sqlite3_bind_text(stmt, 1, id.uuidString, -1, Self.transient))
-                            try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
-                        }
-                    }
-                    try db.statement("DELETE FROM indexed_sessions WHERE session_id = ?") { stmt in
-                        for id in ids {
-                            sqlite3_reset(stmt)
-                            sqlite3_clear_bindings(stmt)
-                            try db.check(sqlite3_bind_text(stmt, 1, id.uuidString, -1, Self.transient))
-                            try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
-                        }
-                    }
-                }
-            } catch {}
-        }
-    }
-
-    func clearAllAsync() {
-        writeQueue.async { [weak self] in
-            guard let self else { return }
-            do {
-                let db = try Database(url: self.indexURL)
-                try self.ensureSchema(db)
-                try db.transaction {
+    /// Contentless FTS4 cannot rebuild from deleted documents. Drop the old token
+    /// table when clearing all history, then lazily recreate it for new sessions.
+    func removeCommittedSessions(_ ids: Set<UUID>, clearAll: Bool) throws {
+        try writeQueue.sync {
+            let db = try Database(url: indexURL)
+            try ensureSchema(db)
+            try db.transaction {
+                if clearAll {
                     try db.run("DELETE FROM search_docs")
                     try db.run("DELETE FROM indexed_sessions")
-                    try db.run("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
+                    try db.run("DROP TABLE search_fts")
+                } else {
+                    for sql in ["DELETE FROM search_docs WHERE session_id = ?", "DELETE FROM indexed_sessions WHERE session_id = ?"] {
+                        try db.statement(sql) { stmt in
+                            for id in ids {
+                                sqlite3_reset(stmt)
+                                try db.check(sqlite3_bind_text(stmt, 1, id.uuidString, -1, Self.transient))
+                                try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
+                            }
+                        }
+                    }
                 }
-            } catch {}
+            }
+            if clearAll {
+                initialized = false
+                try ensureSchema(db)
+            }
         }
     }
 
-    func getIndexedTimestampsSync() -> [UUID: TimeInterval] {
+    func getIndexedTimestampsSync(for ids: [UUID]? = nil) -> [UUID: TimeInterval] {
         writeQueue.sync {
-            guard FileManager.default.fileExists(atPath: indexURL.path),
+            guard ids?.isEmpty != true, FileManager.default.fileExists(atPath: indexURL.path),
                   let db = try? Database(url: indexURL, readOnly: true)
             else { return [:] }
-            return (try? db.statement("SELECT session_id, updated_at FROM indexed_sessions") { stmt in
+            let predicate = ids.map { " WHERE session_id IN (" + Array(repeating: "?", count: $0.count).joined(separator: ",") + ")" } ?? ""
+            return (try? db.statement("SELECT session_id, updated_at FROM indexed_sessions" + predicate) { stmt in
+                if let ids {
+                    for (i, id) in ids.enumerated() {
+                        try db.check(sqlite3_bind_text(stmt, Int32(i + 1), id.uuidString, -1, Self.transient))
+                    }
+                }
                 var out: [UUID: TimeInterval] = [:]
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     if let cStr = sqlite3_column_text(stmt, 0),
@@ -1225,70 +1531,68 @@ final class SearchIndexStore: @unchecked Sendable {
         }
 
         var insertedCount = 0
-        try db.transaction {
-            if !toDeactivate.isEmpty {
-                try db.statement("UPDATE search_docs SET active = 0 WHERE doc_id = ?") { stmt in
-                    for docId in toDeactivate {
-                        sqlite3_reset(stmt)
-                        sqlite3_clear_bindings(stmt)
-                        try db.check(sqlite3_bind_int64(stmt, 1, docId))
-                        try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
-                    }
+        if !toDeactivate.isEmpty {
+            try db.statement("UPDATE search_docs SET active = 0 WHERE doc_id = ?") { stmt in
+                for docId in toDeactivate {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    try db.check(sqlite3_bind_int64(stmt, 1, docId))
+                    try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
                 }
             }
-            if !toUpdateRound.isEmpty {
-                try db.statement("UPDATE search_docs SET round_num = ?, updated_at = ? WHERE doc_id = ?") { stmt in
-                    for item in toUpdateRound {
-                        sqlite3_reset(stmt)
-                        sqlite3_clear_bindings(stmt)
-                        try db.check(sqlite3_bind_int(stmt, 1, Int32(item.roundNum)))
-                        try db.check(sqlite3_bind_double(stmt, 2, updatedAt))
-                        try db.check(sqlite3_bind_int64(stmt, 3, item.docId))
-                        try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
-                    }
+        }
+        if !toUpdateRound.isEmpty {
+            try db.statement("UPDATE search_docs SET round_num = ?, updated_at = ? WHERE doc_id = ?") { stmt in
+                for item in toUpdateRound {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    try db.check(sqlite3_bind_int(stmt, 1, Int32(item.roundNum)))
+                    try db.check(sqlite3_bind_double(stmt, 2, updatedAt))
+                    try db.check(sqlite3_bind_int64(stmt, 3, item.docId))
+                    try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
                 }
             }
-            if !toInsert.isEmpty {
-                try db.statement("""
-                    INSERT INTO search_docs(session_id, message_id, round_num, role, updated_at, content_hash, active)
-                    VALUES (?, ?, ?, ?, ?, ?, 1)
-                    """) { insDoc in
-                    try db.statement("INSERT INTO search_fts(docid, tokens) VALUES (?, ?)") { insFts in
-                        for doc in toInsert {
-                            let tokens = SearchTokenizer.tokenizeForIndex(doc.text)
-                            guard !tokens.isEmpty else { continue }
-                            sqlite3_reset(insDoc)
-                            sqlite3_clear_bindings(insDoc)
-                            try db.check(sqlite3_bind_text(insDoc, 1, sid, -1, Self.transient))
-                            try db.check(sqlite3_bind_text(insDoc, 2, doc.messageId, -1, Self.transient))
-                            try db.check(sqlite3_bind_int(insDoc, 3, Int32(doc.roundNum)))
-                            try db.check(sqlite3_bind_int(insDoc, 4, doc.role))
-                            try db.check(sqlite3_bind_double(insDoc, 5, updatedAt))
-                            try db.check(sqlite3_bind_int64(insDoc, 6, doc.hash))
-                            try db.check(sqlite3_step(insDoc), expecting: SQLITE_DONE)
-                            let rowId = sqlite3_last_insert_rowid(db.handle)
-
-                            sqlite3_reset(insFts)
-                            sqlite3_clear_bindings(insFts)
-                            try db.check(sqlite3_bind_int64(insFts, 1, rowId))
-                            try db.check(sqlite3_bind_text(insFts, 2, tokens, -1, Self.transient))
-                            try db.check(sqlite3_step(insFts), expecting: SQLITE_DONE)
-                            insertedCount += 1
-                        }
-                    }
-                }
-            }
+        }
+        if !toInsert.isEmpty {
             try db.statement("""
-                INSERT OR REPLACE INTO indexed_sessions(session_id, title, updated_at, title_hash, message_count)
-                VALUES (?, ?, ?, ?, ?)
-                """) { stmt in
-                try db.check(sqlite3_bind_text(stmt, 1, sid, -1, Self.transient))
-                try db.check(sqlite3_bind_text(stmt, 2, session.title, -1, Self.transient))
-                try db.check(sqlite3_bind_double(stmt, 3, updatedAt))
-                try db.check(sqlite3_bind_int64(stmt, 4, titleHash))
-                try db.check(sqlite3_bind_int(stmt, 5, Int32(visible.count)))
-                try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
+                INSERT INTO search_docs(session_id, message_id, round_num, role, updated_at, content_hash, active)
+                VALUES (?, ?, ?, ?, ?, ?, 1)
+                """) { insDoc in
+                try db.statement("INSERT INTO search_fts(docid, tokens) VALUES (?, ?)") { insFts in
+                    for doc in toInsert {
+                        let tokens = SearchTokenizer.tokenizeForIndex(doc.text)
+                        guard !tokens.isEmpty else { continue }
+                        sqlite3_reset(insDoc)
+                        sqlite3_clear_bindings(insDoc)
+                        try db.check(sqlite3_bind_text(insDoc, 1, sid, -1, Self.transient))
+                        try db.check(sqlite3_bind_text(insDoc, 2, doc.messageId, -1, Self.transient))
+                        try db.check(sqlite3_bind_int(insDoc, 3, Int32(doc.roundNum)))
+                        try db.check(sqlite3_bind_int(insDoc, 4, doc.role))
+                        try db.check(sqlite3_bind_double(insDoc, 5, updatedAt))
+                        try db.check(sqlite3_bind_int64(insDoc, 6, doc.hash))
+                        try db.check(sqlite3_step(insDoc), expecting: SQLITE_DONE)
+                        let rowId = sqlite3_last_insert_rowid(db.handle)
+
+                        sqlite3_reset(insFts)
+                        sqlite3_clear_bindings(insFts)
+                        try db.check(sqlite3_bind_int64(insFts, 1, rowId))
+                        try db.check(sqlite3_bind_text(insFts, 2, tokens, -1, Self.transient))
+                        try db.check(sqlite3_step(insFts), expecting: SQLITE_DONE)
+                        insertedCount += 1
+                    }
+                }
             }
+        }
+        try db.statement("""
+            INSERT OR REPLACE INTO indexed_sessions(session_id, title, updated_at, title_hash, message_count)
+            VALUES (?, ?, ?, ?, ?)
+            """) { stmt in
+            try db.check(sqlite3_bind_text(stmt, 1, sid, -1, Self.transient))
+            try db.check(sqlite3_bind_text(stmt, 2, session.title, -1, Self.transient))
+            try db.check(sqlite3_bind_double(stmt, 3, updatedAt))
+            try db.check(sqlite3_bind_int64(stmt, 4, titleHash))
+            try db.check(sqlite3_bind_int(stmt, 5, Int32(visible.count)))
+            try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
         }
         return insertedCount
     }
@@ -1336,27 +1640,28 @@ final class SearchIndexStore: @unchecked Sendable {
                 }
             }
             try db.statement("""
-                UPDATE indexed_sessions SET title = ?, updated_at = ?, title_hash = ? WHERE session_id = ?
+                UPDATE indexed_sessions SET title = ?, title_hash = ? WHERE session_id = ?
                 """) { stmt in
+                // updated_at records the last complete body index, not the latest rename.
                 try db.check(sqlite3_bind_text(stmt, 1, title, -1, Self.transient))
-                try db.check(sqlite3_bind_double(stmt, 2, updatedAt))
-                try db.check(sqlite3_bind_int64(stmt, 3, titleHash))
-                try db.check(sqlite3_bind_text(stmt, 4, sessionId, -1, Self.transient))
+                try db.check(sqlite3_bind_int64(stmt, 2, titleHash))
+                try db.check(sqlite3_bind_text(stmt, 3, sessionId, -1, Self.transient))
                 try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
             }
         }
     }
 
-    /// Executes an O(log N) inverted FTS4 `order=desc` query with C-level `sqlite3_interrupt`
-    /// cancellation, exact substring verification (0% bigram false positives), and snippet extraction.
+    /// Stream candidates in FTS posting order until enough distinct, verified
+    /// sessions have matched. A long conversation can occupy many consecutive
+    /// postings; stopping after a fixed number of rows loses older conversations.
     func search(
         query: String,
         limitSessions: Int = 80,
-        candidateCap: Int = 600,
         titleBySessionId: [UUID: String],
         cancellation: SearchCancellationToken
     ) -> [UUID: SearchHit] {
-        guard let parsed = SearchTokenizer.parseQuery(query),
+        guard limitSessions > 0,
+              let parsed = SearchTokenizer.parseQuery(query),
               let matchExpr = parsed.ftsMatchExpr,
               !cancellation.isCancelled,
               FileManager.default.fileExists(atPath: indexURL.path),
@@ -1367,99 +1672,74 @@ final class SearchIndexStore: @unchecked Sendable {
         cancellation.attach(db.handle)
         defer { cancellation.detach() }
 
-        struct Candidate {
-            let sessionId: UUID
-            let messageIdRaw: String
-            let roundNum: Int
-            let role: Int32
-            let updatedAt: TimeInterval
-        }
-
+        // ChatStore already checks all live titles. Avoid duplicate title candidates
+        // when the caller wants body hits only.
+        let filter = titleBySessionId.isEmpty ? "AND d.role <> 0" : ""
         let sql = """
             SELECT d.session_id, d.message_id, d.round_num, d.role, d.updated_at
             FROM search_fts f
             INNER JOIN search_docs d ON d.doc_id = f.docid
-            WHERE search_fts MATCH ? AND d.active = 1
-            LIMIT ?
+            WHERE search_fts MATCH ? AND d.active = 1 \(filter)
+            ORDER BY f.docid DESC
             """
-        let candidates: [Candidate] = (try? db.statement(sql) { stmt in
-            try db.check(sqlite3_bind_text(stmt, 1, matchExpr, -1, Self.transient))
-            try db.check(sqlite3_bind_int(stmt, 2, Int32(candidateCap)))
-            var out: [Candidate] = []
-            while !cancellation.isCancelled {
-                let rc = sqlite3_step(stmt)
-                if rc == SQLITE_DONE || rc == SQLITE_INTERRUPT { break }
-                if rc != SQLITE_ROW { break }
-                guard let sidC = sqlite3_column_text(stmt, 0),
-                      let midC = sqlite3_column_text(stmt, 1),
-                      let sid = UUID(uuidString: String(cString: sidC))
-                else { continue }
-                out.append(Candidate(
-                    sessionId: sid,
-                    messageIdRaw: String(cString: midC),
-                    roundNum: Int(sqlite3_column_int(stmt, 2)),
-                    role: sqlite3_column_int(stmt, 3),
-                    updatedAt: sqlite3_column_double(stmt, 4)
-                ))
-            }
-            return out
-        }) ?? []
-
-        if candidates.isEmpty || cancellation.isCancelled { return [:] }
-
+        let sourceURL = ChatHistoryPersistence.databaseURL(for: legacyURL)
+        let source = try? Database(url: sourceURL, readOnly: true)
+        var cachedID: UUID?
+        var cachedPayload: String?
         var hits: [UUID: SearchHit] = [:]
-        hits.reserveCapacity(min(limitSessions, candidates.count))
-        var rawJsonCache: [UUID: String] = [:]
-
-        for cand in candidates {
-            if cancellation.isCancelled || hits.count >= limitSessions { break }
-            if hits[cand.sessionId] != nil { continue }
-
-            if cand.role == 0 || cand.messageIdRaw == Self.titleMessageId {
-                guard let title = titleBySessionId[cand.sessionId],
-                      let snip = SearchTokenizer.extractSnippet(title, clauses: parsed.clauses, radiusBefore: 24, radiusAfter: 48)
-                else { continue }
-                hits[cand.sessionId] = SearchHit(
-                    sessionId: cand.sessionId,
-                    messageId: nil,
-                    roundNum: 0,
-                    isTitleHit: true,
-                    snippet: snip.text,
-                    highlightStart: snip.highlightStart,
-                    highlightEnd: snip.highlightEnd,
-                    updatedAt: cand.updatedAt
-                )
-                continue
-            }
-
-            guard let msgUUID = UUID(uuidString: cand.messageIdRaw) else { continue }
-            let rawJson: String?
-            if let cached = rawJsonCache[cand.sessionId] {
-                rawJson = cached
-            } else {
-                let fetched = ChatHistoryPersistence.readRawSessionJSON(cand.sessionId, legacyURL: legacyURL)
-                if let fetched {
-                    if rawJsonCache.count >= 24 { rawJsonCache.removeAll(keepingCapacity: true) }
-                    rawJsonCache[cand.sessionId] = fetched
+        do {
+            try db.statement(sql) { stmt in
+                try db.check(sqlite3_bind_text(stmt, 1, matchExpr, -1, Self.transient))
+                while hits.count < limitSessions, !cancellation.isCancelled {
+                    let rc = sqlite3_step(stmt)
+                    if rc == SQLITE_DONE || rc == SQLITE_INTERRUPT { break }
+                    try db.check(rc, expecting: SQLITE_ROW)
+                    guard let sidText = sqlite3_column_text(stmt, 0),
+                          let sid = UUID(uuidString: String(cString: sidText)),
+                          hits[sid] == nil else { continue }
+                    // Release Foundation temporaries even on a long sequence of false positives.
+                    autoreleasepool {
+                        let titleHit = sqlite3_column_int(stmt, 3) == 0
+                        let messageID: UUID?
+                        let snippet: ExtractedSnippet
+                        if titleHit {
+                            guard let title = titleBySessionId[sid],
+                                  let text = SearchTokenizer.extractSnippet(
+                                      title, clauses: parsed.clauses, radiusBefore: 24, radiusAfter: 48
+                                  ) else { return }
+                            messageID = nil
+                            snippet = text
+                        } else {
+                            guard let source, let mid = sqlite3_column_text(stmt, 1),
+                                  let uuid = UUID(uuidString: String(cString: mid)) else { return }
+                            if cachedID != sid {
+                                // One raw payload at a time even if every match is a long novel.
+                                cachedPayload = nil
+                                cachedID = sid
+                                cachedPayload = ChatHistoryPersistence.readRawSessionJSON(sid, from: source)
+                            }
+                            guard let payload = cachedPayload, !cancellation.isCancelled,
+                                  let body = SearchTokenizer.extractMessageText(fromSessionJSON: payload, messageId: uuid),
+                                  let text = SearchTokenizer.extractSnippet(body, clauses: parsed.clauses) else { return }
+                            messageID = uuid
+                            snippet = text
+                        }
+                        hits[sid] = SearchHit(
+                            sessionId: sid,
+                            messageId: messageID,
+                            roundNum: Int(sqlite3_column_int(stmt, 2)),
+                            isTitleHit: titleHit,
+                            snippet: snippet.text,
+                            highlightStart: snippet.highlightStart,
+                            highlightEnd: snippet.highlightEnd,
+                            updatedAt: sqlite3_column_double(stmt, 4)
+                        )
+                    }
                 }
-                rawJson = fetched
             }
-            guard let json = rawJson,
-                  let msgText = SearchTokenizer.extractMessageText(fromSessionJSON: json, messageId: msgUUID),
-                  let snip = SearchTokenizer.extractSnippet(msgText, clauses: parsed.clauses)
-            else { continue }
-
-            hits[cand.sessionId] = SearchHit(
-                sessionId: cand.sessionId,
-                messageId: msgUUID,
-                roundNum: cand.roundNum,
-                isTitleHit: false,
-                snippet: snip.text,
-                highlightStart: snip.highlightStart,
-                highlightEnd: snip.highlightEnd,
-                updatedAt: cand.updatedAt
-            )
+        } catch {
+            return [:]
         }
-        return hits
+        return cancellation.isCancelled ? [:] : hits
     }
 }

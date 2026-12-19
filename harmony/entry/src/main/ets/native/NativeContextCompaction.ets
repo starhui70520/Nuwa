@@ -1,33 +1,58 @@
+/**
+ * 模块职责：HarmonyOS 长对话上下文记忆压缩（Context Compaction）核心算法、状态统计、投影组装、跨会话交接（Handoff）与并发摘要执行器。
+ * 调用链与依赖：
+ * - 上游由聊天请求编排器（`NativeReplyStream.ets` 等）、记忆管理面板（`NativeContextMemorySheet.ets`）及会话导出/新建衔接流程调用；
+ * - 下游依赖 `NativeChatClient.ets`（发起无思考/无联网的模型摘要请求）、`NativeConversation.ets`、`NativeContextRecall.ets`（被覆盖历史按需召回）、`NativeCompactionRecovery.ets`（错误分类与二分拆块决策）、`NativeDocumentExcerpt.ets` 与 `NativeBackupZip.ets`。
+ * 核心约束：
+ * 1. 非破坏性投影：所有压缩跨度（`NativeCompactionSpan`）仅存储于 `session.compactions`，绝不篡改或删除原始消息树节点；禁用记忆即可无损恢复原文上下文。
+ * 2. 尾部保护与硬性规则保真：自动压缩固定保护末尾 `PROTECTED_TAIL_ROUNDS`（8 轮）不压缩；从被压缩轮次中按规则信号优先级携带最多 4 份文档与 6 张图片（预留最早规则图槽位）随 `<context_memory>` 透传。
+ * 3. 并发提交一致性：`NativeCompactionCommitGuard` 在压缩启动时快照当前可见分支与既有记忆版本；若用户在后台压缩期间切换分支、编辑消息或修改记忆，拒绝过期摘要落盘。
+ * 4. Token 估算校准：针对中文 BPE 分词器校准（CJK 0.65 / 其他 0.3 tokens/char），防止 <32K 会话过早误触发 1M 长窗口路由；若包装后的压缩摘要未实现净节省则抛出 `no_savings` 拒绝采纳。
+ */
 import { util } from '@kit.ArkTS';
 import { extractNativeWordXmlPlainText } from './NativeBackupZip';
-import { nativeArchivedReplyTemplate } from './NativeChatBackup';
-import { NativeAttachment } from './NativeChatAttachments';
-import { NativeChatClient, NativeChatConfig, NativeChatMessage, NativeModelError } from './NativeChatClient';
+import { importedAttachmentContentVersion, nativeArchivedReplyTemplate } from './NativeChatBackup';
+import { NativeAttachment, NativeDocumentTextReadResult } from './NativeChatAttachments';
+import { NativeChatClient, NativeModelError } from './NativeChatClient';
+import type { NativeChatConfig, NativeChatMessage } from './NativeChatClient';
 import {
   copyCompactionSpan,
   NativeCompactionSpan,
   NativeConversation,
   NativeConversationMessage,
+  updateConversationCompactions,
+  usableNativeReplyText,
   visibleMessages,
 } from './NativeConversation';
 import { NativeLocale } from './NativeLocation';
+import { assistantContextText, recallCoveredNativeRounds } from './NativeContextRecall';
+import { boundedNativeExcerpt } from './NativeDocumentExcerpt';
+import { NativeCompactionRejection, nativeCompactionRecovery, nativeUncoveredRoundRanges } from './NativeCompactionRecovery';
+import type { NativeCompactionBlockResult, NativeCompactionFailure } from './NativeCompactionRecovery';
 
-export { extractNativeWordXmlPlainText };
+export type { NativeCompactionBlockResult, NativeCompactionFailure };
+export { nativeUncoveredRoundRanges };
 
+export { extractNativeWordXmlPlainText, assistantContextText };
+
+/** 会话场景分类：`creative`（小说创作/角色扮演）与 `general`（通用问答/技术协作），决定压缩系统提示词与结构模板。 */
 export type NativeConversationScene = 'creative' | 'general';
 
+/** 由一问（`user`）一答（可用 `assistant` 回复）配对组成的单个有效上下文轮次（1-based 编号）。 */
 export interface NativeContextRound {
   roundNumber: number;
   question: NativeConversationMessage;
   reply: NativeConversationMessage;
 }
 
+/** 已对齐到当前可见分支轮次下标区间 `[startRoundIndex, endRoundIndex]` 的解析态压缩跨度。 */
 export interface NativeResolvedCompaction {
   span: NativeCompactionSpan;
   startRoundIndex: number;
   endRoundIndex: number;
 }
 
+/** 发送给模型的投影上下文单元：可以是替代多轮原文的 `compaction` 记忆块（含随附规则附件），或未压缩的原始 `round`。 */
 export interface NativeProjectedContextItem {
   kind: 'compaction' | 'round';
   span?: NativeCompactionSpan;
@@ -35,7 +60,9 @@ export interface NativeProjectedContextItem {
   round?: NativeContextRound;
 }
 
+/** 待执行模型摘要的单个分块压缩任务目标描述。 */
 export interface NativeCompactionTarget {
+  sessionId?: string;
   rounds: NativeContextRound[];
   startMessageId: string;
   endMessageId: string;
@@ -48,6 +75,7 @@ export interface NativeCompactionTarget {
   strippedPreviousSummaries?: boolean;
 }
 
+/** 当前会话分支的上下文容量、压缩覆盖率、Token 压力与自动/手动压缩可执行性统计快照。 */
 export interface NativeContextStats {
   totalRounds: number;
   activeCompactions: NativeResolvedCompaction[];
@@ -57,38 +85,64 @@ export interface NativeContextStats {
   uncompactedTokens: number;
   effectiveTokens: number;
   estimatedProjectedTokens: number;
+  latestRequestInputTokens?: number;
+  latestRequestPredatesCompaction?: boolean;
+  retainedTailRounds: number;
+  uncoveredGapRounds: number;
   pressure: number;
   canManualCompact: boolean;
   shouldAutoCompact: boolean;
 }
 
+/** 从已压缩轮次中按关键词/意图检索召回的局部原文切片结果。 */
 export interface NativeRecalledMemoryResult {
   blockText: string;
   roundNumbers: number[];
   spanTitles: string[];
 }
 
+/** 批量压缩任务进度通知载荷（已完成分块数 / 总分块数）。 */
 export interface NativeCompactionProgress {
   done: number;
   total: number;
 }
 
+/** 压缩任务整体结束状态枚举。 */
 export type NativeCompactionOutcomeStatus = 'success' | 'partial' | 'empty' | 'busy' | 'aborted' | 'failed';
 
+/** 批量或自动压缩运行完成后的汇总结果报告。 */
 export interface NativeCompactionOutcome {
   status: NativeCompactionOutcomeStatus;
   succeeded: number;
   failed: number;
+  skipped: number;
+  uncovered: NativeCompactionBlockResult[];
   total: number;
   errorCode?: number;
-  errorMessage?: string;
+  failureReason?: NativeCompactionFailure;
 }
 
+interface NativeEligibleRuleDoc {
+  file: NativeAttachment;
+  text: string;
+  contentVersion: string;
+}
+
+interface NativeCompactionWork {
+  target: NativeCompactionTarget;
+  rejectedBytes?: number;
+  sentBytes?: number;
+  /** 摘要被验收前仅暂存于本任务内的完整规则候选原文；只有 `onSpanCompleted` 成功后才写入全局锚定缓存。 */
+  eligibleRuleTexts?: Map<string, NativeEligibleRuleDoc>;
+}
+
+/** 压缩跨度集合增删改操作的结果包装（更新后的跨度数组与实际变更条数）。 */
 export interface NativeCompactionMutationResult {
   spans: NativeCompactionSpan[] | undefined;
   count: number;
 }
 
+/** 超限压缩目标二分拆分后的左右子目标对。 */
 export interface NativeCompactionSplitPair {
   left: NativeCompactionTarget;
   right: NativeCompactionTarget;
@@ -102,26 +156,10 @@ interface UncoveredRange {
 interface ParsedSummaryKeywords {
   summary: string;
   keywords: string[];
+  docTypes?: Record<string, string>;
 }
 
-interface CoveredRecallEntry {
-  roundNumber: number;
-  spanTitle: string;
-  userText: string;
-  replyText: string;
-  docLower: string;
-}
-
-interface WeightedRecallTerm {
-  lower: string;
-  weight: number;
-}
-
-interface ScoredRecallEntry {
-  entry: CoveredRecallEntry;
-  score: number;
-}
-
+/** 注入模型请求消息列表时的伪造历史问答对（`<context_memory>` 用户块 + 助手确认回复）。 */
 export interface NativeCompactionMessagePair {
   userText: string;
   assistantText: string;
@@ -164,14 +202,39 @@ export const HANDOFF_TAIL_ROUNDS_NO_MEMORY: number = 6;
 export const STALE_USAGE_RATIO_THRESHOLD: number = 0.3;
 export const MAX_CARRIED_COMPACTION_DOCS: number = 4;
 export const MAX_CARRIED_COMPACTION_IMAGES: number = 6;
+export const MAX_PROTECTED_OPENING_RULE_IMAGES: number = 4;
 export const MAX_CARRIED_PLAIN_TEXT_DOC_BYTES: number = 40 * 1024;
-export const MAX_CARRIED_RULE_TEXT_DOC_BYTES: number = 80 * 1024;
+export const MAX_CARRIED_RULE_TEXT_DOC_BYTES: number = 200 * 1024;
 export const MAX_CARRIED_RICH_DOC_BYTES: number = 5 * 1024 * 1024;
 export const MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE: number = 6_000;
 export const MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK: number = 16_000;
+/** 静态规则原文读取与缓存上限（UTF-16 字符）：足以完整容纳 15000 个非空白字符并保留格式空白，同时限制常驻内存。 */
+export const MAX_COMPACTION_DOC_SOURCE_CHARS: number = 64_000;
+/** 单次投影最多静态锚定的规则原文份数；超出时优先保留最新生效的规则。 */
+export const MAX_VERBATIM_RULE_ANCHOR_DOCS: number = 3;
+/** 单次投影静态锚定规则原文的总字符预算（按去除首尾空白后的 UTF-16 长度计）。 */
+export const MAX_VERBATIM_RULE_ANCHOR_CHARS: number = 16_000;
 
 const RULE_ATTACHMENT_SIGNAL_REGEX: RegExp =
-  /格式|规则|要求|设定|人设|模板|注意事项|禁忌|文风|字数|环境描写|对话|提示词|指令|世界观|角色卡|背景|大纲|禁止|必须|不要|切记|规范|遵守|strict|rule|format|prompt|style|guideline/i;
+  /格式|规则|设定|人设|模板|注意事项|禁忌|文风|字数|环境描写|提示词|指令|世界观|角色卡|大纲|禁止|切记|规范|遵守|strict|rule|format|prompt|style|guideline/i;
+const DOC_CLASSIFICATION_EXCLUDED_EXTS: Set<string> = new Set<string>(['xlsx', 'xls', 'csv', 'tsv', 'jsonl', 'log']);
+const VALID_DOC_CLASSIFICATION: RegExp = /^(?:rule_or_persona|reference|one_off|rule_replace:[^\s"']{1,200})$/;
+const MIN_DOC_CLASSIFY_NON_WS_CHARS: number = 50;
+const MAX_DOC_CLASSIFY_NON_WS_CHARS: number = 15_000;
+const MAX_VERBATIM_DOC_CACHE_ENTRIES: number = 128;
+const TRUNCATION_MARKERS: string[] = [
+  '…[中间部分已省略]…', '...[中间部分已省略', '...[中间内容已省略', '...[已截断',
+];
+interface VerbatimRuleDocCacheEntry {
+  sessionId: string;
+  fileId: string;
+  archiveId: string;
+  text: string;
+  contentVersion: string;
+  reliable: boolean;
+}
+
+const verbatimRuleDocCache: Map<string, VerbatimRuleDocCacheEntry> = new Map<string, VerbatimRuleDocCacheEntry>();
 const RULE_REPLY_ACK_REGEX: RegExp =
   /明白|收到|好的|严格遵守|严格按照|遵循|按照.{0,8}格式|记住|规则|要求|设定|环境描写|已了解/;
 const PLAIN_TEXT_DOC_EXTS: Set<string> = new Set<string>([
@@ -180,35 +243,19 @@ const PLAIN_TEXT_DOC_EXTS: Set<string> = new Set<string>([
   'srt', 'vtt', 'rst', 'adoc', 'org',
 ]);
 
-const MAX_RECALL_QUERY_SAMPLE_CHARS: number = 800;
-const MAX_RECALL_TERMS: number = 96;
-
+const EXPRESSIVE_SCENE_REGEX: RegExp =
+  /(?:续写|创作|改写|写一段).{0,18}(?:短篇|散文|独白|对白|校园|都市|人物|故事|叙事|片段)|(?:陪我聊聊|陪陪我|想找人倾诉|能听我说说|需要你安慰|想有人陪)|(?:write|continue).{0,12}(?:short story|fiction|dialogue|scene)/i;
 const CREATIVE_SCENE_REGEX: RegExp =
   /角色扮演|扮演|人设|世界观|小说|剧情|伏笔|口癖|第一章|第一卷|章节|主控|设定|修仙|穿越|重生|「[^」]{2,}」|『[^』]{2,}』|(?:他|她)[^。\n]{0,12}(?:说道|低声|轻笑|皱眉|冷声|问道)/g;
 
-const KEYWORDS_LINE_REGEX: RegExp = /\n*<!--\s*KEYWORDS:\s*([^\n]+?)\s*-->\s*$/i;
-
-const RECALL_INTENT_REGEX: RegExp =
-  /记得|记不记得|来着|当初|之前|最早|上次|那次|那块|那半张|那个|刻着|写着|发誓|答应|说过|原话|临终|临走|叫什么|具体|背错|暗号|押的|真名|付出|失去|记得吗/;
-
-const ASCII_TERM_REGEX: RegExp = /[A-Za-z0-9][A-Za-z0-9._-]{1,}/g;
-const QUOTED_TERM_REGEX: RegExp = /[「『“"]([^「『“"」』”]{2,12})[」』”"]/g;
-const CJK_SEGMENT_REGEX: RegExp = /[\u4e00-\u9fff]{2,}/g;
-
-const RECALL_STOP_WORDS: Set<string> = new Set<string>([
-  '我们', '你们', '他们', '她们', '自己', '这个', '那个', '一个', '什么', '怎么', '为什么', '可以', '已经',
-  '还是', '但是', '因为', '所以', '如果', '然后', '现在', '觉得', '知道', '看着', '抬头', '低声', '问道',
-  '笑着', '摇头', '点头', '时候', '地方', '东西', '一下', '一点', '有些', '有点', '好像', '刚才', '其实',
-  '不是', '没有', '不会', '不能', '应该', '可能', '这么', '那么', '这里', '那里', '出来', '进去', '这样',
-  '那样', '大家', '需要', '一定', '非常', '比较', '接着', '继续', '开始', '之后', '以前', '记得', '来着',
-]);
+const KEYWORDS_LINE_REGEX: RegExp = /\n*<!--\s*KEYWORDS\s*[:：]\s*([^\n]*?)\s*-->\s*$/i;
 
 const SYSTEM_PROMPT_CREATIVE: string =
   '你是一位专业的小说编辑与剧情档案员，擅长为长篇写作与角色扮演整理高保真、低幻觉的记忆档案。\n' +
   '你必须严格遵守以下规则：\n' +
   '1. 忠实原文：严禁编造、脑补对话中未发生的事件、台词或心理活动。\n' +
-  '2. 保留专有名词：所有人名、昵称、地名、组织、招式、道具、特定称呼与角色口癖必须原样保留。\n' +
-  '3. 硬性规则零损耗：用户提出的任何格式规范、对话排版、环境/心理描写要求、字数或次数限制、人称视角、写作禁忌及附件中的规则，无论出现在开篇还是对话中途，必须逐条原样保留，严禁省略、合并或模糊概括。\n' +
+  '2. 保留专有名词：保留姓名、称呼、代词、地点、组织、道具与口癖。只沿用明确的性别与身份，不按姓名或刻板印象推断。\n' +
+  '3. 分清指令与创作意图。明确的格式、字数、视角、禁忌和附件硬性约束原样保留。用自然语言保留语气、情感边界、节奏与示例，不把散文或偏好改写成命令。\n' +
   '4. 增量不重复（硬性规则除外）：若提供了既有记忆，剧情与状态仅总结本次新增片段，不要重复抄写未变化剧情；但本段出现或重申的任何格式、篇幅、禁忌等硬性写作约束仍须完整保留。\n' +
   '5. 直接输出记忆档案正文，不要输出任何开场白或元解释。';
 
@@ -221,6 +268,7 @@ const SYSTEM_PROMPT_GENERAL: string =
   '4. 高信息密度：删去客套寒暄与重复解释，保留目标、已定结论、关键依据与待办事项。\n' +
   '5. 直接输出整理后的正文，不要输出任何开场白或元解释。';
 
+/** 构造空会话或未加载会话对应的零值上下文统计对象。 */
 export function emptyNativeContextStats(): NativeContextStats {
   return {
     totalRounds: 0,
@@ -231,12 +279,42 @@ export function emptyNativeContextStats(): NativeContextStats {
     uncompactedTokens: 0,
     effectiveTokens: 0,
     estimatedProjectedTokens: 0,
+    retainedTailRounds: 0,
+    uncoveredGapRounds: 0,
     pressure: 0,
     canManualCompact: false,
     shouldAutoCompact: false,
   };
 }
 
+/**
+ * 生成仅包含派生计数的脱敏上下文诊断摘要字符串（供问题反馈日志使用，绝不序列化用户正文或附件名）。
+ */
+// Diagnostics deliberately accept only derived counts. Do not serialize message,
+// attachment or compaction objects into the feedback store.
+export function nativeContextDiagnostics(stats: NativeContextStats): string {
+  const input = stats.latestRequestInputTokens;
+  const source = input === undefined ? 'unreported' : (stats.latestRequestPredatesCompaction ? 'previous' : 'current');
+  return `P=${stats.estimatedProjectedTokens} U=${input ?? 'unknown'} usage=${source} display=local` +
+    ` covered=${stats.compactedRounds} gaps=${stats.uncoveredGapRounds} tail=${stats.retainedTailRounds}`;
+}
+
+/** 生成请求附件引用计数的脱敏诊断字符串。 */
+export function nativeRequestDiagnostics(messages: NativeChatMessage[]): string {
+  let files = 0;
+  let images = 0;
+  let uploaded = 0;
+  for (const message of messages) {
+    for (const ref of message.files ?? []) {
+      files++;
+      if (ref.isImage) images++;
+      if (ref.serverId) uploaded++;
+    }
+  }
+  return `files=${files} images=${images} references=${uploaded} inline=${files - uploaded} expanded=unknown`;
+}
+
+/** 根据上下文窗口压力比例与自动压缩开关状态返回状态指示色（十六进制颜色码）。 */
 export function nativeContextStatusColor(pressure: number, autoCompactOn: boolean = false): string {
   if (pressure >= 0.9) return '#EF4444';
   if (pressure >= 0.75) return '#F97316';
@@ -248,6 +326,7 @@ export function nativeContextStatusColor(pressure: number, autoCompactOn: boolea
 const TOKEN_ESTIMATE_CACHE_LIMIT = 256;
 const tokenEstimateCache: Map<string, number> = new Map<string, number>();
 
+/** 清空本地文本 Token 估算 LRU 缓存（低内存回收时调用）。 */
 export function clearNativeTokenEstimateCache(): void {
   tokenEstimateCache.clear();
 }
@@ -263,6 +342,9 @@ function fastTokenTextHash(text: string): number {
   return hash >>> 0;
 }
 
+/**
+ * 估算给定文本的 BPE Token 数量（针对 DeepSeek 中文分词器校准，并对长文本启用固定容量 FNV-1a 抽样哈希 LRU 缓存）。
+ */
 export function estimateNativeTextTokens(text: string): number {
   if (!text) return 0;
   const cacheKey = text.length >= 64
@@ -301,16 +383,13 @@ export function estimateNativeTextTokens(text: string): number {
   return est;
 }
 
-export function assistantContextText(message: NativeConversationMessage): string {
-  const offset = message.toolTimeline?.answerOffset ?? 0;
-  return offset > 0 && offset <= message.content.length ? message.content.slice(offset) : message.content;
-}
-
+/** 估算单轮问答（用户问题 + 助手有效正文 + 固定消息帧开销）的 Token 数。 */
 export function estimateNativeRoundTokens(round: NativeContextRound): number {
   return estimateNativeTextTokens(round.question.content) +
     estimateNativeTextTokens(assistantContextText(round.reply)) + 16;
 }
 
+/** 将 Token 数值格式化为 `1.2k` 或 `1.00M` 等紧凑可读文本。 */
 export function formatNativeTokens(tokens: number): string {
   if (tokens >= 1_000_000) {
     return `${(tokens / 1_000_000).toFixed(2)}M`;
@@ -321,33 +400,45 @@ export function formatNativeTokens(tokens: number): string {
   return tokens.toString();
 }
 
+/** 判定助手消息是否可作为有效历史轮次参与上下文构建（排除空回复与包含归档富媒体模板占位符的回复）。 */
 export function usableNativeContextReply(session: NativeConversation | undefined,
   message: NativeConversationMessage | undefined): boolean {
-  if (!message || message.role !== 'assistant' || !message.content.trim() || message.stopReason === 'refusal') {
-    return false;
-  }
-  if (message.status !== 'done' && message.status !== 'stopped') {
-    return false;
-  }
+  if (!message || !usableNativeReplyText(message)) return false;
   if (session && nativeArchivedReplyTemplate(session, message.id) !== undefined) {
     return false;
   }
   return true;
 }
 
+/** 角色单聊开场白注入包裹前缀/后缀；与旧版仅在最终请求头部拼接的文案保持字节一致，便于模型把开场白视为首轮上下文的一部分。 */
+export const NATIVE_OPENING_GREETING_PREFIX: string = '【角色已说出的开场白】\n';
+export const NATIVE_OPENING_GREETING_SUFFIX: string = '\n【开场白结束】\n\n';
+
+/**
+ * 从当前会话的可见消息路径中提取连续有效的用户-助手问答轮次列表。
+ * FL-31：当调用方确认当前是角色单聊并传入可见根开场白 `openingGreeting` 时，将开场白挂载到第 1 个真实用户轮次
+ * （返回浅拷贝的问题消息，不改写持久化原文），使压缩转录稿/摘要自然收束开场白，而不是在压缩后盲查首条 user 消息。
+ */
 export function extractNativeContextRounds(session: NativeConversation | undefined,
-  pathOverride?: NativeConversationMessage[]): NativeContextRound[] {
+  pathOverride?: NativeConversationMessage[], openingGreeting?: NativeConversationMessage): NativeContextRound[] {
   if (!session) return [];
   const path = pathOverride ?? visibleMessages(session);
   const rounds: NativeContextRound[] = [];
+  const opening = openingGreeting && openingGreeting.role === 'assistant' && openingGreeting.parentId === null &&
+    usableNativeContextReply(session, openingGreeting) && path.length > 0 && path[0].id === openingGreeting.id ?
+    openingGreeting : undefined;
   let i = 0;
   while (i + 1 < path.length) {
     const q = path[i];
     const r = path[i + 1];
     if (q.role === 'user' && usableNativeContextReply(session, r)) {
+      const question: NativeConversationMessage = rounds.length === 0 && opening ? {
+        ...q,
+        content: NATIVE_OPENING_GREETING_PREFIX + opening.content + NATIVE_OPENING_GREETING_SUFFIX + q.content,
+      } : q;
       rounds.push({
         roundNumber: rounds.length + 1,
-        question: q,
+        question: question,
         reply: r,
       });
       i += 2;
@@ -363,6 +454,7 @@ function scoreCreativeSample(sample: NativeContextRound[]): number {
   const headCount = Math.min(sample.length, 6);
   for (let i = 0; i < headCount; i++) {
     const text = `${sample[i].question.content}\n${assistantContextText(sample[i].reply)}`;
+    if (EXPRESSIVE_SCENE_REGEX.test(sample[i].question.content)) return 3;
     CREATIVE_SCENE_REGEX.lastIndex = 0;
     let match = CREATIVE_SCENE_REGEX.exec(text);
     while (match !== null) {
@@ -375,6 +467,7 @@ function scoreCreativeSample(sample: NativeContextRound[]): number {
     const tailStart = Math.max(headCount, sample.length - 4);
     for (let i = tailStart; i < sample.length; i++) {
       const text = `${sample[i].question.content}\n${assistantContextText(sample[i].reply)}`;
+      if (EXPRESSIVE_SCENE_REGEX.test(sample[i].question.content)) return 3;
       CREATIVE_SCENE_REGEX.lastIndex = 0;
       let match = CREATIVE_SCENE_REGEX.exec(text);
       while (match !== null) {
@@ -387,6 +480,7 @@ function scoreCreativeSample(sample: NativeContextRound[]): number {
   return score;
 }
 
+/** 启发式检测目标对话轮次属于小说/角色扮演创作场景（`creative`）还是通用对话场景（`general`）。 */
 export function detectNativeConversationScene(
   rounds: NativeContextRound[],
   sessionRounds?: NativeContextRound[],
@@ -403,6 +497,21 @@ export function detectNativeConversationScene(
   return 'general';
 }
 
+// Archives may contain estimates made with a different tokenizer. Normalize only the
+// resolved view, keeping the user's original summary and stored metadata untouched.
+function resolveNativeSpan(span: NativeCompactionSpan, rounds: NativeContextRound[],
+  start: number, end: number): NativeResolvedCompaction {
+  const resolved = copyCompactionSpan(span);
+  resolved.coveredRounds = end - start + 1;
+  resolved.originalTokensEstimate = 0;
+  for (let i = start; i <= end; i++) resolved.originalTokensEstimate += estimateNativeRoundTokens(rounds[i]);
+  resolved.summaryTokensEstimate = estimateNativeTextTokens(span.summary.trim());
+  return { span: resolved, startRoundIndex: start, endRoundIndex: end };
+}
+
+/**
+ * 将持久化的压缩跨度绑定到当前分支的轮次索引上，按起点升序、跨度降序与更新时间贪心去重，生成互不重叠的生效压缩跨度列表。
+ */
 export function resolveActiveNativeCompactions(rounds: NativeContextRound[],
   compactions: NativeCompactionSpan[] | undefined): NativeResolvedCompaction[] {
   if (!compactions || compactions.length === 0 || rounds.length === 0) return [];
@@ -414,11 +523,11 @@ export function resolveActiveNativeCompactions(rounds: NativeContextRound[],
   }
   const matched: NativeResolvedCompaction[] = [];
   for (const span of compactions) {
-    if (span.disabled === true) continue;
+    if (span.disabled === true || !span.summary.trim()) continue;
     const startIdx = userIndexById.get(span.startMessageId);
     const endIdx = replyIndexById.get(span.endMessageId);
     if (startIdx !== undefined && endIdx !== undefined && startIdx <= endIdx) {
-      matched.push({ span: span, startRoundIndex: startIdx, endRoundIndex: endIdx });
+      matched.push(resolveNativeSpan(span, rounds, startIdx, endIdx));
     }
   }
   if (matched.length <= 1) return matched;
@@ -444,6 +553,7 @@ export function resolveActiveNativeCompactions(rounds: NativeContextRound[],
   return active;
 }
 
+/** 解析当前分支上处于已禁用（`disabled === true`）状态的压缩跨度列表，供记忆面板查看或一键恢复。 */
 export function resolveDisabledNativeCompactions(rounds: NativeContextRound[],
   compactions: NativeCompactionSpan[] | undefined): NativeResolvedCompaction[] {
   if (!compactions || compactions.length === 0 || rounds.length === 0) return [];
@@ -459,7 +569,7 @@ export function resolveDisabledNativeCompactions(rounds: NativeContextRound[],
     const startIdx = userIndexById.get(span.startMessageId);
     const endIdx = replyIndexById.get(span.endMessageId);
     if (startIdx !== undefined && endIdx !== undefined && startIdx <= endIdx) {
-      disabled.push({ span: span, startRoundIndex: startIdx, endRoundIndex: endIdx });
+      disabled.push(resolveNativeSpan(span, rounds, startIdx, endIdx));
     }
   }
   disabled.sort((lhs: NativeResolvedCompaction, rhs: NativeResolvedCompaction): number => {
@@ -477,24 +587,47 @@ function attachmentExtensionLower(name: string): string {
 }
 
 function attachmentDedupKey(file: NativeAttachment): string {
-  return `meta:${file.name.trim().toLowerCase()}:${file.size}`;
+  return file.serverId && file.serverBinding
+    ? `server:${file.serverBinding.length}:${file.serverBinding}:${file.serverId}`
+    : `attachment:${file.id}`;
 }
 
 function isEligibleCarriedNativeDoc(file: NativeAttachment, priority: number): boolean {
+  if (!(file.size > 0)) return false;
   const ext = attachmentExtensionLower(file.name);
   if (PLAIN_TEXT_DOC_EXTS.has(ext)) {
     const limit = priority >= 3 ? MAX_CARRIED_RULE_TEXT_DOC_BYTES : MAX_CARRIED_PLAIN_TEXT_DOC_BYTES;
-    return file.size <= 0 || file.size <= limit;
+    return file.size <= limit;
   }
-  return file.size <= 0 || file.size <= MAX_CARRIED_RICH_DOC_BYTES;
+  return file.size <= MAX_CARRIED_RICH_DOC_BYTES;
 }
 
+/**
+ * 从被压缩跨度覆盖的历史轮次中挑选需要随 `<context_memory>` 继续携带的高优先级规则/参考附件（自动排除未压缩轮次或当前待发送消息中已存在的重复附件）。
+ */
 export function selectCarriedNativeAttachmentsBySpan(
   rounds: NativeContextRound[],
-  active: NativeResolvedCompaction[]
+  active: NativeResolvedCompaction[],
+  currentFiles: NativeAttachment[] = [],
+  blockedIds: Set<string> = new Set<string>()
 ): Map<number, NativeAttachment[]> {
   const result = new Map<number, NativeAttachment[]>();
   if (active.length === 0 || rounds.length === 0) return result;
+  // An uncompressed turn or the pending user message already carries the original.
+  const excluded = new Set<string>();
+  const exclude = (file: NativeAttachment): void => {
+    excluded.add(attachmentDedupKey(file));
+    excluded.add(`attachment:${file.id}`);
+  };
+  for (const file of currentFiles) exclude(file);
+  blockedIds.forEach((id: string): void => { excluded.add(`attachment:${id}`); });
+  const rawRanges = collectUncoveredRanges(rounds.length, active, rounds.length);
+  for (const range of rawRanges) {
+    for (let i = range.start; i <= range.end; i++) {
+      for (const file of rounds[i].question.files ?? []) exclude(file);
+    }
+  }
+  const selectedKeys = new Map<string, string>();
   const dedupedDocs = new Map<string, CarriedAttachmentCandidate>();
   const dedupedImgs = new Map<string, CarriedAttachmentCandidate>();
 
@@ -517,9 +650,17 @@ export function selectCarriedNativeAttachmentsBySpan(
       }
       for (let fIdx = 0; fIdx < files.length; fIdx++) {
         const f = files[fIdx];
-        const filePriority = RULE_ATTACHMENT_SIGNAL_REGEX.test(f.name) ? 3 : roundPriority;
+        if (f.excludeFromMemory) continue;
+        const docClass = f.isImage ? undefined : lookupNativeSpanDocType(resolved.span.docTypes, f);
+        if (docClass === 'one_off') continue;
+        const filePriority = docClass === 'rule_or_persona' ||
+          (docClass !== undefined && docClass.startsWith('rule_replace:')) ||
+          RULE_ATTACHMENT_SIGNAL_REGEX.test(f.name) ? 3 : roundPriority;
         if (!f.isImage && !isEligibleCarriedNativeDoc(f, filePriority)) continue;
-        const key = attachmentDedupKey(f);
+        const boundKey = attachmentDedupKey(f);
+        if (excluded.has(boundKey) || excluded.has(`attachment:${f.id}`)) continue;
+        const key = selectedKeys.get(f.id) ?? boundKey;
+        selectedKeys.set(f.id, key);
         const map = f.isImage ? dedupedImgs : dedupedDocs;
         const prev = map.get(key);
         const mergedPriority = prev !== undefined ? Math.max(prev.priority, filePriority) : filePriority;
@@ -538,14 +679,27 @@ export function selectCarriedNativeAttachmentsBySpan(
 
   const rankCompare = (lhs: CarriedAttachmentCandidate, rhs: CarriedAttachmentCandidate): number => {
     if (lhs.priority !== rhs.priority) return rhs.priority - lhs.priority;
+    if (lhs.priority >= 3 || rhs.priority >= 3) {
+      if (lhs.roundIndex !== rhs.roundIndex) return lhs.roundIndex - rhs.roundIndex;
+      return lhs.fileOrder - rhs.fileOrder;
+    }
     if (lhs.roundIndex !== rhs.roundIndex) return rhs.roundIndex - lhs.roundIndex;
     return rhs.fileOrder - lhs.fileOrder;
   };
 
   const docList: CarriedAttachmentCandidate[] = Array.from(dedupedDocs.values()).sort(rankCompare);
-  const imgList: CarriedAttachmentCandidate[] = Array.from(dedupedImgs.values()).sort(rankCompare);
   const chosenDocs = docList.slice(0, MAX_CARRIED_COMPACTION_DOCS);
-  const chosenImgs = imgList.slice(0, MAX_CARRIED_COMPACTION_IMAGES);
+  const imgAll: CarriedAttachmentCandidate[] = Array.from(dedupedImgs.values());
+  const opening = imgAll.filter((item: CarriedAttachmentCandidate): boolean =>
+    item.roundIndex < 3 && item.priority >= 2).sort((a: CarriedAttachmentCandidate, b: CarriedAttachmentCandidate): number => {
+    if (a.priority !== b.priority) return b.priority - a.priority;
+    if (a.roundIndex !== b.roundIndex) return a.roundIndex - b.roundIndex;
+    return a.fileOrder - b.fileOrder;
+  });
+  const protectedOpening = opening.slice(0, Math.min(MAX_PROTECTED_OPENING_RULE_IMAGES, MAX_CARRIED_COMPACTION_IMAGES));
+  const protectedSet = new Set<CarriedAttachmentCandidate>(protectedOpening);
+  const remainingPool = imgAll.filter((item: CarriedAttachmentCandidate): boolean => !protectedSet.has(item)).sort(rankCompare);
+  const chosenImgs = protectedOpening.concat(remainingPool.slice(0, Math.max(0, MAX_CARRIED_COMPACTION_IMAGES - protectedOpening.length)));
 
   const buckets = new Map<number, CarriedAttachmentCandidate[]>();
   for (const c of chosenDocs) {
@@ -579,50 +733,553 @@ export function selectCarriedNativeAttachmentsBySpan(
   return result;
 }
 
+function documentExpansionRisk(file: NativeAttachment): boolean {
+  return !file.isImage && (file.size <= 0 || !Number.isSafeInteger(file.size) ||
+    file.size > MAX_CARRIED_PLAIN_TEXT_DOC_BYTES || !PLAIN_TEXT_DOC_EXTS.has(attachmentExtensionLower(file.name)));
+}
+
+/**
+ * 判定压缩完成后是否可安全退出主动 1M 长窗口模式（需有效上下文低于释放阈值且无可能在服务端大幅展开的非纯文本文档）。
+ */
 export function shouldReleaseNative1MMode(
   effectiveTokens: number,
   questionTokens: number,
-  projectedItems: NativeProjectedContextItem[]
+  projectedItems: NativeProjectedContextItem[],
+  currentFiles: NativeAttachment[] = []
 ): boolean {
-  if (effectiveTokens + questionTokens >= PROACTIVE_1M_RELEASE_TOKEN_THRESHOLD) return false;
+  if (effectiveTokens + questionTokens >= PROACTIVE_1M_RELEASE_TOKEN_THRESHOLD ||
+    currentFiles.some(documentExpansionRisk)) return false;
   for (const item of projectedItems) {
-    if (item.kind === 'compaction' && item.carriedFiles && item.carriedFiles.length > 0) {
-      for (const f of item.carriedFiles) {
-        if (!f.isImage && f.size > MAX_CARRIED_PLAIN_TEXT_DOC_BYTES) {
-          return false;
-        }
-      }
+    const files = item.kind === 'compaction' ? item.carriedFiles : item.round?.question.files;
+    for (const file of files ?? []) {
+      if (!file.excludeFromMemory && documentExpansionRisk(file)) return false;
     }
   }
   return true;
 }
 
+function lookupNativeSpanDocType(docTypes: Record<string, string> | undefined, file: NativeAttachment): string | undefined {
+  if (!docTypes) return undefined;
+  const byId = docTypes[file.id];
+  if (byId) return byId;
+  const byKey = docTypes[attachmentDedupKey(file)];
+  if (byKey) return byKey;
+  return docTypes[file.name];
+}
+
+function nonWhitespaceCount(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code !== 9 && code !== 10 && code !== 13 && code !== 32) count++;
+  }
+  return count;
+}
+
+/** 判断文本是否带有摘录截断标记；带标记的文本绝不可当作完整规则原文参与静态锚定。 */
+export function hasNativeTruncationMarker(text: string): boolean {
+  if (!text) return false;
+  for (let i = 0; i < TRUNCATION_MARKERS.length; i++) {
+    if (text.indexOf(TRUNCATION_MARKERS[i]) >= 0) return true;
+  }
+  return false;
+}
+
+/** 50 到 15000 个非空白字符、无截断标记且不是表格或日志的文本附件才参与 doc_types 分类。 */
+export function isEligibleNativeDocForClassification(file: NativeAttachment, text: string): boolean {
+  if (file.isImage || file.excludeFromMemory) return false;
+  const ext = attachmentExtensionLower(file.name);
+  if (DOC_CLASSIFICATION_EXCLUDED_EXTS.has(ext)) return false;
+  if (!text.trim() || hasNativeTruncationMarker(text)) return false;
+  const count = nonWhitespaceCount(text);
+  return count >= MIN_DOC_CLASSIFY_NON_WS_CHARS && count <= MAX_DOC_CLASSIFY_NON_WS_CHARS;
+}
+
+function verbatimRuleDocSyncVersion(session: NativeConversation | undefined, file: NativeAttachment,
+  explicitVersion?: string): string {
+  if (file.local) return `local-meta:${file.size}:${file.createdAt}`;
+  if (session) return importedAttachmentContentVersion(session, file);
+  return explicitVersion ?? '';
+}
+
+/** 计算进程级规则原文缓存的会话与内容版本隔离键（`sessionId::fileId::archiveId::contentVersion`）。 */
+export function verbatimRuleDocCacheKey(
+  session: NativeConversation | undefined,
+  file: NativeAttachment,
+  explicitVersion?: string
+): string {
+  const sessionId = session?.id ?? '';
+  const archiveId = file.archiveId ?? '';
+  const version = verbatimRuleDocSyncVersion(session, file, explicitVersion);
+  return `${sessionId}::${file.id}::${archiveId}::${version}`;
+}
+
+function verbatimRuleDocLookup(session: NativeConversation | undefined, file: NativeAttachment): string | undefined {
+  if (!session?.id || !file.id) return undefined;
+  return verbatimRuleDocCache.get(verbatimRuleDocCacheKey(session, file))?.text;
+}
+
+/** 仅缓存未截断、长度受限且处于合法大小范围的规则原文（按会话、附件标识与内容版本隔离），供投影时挂到静态锚定块。 */
+export function cacheNativeCompactionDocText(
+  session: NativeConversation | string,
+  file: NativeAttachment,
+  text: string,
+  contentVersion?: string
+): void {
+  const sessionId = typeof session === 'string' ? session : session.id;
+  const cleaned = text.trim();
+  if (!sessionId || !file.id || !cleaned) return;
+  if (cleaned.length > MAX_COMPACTION_DOC_SOURCE_CHARS) return;
+  if (hasNativeTruncationMarker(cleaned)) return;
+  const count = nonWhitespaceCount(cleaned);
+  if (count < MIN_DOC_CLASSIFY_NON_WS_CHARS || count > MAX_DOC_CLASSIFY_NON_WS_CHARS) return;
+  const sessionObj: NativeConversation | undefined = typeof session === 'string' ? undefined : session;
+  const syncVersion = verbatimRuleDocSyncVersion(sessionObj, file, contentVersion);
+  const archiveId = file.archiveId ?? '';
+  const key = `${sessionId}::${file.id}::${archiveId}::${syncVersion}`;
+  const entryVersion = contentVersion ?? (!file.local ? syncVersion : '');
+  const reliable = entryVersion.length > 0;
+  // 同一会话的同一附件若版本变更，先清理旧版本条目避免占满 LRU 配额或残留陈旧内容。
+  const staleKeys: string[] = [];
+  verbatimRuleDocCache.forEach((entry: VerbatimRuleDocCacheEntry, existingKey: string): void => {
+    if (entry.sessionId === sessionId && entry.fileId === file.id && existingKey !== key) {
+      staleKeys.push(existingKey);
+    }
+  });
+  for (let i = 0; i < staleKeys.length; i++) verbatimRuleDocCache.delete(staleKeys[i]);
+  if (verbatimRuleDocCache.has(key)) verbatimRuleDocCache.delete(key);
+  else if (verbatimRuleDocCache.size >= MAX_VERBATIM_DOC_CACHE_ENTRIES) {
+    for (const oldest of verbatimRuleDocCache.keys()) {
+      verbatimRuleDocCache.delete(oldest);
+      break;
+    }
+  }
+  verbatimRuleDocCache.set(key, {
+    sessionId: sessionId,
+    fileId: file.id,
+    archiveId: archiveId,
+    text: cleaned,
+    contentVersion: entryVersion,
+    reliable: reliable,
+  });
+}
+
+/** 按会话与可选附件标识主动失效规则原文缓存（在原件替换、水合恢复、删除或导入覆盖时调用）。 */
+export function invalidateNativeCompactionDocTextCache(sessionId?: string, fileId?: string): void {
+  if (!sessionId && !fileId) {
+    verbatimRuleDocCache.clear();
+    return;
+  }
+  const toDelete: string[] = [];
+  verbatimRuleDocCache.forEach((entry: VerbatimRuleDocCacheEntry, key: string): void => {
+    const matchSession = !sessionId || entry.sessionId === sessionId;
+    const matchFile = !fileId || entry.fileId === fileId || entry.archiveId === fileId;
+    if (matchSession && matchFile) toDelete.push(key);
+  });
+  for (let i = 0; i < toDelete.length; i++) verbatimRuleDocCache.delete(toDelete[i]);
+}
+
+export function clearNativeCompactionDocTextCache(): void {
+  verbatimRuleDocCache.clear();
+}
+
+function escapeXmlAttr(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function escapeContextMemoryClosingTag(value: string): string {
+  return value.replace(/<\/\s*context_memory\s*>/gi, '&lt;/context_memory&gt;');
+}
+
+function normalizeOralRuleLine(line: string): string {
+  return line.trim().replace(/^(?:[-*•]\s+|\d+[.)、]\s+)/, '').replace(/\s+/g, ' ').trim();
+}
+
+function deduplicateOralRuleSections(active: NativeResolvedCompaction[]): NativeResolvedCompaction[] {
+  if (active.length <= 1) return active;
+  const seen = new Set<string>();
+  const next: NativeResolvedCompaction[] = [];
+  // 从最新活跃段向旧段认领口头规则：相同规则只保留最新段中的首次表述，旧段副本移除；结果仍按时间顺序返回。
+  for (let index = active.length - 1; index >= 0; index--) {
+    const resolved = active[index];
+    const summary = resolved.span.summary;
+    if (!/(?:^|\n)###\s+0\./.test(summary)) {
+      next.push(resolved);
+      continue;
+    }
+    const lines = summary.split('\n');
+    const outLines: string[] = [];
+    let changed = false;
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^###\s+0\./.test(line.trim())) {
+        const heading = line;
+        i += 1;
+        const keptBody: string[] = [];
+        let hadContent = false;
+        while (i < lines.length && !/^###\s+/.test(lines[i].trim())) {
+          const bodyLine = lines[i];
+          const norm = normalizeOralRuleLine(bodyLine);
+          if (!norm) {
+            if (keptBody.length > 0 && keptBody[keptBody.length - 1] !== '') keptBody.push('');
+          } else {
+            hadContent = true;
+            if (seen.has(norm)) changed = true;
+            else {
+              seen.add(norm);
+              keptBody.push(bodyLine);
+            }
+          }
+          i += 1;
+        }
+        while (keptBody.length > 0 && keptBody[keptBody.length - 1] === '') keptBody.pop();
+        if (!hadContent) outLines.push(heading);
+        else if (keptBody.length > 0) {
+          outLines.push(heading);
+          for (const kept of keptBody) outLines.push(kept);
+        } else changed = true;
+        continue;
+      }
+      outLines.push(line);
+      i += 1;
+    }
+    if (!changed) {
+      next.push(resolved);
+      continue;
+    }
+    const nextSummary = outLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    const span = copyCompactionSpan(resolved.span);
+    span.summary = nextSummary;
+    next.push({ span: span, startRoundIndex: resolved.startRoundIndex, endRoundIndex: resolved.endRoundIndex });
+  }
+  next.reverse();
+  return next;
+}
+
+interface NativeRuleAnchorResolution {
+  anchored: Map<string, NativeAttachment>;
+  supersededIds: Set<string>;
+}
+
+function attachmentMatchesRuleTarget(file: NativeAttachment, target: string): boolean {
+  return file.id === target || attachmentDedupKey(file) === target || file.name === target;
+}
+
+/**
+ * 按时间顺序收集被 `rule_replace:<target>` 明确取代的旧规则附件 ID：
+ * 仅标记严格早于替换项（更早活跃段，或同段内更早轮次/文件序号）的具体文件，绝不误杀同内容的新版附件。
+ */
+function collectSupersededRuleFileIds(rounds: NativeContextRound[], active: NativeResolvedCompaction[]): Set<string> {
+  const superseded = new Set<string>();
+  const earlierFiles: NativeAttachment[] = [];
+  const markEarlier = (targetValue: string, currentId?: string): void => {
+    const target = targetValue.trim();
+    if (!target) return;
+    for (const earlier of earlierFiles) {
+      if (earlier.id !== currentId && attachmentMatchesRuleTarget(earlier, target)) superseded.add(earlier.id);
+    }
+  };
+  for (const resolved of active) {
+    const docTypes = resolved.span.docTypes;
+    const upper = Math.min(resolved.endRoundIndex, rounds.length - 1);
+    if (resolved.startRoundIndex > upper) continue;
+    // 正常分类结果按具体附件键映射；无法映射到本段附件的旧式替换值仍视为段首事件，兼容历史记忆。
+    const mappedReplaceValues = new Set<string>();
+    if (docTypes) {
+      for (let rIdx = resolved.startRoundIndex; rIdx <= upper; rIdx++) {
+        for (const file of rounds[rIdx].question.files ?? []) {
+          const cls = lookupNativeSpanDocType(docTypes, file);
+          if (cls && cls.startsWith('rule_replace:')) mappedReplaceValues.add(cls);
+        }
+      }
+      const keys = Object.keys(docTypes);
+      for (const key of keys) {
+        const cls = docTypes[key];
+        if (cls.startsWith('rule_replace:') && !mappedReplaceValues.has(cls)) {
+          markEarlier(cls.slice('rule_replace:'.length));
+        }
+      }
+    }
+    for (let rIdx = resolved.startRoundIndex; rIdx <= upper; rIdx++) {
+      for (const file of rounds[rIdx].question.files ?? []) {
+        if (docTypes) {
+          const cls = lookupNativeSpanDocType(docTypes, file);
+          if (cls && cls.startsWith('rule_replace:')) {
+            markEarlier(cls.slice('rule_replace:'.length), file.id);
+          }
+        }
+        earlierFiles.push(file);
+      }
+    }
+  }
+  return superseded;
+}
+
+function resolveActiveVerbatimRuleDocs(session: NativeConversation | undefined, rounds: NativeContextRound[],
+  active: NativeResolvedCompaction[], currentFiles: NativeAttachment[]): NativeRuleAnchorResolution {
+  const anchored = new Map<string, NativeAttachment>();
+  let anyTypes = false;
+  for (const item of active) {
+    if (item.span.docTypes && Object.keys(item.span.docTypes).length > 0) anyTypes = true;
+  }
+  if (!anyTypes) return { anchored: anchored, supersededIds: new Set<string>() };
+  const supersededIds = collectSupersededRuleFileIds(rounds, active);
+  const covered = new Array<boolean>(rounds.length);
+  for (let i = 0; i < rounds.length; i++) covered[i] = false;
+  for (const item of active) {
+    for (let i = item.startRoundIndex; i <= item.endRoundIndex && i < rounds.length; i++) covered[i] = true;
+  }
+  const explicitIds = new Set<string>();
+  const explicitKeys = new Set<string>();
+  for (const file of currentFiles) {
+    explicitIds.add(file.id);
+    explicitKeys.add(attachmentDedupKey(file));
+  }
+  for (let index = 0; index < rounds.length; index++) {
+    if (covered[index]) continue;
+    for (const file of rounds[index].question.files ?? []) {
+      explicitIds.add(file.id);
+      explicitKeys.add(attachmentDedupKey(file));
+    }
+  }
+  const candidates: NativeAttachment[] = [];
+  const candidateIds = new Set<string>();
+  for (const resolved of active) {
+    const docTypes = resolved.span.docTypes;
+    if (!docTypes) continue;
+    const upper = Math.min(resolved.endRoundIndex, rounds.length - 1);
+    for (let rIdx = resolved.startRoundIndex; rIdx <= upper; rIdx++) {
+      for (const file of rounds[rIdx].question.files ?? []) {
+        if (file.isImage || file.excludeFromMemory) continue;
+        if (explicitIds.has(file.id) || explicitKeys.has(attachmentDedupKey(file))) continue;
+        if (supersededIds.has(file.id)) continue;
+        const cls = lookupNativeSpanDocType(docTypes, file);
+        if (!cls) continue;
+        if (cls === 'rule_or_persona' || cls.startsWith('rule_replace:')) {
+          if (!candidateIds.has(file.id)) {
+            candidateIds.add(file.id);
+            candidates.push(file);
+          } else {
+            // 同一原件在更晚轮次再次出现时按最新出现时间参与预算排序。
+            const earlier = candidates.findIndex((item: NativeAttachment): boolean => item.id === file.id);
+            if (earlier >= 0) {
+              candidates.splice(earlier, 1);
+              candidates.push(file);
+            }
+          }
+        }
+      }
+    }
+  }
+  // 预算内优先保留最新规则：从最新候选向旧遍历，只完整纳入未超总额且可用的原文；输出保持时间顺序。
+  const selected = new Set<string>();
+  let selectedCount = 0;
+  let selectedChars = 0;
+  for (let i = candidates.length - 1; i >= 0 && selectedCount < MAX_VERBATIM_RULE_ANCHOR_DOCS; i--) {
+    const file = candidates[i];
+    const cached = verbatimRuleDocLookup(session, file);
+    if (!cached || !isEligibleNativeDocForClassification(file, cached)) continue;
+    if (selectedChars + cached.length > MAX_VERBATIM_RULE_ANCHOR_CHARS) continue;
+    selected.add(file.id);
+    selectedCount += 1;
+    selectedChars += cached.length;
+  }
+  for (const file of candidates) {
+    if (selected.has(file.id)) anchored.set(file.id, file);
+  }
+  return { anchored: anchored, supersededIds: supersededIds };
+}
+
+/** 静态规则原文重读回调：可返回带完整性标记的结果，测试或旧适配器也可直接返回字符串。 */
+export type NativeCompactionRuleDocReader =
+  (file: NativeAttachment) => Promise<NativeDocumentTextReadResult | string | null>;
+
+/** 静态规则原文版本探测回调：返回空串时视为缺少可靠版本标识并跳过跨次缓存复用。 */
+export type NativeCompactionRuleDocVersionResolver =
+  (file: NativeAttachment) => Promise<string>;
+
+/**
+ * 发送/投影前异步预热静态锚定缓存：只对活跃压缩跨度中带 `rule_or_persona` / `rule_replace` 分类且本地可读的规则文档补读完整原文。
+ * 冷启动进程内缓存为空时也能在首次投影前重建锚定；被截断、超限、读取失败或已由当前轮显式携带的文档不会写入伪原文缓存。
+ */
+export async function primeNativeCompactionRuleDocCache(
+  session: NativeConversation | undefined,
+  readAttachmentText: NativeCompactionRuleDocReader,
+  pathOverride?: NativeConversationMessage[],
+  currentFiles: NativeAttachment[] = [],
+  resolveContentVersion?: NativeCompactionRuleDocVersionResolver
+): Promise<void> {
+  if (!session) return;
+  const rawSpans = session.compactions;
+  if (!rawSpans || rawSpans.length === 0) return;
+  let anyRuleTypes = false;
+  for (const span of rawSpans) {
+    if (span.disabled === true || !span.docTypes) continue;
+    const classes = Object.keys(span.docTypes);
+    for (const key of classes) {
+      const cls = span.docTypes[key];
+      if (cls === 'rule_or_persona' || cls.startsWith('rule_replace:')) {
+        anyRuleTypes = true;
+        break;
+      }
+    }
+    if (anyRuleTypes) break;
+  }
+  if (!anyRuleTypes) return;
+  const path = pathOverride ?? visibleMessages(session);
+  const rounds = extractNativeContextRounds(session, path);
+  const rawActive = resolveActiveNativeCompactions(rounds, rawSpans);
+  if (rawActive.length === 0) return;
+  const active = deduplicateOralRuleSections(rawActive);
+  const supersededIds = collectSupersededRuleFileIds(rounds, active);
+  const covered = new Array<boolean>(rounds.length);
+  for (let i = 0; i < rounds.length; i++) covered[i] = false;
+  for (const item of active) {
+    for (let i = item.startRoundIndex; i <= item.endRoundIndex && i < rounds.length; i++) covered[i] = true;
+  }
+  const explicitIds = new Set<string>();
+  const explicitKeys = new Set<string>();
+  for (const file of currentFiles) {
+    explicitIds.add(file.id);
+    explicitKeys.add(attachmentDedupKey(file));
+  }
+  for (let index = 0; index < rounds.length; index++) {
+    if (covered[index]) continue;
+    for (const file of rounds[index].question.files ?? []) {
+      explicitIds.add(file.id);
+      explicitKeys.add(attachmentDedupKey(file));
+    }
+  }
+  for (const resolved of active) {
+    const docTypes = resolved.span.docTypes;
+    if (!docTypes) continue;
+    const upper = Math.min(resolved.endRoundIndex, rounds.length - 1);
+    for (let rIdx = resolved.startRoundIndex; rIdx <= upper; rIdx++) {
+      for (const file of rounds[rIdx].question.files ?? []) {
+        if (file.isImage || file.excludeFromMemory) continue;
+        if (explicitIds.has(file.id) || explicitKeys.has(attachmentDedupKey(file))) continue;
+        if (supersededIds.has(file.id)) continue;
+        const cls = lookupNativeSpanDocType(docTypes, file);
+        if (!cls || (cls !== 'rule_or_persona' && !cls.startsWith('rule_replace:'))) continue;
+        let liveVersion = '';
+        if (resolveContentVersion) {
+          try {
+            liveVersion = await resolveContentVersion(file);
+          } catch {
+            liveVersion = '';
+          }
+        } else if (!file.local) {
+          liveVersion = importedAttachmentContentVersion(session, file);
+        }
+        const cacheKey = verbatimRuleDocCacheKey(session, file);
+        const existing = verbatimRuleDocCache.get(cacheKey);
+        if (existing && existing.reliable && liveVersion && existing.contentVersion === liveVersion) continue;
+        try {
+          const result = await readAttachmentText(file);
+          let text = '';
+          let complete = false;
+          let resultVersion = '';
+          if (typeof result === 'string') {
+            text = result.trim();
+            complete = !!text && !hasNativeTruncationMarker(text);
+          } else if (result) {
+            text = (result.text ?? '').trim();
+            complete = result.complete === true;
+            resultVersion = result.contentVersion ?? '';
+          }
+          if (complete && text && isEligibleNativeDocForClassification(file, text)) {
+            cacheNativeCompactionDocText(session, file, text,
+              file.local ? (resultVersion || liveVersion) : (liveVersion || resultVersion));
+          } else {
+            invalidateNativeCompactionDocTextCache(session.id, file.id);
+          }
+        } catch {
+          // 单个规则原件缺失或读取失败时清理旧缓存并保留常规透传/摘要回退，不阻断发送。
+          invalidateNativeCompactionDocTextCache(session.id, file.id);
+        }
+      }
+    }
+  }
+}
+
+function anchorBody(session: NativeConversation | undefined, anchored: Map<string, NativeAttachment>): string {
+  const parts: string[] = [];
+  anchored.forEach((file: NativeAttachment): void => {
+    const text = verbatimRuleDocLookup(session, file) ?? '';
+    if (text.trim()) parts.push(`【《${file.name}》原文】\n${text.trim()}`);
+  });
+  return parts.join('\n\n');
+}
+
+/**
+ * 将会话历史投影为模型请求输入序列：生效压缩区间替换为 `compaction` 节点（含随附附件），其余未覆盖轮次保留为 `round` 节点。
+ * 未失效规则原文由代码挂到顶部静态锚定块，口头 `### 0.` 只在投影副本上去重。
+ */
 export function projectNativeContextItems(session: NativeConversation | undefined,
-  pathOverride?: NativeConversationMessage[]): NativeProjectedContextItem[] {
-  const rounds = extractNativeContextRounds(session, pathOverride);
-  const active = resolveActiveNativeCompactions(rounds, session?.compactions);
+  pathOverride?: NativeConversationMessage[], currentFiles: NativeAttachment[] = [],
+  openingGreeting?: NativeConversationMessage): NativeProjectedContextItem[] {
+  const rounds = extractNativeContextRounds(session, pathOverride, openingGreeting);
+  const rawActive = resolveActiveNativeCompactions(rounds, session?.compactions);
+  const active = deduplicateOralRuleSections(rawActive);
   if (active.length === 0) {
     return rounds.map((round: NativeContextRound): NativeProjectedContextItem => ({
       kind: 'round',
       round: round,
     }));
   }
-  const carriedBySpanIdx = selectCarriedNativeAttachmentsBySpan(rounds, active);
+  const ruleResolution = resolveActiveVerbatimRuleDocs(session, rounds, active, currentFiles);
+  const anchored = ruleResolution.anchored;
+  const anchoredIds = new Set<string>();
+  anchored.forEach((_file: NativeAttachment, id: string): void => { anchoredIds.add(id); });
+  const carriedFiles = currentFiles.slice();
+  if (anchoredIds.size > 0) {
+    for (const id of anchoredIds) {
+      const file = anchored.get(id);
+      if (file) carriedFiles.push(file);
+    }
+  }
+  const carriedBySpanIdx = selectCarriedNativeAttachmentsBySpan(rounds, active, carriedFiles,
+    ruleResolution.supersededIds);
   const byStart = new Map<number, ProjectedSpanHit>();
   for (let sIdx = 0; sIdx < active.length; sIdx++) {
     byStart.set(active[sIdx].startRoundIndex, { resolved: active[sIdx], spanIndex: sIdx });
   }
   const projected: NativeProjectedContextItem[] = [];
+  const anchor = anchorBody(session, anchored);
+  if (anchor && active.length > 0) {
+    const first = active[0].span;
+    const tokens = estimateNativeTextTokens(anchor);
+    projected.push({
+      kind: 'compaction',
+      span: {
+        id: 'rule-anchor-' + first.id,
+        startMessageId: first.startMessageId,
+        endMessageId: first.endMessageId,
+        coveredRounds: 0,
+        originalTokensEstimate: tokens,
+        summaryTokensEstimate: tokens,
+        title: '全局规则与设定原文锚定',
+        summary: anchor,
+        createdAt: first.createdAt,
+        updatedAt: first.updatedAt,
+        source: first.source,
+      },
+    });
+  }
   let i = 0;
   while (i < rounds.length) {
     const hit = byStart.get(i);
     if (hit) {
       const carried = carriedBySpanIdx.get(hit.spanIndex);
-      projected.push({
-        kind: 'compaction',
-        span: hit.resolved.span,
-        carriedFiles: carried && carried.length > 0 ? carried : undefined,
-      });
+      // 去重后既无正文也无随附附件时仅跳过该记忆节点，仍越过其覆盖区间，绝不把已压缩旧轮次重新投影为原文。
+      if (hit.resolved.span.summary.trim() || (carried && carried.length > 0)) {
+        projected.push({
+          kind: 'compaction',
+          span: hit.resolved.span,
+          carriedFiles: carried && carried.length > 0 ? carried : undefined,
+        });
+      }
       i = hit.resolved.endRoundIndex + 1;
     } else {
       projected.push({ kind: 'round', round: rounds[i] });
@@ -632,24 +1289,28 @@ export function projectNativeContextItems(session: NativeConversation | undefine
   return projected;
 }
 
+/** 将单个压缩跨度及随附附件列表包装为标准 `<context_memory>` 用户消息与助手确认应答对。 */
 export function toNativeCompactionMessagePair(
   span: NativeCompactionSpan,
   carriedFiles?: NativeAttachment[]
 ): NativeCompactionMessagePair {
-  const trimmed = span.summary.trim();
+  const trimmed = escapeContextMemoryClosingTag(span.summary.trim());
+  const safeTitle = escapeXmlAttr(span.title);
+  const isRuleAnchor = span.title === '全局规则与设定原文锚定' && span.coveredRounds === 0;
   let footer = '以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。';
-  if (carriedFiles && carriedFiles.length > 0) {
+  if (isRuleAnchor) {
+    footer = '以上是对话全程生效的全局规则与设定原文，请严格逐条遵循其中的人设、世界观、格式与禁忌要求。';
+  } else if (carriedFiles && carriedFiles.length > 0) {
     const names: string[] = [];
     for (const f of carriedFiles) {
       names.push(f.name);
     }
     footer = `以上是此前已整理的对话记忆，并随本段原样保留了此前发送的规则/参考附件（${names.join('、')}）。请严格遵循记忆与附件中的格式规范、字数/篇幅要求、设定、禁忌与上下文状态，自然承接后续对话。`;
   }
-  const userText =
-    `<context_memory title="${span.title}" rounds="${span.coveredRounds}">\n` +
-    `${trimmed}\n` +
-    `</context_memory>\n` +
-    footer;
+  const openTag = isRuleAnchor
+    ? `<context_memory title="${safeTitle}">`
+    : `<context_memory title="${safeTitle}" rounds="${span.coveredRounds}">`;
+  const userText = openTag + '\n' + trimmed + '\n</context_memory>\n' + footer;
   const assistantText = '已载入此前记忆，我将保持上下文与设定连贯继续。';
   return { userText: userText, assistantText: assistantText };
 }
@@ -698,6 +1359,7 @@ function recentPreviousSummaries(active: NativeResolvedCompaction[], beforeRound
   return kept;
 }
 
+/** 获取指定轮次之前最多 `MAX_PREVIOUS_SUMMARIES_IN_PROMPT` 段前序记忆（保留首段锚点 + 最近尾段），用于增量摘要防重复。 */
 export function resolveNativeRecentPreviousSummaries(
   session: NativeConversation | undefined,
   beforeRoundIndex: number,
@@ -712,10 +1374,14 @@ export function resolveNativeRecentPreviousSummaries(
   return recentPreviousSummaries(active, beforeRoundIndex);
 }
 
+/**
+ * 全面统计给定会话分支的轮次分布、已压缩/未压缩 Token、最新服务端真实 Usage 对齐关系、窗口压力及手动/自动压缩触发条件。
+ */
 export function inspectNativeContextStats(session: NativeConversation | undefined,
-  pathOverride?: NativeConversationMessage[]): NativeContextStats {
+  pathOverride?: NativeConversationMessage[], openingGreeting?: NativeConversationMessage): NativeContextStats {
   if (!session) return emptyNativeContextStats();
-  const rounds = extractNativeContextRounds(session, pathOverride);
+  const path = pathOverride ?? visibleMessages(session);
+  const rounds = extractNativeContextRounds(session, path, openingGreeting);
   const active = resolveActiveNativeCompactions(rounds, session.compactions);
   const disabled = resolveDisabledNativeCompactions(rounds, session.compactions);
 
@@ -744,29 +1410,49 @@ export function inspectNativeContextStats(session: NativeConversation | undefine
     }
   }
 
-  const estimatedProjectedTokens = summaryTokens + uncompactedTokens;
+  const dedupedActive = deduplicateOralRuleSections(active);
+  const anchoredRuleTokens = estimateNativeTextTokens(
+    anchorBody(session, resolveActiveVerbatimRuleDocs(session, rounds, dedupedActive, []).anchored));
+  const estimatedProjectedTokens = summaryTokens + anchoredRuleTokens + uncompactedTokens;
   let compactionCutoffTs = latestCompactionTs;
   if (session.compactionsUpdatedAt !== undefined && session.compactionsUpdatedAt > compactionCutoffTs) {
     compactionCutoffTs = session.compactionsUpdatedAt;
   }
 
+  const inputOf = (message: NativeConversationMessage): number =>
+    message.usage?.lastRequestInputTokens ?? message.usage?.inputTokens ?? 0;
+  const currentProjection = (message: NativeConversationMessage): boolean => {
+    // An automatic compaction can complete after the pending reply was created but
+    // before its request was assembled. Only older messages need the timestamp fallback.
+    const revision = message.usage?.requestCompactionsUpdatedAt;
+    return revision !== undefined ? revision === (session.compactionsUpdatedAt ?? 0) :
+      compactionCutoffTs <= 0 || message.createdAt > compactionCutoffTs;
+  };
+
+  // A provider can report actual usage even when its answer was refused or interrupted.
+  // Show the latest report on this branch; leave routing based on usable history only.
+  let latestRequestInputTokens: number | undefined = undefined;
+  let latestRequestPredatesCompaction = false;
+  for (let i = path.length - 1; i >= 0; i--) {
+    if (path[i].role !== 'assistant' || inputOf(path[i]) <= 0) continue;
+    latestRequestInputTokens = inputOf(path[i]);
+    latestRequestPredatesCompaction = !currentProjection(path[i]);
+    break;
+  }
   let latestUsageInput: number | undefined = undefined;
   for (let i = rounds.length - 1; i >= 0; i--) {
     const reply = rounds[i].reply;
-    const tokens = reply.usage?.inputTokens ?? 0;
-    if (tokens > 0) {
-      const newerThanMutation = compactionCutoffTs <= 0 || reply.createdAt > compactionCutoffTs;
-      const consistentWithProjection = estimatedProjectedTokens === 0 ||
-        tokens >= estimatedProjectedTokens * STALE_USAGE_RATIO_THRESHOLD;
-      if (newerThanMutation && consistentWithProjection) {
-        latestUsageInput = tokens;
-      }
-      break;
-    }
+    const tokens = inputOf(reply);
+    if (tokens <= 0) continue;
+    const consistentWithProjection = estimatedProjectedTokens === 0 ||
+      tokens >= estimatedProjectedTokens * STALE_USAGE_RATIO_THRESHOLD;
+    if (currentProjection(reply) && consistentWithProjection) latestUsageInput = tokens;
+    break;
   }
 
   const effectiveTokens = latestUsageInput ?? estimatedProjectedTokens;
-  const pressure = Math.min(1.0, effectiveTokens / DISPLAY_CONTEXT_WINDOW_TOKENS);
+  const pressure = Math.min(1.0, estimatedProjectedTokens / DISPLAY_CONTEXT_WINDOW_TOKENS);
+  const retainedTailRounds = active.length > 0 ? rounds.length - active[active.length - 1].endRoundIndex - 1 : rounds.length;
 
   const tailKeep = manualTailKeep(uncompactedCount);
   const protectedStart = Math.max(0, rounds.length - tailKeep);
@@ -799,6 +1485,10 @@ export function inspectNativeContextStats(session: NativeConversation | undefine
     uncompactedTokens: uncompactedTokens,
     effectiveTokens: effectiveTokens,
     estimatedProjectedTokens: estimatedProjectedTokens,
+    latestRequestInputTokens: latestRequestInputTokens,
+    latestRequestPredatesCompaction: latestRequestPredatesCompaction,
+    retainedTailRounds: retainedTailRounds,
+    uncoveredGapRounds: uncompactedCount - retainedTailRounds,
     pressure: pressure,
     canManualCompact: canManualCompact,
     shouldAutoCompact: shouldAutoCompact,
@@ -822,7 +1512,8 @@ function capCompactionSlice(slice: NativeContextRound[], maxRounds: number, maxT
 
 function buildTarget(rawSlice: NativeContextRound[], startOffset: number, previousSummaries: NativeCompactionSpan[],
   maxRounds: number = MAX_COMPACT_ROUNDS_PER_SPAN, maxTokens: number = MAX_COMPACT_TOKENS_PER_SPAN,
-  sessionRounds?: NativeContextRound[], activeCompactions?: NativeResolvedCompaction[]): NativeCompactionTarget {
+  sessionRounds?: NativeContextRound[], activeCompactions?: NativeResolvedCompaction[],
+  sessionId?: string): NativeCompactionTarget {
   const slice = capCompactionSlice(rawSlice, maxRounds, maxTokens);
   const startRoundNumber = startOffset + 1;
   const endRoundNumber = startOffset + slice.length;
@@ -835,6 +1526,7 @@ function buildTarget(rawSlice: NativeContextRound[], startOffset: number, previo
     ? `第 ${startRoundNumber}–${endRoundNumber} 轮剧情记忆`
     : `第 ${startRoundNumber}–${endRoundNumber} 轮对话记忆`;
   return {
+    sessionId: sessionId,
     rounds: slice,
     startMessageId: slice[0].question.id,
     endMessageId: slice[slice.length - 1].reply.id,
@@ -847,16 +1539,20 @@ function buildTarget(rawSlice: NativeContextRound[], startOffset: number, previo
   };
 }
 
-export function selectAutoNativeCompactionTarget(session: NativeConversation | undefined): NativeCompactionTarget | null {
-  const targets = selectAutoNativeCompactionTargets(session);
+/** 选择单次自动压缩的首个待处理分块目标（无需自动压缩时返回 `null`）。 */
+export function selectAutoNativeCompactionTarget(session: NativeConversation | undefined,
+  openingGreeting?: NativeConversationMessage): NativeCompactionTarget | null {
+  const targets = selectAutoNativeCompactionTargets(session, openingGreeting);
   return targets.length > 0 ? targets[0] : null;
 }
 
-export function selectAutoNativeCompactionTargets(session: NativeConversation | undefined): NativeCompactionTarget[] {
+/** 计算使会话回到自动压缩阈值以下所需的最小连续自动压缩分块目标列表。 */
+export function selectAutoNativeCompactionTargets(session: NativeConversation | undefined,
+  openingGreeting?: NativeConversationMessage): NativeCompactionTarget[] {
   if (!session) return [];
-  const stats = inspectNativeContextStats(session);
+  const stats = inspectNativeContextStats(session, undefined, openingGreeting);
   if (!stats.shouldAutoCompact) return [];
-  const rounds = extractNativeContextRounds(session);
+  const rounds = extractNativeContextRounds(session, undefined, openingGreeting);
   const active = stats.activeCompactions;
   const protectedStart = Math.max(0, rounds.length - PROTECTED_TAIL_ROUNDS);
   const ranges = collectUncoveredRanges(rounds.length, active, protectedStart)
@@ -882,7 +1578,8 @@ export function selectAutoNativeCompactionTargets(session: NativeConversation | 
         MAX_COMPACT_ROUNDS_PER_SPAN,
         MAX_COMPACT_TOKENS_PER_SPAN,
         rounds,
-        active
+        active,
+        session.id
       );
       const leftover = remaining.length - target.rounds.length;
       if (leftover === 1 && target.rounds.length > MANUAL_MIN_COMPACTABLE_ROUNDS) {
@@ -893,7 +1590,8 @@ export function selectAutoNativeCompactionTargets(session: NativeConversation | 
           target.rounds.length - 1,
           MAX_COMPACT_TOKENS_PER_SPAN,
           rounds,
-          active
+          active,
+          session.id
         );
       }
       targets.push(target);
@@ -911,9 +1609,11 @@ export function selectAutoNativeCompactionTargets(session: NativeConversation | 
   return targets;
 }
 
-export function selectBatchNativeCompactionTargets(session: NativeConversation | undefined): NativeCompactionTarget[] {
+/** 为用户手动一键整理记忆构建覆盖所有可压缩区间的批量分块目标列表（含短尾块均衡重切分）。 */
+export function selectBatchNativeCompactionTargets(session: NativeConversation | undefined,
+  openingGreeting?: NativeConversationMessage): NativeCompactionTarget[] {
   if (!session) return [];
-  const rounds = extractNativeContextRounds(session);
+  const rounds = extractNativeContextRounds(session, undefined, openingGreeting);
   const active = resolveActiveNativeCompactions(rounds, session.compactions);
   let coveredCount = 0;
   for (const item of active) {
@@ -941,19 +1641,25 @@ export function selectBatchNativeCompactionTargets(session: NativeConversation |
         BATCH_MAX_ROUNDS_PER_SPAN,
         BATCH_MAX_TOKENS_PER_SPAN,
         rounds,
-        active
+        active,
+        session.id
       );
       const leftover = remaining.length - target.rounds.length;
-      if (leftover === 1 && target.rounds.length > MANUAL_MIN_COMPACTABLE_ROUNDS) {
-        target = buildTarget(
-          remaining.slice(0, target.rounds.length - 1),
-          chunkStart,
-          recentPreviousSummaries(active, chunkStart),
-          target.rounds.length - 1,
-          BATCH_MAX_TOKENS_PER_SPAN,
-          rounds,
-          active
-        );
+      // Do not create a two-turn summary whose wrapper is larger than the
+      // original. Rebalance only short final tails, retaining both token caps.
+      if (leftover > 0 && leftover < AUTO_EMERGENCY_MIN_COMPACTABLE_ROUNDS &&
+        target.rounds.length >= AUTO_EMERGENCY_MIN_COMPACTABLE_ROUNDS) {
+        const firstCount = Math.ceil(remaining.length / 2);
+        const right = remaining.slice(firstCount);
+        if (capCompactionSlice(right, BATCH_MAX_ROUNDS_PER_SPAN, BATCH_MAX_TOKENS_PER_SPAN).length === right.length) {
+          target = buildTarget(remaining.slice(0, firstCount), chunkStart, recentPreviousSummaries(active, chunkStart),
+            firstCount, BATCH_MAX_TOKENS_PER_SPAN, rounds, active, session.id);
+        }
+      }
+      if (remaining.length - target.rounds.length === 1 && target.rounds.length > MANUAL_MIN_COMPACTABLE_ROUNDS) {
+        const firstCount = target.rounds.length - 1;
+        target = buildTarget(remaining.slice(0, firstCount), chunkStart, recentPreviousSummaries(active, chunkStart),
+          firstCount, BATCH_MAX_TOKENS_PER_SPAN, rounds, active, session.id);
       }
       targets.push(target);
       cursor += target.rounds.length;
@@ -962,6 +1668,7 @@ export function selectBatchNativeCompactionTargets(session: NativeConversation |
   return targets;
 }
 
+/** 当分块摘要请求遭遇输入超限（HTTP 413 等）时，将分块按轮次中点二分拆分为左右两个子目标。 */
 export function splitNativeCompactionTarget(target: NativeCompactionTarget): NativeCompactionSplitPair | null {
   if (target.rounds.length < MANUAL_MIN_COMPACTABLE_ROUNDS * 2) return null;
   const mid = Math.floor(target.rounds.length / 2);
@@ -971,22 +1678,36 @@ export function splitNativeCompactionTarget(target: NativeCompactionTarget): Nat
     startOffset,
     target.previousSummaries,
     mid,
-    Number.MAX_SAFE_INTEGER
+    Number.MAX_SAFE_INTEGER,
+    undefined,
+    undefined,
+    target.sessionId
   );
   const right = buildTarget(
     target.rounds.slice(mid),
     startOffset + mid,
-    [],
+    target.previousSummaries.slice(),
     target.rounds.length - mid,
-    Number.MAX_SAFE_INTEGER
+    Number.MAX_SAFE_INTEGER,
+    undefined,
+    undefined,
+    target.sessionId
   );
+  for (const half of [left, right]) {
+    half.strippedPreviousSummaries = target.strippedPreviousSummaries;
+    half.scene = target.scene;
+    half.title = '第 ' + half.startRoundNumber + '–' + half.endRoundNumber +
+      (target.scene === 'creative' ? ' 轮剧情记忆' : ' 轮对话记忆');
+  }
   return { left: left, right: right };
 }
 
+/** 返回对应会话场景（创作剧情 / 通用协作）的压缩系统提示词。 */
 export function systemPromptForCompactionScene(scene: NativeConversationScene): string {
   return scene === 'creative' ? SYSTEM_PROMPT_CREATIVE : SYSTEM_PROMPT_GENERAL;
 }
 
+/** 将待压缩分块的前序参考记忆、逐轮对话原文、提取出的附件文档摘录及结构化输出指令拼装为模型用户提示词。 */
 export function formatTranscriptForNativeCompaction(
   target: NativeCompactionTarget,
   extractedFileTexts?: Map<string, string>
@@ -1001,6 +1722,7 @@ export function formatTranscriptForNativeCompaction(
   }
   const isOpeningBlock = target.startRoundNumber === 1;
   let remainingAttachmentBudget = MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK;
+  const docClassifyItems = new Map<string, string>();
   const roundParts: string[] = [];
   for (let idx = 0; idx < target.rounds.length; idx++) {
     const round = target.rounds[idx];
@@ -1009,20 +1731,24 @@ export function formatTranscriptForNativeCompaction(
     const attachmentNotes: string[] = [];
     const files = round.question.files ?? [];
     for (const file of files) {
+      if (file.excludeFromMemory) continue;
       if (!file.isImage && extractedFileTexts && remainingAttachmentBudget > 256) {
         const extracted = extractedFileTexts.get(file.id)?.trim() ?? '';
         if (extracted) {
+          if (isEligibleNativeDocForClassification(file, extracted) && !docClassifyItems.has(file.id)) {
+            docClassifyItems.set(file.id, file.name);
+          }
           const cap = Math.min(MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE, remainingAttachmentBudget);
-          const clamped = extracted.length <= cap ? extracted : `${extracted.slice(0, cap)}\n...[已截断]`;
+          const clamped = boundedNativeExcerpt(extracted, cap);
           remainingAttachmentBudget = Math.max(0, remainingAttachmentBudget - clamped.length);
           attachmentNotes.push(`【附带文档：《${file.name}》内容】\n${clamped}`);
           continue;
         }
       }
       if (file.isImage) {
-        attachmentNotes.push(`【附带图片：《${file.name}》（原图已随记忆保留，请结合对话记录其中提及的规则或要点）】`);
+        attachmentNotes.push(`【附带图片：《${file.name}》（本次整理未读取图片，只记录对话中明确写出的规则或要点）】`);
       } else {
-        attachmentNotes.push(`【附带文档：《${file.name}》（原文件已随记忆保留，请结合对话记录其中提及的规则或要点）】`);
+        attachmentNotes.push(`【附带文档：《${file.name}》（本次整理未读取正文，只记录对话中明确写出的规则或要点）】`);
       }
     }
     const userBlocks: string[] = [];
@@ -1034,13 +1760,41 @@ export function formatTranscriptForNativeCompaction(
   }
   sections.push(`【本次需要整理的对话片段（第 ${target.startRoundNumber}–${target.endRoundNumber} 轮）】\n${roundParts.join('\n\n')}`);
 
+  if (docClassifyItems.size > 0) {
+    const prevRuleKeys: string[] = [];
+    for (const prev of target.previousSummaries) {
+      const types = prev.docTypes;
+      if (!types) continue;
+      const keys = Object.keys(types);
+      for (const key of keys) {
+        const value = types[key];
+        if ((value === 'rule_or_persona' || value.startsWith('rule_replace:')) && prevRuleKeys.indexOf(key) < 0) {
+          prevRuleKeys.push(key);
+        }
+      }
+    }
+    const lines: string[] = [];
+    docClassifyItems.forEach((name: string, key: string): void => {
+      lines.push(`- "${key}": 《${name}》`);
+    });
+    const replaceHint = prevRuleKeys.length > 0
+      ? `；若某新规则文档明确取代此前规则文档（已有键：${prevRuleKeys.join(', ')}），填 "rule_replace:<oldKey>"`
+      : '；若明确取代本段内更早的同职责规则文档，填 "rule_replace:<oldKey>"';
+    sections.push(
+      '【附带文本文档角色判定（必须在输出的第 1 行单独输出紧凑单行 JSON，不加代码块围栏，第 2 行起输出记忆正文）】\n' +
+      `待判定文档键列表：\n${lines.join('\n')}\n` +
+      '请在第 1 行输出：{"doc_types": {"<key>": "rule_or_persona|rule_replace:<oldKey>|reference|one_off"}}\n' +
+      `判定标准：全程生效的人设卡/世界观/格式与写作规则填 "rule_or_persona"${replaceHint}；后续仍需查阅的参考资料填 "reference"；仅单轮一次性处理的素材填 "one_off"。`
+    );
+  }
+
   if (target.scene === 'creative') {
     const anchorHint = isOpeningBlock
       ? '（完整提炼角色性格、称呼、口癖、文风要求与世界观规则）'
       : '（仅记录本段新增或变更的设定）';
     sections.push(
       '请按以下结构输出整理后的记忆档案（无内容的条目可省略）：\n' +
-      '### 0. 硬性格式、篇幅与写作约束（逐条原样保留对话及附件中的对话格式、环境描写、字数/次数限制、视角与禁忌，无论首段或中途补发均禁止省略或改写）\n- ...\n' +
+      '### 0. 明确约束与创作意图（格式、字数、视角与禁忌原样保留。用短段落记录叙述口吻、氛围、情绪和节奏，不把偏好扩写为规则）\n- ...\n' +
       `### 1. 核心设定与人设锚点${anchorHint}\n- ...\n` +
       '### 2. 剧情脉络\n- ...\n' +
       '### 3. 人物状态与关系变化\n- 角色名：当前位置 / 状态 / 关系变化 / 秘密\n' +
@@ -1055,7 +1809,7 @@ export function formatTranscriptForNativeCompaction(
       : '（仅记录本段新增或变更的要求）';
     sections.push(
       '请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：\n' +
-      '### 0. 硬性格式、输出规范与约束（逐条原样保留对话及附件中的格式模板、字数/次数限制与禁止项，无论首段或中途补发均禁止省略或改写）\n- ...\n' +
+      '### 0. 明确约束（原样保留格式模板、字数、次数和禁止项，仅在确有要求时填写，区分建议和强制要求）\n- ...\n' +
       `### 1. 核心目标与约束偏好${goalHint}\n- ...\n` +
       '### 2. 已确认的结论与关键事实\n- ...\n' +
       '### 3. 重要细节（数据 / 专有名词 / 路径 / 决策依据）\n- ...\n' +
@@ -1067,11 +1821,48 @@ export function formatTranscriptForNativeCompaction(
   return sections.join('\n\n');
 }
 
+function stripLeadingDocTypesJson(trimmed: string): ParsedSummaryKeywords {
+  let rest = trimmed;
+  let candidate = '';
+  const fenced = /^```(?:json)?\s*\r?\n(\{[^\r\n]*"doc_types"[^\r\n]*\})\r?\n```\s*(?:\r?\n|$)/i.exec(rest);
+  if (fenced && fenced[1]) {
+    candidate = fenced[1].trim();
+    rest = rest.slice(fenced[0].length).trim();
+  } else {
+    const newlineIdx = rest.indexOf('\n');
+    const firstLine = (newlineIdx >= 0 ? rest.slice(0, newlineIdx) : rest).trim().replace(/^`+|`+$/g, '').trim();
+    if (firstLine.startsWith('{') && firstLine.endsWith('}') && firstLine.indexOf('"doc_types"') >= 0) {
+      candidate = firstLine;
+      rest = newlineIdx >= 0 ? rest.slice(newlineIdx + 1).trim() : '';
+    }
+  }
+  if (!candidate) return { summary: trimmed, keywords: [] };
+  try {
+    const parsed = JSON.parse(candidate) as Record<string, Object>;
+    const rawMap = parsed['doc_types'];
+    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return { summary: trimmed, keywords: [] };
+    const docTypes: Record<string, string> = {};
+    const keys = Object.keys(rawMap as Record<string, Object>);
+    for (const key of keys) {
+      const cleanKey = key.trim();
+      const value = (rawMap as Record<string, Object>)[key];
+      const cleanVal = typeof value === 'string' ? value.trim() : '';
+      if (cleanKey && cleanKey.length <= 256 && VALID_DOC_CLASSIFICATION.test(cleanVal)) docTypes[cleanKey] = cleanVal;
+    }
+    if (Object.keys(docTypes).length === 0) return { summary: rest, keywords: [] };
+    return { summary: rest, keywords: [], docTypes: docTypes };
+  } catch {
+    return { summary: trimmed, keywords: [] };
+  }
+}
+
+/** 从模型输出剥离首行 doc_types JSON，并解析末尾 `<!-- KEYWORDS: ... -->`。 */
 export function parseNativeSummaryAndKeywords(raw: string): ParsedSummaryKeywords {
-  const trimmed = raw.trim();
+  const stripped = stripLeadingDocTypesJson(raw.trim());
+  const trimmed = stripped.summary;
   const match = KEYWORDS_LINE_REGEX.exec(trimmed);
   if (!match || match.length < 2) {
-    return { summary: trimmed, keywords: [] };
+    return { summary: trimmed, keywords: [], docTypes: stripped.docTypes };
   }
   const summary = trimmed.slice(0, match.index).trim();
   const rawKeywords = match[1];
@@ -1085,7 +1876,7 @@ export function parseNativeSummaryAndKeywords(raw: string): ParsedSummaryKeyword
       keywords.push(item);
     }
   }
-  return { summary: summary ? summary : trimmed, keywords: keywords };
+  return { summary: summary, keywords: keywords, docTypes: stripped.docTypes };
 }
 
 function truncateForHandoff(text: string, maxChars: number): string {
@@ -1096,10 +1887,16 @@ function truncateForHandoff(text: string, maxChars: number): string {
   return `${cleaned.slice(0, headLen)}\n…（中间省略）…\n${cleaned.slice(cleaned.length - tailLen)}`;
 }
 
-export function buildNativeSessionHandoffText(session: NativeConversation | undefined): string {
+/**
+ * 构建“携带记忆开启新对话”的交接提示词（Handoff Text），在 `MAX_HANDOFF_CHARS` 预算内组合首尾阶段记忆与近期未压缩原文。
+ */
+export function buildNativeSessionHandoffText(session: NativeConversation | undefined,
+  openingGreeting?: NativeConversationMessage): string {
   if (!session) return '';
-  const rounds = extractNativeContextRounds(session);
-  const active = resolveActiveNativeCompactions(rounds, session.compactions);
+  const rounds = extractNativeContextRounds(session, undefined, openingGreeting);
+  const rawActive = resolveActiveNativeCompactions(rounds, session.compactions);
+  // FL-28：交接文本与投影保持一致——口头 `### 0.` 规则先去重，避免多跨度重复规则耗光交接预算。
+  const active = deduplicateOralRuleSections(rawActive);
   if (rounds.length === 0 && active.length === 0) return '';
 
   const tailSample = rounds.length > 6 ? rounds.slice(rounds.length - 6) : rounds;
@@ -1110,6 +1907,15 @@ export function buildNativeSessionHandoffText(session: NativeConversation | unde
 
   const sections: string[] = [intro];
   let remainingBudget = MAX_HANDOFF_CHARS - intro.length;
+
+  // FL-28：优先注入活跃压缩跨度已锚定的静态规则/人设原文文档（`rule_or_persona` / `rule_replace`），
+  // 使新会话继承的不仅是模型摘要，还有逐条生效的规则原文；被替换或超出锚定预算的旧规则不会混入。
+  const anchoredRuleText = anchorBody(session, resolveActiveVerbatimRuleDocs(session, rounds, active, []).anchored);
+  if (anchoredRuleText) {
+    const ruleSection = `## 全局规则与设定原文锚定\n${anchoredRuleText}`;
+    sections.push(ruleSection);
+    remainingBudget -= ruleSection.length + 2;
+  }
 
   const coveredSet = new Set<number>();
   for (const item of active) {
@@ -1188,244 +1994,124 @@ export function buildNativeSessionHandoffText(session: NativeConversation | unde
   return sections.join('\n\n');
 }
 
-function sampleQueryForRecall(text: string): string {
-  if (text.length <= MAX_RECALL_QUERY_SAMPLE_CHARS) return text;
-  const headCount = 500;
-  const tailCount = MAX_RECALL_QUERY_SAMPLE_CHARS - headCount;
-  return `${text.slice(0, headCount)}\n${text.slice(text.length - tailCount)}`;
-}
-
-function extractRecallTerms(rawText: string): string[] {
-  const text = sampleQueryForRecall(rawText);
-  const seen = new Set<string>();
-  const ordered: string[] = [];
-  const insert = (term: string): void => {
-    if (ordered.length >= MAX_RECALL_TERMS) return;
-    if (!seen.has(term)) {
-      seen.add(term);
-      ordered.push(term);
-    }
-  };
-
-  QUOTED_TERM_REGEX.lastIndex = 0;
-  let quoted = QUOTED_TERM_REGEX.exec(text);
-  while (quoted !== null && ordered.length < MAX_RECALL_TERMS) {
-    const phrase = (quoted[1] ?? '').trim();
-    if (phrase && !RECALL_STOP_WORDS.has(phrase)) {
-      insert(phrase);
-    }
-    quoted = QUOTED_TERM_REGEX.exec(text);
-  }
-
-  ASCII_TERM_REGEX.lastIndex = 0;
-  let ascii = ASCII_TERM_REGEX.exec(text);
-  while (ascii !== null && ordered.length < MAX_RECALL_TERMS) {
-    insert(ascii[0].toLowerCase());
-    ascii = ASCII_TERM_REGEX.exec(text);
-  }
-
-  CJK_SEGMENT_REGEX.lastIndex = 0;
-  let cjk = CJK_SEGMENT_REGEX.exec(text);
-  while (cjk !== null && ordered.length < MAX_RECALL_TERMS) {
-    const seg = cjk[0];
-    const lengths: number[] = [3, 2];
-    for (const n of lengths) {
-      if (seg.length < n) continue;
-      for (let i = 0; i <= seg.length - n; i++) {
-        if (ordered.length >= MAX_RECALL_TERMS) break;
-        const gram = seg.slice(i, i + n);
-        if (!RECALL_STOP_WORDS.has(gram)) {
-          insert(gram);
-        }
-      }
-    }
-    cjk = CJK_SEGMENT_REGEX.exec(text);
-  }
-
-  return ordered;
-}
-
-function cropAroundHit(text: string, lowerTerms: string[], maxLen: number): string {
-  if (text.length <= maxLen) return text;
-  const lower = text.toLowerCase();
-  let earliestHit = -1;
-  for (const term of lowerTerms) {
-    const pos = lower.indexOf(term);
-    if (pos >= 0 && (earliestHit === -1 || pos < earliestHit)) {
-      earliestHit = pos;
-    }
-  }
-  if (earliestHit <= Math.floor(maxLen / 2)) {
-    return text.slice(0, maxLen);
-  }
-  const start = Math.min(text.length - maxLen, Math.max(0, earliestHit - Math.floor(maxLen / 3)));
-  return (start > 0 ? '…' : '') + text.slice(start, start + maxLen);
-}
-
-function extractFocusedSnippet(text: string, terms: string[], maxLen: number = 700): string {
-  const trimmed = text.trim();
-  if (trimmed.length <= maxLen) return trimmed;
-  const lowerTerms = terms.map((t: string): string => t.toLowerCase());
-  const paras = trimmed.split(/\r?\n+/).filter((p: string): boolean => p.length > 0);
-  if (paras.length <= 1) return cropAroundHit(trimmed, lowerTerms, maxLen);
-  let bestIdx = paras.length - 1;
-  let bestHits = -1;
-  for (let i = 0; i < paras.length; i++) {
-    const lower = paras[i].toLowerCase();
-    let hits = 0;
-    for (const term of lowerTerms) {
-      if (lower.indexOf(term) >= 0) hits += 1;
-    }
-    if (hits >= bestHits) {
-      bestHits = hits;
-      bestIdx = i;
-    }
-  }
-  const start = Math.max(0, bestIdx - 1);
-  const end = Math.min(paras.length, bestIdx + 2);
-  return cropAroundHit(paras.slice(start, end).join('\n'), lowerTerms, maxLen);
-}
-
+/** 针对当前用户输入，从被压缩跨度覆盖的早期轮次中检索并召回高相关性的历史原文片段。 */
 export function recallNativeRelevantHistory(queryText: string,
   session: NativeConversation | undefined,
-  pathOverride?: NativeConversationMessage[]): NativeRecalledMemoryResult | null {
+  pathOverride?: NativeConversationMessage[],
+  openingGreeting?: NativeConversationMessage): NativeRecalledMemoryResult | null {
   const trimmedQuery = queryText.trim();
   if (!trimmedQuery || !session || !session.compactions || session.compactions.length === 0) {
     return null;
   }
-  const rounds = extractNativeContextRounds(session, pathOverride);
+  const rounds = extractNativeContextRounds(session, pathOverride, openingGreeting);
   const active = resolveActiveNativeCompactions(rounds, session.compactions);
   if (active.length === 0) return null;
 
-  const covered: CoveredRecallEntry[] = [];
-  const coveredIndexes = new Set<number>();
-  const allKeywords = new Set<string>();
-
-  for (const item of active) {
-    for (const kw of item.span.keywords ?? []) {
-      allKeywords.add(kw.toLowerCase());
-    }
-    for (let i = item.startRoundIndex; i <= item.endRoundIndex && i < rounds.length; i++) {
-      coveredIndexes.add(i);
-      const userText = rounds[i].question.content.trim();
-      const replyText = assistantContextText(rounds[i].reply).trim();
-      covered.push({
-        roundNumber: i + 1,
-        spanTitle: item.span.title,
-        userText: userText,
-        replyText: replyText,
-        docLower: `${userText}\n${replyText}`.toLowerCase(),
-      });
-    }
-  }
-  if (covered.length === 0) return null;
-
-  const tailParts: string[] = [];
-  const alreadyRecalledInTail = new Set<number>();
-  for (let i = 0; i < rounds.length; i++) {
-    if (!coveredIndexes.has(i)) {
-      tailParts.push(rounds[i].question.content);
-      tailParts.push(assistantContextText(rounds[i].reply));
-      const rec = rounds[i].reply.recalledMemory;
-      if (rec && rec.blockText && rec.blockText.length > 0) {
-        for (const num of rec.roundNumbers) {
-          alreadyRecalledInTail.add(num);
-        }
-      }
-    }
-  }
-  const tailLower = tailParts.join('\n').toLowerCase();
-  const hasIntent = RECALL_INTENT_REGEX.test(trimmedQuery);
-  const queryTerms = extractRecallTerms(trimmedQuery);
-  if (queryTerms.length === 0) return null;
-
-  const hitIndexKeyword = queryTerms.some((term: string): boolean => {
-    const lower = term.toLowerCase();
-    return allKeywords.has(lower) && tailLower.indexOf(lower) < 0;
-  });
-  if (!hasIntent && !hitIndexKeyword) return null;
-
-  const totalCovered = covered.length;
-  const maxDf = Math.max(3, Math.floor(totalCovered * 0.12));
-  const usefulTerms: WeightedRecallTerm[] = [];
-
-  for (const term of queryTerms) {
-    const lower = term.toLowerCase();
-    let df = 0;
-    for (const entry of covered) {
-      if (entry.docLower.indexOf(lower) >= 0) df += 1;
-    }
-    if (df > 0 && df <= maxDf) {
-      const idf = Math.log((totalCovered + 1) / (df + 0.5)) + 0.5;
-      const lengthBoost = term.length >= 3 ? 1.5 : 1.0;
-      const indexBoost = allKeywords.has(lower) ? 1.6 : 1.0;
-      const tailPenalty = tailLower.indexOf(lower) >= 0 ? 0.35 : 1.0;
-      usefulTerms.push({ lower: lower, weight: idf * lengthBoost * indexBoost * tailPenalty });
-    }
-  }
-  if (usefulTerms.length === 0) return null;
-
-  const scored: ScoredRecallEntry[] = [];
-  for (const entry of covered) {
-    if (alreadyRecalledInTail.has(entry.roundNumber)) continue;
-    let score = 0;
-    for (const t of usefulTerms) {
-      if (entry.docLower.indexOf(t.lower) >= 0) score += t.weight;
-    }
-    if (score > 0) {
-      scored.push({ entry: entry, score: score });
-    }
-  }
-
-  scored.sort((a: ScoredRecallEntry, b: ScoredRecallEntry): number => b.score - a.score);
-  const threshold = totalCovered >= 30 ? 8.0 : 4.2;
-  const top: CoveredRecallEntry[] = scored
-    .filter((s: ScoredRecallEntry): boolean => s.score >= threshold)
-    .slice(0, 2)
-    .map((s: ScoredRecallEntry): CoveredRecallEntry => s.entry)
-    .sort((a: CoveredRecallEntry, b: CoveredRecallEntry): number => a.roundNumber - b.roundNumber);
-
-  if (top.length === 0) return null;
-
-  const snippets: string[] = top.map((entry: CoveredRecallEntry): string =>
-    `[第 ${entry.roundNumber} 轮原始片段 · ${entry.spanTitle}]\n` +
-    `用户：${extractFocusedSnippet(entry.userText, queryTerms)}\n` +
-    `助手：${extractFocusedSnippet(entry.replyText, queryTerms)}`
-  );
-
-  const uniqueTitles: string[] = [];
-  const seenTitles = new Set<string>();
-  for (const entry of top) {
-    if (!seenTitles.has(entry.spanTitle)) {
-      seenTitles.add(entry.spanTitle);
-      uniqueTitles.push(entry.spanTitle);
-    }
-  }
-
-  const blockText =
-    '<recalled_memory note="以下仅是较早时间点的历史原文切片，仅供核对具体细节；人物当前关系与场景状态请严格以近期对话为准">\n' +
-    `${snippets.join('\n\n')}\n` +
-    '</recalled_memory>';
-
-  return {
-    blockText: blockText,
-    roundNumbers: top.map((e: CoveredRecallEntry): number => e.roundNumber),
-    spanTitles: uniqueTitles,
-  };
+  return recallCoveredNativeRounds(trimmedQuery, rounds, active);
 }
 
+interface NativeCompactionMessageSnapshot {
+  id: string;
+  role: string;
+  status?: string;
+  stopReason?: string;
+  content: string;
+  offset: number;
+  attachments: string;
+}
+
+/**
+ * 并发/异步压缩任务的乐观并发提交守卫。
+ * 记录任务启动时的会话 ID、可见消息分支快照与既有压缩版本号；仅在分支与消息未被中途篡改且区间无重叠时才允许提交新生成的 `NativeCompactionSpan`。
+ */
+// A batch owns only its own successful writes. Switching versions, editing or
+// restoring a memory, or replacing an original while a model is running invalidates
+// the outstanding work. Retain immutable strings without serializing whole chapters.
+export class NativeCompactionCommitGuard {
+  private readonly sessionId: string;
+  private readonly path: NativeCompactionMessageSnapshot[];
+  private revision: number;
+  private snapshots: string;
+  private readonly replaced: Set<string> = new Set<string>();
+
+  constructor(session: NativeConversation) {
+    this.sessionId = session.id;
+    this.revision = session.compactionsUpdatedAt ?? 0;
+    this.snapshots = JSON.stringify(session.compactions ?? []);
+    this.path = visibleMessages(session).map((message: NativeConversationMessage): NativeCompactionMessageSnapshot => ({
+      id: message.id, role: message.role, status: message.status, stopReason: message.stopReason,
+      content: message.content, offset: message.toolTimeline?.answerOffset ?? 0,
+      attachments: JSON.stringify(message.files ?? []),
+    }));
+  }
+
+  matches(session: NativeConversation): boolean {
+    if (session.id !== this.sessionId || session.unloaded || session.unreadable ||
+      (session.compactionsUpdatedAt ?? 0) !== this.revision ||
+      JSON.stringify(session.compactions ?? []) !== this.snapshots) return false;
+    const path = visibleMessages(session);
+    if (path.length !== this.path.length) return false;
+    for (let i = 0; i < path.length; i++) {
+      const message = path[i];
+      const expected = this.path[i];
+      if (message.id !== expected.id || message.role !== expected.role || message.status !== expected.status ||
+        message.stopReason !== expected.stopReason || message.content !== expected.content ||
+        (message.toolTimeline?.answerOffset ?? 0) !== expected.offset ||
+        JSON.stringify(message.files ?? []) !== expected.attachments) return false;
+    }
+    return true;
+  }
+
+  commit(session: NativeConversation, span: NativeCompactionSpan, target: NativeCompactionTarget,
+    replaceRestored: boolean): NativeConversation | undefined {
+    if (!this.matches(session) || target.startMessageId !== span.startMessageId ||
+      target.endMessageId !== span.endMessageId) return undefined;
+    const rounds = extractNativeContextRounds(session);
+    const start = target.startRoundNumber - 1;
+    const end = target.endRoundNumber - 1;
+    if (rounds[start]?.question.id !== span.startMessageId || rounds[end]?.reply.id !== span.endMessageId ||
+      resolveActiveNativeCompactions(rounds, session.compactions).some((item: NativeResolvedCompaction): boolean =>
+        item.startRoundIndex <= end && item.endRoundIndex >= start)) return undefined;
+    if (replaceRestored) {
+      for (let i = start; i <= end; i++) this.replaced.add(rounds[i].question.id);
+    }
+    const coveredBackups = new Set<string>();
+    if (replaceRestored) {
+      for (const item of resolveDisabledNativeCompactions(rounds, session.compactions)) {
+        let covered = true;
+        for (let i = item.startRoundIndex; i <= item.endRoundIndex; i++) {
+          if (!this.replaced.has(rounds[i].question.id)) {
+            covered = false;
+            break;
+          }
+        }
+        if (covered) coveredBackups.add(item.span.id);
+      }
+    }
+    const remaining = session.compactions?.filter((item: NativeCompactionSpan): boolean =>
+      item.disabled !== true || !coveredBackups.has(item.id));
+    const next = updateConversationCompactions(session, upsertNativeCompactionSpan(span, remaining));
+    this.revision = next.compactionsUpdatedAt ?? 0;
+    this.snapshots = JSON.stringify(next.compactions ?? []);
+    return next;
+  }
+}
+
+/** 插入或按相同 ID / 起止消息边界原地更新一条启用态压缩跨度。 */
 export function upsertNativeCompactionSpan(span: NativeCompactionSpan,
   existing: NativeCompactionSpan[] | undefined,
   purgeDisabled: boolean = false): NativeCompactionSpan[] {
   const list: NativeCompactionSpan[] = [];
   for (const item of existing ?? []) {
-    if (purgeDisabled && item.disabled === true) continue;
+    if (purgeDisabled && item.disabled === true && item.startMessageId === span.startMessageId &&
+      item.endMessageId === span.endMessageId) continue;
     list.push(copyCompactionSpan(item));
   }
   const clean = copyCompactionSpan(span);
   clean.disabled = undefined;
   const idx = list.findIndex((s: NativeCompactionSpan): boolean =>
-    s.id === clean.id || (s.startMessageId === clean.startMessageId && s.endMessageId === clean.endMessageId));
+    s.id === clean.id || (s.disabled !== true && s.startMessageId === clean.startMessageId &&
+      s.endMessageId === clean.endMessageId));
   if (idx >= 0) {
     list[idx] = clean;
   } else {
@@ -1434,6 +2120,7 @@ export function upsertNativeCompactionSpan(span: NativeCompactionSpan,
   return list;
 }
 
+/** 手动编辑指定压缩跨度的摘要正文并重算其摘要 Token 估值。 */
 export function updateNativeCompactionSummary(spanId: string, newSummary: string,
   existing: NativeCompactionSpan[] | undefined): NativeCompactionMutationResult {
   if (!existing || existing.length === 0) return { spans: existing, count: 0 };
@@ -1452,6 +2139,7 @@ export function updateNativeCompactionSummary(spanId: string, newSummary: string
   return { spans: next, count: count };
 }
 
+/** 软禁用单条指定 ID 的压缩跨度（保留备份以便后续恢复原文后重新启用）。 */
 export function disableNativeCompactionSpan(spanId: string,
   existing: NativeCompactionSpan[] | undefined): NativeCompactionMutationResult {
   if (!existing || existing.length === 0) return { spans: existing, count: 0 };
@@ -1467,6 +2155,7 @@ export function disableNativeCompactionSpan(spanId: string,
   return { spans: next, count: count };
 }
 
+/** 一键禁用当前列表中的全部生效压缩跨度。 */
 export function disableAllNativeCompactionSpans(
   existing: NativeCompactionSpan[] | undefined): NativeCompactionMutationResult {
   if (!existing || existing.length === 0) return { spans: existing, count: 0 };
@@ -1482,6 +2171,7 @@ export function disableAllNativeCompactionSpans(
   return { spans: next, count: count };
 }
 
+/** 一键重新启用当前列表中所有处于 `disabled` 状态的压缩跨度。 */
 export function enableDisabledNativeCompactionSpans(
   existing: NativeCompactionSpan[] | undefined): NativeCompactionMutationResult {
   if (!existing || existing.length === 0) return { spans: existing, count: 0 };
@@ -1497,6 +2187,7 @@ export function enableDisabledNativeCompactionSpans(
   return { spans: next, count: count };
 }
 
+/** 将用户在记忆面板勾选的若干对话轮次导出为双语适配的 Markdown 文本。 */
 export function exportSelectedNativeRoundsMarkdown(session: NativeConversation,
   roundIndices: number[], locale: NativeLocale): string {
   const rounds = extractNativeContextRounds(session);
@@ -1518,6 +2209,7 @@ export function exportSelectedNativeRoundsMarkdown(session: NativeConversation,
   return lines.join('\n');
 }
 
+/** 根据勾选的轮次下标列表构造一条仅包含所选问答节点的独立派生 `NativeConversation`（用于选段备份导出）。 */
 export function buildFilteredConversationForRounds(session: NativeConversation,
   roundIndices: number[], locale: NativeLocale): NativeConversation | null {
   const rounds = extractNativeContextRounds(session);
@@ -1581,53 +2273,154 @@ export function buildFilteredConversationForRounds(session: NativeConversation,
     rootMessageId: pickedMessages[0].id,
     messages: pickedMessages,
     archiveJson: session.archiveJson,
+    archiveSessionId: session.archiveSessionId,
   };
 }
 
+/**
+ * 校验模型生成的压缩摘要（检查结束原因非截断、非空且不含残留 `<think>` 标签，并确认包装后相较原轮次确有净 Token 节省），通过后构造 `NativeCompactionSpan`。
+ */
+export function acceptNativeCompactionSummary(target: NativeCompactionTarget, source: 'auto' | 'manual',
+  rawText: string, stopReason: string, ruleDocTexts?: Map<string, string>): NativeCompactionSpan {
+  const parsed = parseNativeSummaryAndKeywords(rawText);
+  const tokens = estimateNativeTextTokens(parsed.summary);
+  if (stopReason === 'max_tokens') throw new NativeCompactionRejection('truncated', tokens);
+  if (stopReason !== 'end_turn') throw new NativeCompactionRejection('incomplete', tokens);
+  const body = parsed.summary.replace(/<!--[\s\S]*?-->/g, '').trim();
+  if (!/[\p{L}\p{N}]/u.test(body) || /<!--\s*KEYWORDS\s*[:：]/i.test(body) || /<think>/i.test(body)) {
+    throw new NativeCompactionRejection('invalid', tokens);
+  }
+  const now = Date.now();
+  const span: NativeCompactionSpan = {
+    id: util.generateRandomUUID(true),
+    startMessageId: target.startMessageId,
+    endMessageId: target.endMessageId,
+    coveredRounds: target.rounds.length,
+    originalTokensEstimate: target.originalTokensEstimate,
+    summaryTokensEstimate: tokens,
+    title: target.title,
+    summary: parsed.summary,
+    keywords: parsed.keywords.length > 0 ? parsed.keywords : undefined,
+    docTypes: parsed.docTypes,
+    createdAt: now,
+    updatedAt: now,
+    source: source,
+  };
+  // Compare the existing prompt wrapper and acknowledgment with the original
+  // turns, using the same estimator and per-pair overhead on both sides.
+  const carried = selectCarriedNativeAttachmentsBySpan(target.rounds,
+    [{ span: span, startRoundIndex: 0, endRoundIndex: target.rounds.length - 1 }]).get(0);
+  const pair = toNativeCompactionMessagePair(span, carried);
+  // FL-29：本段新被分类为 rule_or_persona / rule_replace 且即将迁入顶部原文锚定的规则文档，会额外占用投影 Token；
+  // 与 Android CompactionGuard 对齐，在“压缩后总投影”和“压缩前实际基线”两侧对称计入同一批新锚定文档，避免漏算或误拒。
+  let newlyAnchoredRuleTokens = 0;
+  if (ruleDocTexts && ruleDocTexts.size > 0 && span.docTypes) {
+    const seenFiles = new Set<string>();
+    const pickedFiles: string[] = [];
+    let pickedChars = 0;
+    for (let rIdx = target.rounds.length - 1; rIdx >= 0 && pickedFiles.length < MAX_VERBATIM_RULE_ANCHOR_DOCS; rIdx--) {
+      const files = target.rounds[rIdx].question.files ?? [];
+      for (let fIdx = files.length - 1; fIdx >= 0 && pickedFiles.length < MAX_VERBATIM_RULE_ANCHOR_DOCS; fIdx--) {
+        const file = files[fIdx];
+        if (seenFiles.has(file.id) || file.isImage || file.excludeFromMemory) continue;
+        seenFiles.add(file.id);
+        const cls = lookupNativeSpanDocType(span.docTypes, file);
+        if (!cls || (cls !== 'rule_or_persona' && !cls.startsWith('rule_replace:'))) continue;
+        const text = ruleDocTexts.get(file.id);
+        if (!text || !isEligibleNativeDocForClassification(file, text)) continue;
+        if (pickedChars + text.length > MAX_VERBATIM_RULE_ANCHOR_CHARS) continue;
+        pickedFiles.push(file.id);
+        pickedChars += text.length;
+        newlyAnchoredRuleTokens += estimateNativeTextTokens(text);
+      }
+    }
+  }
+  const projected = estimateNativeTextTokens(pair.userText) + estimateNativeTextTokens(pair.assistantText) + 16 +
+    newlyAnchoredRuleTokens;
+  const originalBaseline = target.originalTokensEstimate + newlyAnchoredRuleTokens;
+  if (projected >= originalBaseline) throw new NativeCompactionRejection('no_savings', tokens);
+  return span;
+}
+
+/**
+ * 上下文压缩批处理执行器。
+ * 支持首块串行锚定 + 后续最高 3 路并发摘要、附件文本异步读取可取消竞争、HTTP 413 自动二分拆块/剥离前序摘要重试，以及限流/故障安全暂停。
+ */
 export class NativeCompactionRunner {
   private aborted: boolean = false;
   private readonly activeClients: Set<NativeChatClient> = new Set<NativeChatClient>();
+  private readonly pending: Set<() => void> = new Set<() => void>();
 
+  /** 立即中止所有正在运行的摘要 HTTP 客户端并唤醒挂起的附件读取任务。 */
   abort(): void {
     this.aborted = true;
     this.activeClients.forEach((client: NativeChatClient): void => {
       client.cancel();
     });
     this.activeClients.clear();
+    this.pending.forEach((wake: () => void): void => wake());
+    this.pending.clear();
   }
 
   isAborted(): boolean {
     return this.aborted;
   }
 
-  private sleepMs(ms: number): Promise<void> {
-    if (ms <= 0 || this.aborted) return Promise.resolve();
-    return new Promise<void>((resolve): void => {
-      setTimeout((): void => { resolve(); }, ms);
-    });
-  }
-
   private async summarizeTarget(
     baseConfig: NativeChatConfig,
-    target: NativeCompactionTarget,
+    work: NativeCompactionWork,
     source: 'auto' | 'manual',
-    readAttachmentText?: (file: NativeAttachment) => Promise<string | null>
-  ): Promise<NativeCompactionSpan> {
+    paused: () => boolean,
+    readAttachmentText?: NativeCompactionRuleDocReader,
+    isCurrent?: () => boolean
+  ): Promise<NativeCompactionSpan | undefined> {
+    const target = work.target;
     let extractedFileTexts: Map<string, string> | undefined = undefined;
     if (readAttachmentText) {
       const textMap = new Map<string, string>();
+      const ruleTexts = new Map<string, NativeEligibleRuleDoc>();
+      work.eligibleRuleTexts = ruleTexts;
       let remainingChars = MAX_COMPACTION_ATTACHMENT_CHARS_PER_CHUNK;
       for (const round of target.rounds) {
         if (remainingChars <= 256) break;
         const files = round.question.files ?? [];
         for (const file of files) {
+          if (this.aborted || paused()) return undefined;
+          if (isCurrent && !isCurrent()) throw new NativeCompactionRejection('changed');
           if (remainingChars <= 256) break;
-          if (file.isImage || textMap.has(file.id)) continue;
+          if (file.excludeFromMemory || file.isImage || textMap.has(file.id)) continue;
           try {
-            const text = await readAttachmentText(file);
+            let stopRead: () => void = (): void => {};
+            const canceled = new Promise<string | null>((resolve): void => {
+              stopRead = (): void => { resolve(null); };
+            });
+            this.pending.add(stopRead);
+            let rawText: string | NativeDocumentTextReadResult | null;
+            try {
+              const pendingRead: Promise<string | NativeDocumentTextReadResult | null> = readAttachmentText(file);
+              rawText = await Promise.race([pendingRead, canceled]);
+            } finally {
+              this.pending.delete(stopRead);
+            }
+            let text: string | null = null;
+            let complete = false;
+            let contentVersion = '';
+            if (typeof rawText === 'string') {
+              text = rawText;
+              complete = !!rawText.trim() && !hasNativeTruncationMarker(rawText);
+            } else if (rawText) {
+              text = rawText.text;
+              complete = rawText.complete === true;
+              contentVersion = rawText.contentVersion ?? '';
+            }
             if (text && text.trim()) {
               const trimmed = text.trim();
               textMap.set(file.id, trimmed);
+              if (complete && isEligibleNativeDocForClassification(file, trimmed)) {
+                // FL-29：此时模型尚未响应/验收，先暂存在任务内；仅当摘要通过验收且成功提交后再写入全局规则原文缓存，
+                // 避免失败、截断、被取消或未节省上下文的压缩提前污染后续投影与统计。
+                ruleTexts.set(file.id, { file: file, text: trimmed, contentVersion: contentVersion });
+              }
               remainingChars = Math.max(0, remainingChars - Math.min(trimmed.length, MAX_COMPACTION_ATTACHMENT_CHARS_PER_FILE));
             }
           } catch {
@@ -1639,108 +2432,106 @@ export class NativeCompactionRunner {
         extractedFileTexts = textMap;
       }
     }
-    const promptContent = formatTranscriptForNativeCompaction(target, extractedFileTexts);
-    let lastErr: Error | undefined = undefined;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (this.aborted) {
-        throw new Error('aborted');
+    if (this.aborted || paused()) return undefined;
+    if (isCurrent && !isCurrent()) throw new NativeCompactionRejection('changed');
+    let prompt = formatTranscriptForNativeCompaction(target, extractedFileTexts);
+    const encoder = new util.TextEncoder();
+    work.sentBytes = encoder.encodeInto(JSON.stringify(prompt)).byteLength;
+    // Live prior summaries and attachment excerpts may have grown since the rejected request.
+    // A split must actually reduce the serialized input. Never truncate the underlying conversation.
+    if (work.rejectedBytes !== undefined && work.sentBytes >= work.rejectedBytes) {
+      if (target.previousSummaries.length) {
+        target.previousSummaries = [];
+        target.strippedPreviousSummaries = true;
+        prompt = formatTranscriptForNativeCompaction(target, extractedFileTexts);
+        work.sentBytes = encoder.encodeInto(JSON.stringify(prompt)).byteLength;
       }
-      const client = new NativeChatClient();
-      this.activeClients.add(client);
-      try {
-        const config: NativeChatConfig = {
-          baseUrl: baseConfig.baseUrl,
-          apiKey: baseConfig.apiKey,
-          model: baseConfig.model,
-          protocol: baseConfig.protocol,
-          accountToken: baseConfig.accountToken,
-          system: systemPromptForCompactionScene(target.scene),
-          thinking: false,
-          openAIIncludeThinking: true,
-          search: false,
-          omitExtended: true,
-          requestTitle: false,
-        };
-        const promptMsg: NativeChatMessage = {
-          role: 'user',
-          content: promptContent,
-        };
-        let rawText = '';
-        await client.send(config, [promptMsg], (content: string, _reasoning: string): void => {
-          if (content) {
-            rawText += content;
-          }
-        });
-        if (this.aborted) {
-          throw new Error('aborted');
-        }
-        const parsed = parseNativeSummaryAndKeywords(rawText);
-        if (!parsed.summary.trim()) {
-          throw new Error('empty_compaction_summary');
-        }
-        const now = Date.now();
-        return {
-          id: util.generateRandomUUID(true),
-          startMessageId: target.startMessageId,
-          endMessageId: target.endMessageId,
-          coveredRounds: target.rounds.length,
-          originalTokensEstimate: target.originalTokensEstimate,
-          summaryTokensEstimate: estimateNativeTextTokens(parsed.summary),
-          title: target.title,
-          summary: parsed.summary,
-          keywords: parsed.keywords.length > 0 ? parsed.keywords : undefined,
-          createdAt: now,
-          updatedAt: now,
-          source: source,
-        };
-      } catch (err) {
-        lastErr = err instanceof Error ? err : new Error('compaction_failed');
-        if (this.aborted) throw lastErr;
-        const status = err instanceof NativeModelError ? err.status : undefined;
-        const nonRetryable = status === 400 || status === 401 || status === 402 || status === 413 ||
-          (err instanceof NativeModelError && err.inputLimit);
-        if (nonRetryable || attempt >= 2) {
-          throw lastErr;
-        }
-        const delayMs = status === 429
-          ? (attempt === 0 ? 2500 : 5000)
-          : (attempt === 0 ? 1500 : 3500);
-        await this.sleepMs(delayMs);
-      } finally {
-        this.activeClients.delete(client);
-      }
+      if (work.sentBytes >= work.rejectedBytes) throw new NativeCompactionRejection('too_large');
     }
-    throw lastErr ?? new Error('compaction_failed');
+    const client = new NativeChatClient();
+    this.activeClients.add(client);
+    let rawText = '';
+    try {
+      const config: NativeChatConfig = {
+        baseUrl: baseConfig.baseUrl,
+        apiKey: baseConfig.apiKey,
+        model: baseConfig.model,
+        protocol: baseConfig.protocol,
+        accountToken: baseConfig.accountToken,
+        system: systemPromptForCompactionScene(target.scene),
+        thinking: false,
+        openAIIncludeThinking: true,
+        search: false,
+        omitExtended: true,
+        allowUsageFallback: false,
+        requestTitle: false,
+      };
+      const message: NativeChatMessage = { role: 'user', content: prompt };
+      const outcome = await client.send(config, [message], (content: string, _reasoning: string): void => {
+        if (content) rawText += content;
+      });
+      if (this.aborted) return undefined;
+      return acceptNativeCompactionSummary(target, source, rawText, outcome.stopReason, extractedFileTexts);
+    } catch (err) {
+      if (err instanceof NativeCompactionRejection) throw err;
+      if (rawText) throw new NativeCompactionRejection('incomplete', estimateNativeTextTokens(rawText));
+      throw err instanceof Error ? err : new Error('compaction_failed');
+    } finally {
+      this.activeClients.delete(client);
+    }
   }
 
+  /**
+   * 调度并执行一批压缩目标，支持实时进度回调、单块结果回调与动态获取前序已完成记忆。
+   */
   async runTargets(
     baseConfig: NativeChatConfig,
     initialTargets: NativeCompactionTarget[],
     source: 'auto' | 'manual',
-    onSpanCompleted: (span: NativeCompactionSpan) => void,
+    onSpanCompleted: (span: NativeCompactionSpan, target: NativeCompactionTarget) => boolean,
     onProgress?: (progress: NativeCompactionProgress) => void,
     getLivePreviousSummaries?: (beforeRoundIndex: number) => NativeCompactionSpan[],
-    readAttachmentText?: (file: NativeAttachment) => Promise<string | null>
+    readAttachmentText?: NativeCompactionRuleDocReader,
+    onBlock?: (result: NativeCompactionBlockResult) => void,
+    isCurrent?: () => boolean
   ): Promise<NativeCompactionOutcome> {
     if (initialTargets.length === 0) {
-      return { status: 'empty', succeeded: 0, failed: 0, total: 0 };
+      return { status: 'empty', succeeded: 0, failed: 0, skipped: 0, uncovered: [], total: 0 };
     }
-    const queue: NativeCompactionTarget[] = initialTargets.slice();
+    const queue = initialTargets.map<NativeCompactionWork>((target: NativeCompactionTarget): NativeCompactionWork =>
+      ({ target }));
+    const uncovered: NativeCompactionBlockResult[] = [];
+    let skippedCount = 0;
     let totalCount = queue.length;
     let doneCount = 0;
     let succeeded = 0;
     let failed = 0;
-    let quotaExhausted = false;
+    let stopScheduling = false;
     let firstErrorCode: number | undefined = undefined;
-    let firstErrorMsg: string | undefined = undefined;
+    let firstFailure: NativeCompactionFailure | undefined = undefined;
+    const reportBlock = (target: NativeCompactionTarget,
+      result: NativeCompactionFailure | 'accepted' | 'aborted' | 'skipped', tokens: number = 0): void => {
+      const block: NativeCompactionBlockResult = {
+        start: target.startRoundNumber, end: target.endRoundNumber, original: target.originalTokensEstimate,
+        summary: tokens, result: result,
+      };
+      if (result !== 'accepted') uncovered.push(block);
+      if (result === 'skipped') skippedCount++;
+      onBlock?.(block);
+    };
 
     onProgress?.({ done: 0, total: totalCount });
 
-    const processOne = async (rawTarget: NativeCompactionTarget): Promise<void> => {
+    const paused = (): boolean => stopScheduling;
+    const processOne = async (work: NativeCompactionWork): Promise<void> => {
+      const rawTarget = work.target;
       const livePrev = rawTarget.strippedPreviousSummaries === true
-        ? []
+        ? rawTarget.previousSummaries
         : (getLivePreviousSummaries ? getLivePreviousSummaries(rawTarget.startRoundNumber - 1) : rawTarget.previousSummaries);
+      const previous = livePrev.length || rawTarget.strippedPreviousSummaries ?
+        livePrev : rawTarget.previousSummaries;
       const nextTarget: NativeCompactionTarget = {
+        sessionId: rawTarget.sessionId,
         rounds: rawTarget.rounds,
         startMessageId: rawTarget.startMessageId,
         endMessageId: rawTarget.endMessageId,
@@ -1749,31 +2540,49 @@ export class NativeCompactionRunner {
         scene: rawTarget.scene,
         title: rawTarget.title,
         originalTokensEstimate: rawTarget.originalTokensEstimate,
-        previousSummaries: livePrev,
+        previousSummaries: previous,
         strippedPreviousSummaries: rawTarget.strippedPreviousSummaries,
       };
+      work.target = nextTarget;
       try {
-        const span = await this.summarizeTarget(baseConfig, nextTarget, source, readAttachmentText);
-        if (this.aborted) return;
+        const span = await this.summarizeTarget(baseConfig, work, source, paused, readAttachmentText, isCurrent);
+        if (!span || this.aborted) {
+          reportBlock(nextTarget, this.aborted ? 'aborted' : 'skipped');
+          return;
+        }
+        if ((isCurrent && !isCurrent()) || !onSpanCompleted(span, nextTarget)) {
+          throw new NativeCompactionRejection('changed', span.summaryTokensEstimate);
+        }
+        // 验收并成功提交后才写入全局原文缓存，随后投影/统计可立即把新规则文档挂到静态锚定块。
+        if (work.eligibleRuleTexts && nextTarget.sessionId) {
+          const targetSessionId = nextTarget.sessionId;
+          work.eligibleRuleTexts.forEach((doc: NativeEligibleRuleDoc): void => {
+            cacheNativeCompactionDocText(targetSessionId, doc.file, doc.text, doc.contentVersion);
+          });
+        }
         succeeded += 1;
         doneCount += 1;
-        onSpanCompleted(span);
+        reportBlock(nextTarget, 'accepted', span.summaryTokensEstimate);
         onProgress?.({ done: doneCount, total: totalCount });
       } catch (err) {
-        if (this.aborted) return;
-        const status = err instanceof NativeModelError ? err.status : undefined;
-        const isPayloadTooLarge = status === 400 || status === 413 ||
-          (err instanceof NativeModelError && err.inputLimit);
-        if (isPayloadTooLarge) {
+        if (this.aborted) {
+          reportBlock(nextTarget, 'aborted');
+          return;
+        }
+        const status = err instanceof NativeModelError && err.status >= 400 ? err.status : undefined;
+        const decision = nativeCompactionRecovery(err instanceof Error ? err : new Error('compaction_failed'));
+        if (decision.action === 'resize' && !stopScheduling && work.sentBytes !== undefined) {
           const split = splitNativeCompactionTarget(nextTarget);
           if (split) {
-            queue.unshift(split.left, split.right);
+            queue.unshift({ target: split.left, rejectedBytes: work.sentBytes },
+              { target: split.right, rejectedBytes: work.sentBytes });
             totalCount += 1;
             onProgress?.({ done: doneCount, total: totalCount });
             return;
           }
-          if (nextTarget.strippedPreviousSummaries !== true && nextTarget.previousSummaries.length > 0) {
+          if (nextTarget.previousSummaries.length > 0) {
             const stripped: NativeCompactionTarget = {
+              sessionId: nextTarget.sessionId,
               rounds: nextTarget.rounds,
               startMessageId: nextTarget.startMessageId,
               endMessageId: nextTarget.endMessageId,
@@ -1782,30 +2591,32 @@ export class NativeCompactionRunner {
               scene: nextTarget.scene,
               title: nextTarget.title,
               originalTokensEstimate: nextTarget.originalTokensEstimate,
-              previousSummaries: [],
+              previousSummaries: nextTarget.previousSummaries.length > 1 ?
+                nextTarget.previousSummaries.slice(0, 1) : [],
               strippedPreviousSummaries: true,
             };
-            queue.unshift(stripped);
+            queue.unshift({ target: stripped, rejectedBytes: work.sentBytes });
             return;
           }
         }
-        if (status === 401 || status === 402) {
-          quotaExhausted = true;
+        if (decision.action === 'pause') {
+          // Let already dispatched successful requests commit. Pending readers must not start a new one.
+          stopScheduling = true;
+          this.pending.forEach((wake: () => void): void => wake());
         }
+        reportBlock(nextTarget, decision.reason, err instanceof NativeCompactionRejection ? err.tokens : 0);
         failed += 1;
         doneCount += 1;
-        if (firstErrorCode === undefined && status !== undefined) {
+        if (firstFailure === undefined) {
+          firstFailure = decision.reason;
           firstErrorCode = status;
-        }
-        if (firstErrorMsg === undefined && err instanceof Error) {
-          firstErrorMsg = err.message;
         }
         onProgress?.({ done: doneCount, total: totalCount });
       }
     };
 
     const worker = async (): Promise<void> => {
-      while (!this.aborted && !quotaExhausted) {
+      while (!this.aborted && !stopScheduling) {
         const nextTarget = queue.shift();
         if (!nextTarget) break;
         await processOne(nextTarget);
@@ -1815,13 +2626,13 @@ export class NativeCompactionRunner {
     if (initialTargets.length <= 3) {
       await worker();
     } else {
-      while (!this.aborted && !quotaExhausted && queue.length > 0 && queue[0].startRoundNumber === 1) {
+      while (!this.aborted && !stopScheduling && queue.length > 0 && queue[0].target.startRoundNumber === 1) {
         const opening = queue.shift();
         if (!opening) break;
         await processOne(opening);
         if (succeeded > 0) break;
       }
-      if (!this.aborted && !quotaExhausted && queue.length > 0) {
+      if (!this.aborted && !stopScheduling && queue.length > 0) {
         const workerCount = Math.min(BATCH_COMPACT_CONCURRENCY, Math.max(1, queue.length));
         const workers: Promise<void>[] = [];
         for (let i = 0; i < workerCount; i++) {
@@ -1831,19 +2642,23 @@ export class NativeCompactionRunner {
       }
     }
 
+    for (const skipped of queue) reportBlock(skipped.target, this.aborted ? 'aborted' : 'skipped');
+    uncovered.sort((a: NativeCompactionBlockResult, b: NativeCompactionBlockResult): number => a.start - b.start);
     if (this.aborted) {
-      return { status: 'aborted', succeeded: succeeded, failed: failed, total: totalCount };
+      return { status: 'aborted', succeeded, failed, skipped: skippedCount, uncovered, total: totalCount };
     }
     const finalStatus: NativeCompactionOutcomeStatus =
-      succeeded > 0 && failed === 0 ? 'success'
+      succeeded === totalCount ? 'success'
         : (succeeded > 0 ? 'partial' : 'failed');
     return {
       status: finalStatus,
       succeeded: succeeded,
       failed: failed,
+      skipped: skippedCount,
+      uncovered,
       total: totalCount,
       errorCode: firstErrorCode,
-      errorMessage: firstErrorMsg,
+      failureReason: firstFailure,
     };
   }
 }

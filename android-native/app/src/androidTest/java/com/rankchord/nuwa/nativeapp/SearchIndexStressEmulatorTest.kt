@@ -25,8 +25,11 @@ import org.junit.runner.RunWith
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Real Android SQLite FTS4 (`content=""`, `order=desc`) correctness, zero-contention concurrency,
- * and extreme-scale latency benchmark running on an actual Android emulator/device.
+ * 真实 Android SQLite FTS4（`content=""`, `order=desc`）倒排索引正确性、增量追加、零竞争双库并发与 12 万文档极限延迟基准套件。
+ *
+ * - **模块职责**：验证 [SearchIndexDatabase] 在真实模拟器/设备上的端到端能力：(1) 未变更会话 O(1) 零写入、长篇追加新轮次仅增量索引新增消息、中文二元分词假阳性（`"林黛...黛玉"` vs `"林黛玉"`）精确二次过滤、词尾单字（`"牌"`）100% 召回、删除墓碑即时生效与 `CancellationSignal` 中断；(2) `EXPLAIN QUERY PLAN` 强制走虚拟表倒排索引与 `INTEGER PRIMARY KEY`、`order=desc LIMIT 60` 对 100% 病态高频词（匹配全库 120,000 篇文档）的 O(1) 提前终止，以及主库并发写与检索库 4 协程并发读零锁竞争。
+ * - **调用链与依赖**：由 `AndroidJUnit4` 驱动；使用独立测试库 `nuwa_search_stress_chat_test.db` 与 `nuwa_search_stress_index_test.db`。
+ * - **核心约束**：稀有词、中频词与 100% 覆盖率高频词的 `queryRawCandidates(limit = 60)` 在 12 万文档规模下均须低于 250ms 且按最新文档优先（`order=desc`）返回。
  */
 @RunWith(AndroidJUnit4::class)
 class SearchIndexStressEmulatorTest {
@@ -36,6 +39,7 @@ class SearchIndexStressEmulatorTest {
     private val chatDbName = "nuwa_search_stress_chat_test.db"
     private val searchDbName = "nuwa_search_stress_index_test.db"
 
+    /** 初始化干净的独立聊天测试库与 FTS4 索引测试库。 */
     @Before
     fun setUp() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
@@ -45,6 +49,7 @@ class SearchIndexStressEmulatorTest {
         searchDb = SearchIndexDatabase(ctx, searchDbName)
     }
 
+    /** 关闭并物理删除聊天测试库与 FTS4 索引测试库。 */
     @After
     fun tearDown() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
@@ -54,6 +59,7 @@ class SearchIndexStressEmulatorTest {
         ctx.deleteDatabase(searchDbName)
     }
 
+    /** 构造指定轮数、并在可选特定轮次嵌入稀有锚点正文的多轮小说会话夹具。 */
     private fun makeNovelSession(id: String, title: String, rounds: Int, specialRound: Int = -1, specialText: String = ""): ChatSession {
         val msgs = ArrayList<ChatMessage>(rounds * 2)
         var prev: String? = null
@@ -98,6 +104,7 @@ class SearchIndexStressEmulatorTest {
         )
     }
 
+    /** 验证未改动零重排、增量分支追加仅写增量消息、中英文多子句与词尾单字召回、二元交叉假阳性剔除、删除墓碑即时屏蔽及取消信号快速中止。 */
     @Test
     fun invertedSearch_endToEndCorrectnessIncrementalAppendAndDeleteTombstone() {
         val s1 = makeNovelSession(
@@ -191,6 +198,7 @@ class SearchIndexStressEmulatorTest {
         assertTrue(hitsCanceled.isEmpty())
     }
 
+    /** 验证 SQLite 查询计划无全表扫描，批量灌入 120,000 篇文档后测试稀有/中频/100% 高频词倒序提前终止耗时（<250ms）及双库并发读写零异常。 */
     @Test
     fun realSqliteFts4_extremeScaleOrderDescEarlyTerminationAndZeroContention() {
         // 1. Verify EXPLAIN QUERY PLAN uses FTS4 virtual table index + O(log N) rowid lookup (ZERO full table scan)

@@ -1,4 +1,17 @@
+/**
+ * @file FeedbackReportPage.tsx
+ * @description 问题反馈与脱敏诊断日志上报子页面（模块职责：提供官方反馈 QQ 群一键跳转/群号复制、问题分类选择、问题描述与联系方式表单、可选设备信息及脱敏错误日志预览与上报，并在提交成功后生成可复制的定位记录码）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`SettingsDialog.tsx`（当设置面板导航至 `page === 'feedback'` 子视图时挂载）。
+ * - 下游依赖：`collectDeviceInfo` / `getAppLogs` / `submitIssueReport`（`services/errorLog.js`）、`DeepSeekMigration` / `isNativeAndroid`（原生拉起手机 QQ 群资料卡）与 `Button`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 隐私透明可控：默认勾选附带设备信息与脱敏日志（不含 API Key），并提供「预览附带信息」折叠区直接展示待发送 JSON 载荷；用户取消勾选后预览与实际上报均剥离设备及日志数据。
+ * - 跨端加群与剪贴板降级：Android 原生优先通过桥接拉起手机 QQ，未安装或非 Android 环境自动使用 `mqqapi://` Scheme 并配合 `navigator.clipboard` + `execCommand('copy')` 双栈降级复制群号保底。
+ */
 import { useEffect, useRef, useState } from 'react'
+import { useTranslate, type TranslationKey } from '../../i18n/index.js'
 import {
   collectDeviceInfo,
   getAppLogs,
@@ -10,10 +23,24 @@ import {
 import { DeepSeekMigration, isNativeAndroid } from '../../services/nativeBridge.js'
 import { Button } from '../base/Button.js'
 
+/** 问题分类原始标识到多语言翻译键的映射表（保持上报服务端字段值兼容的同时支持双语界面） */
+const ISSUE_TYPE_LABEL_KEYS: Record<(typeof ISSUE_TYPE_OPTIONS)[number], TranslationKey> = {
+  页面白屏或闪退: 'feedbackIssueCrash',
+  '对话报错 / 无法回复': 'feedbackIssueReplyError',
+  语音或朗读异常: 'feedbackIssueVoice',
+  一键导入记录失败: 'feedbackIssueImport',
+  '文件 / 图片上传失败': 'feedbackIssueUpload',
+  界面显示或排版异常: 'feedbackIssueUi',
+  其他问题: 'feedbackIssueOther',
+}
+
+/** 官方用户反馈交流 QQ 群号 */
 const FEEDBACK_QQ_GROUP = '4502059'
+/** 移动端拉起 QQ 群资料卡的原生 Deep Link URI */
 const FEEDBACK_QQ_GROUP_URI =
   `mqqapi://card/show_pslcard?src_type=internal&version=1&uin=${FEEDBACK_QQ_GROUP}&card_type=group&source=qrcode`
 
+/** 优先走异步 Clipboard API、失败时回退隐藏只读 textarea 选区复制的兼容写入辅助函数 */
 const copyText = async (text: string): Promise<boolean> => {
   try {
     if (navigator.clipboard?.writeText) {
@@ -39,7 +66,9 @@ const copyText = async (text: string): Promise<boolean> => {
   }
 }
 
+/** 问题反馈与脱敏错误日志上报设置子页面组件 */
 export const FeedbackReportPage = () => {
+  const t = useTranslate()
   const [issueType, setIssueType] = useState<string>(ISSUE_TYPE_OPTIONS[0])
   const [description, setDescription] = useState('')
   const [contact, setContact] = useState('')
@@ -83,7 +112,7 @@ export const FeedbackReportPage = () => {
   const handleCopyQqGroup = async () => {
     const ok = await copyText(FEEDBACK_QQ_GROUP)
     if (ok) {
-      showQqNotice(`已复制 QQ 群号 ${FEEDBACK_QQ_GROUP}，可在 QQ 搜索加群`, true)
+      showQqNotice(t('feedbackQqCopiedNotice', { group: FEEDBACK_QQ_GROUP }), true)
     }
   }
 
@@ -100,8 +129,8 @@ export const FeedbackReportPage = () => {
       const ok = await copyText(FEEDBACK_QQ_GROUP)
       showQqNotice(
         ok
-          ? `未检测到手机 QQ，已复制群号 ${FEEDBACK_QQ_GROUP}，可在 QQ 搜索加群`
-          : `未检测到手机 QQ，请手动搜索群号 ${FEEDBACK_QQ_GROUP}`,
+          ? t('feedbackQqMissingCopiedNotice', { group: FEEDBACK_QQ_GROUP })
+          : t('feedbackQqMissingManualNotice', { group: FEEDBACK_QQ_GROUP }),
         ok
       )
       return
@@ -110,8 +139,8 @@ export const FeedbackReportPage = () => {
     window.location.href = FEEDBACK_QQ_GROUP_URI
     showQqNotice(
       ok
-        ? `正在尝试拉起 QQ，如未跳转已复制群号 ${FEEDBACK_QQ_GROUP}`
-        : `正在尝试拉起 QQ，群号：${FEEDBACK_QQ_GROUP}`,
+        ? t('feedbackQqLaunchingCopiedNotice', { group: FEEDBACK_QQ_GROUP })
+        : t('feedbackQqLaunchingNotice', { group: FEEDBACK_QQ_GROUP }),
       ok
     )
   }
@@ -139,7 +168,7 @@ export const FeedbackReportPage = () => {
       >
         <div style={{ minWidth: 0, flex: '1 1 180px' }}>
           <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '2px' }}>
-            官方反馈交流 QQ 群
+            {t('feedbackQqCardTitle')}
           </div>
           <div
             style={{
@@ -148,16 +177,17 @@ export const FeedbackReportPage = () => {
               lineHeight: '18px',
             }}
           >
-            群号：<span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{FEEDBACK_QQ_GROUP}</span>
-            {reportCode ? ' · 可直接进群发送上方记录码' : ' · 欢迎进群反馈问题或交流使用'}
+            {t('feedbackQqGroupPrefix')}
+            <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{FEEDBACK_QQ_GROUP}</span>
+            {reportCode ? t('feedbackQqGroupSendCodeHint') : t('feedbackQqGroupWelcomeHint')}
           </div>
         </div>
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
           <Button variant="primary" size="s" onClick={() => void handleOpenQqGroup()}>
-            打开 QQ 加群
+            {t('feedbackQqOpenBtn')}
           </Button>
           <Button variant="outlined" size="s" onClick={() => void handleCopyQqGroup()}>
-            {qqCopied ? '已复制群号' : '复制群号'}
+            {qqCopied ? t('feedbackQqCopiedBtn') : t('feedbackQqCopyBtn')}
           </Button>
         </div>
       </div>
@@ -169,7 +199,7 @@ export const FeedbackReportPage = () => {
 
   const handleSubmit = async () => {
     if (!description.trim()) {
-      setSubmitError('请简要描述您遇到的问题')
+      setSubmitError(t('feedbackDescRequired'))
       return
     }
     setSubmitting(true)
@@ -213,7 +243,7 @@ export const FeedbackReportPage = () => {
           }}
         >
           <div style={{ fontSize: '16px', fontWeight: 600, marginBottom: '8px' }}>
-            日志上报成功
+            {t('feedbackSuccessTitle')}
           </div>
           <div
             style={{
@@ -223,7 +253,7 @@ export const FeedbackReportPage = () => {
               lineHeight: '20px',
             }}
           >
-            请将下方记录码发给开发者，我们会根据记录码快速定位并修复您遇到的问题。
+            {t('feedbackSuccessDesc')}
           </div>
           <div
             style={{
@@ -243,7 +273,7 @@ export const FeedbackReportPage = () => {
           </div>
           <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
             <Button variant="primary" size="m" onClick={() => void handleCopyCode()}>
-              {copied ? '已复制记录码' : '复制记录码'}
+              {copied ? t('feedbackCodeCopiedBtn') : t('feedbackCodeCopyBtn')}
             </Button>
             <Button
               variant="outlined"
@@ -255,7 +285,7 @@ export const FeedbackReportPage = () => {
                 setLogs(getAppLogs())
               }}
             >
-              继续提交新反馈
+              {t('feedbackSubmitAnotherBtn')}
             </Button>
           </div>
         </div>
@@ -286,7 +316,7 @@ export const FeedbackReportPage = () => {
               marginBottom: '8px',
             }}
           >
-            遇到的问题
+            {t('feedbackIssueTypeLabel')}
           </label>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
             {ISSUE_TYPE_OPTIONS.map((opt) => {
@@ -311,7 +341,7 @@ export const FeedbackReportPage = () => {
                     fontWeight: active ? 600 : 400,
                   }}
                 >
-                  {opt}
+                  {t(ISSUE_TYPE_LABEL_KEYS[opt])}
                 </button>
               )
             })}
@@ -328,7 +358,7 @@ export const FeedbackReportPage = () => {
               marginBottom: '6px',
             }}
           >
-            问题描述 *
+            {t('feedbackDescLabel')}
           </label>
           <textarea
             id="nuwa-feedback-desc"
@@ -340,7 +370,7 @@ export const FeedbackReportPage = () => {
                 setSubmitError(null)
               }
             }}
-            placeholder="请描述遇到的问题、出现前进行了什么操作，方便我们复现与定位…"
+            placeholder={t('feedbackDescPlaceholder')}
             style={{
               width: '100%',
               boxSizing: 'border-box',
@@ -367,14 +397,14 @@ export const FeedbackReportPage = () => {
               marginBottom: '6px',
             }}
           >
-            联系方式（选填）
+            {t('feedbackContactLabel')}
           </label>
           <input
             id="nuwa-feedback-contact"
             type="text"
             value={contact}
             onChange={(e) => setContact(e.target.value)}
-            placeholder="微信号 / 邮箱，方便修复后通知您"
+            placeholder={t('feedbackContactPlaceholder')}
             style={{
               width: '100%',
               boxSizing: 'border-box',
@@ -407,7 +437,7 @@ export const FeedbackReportPage = () => {
               checked={includeLogs}
               onChange={(e) => setIncludeLogs(e.target.checked)}
             />
-            <span>附带设备信息与最近 {logs.length} 条脱敏错误日志（不含 API Key）</span>
+            <span>{t('feedbackIncludeLogsLabel', { count: logs.length })}</span>
           </label>
           <button
             type="button"
@@ -421,7 +451,7 @@ export const FeedbackReportPage = () => {
               padding: 0,
             }}
           >
-            {showPreview ? '收起预览' : '预览附带信息'}
+            {showPreview ? t('feedbackHidePreview') : t('feedbackShowPreview')}
           </button>
         </div>
 
@@ -462,7 +492,7 @@ export const FeedbackReportPage = () => {
           disabled={submitting}
           onClick={() => void handleSubmit()}
         >
-          {submitting ? '正在提交…' : '提交日志上报'}
+          {submitting ? t('feedbackSubmittingBtn') : t('feedbackSubmitBtn')}
         </Button>
       </div>
     </div>

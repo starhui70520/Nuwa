@@ -1,9 +1,7 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import com.rankchord.nuwa.nativeapp.service.AvatarImageLoader
 import android.net.Uri
-import android.util.LruCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -84,82 +82,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.io.File
-import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 
-private object AvatarImageLoader {
-    private val memCache = LruCache<String, Bitmap>(24)
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+/**
+ * 模块职责：RankChord 账号体系头像加载器、多方式登录表单（邮箱验证码 / 密码 / 两步 MFA 验证）、登录半屏弹窗与个人资料编辑弹窗组件集。
+ *
+ * 状态流与事件调用链：
+ * - 上游调用方：`OnboardingScreen`、`SettingsSheet`、`SessionDrawer` 复用 [RankChordAvatarImage]、[RankChordAuthForm]、[RankChordLoginSheet] 与 [RankChordProfileSheet]。
+ * - 下游依赖：通过 `RankChordAccountService` 执行验证码发送、登录、MFA 校验、头像裁剪上传与昵称更新；通过 `ChatViewModel.accounts.beginRankRequest()` 隔离账号会话世代。
+ *
+ * UI线程、内存缓存与并发约束：
+ * - [RankChordAvatarImage] 订阅 `AvatarImageLoader.revision` 版本号，内存缓存命中时首帧直出，头像上传更新或切换账号触发 `evictAll` 后自动响应式重拉最新头像。
+ * - [RankChordProfileSheet] 上传头像与修改昵称全程绑定 `AccountOperations.RankRequest` 句柄，若网络请求期间用户已登出或切换账号则安全丢弃写回，绝不污染新会话资料。
+ */
 
-    fun resolveUrl(raw: String?): String? {
-        val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty()) return null
-        return when {
-            trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true) -> trimmed
-            trimmed.startsWith("//") -> "https:$trimmed"
-            trimmed.startsWith("/") -> "${RankChordAccountService.ACCOUNT_ORIGIN}$trimmed"
-            else -> "${RankChordAccountService.ACCOUNT_ORIGIN}/$trimmed"
-        }
-    }
-
-    fun peekMemory(url: String): Bitmap? = memCache.get(url)
-
-    fun evictAll(context: android.content.Context) {
-        memCache.evictAll()
-        runCatching { File(context.cacheDir, "avatars").deleteRecursively() }
-    }
-
-    fun trimMemory() {
-        memCache.evictAll()
-    }
-
-    suspend fun load(context: android.content.Context, url: String): Bitmap? = withContext(Dispatchers.IO) {
-        memCache.get(url)?.let { return@withContext it }
-        val cacheDir = File(context.cacheDir, "avatars").apply { mkdirs() }
-        val hash = MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
-        val diskFile = File(cacheDir, "$hash.img")
-        if (diskFile.exists() && diskFile.length() > 0L) {
-            decodeAvatar(diskFile.readBytes())?.let { bmp ->
-                memCache.put(url, bmp)
-                return@withContext bmp
-            }
-        }
-        runCatching {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", RankChordAccountService.USER_AGENT)
-                .get()
-                .build()
-            httpClient.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) return@runCatching null
-                val bytes = res.body?.bytes() ?: return@runCatching null
-                if (bytes.isEmpty() || bytes.size > 8 * 1024 * 1024) return@runCatching null
-                val bmp = decodeAvatar(bytes) ?: return@runCatching null
-                runCatching { diskFile.writeBytes(bytes) }
-                memCache.put(url, bmp)
-                bmp
-            }
-        }.getOrNull()
-    }
-
-    private fun decodeAvatar(bytes: ByteArray): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
-        var sample = 1
-        while (maxSide / sample > 512) sample *= 2
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-    }
-}
-
+/** 通知全局头像加载器在系统内存吃紧时收缩内存位图缓存。 */
 fun trimAvatarMemoryCache() {
     AvatarImageLoader.trimMemory()
 }
@@ -179,13 +115,14 @@ fun RankChordAvatarImage(
     val context = LocalContext.current
     val palette = LocalNuwaPalette.current
     val resolvedUrl = remember(urlString) { AvatarImageLoader.resolveUrl(urlString) }
-    var bitmap by remember(resolvedUrl) {
+    val revision = AvatarImageLoader.revision
+    var bitmap by remember(resolvedUrl, revision) {
         mutableStateOf(resolvedUrl?.let { AvatarImageLoader.peekMemory(it) })
     }
 
-    LaunchedEffect(resolvedUrl) {
+    LaunchedEffect(resolvedUrl, revision) {
         if (resolvedUrl != null && bitmap == null) {
-            bitmap = AvatarImageLoader.load(context, resolvedUrl)
+            bitmap = AvatarImageLoader.load(context, resolvedUrl, revision)
         }
     }
 
@@ -219,6 +156,7 @@ fun RankChordAvatarImage(
     }
 }
 
+/** RankChord 统一认证表单：支持邮箱免密验证码登录、账号密码登录以及 TOTP / 邮箱二阶段 MFA 动态口令挑战。 */
 @Composable
 fun RankChordAuthForm(
     accountService: RankChordAccountService,
@@ -322,6 +260,8 @@ fun RankChordAuthForm(
                                         val res = accountService.sendMfaEmailCode(activeMfa.mfaToken)
                                         mfaCooldown = res.cooldownSeconds
                                         onToast(L10n.t("rcAccountCodeSentToast", locale))
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
                                     } catch (e: Exception) {
                                         errorMsg = e.message ?: "发送验证码失败"
                                     } finally {
@@ -350,6 +290,8 @@ fun RankChordAuthForm(
                         } catch (e: RankChordApiException) {
                             if (e.code == "invalid_mfa_token" || e.code == "mfa_expired") mfaChallenge = null
                             errorMsg = e.message
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             errorMsg = e.message ?: "两步验证失败"
                         } finally {
@@ -395,6 +337,8 @@ fun RankChordAuthForm(
                                         val res = accountService.sendEmailCode(email)
                                         cooldown = res.cooldownSeconds
                                         onToast(L10n.t("rcAccountCodeSentToast", locale))
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
                                     } catch (e: Exception) {
                                         errorMsg = e.message ?: "发送验证码失败"
                                     } finally {
@@ -419,6 +363,8 @@ fun RankChordAuthForm(
                             try {
                                 val res = accountService.verifyEmailCode(email, emailCode)
                                 onAuthenticated(res)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 errorMsg = e.message ?: "验证码登录失败"
                             } finally {
@@ -460,6 +406,8 @@ fun RankChordAuthForm(
                                         mfaCode = ""
                                     }
                                 }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 errorMsg = e.message ?: "密码登录失败"
                             } finally {
@@ -496,6 +444,7 @@ fun RankChordAuthForm(
     }
 }
 
+/** 设置页内唤起的 RankChord 账号登录半屏抽屉（挂载 [nuwaSheetTopDetent] 二段下拉阻尼与 [NuwaProvideFontScale] 字号恢复）。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RankChordLoginSheet(
@@ -560,6 +509,7 @@ fun RankChordLoginSheet(
     }
 }
 
+/** 已登录 RankChord 用户的个人资料编辑半屏抽屉：支持系统照片选择器免权限挑选并上传新头像、修改昵称（1..32 字）及跳转网页安全中心。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RankChordProfileSheet(
@@ -583,16 +533,20 @@ fun RankChordProfileSheet(
         errorMsg = null
         scope.launch {
             try {
+                val request = viewModel.accounts.beginRankRequest()
+                if (request.settings().rcUser?.id != user.id) return@launch
                 val jpeg = withContext(Dispatchers.IO) { viewModel.attachmentStore.prepareAvatarJpeg(uri) }
                 val updated = viewModel.accountService.uploadAvatar(
                     jpegBytes = jpeg,
-                    settingsProvider = { viewModel.uiState.value.settings },
-                    onRefreshed = { viewModel.applyRefreshedAuth(it) },
-                    onAuthInvalid = { viewModel.clearRankChordAuthLocal() },
+                    settingsProvider = request::settings,
+                    onRefreshed = request::refreshed,
+                    onAuthInvalid = request::invalid,
                 )
+                if (!request.applyProfile(updated)) return@launch
                 AvatarImageLoader.evictAll(context)
-                viewModel.updateSettings { it.copy(rcUser = updated) }
                 viewModel.showToast(L10n.t("rcAccountAvatarUpdated", locale))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 errorMsg = e.message ?: "上传头像失败"
             } finally {
@@ -637,16 +591,20 @@ fun RankChordProfileSheet(
                         errorMsg = null
                         scope.launch {
                             try {
+                                val request = viewModel.accounts.beginRankRequest()
+                                if (request.settings().rcUser?.id != user.id) return@launch
                                 val updated = viewModel.accountService.updateProfile(
                                     nickname = nickname,
-                                    settingsProvider = { viewModel.uiState.value.settings },
-                                    onRefreshed = { viewModel.applyRefreshedAuth(it) },
-                                    onAuthInvalid = { viewModel.clearRankChordAuthLocal() },
+                                    settingsProvider = request::settings,
+                                    onRefreshed = request::refreshed,
+                                    onAuthInvalid = request::invalid,
                                 )
+                                if (!request.applyProfile(updated)) return@launch
                                 AvatarImageLoader.evictAll(context)
-                viewModel.updateSettings { it.copy(rcUser = updated) }
                                 viewModel.showToast(L10n.t("rcAccountProfileSaved", locale))
                                 onDismiss()
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 errorMsg = e.message ?: "保存资料失败"
                             } finally {
@@ -741,6 +699,7 @@ fun RankChordProfileSheet(
     }
 }
 
+/** 通用等宽分段胶囊选项卡切换器（供认证方式、导出格式等场景复用）。 */
 @Composable
 internal fun SegmentedCapsuleTabs(
     tabs: List<Pair<String, String>>,
@@ -780,6 +739,7 @@ internal fun SegmentedCapsuleTabs(
     }
 }
 
+/** 认证与 API 配置通用的圆角胶囊单行输入框（支持密码掩码及尾部倒计时发送按钮插槽）。 */
 @Composable
 internal fun AuthCapsuleInput(
     value: String,
@@ -819,6 +779,7 @@ internal fun AuthCapsuleInput(
     }
 }
 
+/** 品牌主色全宽圆角胶囊提交按钮（内置加载转圈指示器与禁用态半透明降级）。 */
 @Composable
 internal fun PrimaryCapsuleButton(
     label: String,

@@ -1,14 +1,19 @@
 import SwiftUI
 import UIKit
 
+/// 模块职责：提供统一的导出目标选择半屏弹窗（`ExportActionSheetView`：发送给其他应用 vs 保存到本机文件 vs 可选完整私密备份），以及规避 SwiftUI 嵌套弹窗冲突的原生 UIKit 分享/文件导出呈现器（`ExportPresenter`）。
+/// 调用链与依赖：上游由 `ChatView`、`SettingsView` 与 `SelectiveRoundsExportSheetView` 调用；下游驱动系统 `UIActivityViewController` 与 `UIDocumentPickerViewController`。
+/// 核心约束：
+/// 1. 模态退场竞态防护：`ExportPresenter.presentAfterSheetDismissal` 轮询等待正在关闭的 SwiftUI 半屏弹窗彻底完成转场动画（最多 30×45ms）后再从顶层控制器弹出系统分享或文档选择器，防止低内存设备上出现新弹窗被静默吞掉的竞态。
+/// 2. 临时导出文件自动回收：凡位于 `FileManager.default.temporaryDirectory` 下的临时归档文件，在分享或导出回调结束（或找不到宿主控制器）时均异步从磁盘删除。
+
+/// 导出目标动作枚举：调用系统分享面板（`.share`）或调用系统文件选择器另存到本机/iCloud（`.save`）。
 enum ExportDestination: Equatable {
     case share
     case save
 }
 
-/// Native export destination choice sheet (1:1 chat-demo/src/components/base/ExportActionModal.tsx):
-/// 1. Send to Another App (`UIActivityViewController`)
-/// 2. Save to Device (`UIDocumentPickerViewController(forExporting:)`)
+/// 原生导出方式选择面板（与 Web 端 `ExportActionModal.tsx` 对齐），支持加载态防重入与可选的完整私密备份第三选项。
 struct ExportActionSheetView: View {
     let title: String
     let subtitle: String?
@@ -16,6 +21,8 @@ struct ExportActionSheetView: View {
     let busyMode: ExportDestination?
     let onSelect: (ExportDestination) -> Void
     let onCancel: () -> Void
+    var onSavePrivateBackup: (() -> Void)? = nil
+    @State private var savingPrivateBackup = false
 
     @Environment(\.nuwaFontScale) private var fontScale
 
@@ -50,6 +57,17 @@ struct ExportActionSheetView: View {
                     subtitle: L10n.t("exportOptionSaveDesc", locale: locale),
                     icon: "folder.badge.plus"
                 )
+                if let onSavePrivateBackup {
+                    optionRow(
+                        mode: .save,
+                        title: locale == .enUS ? "Save complete backup to Files" : "保存完整备份到文件",
+                        subtitle: locale == .enUS
+                            ? "Includes available original documents and memory summaries. Choose a private location."
+                            : "包含可用文档原件和历史摘要，请选择私密位置保存。",
+                        icon: "lock.doc",
+                        action: onSavePrivateBackup
+                    )
+                }
             }
 
             Button(role: .cancel, action: onCancel) {
@@ -66,7 +84,7 @@ struct ExportActionSheetView: View {
         .padding(.horizontal, 20)
         .padding(.top, 14)
         .padding(.bottom, 12)
-        .nuwaPresentationDetents(height: min(400, max(300, 224 + 78 * fontScale)), includeMedium: true)
+        .nuwaPresentationDetents(height: min(400, max(300, 224 + 78 * fontScale)) + (onSavePrivateBackup == nil ? 0 : 100), includeMedium: true)
         .nuwaPresentationDragIndicatorVisible()
     }
 
@@ -75,11 +93,13 @@ struct ExportActionSheetView: View {
         mode: ExportDestination,
         title: String,
         subtitle: String,
-        icon: String
+        icon: String,
+        action: (() -> Void)? = nil
     ) -> some View {
-        let isActive = busyMode == mode
+        let isActive = busyMode == mode && savingPrivateBackup == (action != nil)
         Button {
-            onSelect(mode)
+            savingPrivateBackup = action != nil
+            if let action { action() } else { onSelect(mode) }
         } label: {
             HStack(spacing: 12) {
                 ZStack {
@@ -132,8 +152,7 @@ struct ExportActionSheetView: View {
     }
 }
 
-/// Presents native `UIActivityViewController` (share) or `UIDocumentPickerViewController` (save to Files)
-/// reliably from any SwiftUI screen or sheet without nested SwiftUI presentation conflicts.
+/// 在主线程安全查找当前活跃窗口顶层控制器并弹出 `UIActivityViewController` 或 `UIDocumentPickerViewController` 的无状态呈现器。
 @MainActor
 enum ExportPresenter {
     private static var activeDocumentDelegate: DocumentExportDelegate?
@@ -165,11 +184,18 @@ enum ExportPresenter {
         onFinished: @escaping (_ completed: Bool) -> Void
     ) {
         let cleanupTempFile = {
-            let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
-            let filePath = fileURL.standardizedFileURL.path
-            if filePath.hasPrefix(tempRoot) {
-                DispatchQueue.global(qos: .utility).async {
-                    try? FileManager.default.removeItem(at: fileURL)
+            let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL
+            let file = fileURL.standardizedFileURL
+            let rootPrefix = tempRoot.path.hasSuffix("/") ? tempRoot.path : tempRoot.path + "/"
+            guard file.path.hasPrefix(rootPrefix) else { return }
+            DispatchQueue.global(qos: .utility).async {
+                try? FileManager.default.removeItem(at: file)
+                let parent = file.deletingLastPathComponent().standardizedFileURL
+                let parentIsDirectChild = parent.deletingLastPathComponent().standardizedFileURL.path == tempRoot.path
+                guard parent.path != tempRoot.path, parentIsDirectChild else { return }
+                let leftover = (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? ["kept"]
+                if leftover.isEmpty {
+                    try? FileManager.default.removeItem(at: parent)
                 }
             }
         }
@@ -206,6 +232,7 @@ enum ExportPresenter {
             }
             activeDocumentDelegate = delegate
             picker.delegate = delegate
+            picker.presentationController?.delegate = delegate
             if let popover = picker.popoverPresentationController {
                 popover.sourceView = presenter.view
                 popover.sourceRect = CGRect(
@@ -239,19 +266,30 @@ enum ExportPresenter {
         return cursor
     }
 
-    private final class DocumentExportDelegate: NSObject, UIDocumentPickerDelegate {
+    private final class DocumentExportDelegate: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
         private let onFinished: (Bool) -> Void
+        private var didFinish = false
 
         init(onFinished: @escaping (Bool) -> Void) {
             self.onFinished = onFinished
         }
 
+        private func finish(_ completed: Bool) {
+            guard !didFinish else { return }
+            didFinish = true
+            onFinished(completed)
+        }
+
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            onFinished(!urls.isEmpty)
+            finish(!urls.isEmpty)
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            onFinished(false)
+            finish(false)
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            finish(false)
         }
     }
 }

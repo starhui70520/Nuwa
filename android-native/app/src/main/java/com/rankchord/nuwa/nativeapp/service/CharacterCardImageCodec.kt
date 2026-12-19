@@ -15,6 +15,14 @@ import java.util.UUID
 import java.util.zip.Inflater
 import java.util.zip.ZipInputStream
 
+/**
+ * 模块职责：业界标准角色卡（SillyTavern / Chub / Character Card Spec V1/V2/V3 PNG、`charx` ZIP、独立 JSON）与 AI 视觉截图提取结果的无损解码器。
+ * 调用链与依赖：被 [CharacterCardReader]、[CharacterCreationService.extractCharacterCardFromImage] 与 [StudioPackageCodec] 调用。
+ * 核心约束与容错边界：
+ * 1. O(1) 像素跳过流式 PNG 扫描（[CharacterCardImageCodec.extractPngCardJson]）：不解码 `IDAT` 位图像素，直接跳过大体积图像块，仅提取 `tEXt`/`zTXt`/`iTXt` 中的 `ccv3`（优先）或 `chara` 块，且单元数据块解压硬上限 4 MiB，保护低内存设备。
+ * 2. `.charx` 防 ZIP 炸弹（[CharacterCardImageCodec.parseCharxBytes]）：对归档内所有条目（含未采纳资源）累计核算 64 MiB 解压总预算，并对 `card.json`（4 MiB）与立绘图标（8 MiB）施加独立单文件上限。
+ * 3. 完整还原酒馆高阶字段：提取 `extensions.depth_prompt`、系统提示词、历史后指令、对话示例、多开场白及内嵌 `character_book` 世界书，自动替换 `{{char}}` / `<BOT>` 占位符并过滤风格噪音标签生成干净别名。
+ */
 enum class ImportedCharacterSourceKind(val label: String) {
     PNG_CCV3("PNG 角色卡 (V3)"),
     PNG_CHARA_V2("PNG 角色卡 (V2)"),
@@ -24,6 +32,7 @@ enum class ImportedCharacterSourceKind(val label: String) {
     AI_VISION("AI 识图提取"),
 }
 
+/** 从各类角色卡容器或 AI 识图中提炼出的标准化角色草稿及内嵌世界书载体。 */
 data class ImportedCharacterDraft(
     val name: String,
     val aliases: List<String> = emptyList(),
@@ -38,6 +47,7 @@ data class ImportedCharacterDraft(
     val sourceKind: ImportedCharacterSourceKind,
 )
 
+/** 角色卡导入流程的三态结果：本地/识图解析成功（含立绘路径）、请求用户授权发送普通图片至视觉模型、或失败提示。 */
 sealed class CharacterCardImportOutcome {
     data class Success(
         val draft: ImportedCharacterDraft,
@@ -45,6 +55,7 @@ sealed class CharacterCardImportOutcome {
         val candidateAvatarPath: String?,
     ) : CharacterCardImportOutcome()
 
+    class AskVision(val host: String, val decide: (Boolean) -> Unit) : CharacterCardImportOutcome()
     data class Failure(val message: String) : CharacterCardImportOutcome()
 }
 
@@ -76,6 +87,7 @@ object CharacterCardImageCodec {
         "科幻", "奇幻", "玄幻", "恋爱", "乙女", "女性向", "男性向", "全年龄", "清水", "english", "chinese",
     )
 
+    /** 校验字节数组前 8 字节是否为标准 PNG 文件签名（`89 50 4E 47 0D 0A 1A 0A`）。 */
     fun isPngBytes(bytes: ByteArray): Boolean {
         if (bytes.size < PNG_SIGNATURE.size) return false
         for (i in PNG_SIGNATURE.indices) {
@@ -84,6 +96,7 @@ object CharacterCardImageCodec {
         return true
     }
 
+    /** 校验字节数组前 4 字节是否为标准 ZIP 本地文件头或空归档尾签名（`PK\x03` / `PK\x05`）。 */
     fun isZipBytes(bytes: ByteArray): Boolean {
         return bytes.size >= 4 &&
             bytes[0] == 0x50.toByte() &&
@@ -188,29 +201,47 @@ object CharacterCardImageCodec {
         var iconBytes: ByteArray? = null
         var iconExt = "png"
 
-        runCatching {
+        // Count bytes from every entry, including ignored assets. ZipInputStream.closeEntry()
+        // would otherwise inflate unbounded data after the JSON had already been accepted.
+        try {
             ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+                var remaining = 64L * 1024L * 1024L
+                val buffer = ByteArray(16 * 1024)
                 while (true) {
                     val entry = zis.nextEntry ?: break
-                    if (entry.isDirectory) continue
                     val norm = entry.name.replace('\\', '/').trimStart('/').lowercase()
-                    if (norm == "card.json" && cardJson == null) {
-                        val bytes = readBounded(zis, MAX_JSON_CARD_BYTES)
-                        cardJson = bytes.toString(StandardCharsets.UTF_8)
-                    } else if (iconBytes == null && norm.startsWith("assets/")) {
-                        val isPreferredIcon = norm.contains("/icon/") || norm.contains("main.")
-                        val ext = norm.substringAfterLast('.', "")
-                        if (isPreferredIcon && ext in setOf("png", "jpg", "jpeg", "webp")) {
-                            val img = readBounded(zis, MAX_CHARX_AVATAR_BYTES)
-                            if (img.isNotEmpty()) {
-                                iconBytes = img
-                                iconExt = if (ext == "jpeg") "jpg" else ext
-                            }
+                    val ext = norm.substringAfterLast('.', "")
+                    val json = !entry.isDirectory && norm == "card.json"
+                    val portrait = !entry.isDirectory && iconBytes == null && norm.startsWith("assets/") &&
+                        (norm.contains("/icon/") || norm.contains("main.")) &&
+                        ext in setOf("png", "jpg", "jpeg", "webp")
+                    if (json && cardJson != null) return null
+                    val target = if (json || portrait) ByteArrayOutputStream() else null
+                    val limit = if (json) MAX_JSON_CARD_BYTES else MAX_CHARX_AVATAR_BYTES
+                    while (true) {
+                        val count = zis.read(buffer)
+                        if (count == -1) break
+                        if (count <= 0 || count > remaining) return null
+                        remaining -= count
+                        if (target != null) {
+                            if (target.size() + count > limit) return null
+                            target.write(buffer, 0, count)
                         }
+                    }
+                    if (json) {
+                        cardJson = StandardCharsets.UTF_8.newDecoder()
+                            .decode(java.nio.ByteBuffer.wrap(checkNotNull(target).toByteArray())).toString()
+                    } else if (portrait && checkNotNull(target).size() > 0) {
+                        iconBytes = target.toByteArray()
+                        iconExt = if (ext == "jpeg") "jpg" else ext
                     }
                     zis.closeEntry()
                 }
             }
+        } catch (_: java.io.IOException) {
+            return null
+        } catch (_: IllegalArgumentException) {
+            return null
         }
 
         val raw = cardJson ?: return null
@@ -235,32 +266,32 @@ object CharacterCardImageCodec {
 
         return runCatching {
             val root = JSONObject(cleaned)
-            val spec = root.optString("spec", "").trim().lowercase()
+            val spec = root.textOr("spec", "").trim().lowercase()
             val dataObj = root.optJSONObject("data") ?: root
 
-            val name = dataObj.optString("name", "").trim().ifEmpty { root.optString("name", "").trim() }
+            val name = dataObj.textOr("name", "").trim().ifEmpty { root.textOr("name", "").trim() }
             if (name.isEmpty()) return null
 
-            val description = dataObj.optString("description", "").trim().ifEmpty { root.optString("description", "").trim() }
-            val personality = dataObj.optString("personality", "").trim().ifEmpty { root.optString("personality", "").trim() }
-            val scenario = dataObj.optString("scenario", "").trim().ifEmpty { root.optString("scenario", "").trim() }
-            val firstMes = dataObj.optString("first_mes", "").trim()
-                .ifEmpty { dataObj.optString("openingGreeting", "").trim() }
-                .ifEmpty { root.optString("first_mes", "").trim() }
-            val mesExample = dataObj.optString("mes_example", "").trim().ifEmpty { root.optString("mes_example", "").trim() }
-            val systemPrompt = cleanTemplatePlaceholders(dataObj.optString("system_prompt", ""))
-            val postHistory = cleanTemplatePlaceholders(dataObj.optString("post_history_instructions", ""))
-            val creatorNotes = dataObj.optString("creator_notes", "").trim()
-            val nuwaPersona = dataObj.optString("persona", "").trim()
+            val description = dataObj.textOr("description", "").trim().ifEmpty { root.textOr("description", "").trim() }
+            val personality = dataObj.textOr("personality", "").trim().ifEmpty { root.textOr("personality", "").trim() }
+            val scenario = dataObj.textOr("scenario", "").trim().ifEmpty { root.textOr("scenario", "").trim() }
+            val firstMes = dataObj.textOr("first_mes", "").trim()
+                .ifEmpty { dataObj.textOr("openingGreeting", "").trim() }
+                .ifEmpty { root.textOr("first_mes", "").trim() }
+            val mesExample = dataObj.textOr("mes_example", "").trim().ifEmpty { root.textOr("mes_example", "").trim() }
+            val systemPrompt = cleanTemplatePlaceholders(dataObj.textOr("system_prompt", ""))
+            val postHistory = cleanTemplatePlaceholders(dataObj.textOr("post_history_instructions", ""))
+            val creatorNotes = dataObj.textOr("creator_notes", "").trim()
+            val nuwaPersona = dataObj.textOr("persona", "").trim()
 
             // Many high-quality Chinese V2/V3 cards store key behavior PList / identity anchors in `extensions.depth_prompt.prompt`
             val depthPrompt = dataObj.optJSONObject("extensions")
                 ?.optJSONObject("depth_prompt")
-                ?.optString("prompt", "")
+                ?.textOr("prompt", "")
                 ?.let { cleanTemplatePlaceholders(it) }
                 .orEmpty()
 
-            val nickname = dataObj.optString("nickname", "").trim()
+            val nickname = dataObj.textOr("nickname", "").trim()
             val explicitAliases = readStringList(dataObj.optJSONArray("aliases"))
             val rawTags = readStringList(dataObj.optJSONArray("tags"))
             val filteredTagAliases = rawTags
@@ -314,7 +345,7 @@ object CharacterCardImageCodec {
 
             // Parse optional embedded `character_book` (V2 & V3 standard)
             val bookObj = dataObj.optJSONObject("character_book")
-            val worldbookName = bookObj?.optString("name", "")?.trim().orEmpty()
+            val worldbookName = bookObj?.textOr("name", "")?.trim().orEmpty()
                 .ifEmpty { "${name} · 角色世界书" }
             val embeddedLore = if (bookObj != null && bookObj.has("entries")) {
                 parseEmbeddedCharacterBook(bookObj.get("entries"), System.currentTimeMillis())
@@ -357,7 +388,7 @@ object CharacterCardImageCodec {
         return runCatching {
             val obj = JSONObject(jsonSlice)
             if (obj.optBoolean("unreadable", false)) return null
-            val name = obj.optString("name", obj.optString("角色名", obj.optString("角色名称", ""))).trim()
+            val name = obj.textOr("name", obj.textOr("角色名", obj.textOr("角色名称", ""))).trim()
             val aliasesRaw = obj.opt("aliases") ?: obj.opt("别名")
             val aliases = when (aliasesRaw) {
                 is JSONArray -> readStringList(aliasesRaw)
@@ -365,17 +396,17 @@ object CharacterCardImageCodec {
                 else -> emptyList()
             }.filter { !it.equals(name, ignoreCase = true) }.distinct().take(6)
 
-            val personaMain = obj.optString("persona", obj.optString("设定", obj.optString("角色设定", ""))).trim()
+            val personaMain = obj.textOr("persona", obj.textOr("设定", obj.textOr("角色设定", ""))).trim()
             val descFallback = listOf(
-                obj.optString("description", "").trim(),
-                obj.optString("personality", "").trim(),
-                obj.optString("scenario", "").trim(),
+                obj.textOr("description", "").trim(),
+                obj.textOr("personality", "").trim(),
+                obj.textOr("scenario", "").trim(),
             ).filter { it.isNotEmpty() }.joinToString("\n\n")
             val persona = personaMain.ifEmpty { descFallback }
 
-            val greeting = obj.optString(
+            val greeting = obj.textOr(
                 "openingGreeting",
-                obj.optString("opening_greeting", obj.optString("first_mes", obj.optString("开场白", "")))
+                obj.textOr("opening_greeting", obj.textOr("first_mes", obj.textOr("开场白", "")))
             ).trim()
 
             if (name.isEmpty() && persona.isEmpty()) return null
@@ -479,6 +510,7 @@ object CharacterCardImageCodec {
         return if (json.startsWith("{")) json else null
     }
 
+    /** 带字节上限 [maxBytes] 的安全 Zlib 解压器（在 `finally` 中确保调用 `Inflater.end()` 释放原生内存）。 */
     private fun inflateZlibBounded(data: ByteArray, offset: Int, length: Int, maxBytes: Int): ByteArray? {
         if (length <= 0 || offset < 0 || offset + length > data.size) return null
         val inflater = Inflater()
@@ -522,9 +554,9 @@ object CharacterCardImageCodec {
             }
         }
         for ((idx, obj) in items.withIndex()) {
-            val content = obj.optString("content", "").trim()
+            val content = obj.textOr("content", "").trim()
             if (content.isEmpty()) continue
-            val title = obj.optString("comment", obj.optString("name", "")).trim()
+            val title = obj.textOr("comment", obj.textOr("name", "")).trim()
                 .ifEmpty { "内嵌设定 ${idx + 1}" }
             val kws = (readStringList(obj.optJSONArray("keys")) +
                 readStringList(obj.optJSONArray("key")) +
@@ -580,7 +612,7 @@ object CharacterCardImageCodec {
         if (arr == null) return emptyList()
         val out = ArrayList<String>(arr.length())
         for (i in 0 until arr.length()) {
-            val s = arr.optString(i, "").trim()
+            val s = arr.textOr(i, "").trim()
             if (s.isNotEmpty()) out.add(s)
         }
         return out
@@ -614,18 +646,5 @@ object CharacterCardImageCodec {
             }
         }
         return true
-    }
-
-    private fun readBounded(input: InputStream, maxBytes: Int): ByteArray {
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(8192)
-        var total = 0
-        while (total < maxBytes) {
-            val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
-            if (n <= 0) break
-            out.write(buf, 0, n)
-            total += n
-        }
-        return out.toByteArray()
     }
 }

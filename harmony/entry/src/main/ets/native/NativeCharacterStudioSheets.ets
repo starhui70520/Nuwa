@@ -1,3 +1,18 @@
+/**
+ * 模块职责：角色创作工作室（Character Studio）ArkUI 原生组件与半模态面板集合，包含：
+ * - `NativeCharacterAvatar`：支持本地头像 URI 与 8 种渐变徽章预设回退的圆形角色头像组件；
+ * - `NativeCharacterTypingBubble`：角色流式短句缓冲期间的三点脉冲“正在输入”指示气泡；
+ * - `NativeCharacterInvocationCards`：导演主会话中子角色独立演绎调用的可折叠详情卡片列表；
+ * - `NativeCharacterStudioSheet`：角色工坊名册搜索、新建/编辑角色卡、相册/文件导卡（PNG/CHARX/JSON/AI 识图）与双轨记忆管理面板；
+ * - `NativeCreationProjectSheet`：创作项目（企划设置/参演角色、世界书编辑器与信息迷雾三层检索测试沙盒）三页签面板。
+ * 调用链与依赖：
+ * - 上游：由 `pages/NativeChat.ets` 在消息流气泡与底部/侧边弹出的 `bindSheet` 中挂载；
+ * - 下游：依赖 `@kit.CoreFileKit`（`fileUri`、`picker`）、`@kit.MediaLibraryKit`（`photoAccessHelper`）、`./NativeCharacterStudio` 与 `./NativeStudioProjectImport`。
+ * 核心约束：
+ * 1. 暂存头像防泄漏：`NativeCharacterStudioSheet` 通过 `editorGeneration` / `avatarGeneration` 双代数计数器追踪异步选图与导卡任务，任何中途取消、切换角色、卸载面板或保存失败均必须回调 `onDiscardAvatar` 回收未提交的暂存头像文件；
+ * 2. 并发外部导入三路协调：`NativeCreationProjectSheet` 监听 `@Watch('syncProjectSnapshot')`，当项目打开期间后台完成 JSON 导入或外部更新时，基于 `projectBaseline` 调用 `reconcileStudioProject` 无损融合用户在表单中的未保存草稿改动。
+ */
+import { reconcileStudioProject } from './NativeStudioProjectImport';
 import { common } from '@kit.AbilityKit';
 import { fileUri, picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
@@ -26,6 +41,7 @@ import {
   WorldbookEntry,
 } from './NativeCharacterStudio';
 
+/** 将本地沙箱绝对路径规范化为 ArkUI `Image` 可加载的 `file://` URI（已是 `file://` 或 `http(s)://` 时原样返回）。 */
 function resolveLocalImageSrc(uri?: string): string {
   const clean = (uri ?? '').trim();
   if (!clean) return '';
@@ -39,6 +55,7 @@ function resolveLocalImageSrc(uri?: string): string {
   }
 }
 
+/** 按中英文逗号、顿号、分号与换行拆分并去重关键词输入串。 */
 function splitCommaKeywords(raw: string): string[] {
   const parts = raw.split(/[,，、;；\n]+/);
   const seen = new Set<string>();
@@ -53,6 +70,7 @@ function splitCommaKeywords(raw: string): string[] {
   return out;
 }
 
+/** 角色圆形头像组件：优先渲染本地自定义头像图片，缺省时渲染渐变底色与角色首字/预设徽章字。 */
 @Component
 export struct NativeCharacterAvatar {
   @Prop avatarPreset: string = 'ink_sword';
@@ -67,7 +85,8 @@ export struct NativeCharacterAvatar {
 
   private monogram(): string {
     const trimmed = this.characterName.trim();
-    if (trimmed.length > 0) return trimmed.slice(0, 1);
+    const first = Array.from(trimmed)[0];
+    if (first) return first;
     return this.resolvedSpec().badgeGlyph;
   }
 
@@ -113,6 +132,7 @@ export struct NativeCharacterAvatar {
   }
 }
 
+/** 角色单聊流式打字脉冲气泡组件（卸载时自动清理 340ms 动画定时器）。 */
 @Component
 export struct NativeCharacterTypingBubble {
   @Prop statusText: string = '';
@@ -161,6 +181,7 @@ export struct NativeCharacterTypingBubble {
   }
 }
 
+/** 创作会话消息下方展示的“角色独立演绎”调用记录折叠卡片组组件。 */
 @Component
 export struct NativeCharacterInvocationCards {
   @Prop records: CharacterInvocationRecord[] = [];
@@ -248,6 +269,9 @@ export struct NativeCharacterInvocationCards {
   }
 }
 
+/**
+ * 角色工坊主半模态面板组件：提供角色列表检索、发起单聊、多渠道角色卡导入（相册/文件）及角色人设与双轨记忆编辑。
+ */
 @Component
 export struct NativeCharacterStudioSheet {
   @Prop snapshot: CharacterStudioSnapshot = {
@@ -261,18 +285,24 @@ export struct NativeCharacterStudioSheet {
   @Prop initialCharacterId: string = '';
   @Prop openNewEditor: boolean = false;
   @Prop canExtractFromActiveSession: boolean = false;
+  /** 当前活跃会话绑定的角色 ID；仅当正在编辑的角色正是该单聊对象时才允许提炼记忆，防止跨会话污染。 */
+  @Prop activeChatCharacterId: string = '';
   @Prop fontScale: number = 1;
   @Prop locale: NativeLocale = 'zh-CN';
-  onSaveCharacter?: (card: CharacterCard) => void;
-  onDeleteCharacter?: (characterId: string) => void;
-  onStartCharacterChat?: (card: CharacterCard) => void;
-  onSaveMemory?: (memory: CharacterMemoryEntry) => void;
-  onDeleteMemory?: (characterId: string, memoryId: string) => void;
+  onSaveCharacter?: (card: CharacterCard, groupName: string, entries: WorldbookEntry[]) => Promise<boolean>;
+  onDeleteCharacter?: (characterId: string) => Promise<boolean>;
+  onStartCharacterChat?: (card: CharacterCard) => Promise<boolean>;
+  onSaveMemory?: (memory: CharacterMemoryEntry) => Promise<boolean>;
+  onDeleteMemory?: (characterId: string, memoryId: string) => Promise<boolean>;
   onExtractMemories?: (character: CharacterCard) => Promise<number>;
+  onCancelCardImport?: () => void;
   onImportCharacterCardUri?: (uri: string, fileName: string) => Promise<ImportedCharacterDraft | undefined>;
   onSaveAvatarFromUri?: (uri: string) => Promise<string | undefined>;
-  onSaveAvatarBytes?: (bytes: Uint8Array, ext: string) => string | undefined;
-  onImportEmbeddedWorldbook?: (groupName: string, characterId: string, entries: WorldbookEntry[]) => void;
+  onSaveAvatarBytes?: (bytes: Uint8Array, ext: string) => Promise<string>;
+  onDiscardAvatar?: (path: string) => void;
+  private editorGeneration: number = 0;
+  private avatarGeneration: number = 0;
+  private stagedAvatar: string = '';
   onToast?: (msg: string) => void;
   onClose?: () => void;
 
@@ -333,8 +363,14 @@ export struct NativeCharacterStudioSheet {
     });
   }
 
-  private beginCreate(): void {
-    this.editing = true;
+  /** 重置角色编辑器状态，递增代数取消在途导入/选图任务，并回收尚未保存提交的暂存头像文件。 */
+  private resetEditor(): void {
+    if (this.importingBusy) this.onCancelCardImport?.();
+    this.editorGeneration++;
+    this.avatarGeneration++;
+    if (this.stagedAvatar && !this.savingCard) this.onDiscardAvatar?.(this.stagedAvatar);
+    this.stagedAvatar = '';
+    this.editing = false;
     this.editingId = '';
     this.nameInput = '';
     this.aliasesInput = '';
@@ -347,7 +383,23 @@ export struct NativeCharacterStudioSheet {
     this.resetMemoryDraft();
   }
 
+  aboutToDisappear(): void {
+    this.resetEditor();
+  }
+
+  private beginCreate(): void {
+    this.resetEditor();
+    this.editing = true;
+  }
+
+  private setDraftAvatar(path: string): void {
+    if (this.stagedAvatar && this.stagedAvatar !== path) this.onDiscardAvatar?.(this.stagedAvatar);
+    this.stagedAvatar = path;
+    this.avatarUri = path;
+  }
+
   private beginEdit(card: CharacterCard): void {
+    this.resetEditor();
     this.editing = true;
     this.editingId = card.id;
     this.nameInput = card.name;
@@ -369,8 +421,10 @@ export struct NativeCharacterStudioSheet {
     this.newMemPinned = false;
   }
 
-  private applyImportedDraft(draft: ImportedCharacterDraft): void {
-    this.editing = true;
+  /** 将解析出的外部角色卡草稿（PNG/CHARX/JSON/AI 识图）填入新建表单并异步持久化其附带头像字节。 */
+  private async applyImportedDraft(draft: ImportedCharacterDraft): Promise<void> {
+    this.beginCreate();
+    const generation = this.editorGeneration;
     this.nameInput = draft.name;
     this.aliasesInput = draft.aliases.join('，');
     this.personaInput = draft.persona;
@@ -378,8 +432,12 @@ export struct NativeCharacterStudioSheet {
     this.pendingEmbeddedLore = draft.embeddedWorldbook;
     this.pendingWorldbookName = draft.worldbookName;
     if (draft.avatarImageBytes && draft.avatarImageBytes.length > 0 && this.onSaveAvatarBytes) {
-      const saved = this.onSaveAvatarBytes(draft.avatarImageBytes, draft.avatarExt);
-      if (saved) this.avatarUri = saved;
+      const saved = await this.onSaveAvatarBytes(draft.avatarImageBytes, draft.avatarExt);
+      if (generation !== this.editorGeneration) {
+        if (saved) this.onDiscardAvatar?.(saved);
+        return;
+      }
+      if (saved) this.setDraftAvatar(saved);
     }
     if (this.onToast) {
       const loreHint = draft.embeddedWorldbook.length > 0 ? `，附带 ${draft.embeddedWorldbook.length} 条世界书` : '';
@@ -387,8 +445,10 @@ export struct NativeCharacterStudioSheet {
     }
   }
 
+  /** 拉起系统相册单选图片作为角色自定义头像（带 `avatarGeneration` 防过期竞态保护）。 */
   private async pickAvatarPhoto(): Promise<void> {
-    if (!this.onSaveAvatarFromUri) return;
+    if (!this.onSaveAvatarFromUri || this.savingCard || this.importingBusy) return;
+    const generation = ++this.avatarGeneration;
     try {
       const photoPicker = new photoAccessHelper.PhotoViewPicker();
       const opts = new photoAccessHelper.PhotoSelectOptions();
@@ -396,16 +456,24 @@ export struct NativeCharacterStudioSheet {
       opts.maxSelectNumber = 1;
       const res = await photoPicker.select(opts);
       if (res && res.photoUris && res.photoUris.length > 0) {
+        if (generation !== this.avatarGeneration || !this.editing) return;
         const saved = await this.onSaveAvatarFromUri(res.photoUris[0]);
-        if (saved) this.avatarUri = saved;
+        if (!saved) throw new Error('Avatar unavailable');
+        if (generation !== this.avatarGeneration || !this.editing) {
+          this.onDiscardAvatar?.(saved);
+          return;
+        }
+        this.setDraftAvatar(saved);
       }
     } catch {
       if (this.onToast) this.onToast(this.label('无法读取所选头像图片', 'Unable to read selected photo'));
     }
   }
 
+  /** 从系统相册选择角色卡图片（内嵌元数据 PNG 或普通人物设定图触发 AI 识图建卡）。 */
   private async importFromPhotoCard(): Promise<void> {
     if (!this.onImportCharacterCardUri || this.importingBusy) return;
+    const generation = this.editorGeneration;
     this.importingBusy = true;
     try {
       const photoPicker = new photoAccessHelper.PhotoViewPicker();
@@ -415,8 +483,9 @@ export struct NativeCharacterStudioSheet {
       const res = await photoPicker.select(opts);
       if (res && res.photoUris && res.photoUris.length > 0) {
         const uri = res.photoUris[0];
+        if (generation !== this.editorGeneration) return;
         const draft = await this.onImportCharacterCardUri(uri, uri.split('/').pop() ?? 'card.png');
-        if (draft) this.applyImportedDraft(draft);
+        if (draft && generation === this.editorGeneration) await this.applyImportedDraft(draft);
       }
     } catch (err) {
       if (this.onToast) this.onToast((err as Error).message || this.label('角色卡导入失败', 'Import failed'));
@@ -425,8 +494,10 @@ export struct NativeCharacterStudioSheet {
     }
   }
 
+  /** 从系统文件选择器导入 `.png` / `.charx` / `.json` / `.zip` 等角色卡文件。 */
   private async importFromDocumentCard(): Promise<void> {
     if (!this.onImportCharacterCardUri || this.importingBusy) return;
+    const generation = this.editorGeneration;
     this.importingBusy = true;
     try {
       const host = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -437,8 +508,9 @@ export struct NativeCharacterStudioSheet {
       const uris = await docPicker.select(opts);
       if (uris && uris.length > 0) {
         const uri = uris[0];
+        if (generation !== this.editorGeneration) return;
         const draft = await this.onImportCharacterCardUri(uri, uri.split('/').pop() ?? 'card.json');
-        if (draft) this.applyImportedDraft(draft);
+        if (draft && generation === this.editorGeneration) await this.applyImportedDraft(draft);
       }
     } catch (err) {
       if (this.onToast) this.onToast((err as Error).message || this.label('角色卡导入失败', 'Import failed'));
@@ -447,7 +519,11 @@ export struct NativeCharacterStudioSheet {
     }
   }
 
-  private commitSave(): void {
+  private savingCard: boolean = false;
+
+  /** 校验并异步提交保存当前新建或编辑的角色卡（含随卡导入的内嵌世界书词条）。 */
+  private async commitSave(): Promise<void> {
+    if (!this.editing || this.savingCard || this.importingBusy || !this.onSaveCharacter) return;
     const cleanName = this.nameInput.trim();
     if (!cleanName) {
       if (this.onToast) this.onToast(this.label('请先输入角色名称', 'Please enter a character name'));
@@ -469,19 +545,26 @@ export struct NativeCharacterStudioSheet {
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now,
     };
-    if (this.onSaveCharacter) this.onSaveCharacter(card);
-    if (this.pendingEmbeddedLore.length > 0 && this.onImportEmbeddedWorldbook) {
-      const gName = this.pendingWorldbookName || `${cleanName} · 角色世界书`;
-      this.onImportEmbeddedWorldbook(gName, cid, this.pendingEmbeddedLore);
-      this.pendingEmbeddedLore = [];
-      this.pendingWorldbookName = '';
+    const groupName = this.pendingWorldbookName || `${cleanName} · 角色世界书`;
+    const generation = this.editorGeneration;
+    const staged = this.stagedAvatar;
+    this.avatarGeneration++;
+    this.savingCard = true;
+    let saved = false;
+    try {
+      saved = await this.onSaveCharacter(card, groupName, this.pendingEmbeddedLore);
+    } finally {
+      this.savingCard = false;
+      if (!saved && staged && generation !== this.editorGeneration) this.onDiscardAvatar?.(staged);
     }
-    this.editingId = cid;
+    if (!saved || generation !== this.editorGeneration) return;
+    this.stagedAvatar = '';
+    this.resetEditor();
     if (this.onToast) this.onToast(this.label('角色卡已保存', 'Character saved'));
-    this.editing = false;
   }
 
-  private commitAddMemory(): void {
+  /** 校验并向当前编辑角色手动新增一条长期记忆或可变状态槽记录。 */
+  private async commitAddMemory(): Promise<void> {
     const card = this.editingCard();
     const content = this.newMemContent.trim();
     if (!card || !content || !this.onSaveMemory) return;
@@ -498,14 +581,22 @@ export struct NativeCharacterStudioSheet {
       createdAt: now,
       updatedAt: now,
     };
-    this.onSaveMemory(entry);
+    if (!await this.onSaveMemory(entry)) return;
     this.resetMemoryDraft();
     if (this.onToast) this.onToast(this.label('已添加角色记忆', 'Memory added'));
   }
 
+  /** 调用当前活跃对话渠道从最近聊天记录中自动提炼当前角色的新增事件与状态槽更新。 */
   private async runMemoryExtraction(): Promise<void> {
     const card = this.editingCard();
     if (!card || !this.onExtractMemories || this.extractingBusy) return;
+    if (!this.canExtractFromActiveSession || this.activeChatCharacterId !== card.id) {
+      if (this.onToast) {
+        this.onToast(this.label('只能从该角色自己的单聊会话中提炼记忆，请先切换到与TA的单聊。',
+          'Memories can only be extracted from this character\'s own chat. Open this character\'s chat first.'));
+      }
+      return;
+    }
     this.extractingBusy = true;
     try {
       const count = await this.onExtractMemories(card);
@@ -638,8 +729,8 @@ export struct NativeCharacterStudioSheet {
                     .fontSize(this.fs(12))
                     .backgroundColor($r('app.color.native_chat_selected'))
                     .fontColor($r('app.color.native_chat_blue_text'))
-                    .onClick(() => {
-                      if (this.onStartCharacterChat) this.onStartCharacterChat(card);
+                    .onClick(async () => {
+                      if (!this.onStartCharacterChat || !await this.onStartCharacterChat(card)) return;
                       if (this.onClose) this.onClose();
                     })
                   Button(this.label('编辑', 'Edit'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
@@ -675,7 +766,7 @@ export struct NativeCharacterStudioSheet {
           .height(32)
           .fontSize(this.fs(13))
           .fontColor($r('app.color.native_chat_secondary'))
-          .onClick(() => { this.editing = false; })
+          .onClick(() => { if (!this.savingCard) this.resetEditor(); })
         Text(this.editingId ? this.label('编辑角色卡', 'Edit Character') : this.label('新建角色卡', 'New Character'))
           .fontSize(this.fs(16.5))
           .fontWeight(FontWeight.Medium)
@@ -687,7 +778,7 @@ export struct NativeCharacterStudioSheet {
           .fontSize(this.fs(13))
           .backgroundColor($r('app.color.native_chat_blue'))
           .fontColor('#FFFFFF')
-          .onClick(() => { this.commitSave(); })
+          .onClick(() => { void this.commitSave(); })
       }
       .width('100%')
 
@@ -714,7 +805,7 @@ export struct NativeCharacterStudioSheet {
                     .height(30)
                     .fontSize(this.fs(12))
                     .fontColor($r('app.color.native_chat_secondary'))
-                    .onClick(() => { this.avatarUri = ''; })
+                    .onClick(() => { if (!this.savingCard) { this.avatarGeneration++; this.setDraftAvatar(''); } })
                 }
               }
               Row({ space: 6 }) {
@@ -823,14 +914,14 @@ export struct NativeCharacterStudioSheet {
                   .fontSize(this.fs(14.5))
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.native_chat_primary'))
-                Text(this.label('事件/偏好永久防磨损；状态/关系/秘密按槽位更新', 'Immutable events & slot-based mutable states'))
+                Text(this.label('提炼使用当前渠道的最近对话和角色资料，可能产生费用', 'Extraction sends recent turns and character details to this provider. Charges may apply.'))
                   .fontSize(this.fs(11.5))
                   .fontColor($r('app.color.native_chat_secondary'))
               }
               .layoutWeight(1)
               .alignItems(HorizontalAlign.Start)
 
-              if (this.canExtractFromActiveSession) {
+              if (this.canExtractFromActiveSession && this.activeChatCharacterId === this.editingCard()?.id) {
                 Button(this.extractingBusy ? this.label('提炼中…', 'Extracting…') : this.label('从会话提炼', 'Extract'),
                   { type: ButtonType.Capsule })
                   .height(30)
@@ -860,7 +951,12 @@ export struct NativeCharacterStudioSheet {
                     .fontSize(this.fs(11.5))
                     .backgroundColor(this.newMemCategory === cat ? $r('app.color.native_chat_blue') : $r('app.color.native_chat_field'))
                     .fontColor(this.newMemCategory === cat ? '#FFFFFF' : $r('app.color.native_chat_primary'))
-                    .onClick(() => { this.newMemCategory = cat; })
+                    .onClick(() => {
+                      if (cat !== '状态' && cat !== '关系' && cat !== '秘密') this.newMemSlotKey = '';
+                      // FL-36：切入可变状态分类时同步复位隐藏的常驻勾选，避免从「事件」勾选的 newMemPinned 泄露为已不可见的置顶。
+                      if (cat === '状态' || cat === '关系' || cat === '秘密') this.newMemPinned = false;
+                      this.newMemCategory = cat;
+                    })
                 }, (cat: string): string => cat)
               }
               .width('100%')
@@ -896,7 +992,7 @@ export struct NativeCharacterStudioSheet {
                   .backgroundColor($r('app.color.native_chat_blue'))
                   .fontColor('#FFFFFF')
                   .enabled(this.newMemContent.trim().length > 0)
-                  .onClick(() => { this.commitAddMemory(); })
+                  .onClick(() => { void this.commitAddMemory(); })
               }
               .width('100%')
             }
@@ -939,7 +1035,7 @@ export struct NativeCharacterStudioSheet {
                   .fontSize(this.fs(12))
                   .fontColor($r('app.color.native_chat_error'))
                   .onClick(() => {
-                    if (this.onDeleteMemory) this.onDeleteMemory(mem.characterId, mem.id);
+                    if (this.onDeleteMemory) void this.onDeleteMemory(mem.characterId, mem.id);
                   })
               }
               .width('100%')
@@ -954,11 +1050,12 @@ export struct NativeCharacterStudioSheet {
               .height(40)
               .fontSize(this.fs(14))
               .fontColor($r('app.color.native_chat_error'))
-              .onClick(() => {
+              .onClick(async () => {
                 const cid = this.editingId;
-                if (cid && this.onDeleteCharacter) {
-                  this.onDeleteCharacter(cid);
-                  this.editing = false;
+                const generation = this.editorGeneration;
+                if (cid && !this.savingCard && this.onDeleteCharacter) {
+                  if (!await this.onDeleteCharacter(cid)) return;
+                  if (generation === this.editorGeneration) this.resetEditor();
                 }
               })
           }
@@ -988,9 +1085,12 @@ export struct NativeCharacterStudioSheet {
   }
 }
 
+/**
+ * 多角色创作项目与世界书管理半模态面板组件（包含“项目信息”、“世界书”与“检索沙盒”三个子页签）。
+ */
 @Component
 export struct NativeCreationProjectSheet {
-  @Prop snapshot: CharacterStudioSnapshot = {
+  @Prop @Watch('syncProjectSnapshot') snapshot: CharacterStudioSnapshot = {
     version: 1,
     characters: [],
     creationGroups: [],
@@ -1001,17 +1101,18 @@ export struct NativeCreationProjectSheet {
   @Prop groupId: string = '';
   @Prop fontScale: number = 1;
   @Prop locale: NativeLocale = 'zh-CN';
-  onSaveGroup?: (group: CreationGroup) => void;
-  onDeleteGroup?: (groupId: string) => void;
-  onStartCreationSession?: (group: CreationGroup) => void;
-  onSaveWorldbook?: (entry: WorldbookEntry) => void;
-  onDeleteWorldbook?: (entryId: string) => void;
+  onSaveGroup?: (group: CreationGroup, baseline?: CreationGroup) => Promise<boolean>;
+  onDeleteGroup?: (groupId: string) => Promise<boolean>;
+  onStartCreationSession?: (group: CreationGroup) => Promise<boolean>;
+  onSaveWorldbook?: (entry: WorldbookEntry) => Promise<boolean>;
+  onDeleteWorldbook?: (entryId: string) => Promise<boolean>;
   onExportProject?: (group: CreationGroup) => void;
   onImportProject?: (groupId: string) => void;
   onToast?: (msg: string) => void;
   onClose?: () => void;
 
   @State private activeTab: number = 0;
+  private projectBaseline?: CreationGroup;
   @State private resolvedGroupId: string = '';
   @State private nameInput: string = '';
   @State private descInput: string = '';
@@ -1037,6 +1138,7 @@ export struct NativeCreationProjectSheet {
     const found = this.groupId
       ? this.snapshot.creationGroups.find((g: CreationGroup): boolean => g.id === this.groupId)
       : undefined;
+    this.projectBaseline = found;
     if (found) {
       this.resolvedGroupId = found.id;
       this.nameInput = found.name;
@@ -1056,6 +1158,23 @@ export struct NativeCreationProjectSheet {
 
   private fs(base: number): number {
     return Math.round(base * this.fontScale * 10) / 10;
+  }
+
+  /** 当外部快照更新（如项目包导入完成）时，基于基线三路合并本地未保存表单草稿与最新项目数据。 */
+  private syncProjectSnapshot(): void {
+    if (!this.resolvedGroupId) return;
+    const latest = this.existingGroup();
+    if (!latest) return;
+    const draft: CreationGroup = {
+      id: latest.id, name: this.nameInput, description: this.descInput, characterIds: this.selectedCharIds,
+      createdAt: latest.createdAt, updatedAt: latest.updatedAt,
+    };
+    const merged = this.projectBaseline ? reconcileStudioProject(draft, this.projectBaseline, latest) : latest;
+    this.projectBaseline = latest;
+    this.nameInput = merged.name;
+    this.descInput = merged.description;
+    this.selectedCharIds = merged.characterIds.slice();
+    this.sandboxResult = undefined;
   }
 
   private existingGroup(): CreationGroup | undefined {
@@ -1082,7 +1201,8 @@ export struct NativeCreationProjectSheet {
     }
   }
 
-  private commitSaveGroup(closeAfter: boolean): CreationGroup | undefined {
+  /** 校验并保存创作项目基础信息与参演角色名单。 */
+  private async commitSaveGroup(closeAfter: boolean): Promise<CreationGroup | undefined> {
     const name = this.nameInput.trim();
     if (!name) {
       if (this.onToast) this.onToast(this.label('请填写项目名称', 'Please enter a project name'));
@@ -1098,7 +1218,7 @@ export struct NativeCreationProjectSheet {
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now,
     };
-    if (this.onSaveGroup) this.onSaveGroup(grp);
+    if (!this.onSaveGroup || !await this.onSaveGroup(grp, this.projectBaseline)) return undefined;
     if (this.onToast) this.onToast(this.label('创作项目已保存', 'Project saved'));
     if (closeAfter && this.onClose) this.onClose();
     return grp;
@@ -1132,7 +1252,8 @@ export struct NativeCreationProjectSheet {
     this.loreEnabled = entry.enabled;
   }
 
-  private commitSaveLore(): void {
+  /** 保存新建或编辑的世界书词条（若所属新建项目尚未落盘则先自动保存项目）。 */
+  private async commitSaveLore(): Promise<void> {
     const title = this.loreTitle.trim();
     const content = this.loreContent.trim();
     if (!title || !content) {
@@ -1140,10 +1261,13 @@ export struct NativeCreationProjectSheet {
       return;
     }
     if (!this.existingGroup()) {
-      const created = this.commitSaveGroup(false);
+      const created = await this.commitSaveGroup(false);
       if (!created) return;
     }
     const now = Date.now();
+    const existingLore = this.editingLoreId
+      ? this.snapshot.worldbookEntries.find((item: WorldbookEntry): boolean => item.id === this.editingLoreId)
+      : undefined;
     const entry: WorldbookEntry = {
       id: this.editingLoreId || generateStudioId(),
       groupId: this.resolvedGroupId,
@@ -1156,14 +1280,15 @@ export struct NativeCreationProjectSheet {
       allowedCharacterIds: this.loreVisibility === 'specific' ? [...this.loreAllowedCharIds] : [],
       priority: Math.max(0, Math.min(100, this.lorePriority)),
       enabled: this.loreEnabled,
-      createdAt: now,
+      createdAt: existingLore ? existingLore.createdAt : now,
       updatedAt: now,
     };
-    if (this.onSaveWorldbook) this.onSaveWorldbook(entry);
+    if (!this.onSaveWorldbook || !await this.onSaveWorldbook(entry)) return;
     this.loreEditorOpen = false;
     if (this.onToast) this.onToast(this.label('世界书词条已保存', 'Worldbook entry saved'));
   }
 
+  /** 在检索沙盒页签按所选视角（导演全局视角或特定参演角色视角）模拟运行本地三层知识检索与信息迷雾过滤。 */
   private runSandbox(): void {
     const query = this.sandboxQuery.trim();
     if (!query) return;
@@ -1237,17 +1362,17 @@ export struct NativeCreationProjectSheet {
           Button(this.label('开启创作会话', 'New Session'), { type: ButtonType.Capsule })
             .height(38).layoutWeight(1).fontSize(this.fs(13.5))
             .backgroundColor($r('app.color.native_chat_blue')).fontColor('#FFFFFF')
-            .onClick(() => {
-              const saved = this.commitSaveGroup(false);
+            .onClick(async () => {
+              const saved = await this.commitSaveGroup(false);
               if (saved && this.onStartCreationSession) {
-                this.onStartCreationSession(saved);
+                if (!await this.onStartCreationSession(saved)) return;
                 if (this.onClose) this.onClose();
               }
             })
           Button(this.label('保存设置', 'Save'), { type: ButtonType.Capsule })
             .height(38).layoutWeight(1).fontSize(this.fs(13.5))
             .backgroundColor($r('app.color.native_chat_selected')).fontColor($r('app.color.native_chat_blue_text'))
-            .onClick(() => { this.commitSaveGroup(false); })
+            .onClick(() => { void this.commitSaveGroup(false); })
         }
         .width('100%')
 
@@ -1255,8 +1380,8 @@ export struct NativeCreationProjectSheet {
           Button(this.label('导入世界书 / 项目包', 'Import JSON'), { type: ButtonType.Capsule })
             .height(34).layoutWeight(1).fontSize(this.fs(12.5))
             .backgroundColor($r('app.color.native_chat_field')).fontColor($r('app.color.native_chat_primary'))
-            .onClick(() => {
-              if (!this.existingGroup()) this.commitSaveGroup(false);
+            .onClick(async () => {
+              if (!this.existingGroup() && !await this.commitSaveGroup(false)) return;
               if (this.onImportProject) this.onImportProject(this.resolvedGroupId);
             })
           if (this.existingGroup()) {
@@ -1274,9 +1399,9 @@ export struct NativeCreationProjectSheet {
         if (this.existingGroup()) {
           Button(this.label('删除此创作项目', 'Delete Project'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
             .width('100%').height(38).fontSize(this.fs(13.5)).fontColor($r('app.color.native_chat_error'))
-            .onClick(() => {
+            .onClick(async () => {
               if (this.onDeleteGroup) {
-                this.onDeleteGroup(this.resolvedGroupId);
+                if (!await this.onDeleteGroup(this.resolvedGroupId)) return;
                 if (this.onClose) this.onClose();
               }
             })
@@ -1302,7 +1427,7 @@ export struct NativeCreationProjectSheet {
               .fontSize(this.fs(15)).fontWeight(FontWeight.Medium).layoutWeight(1).textAlign(TextAlign.Center)
             Button(this.label('保存', 'Save'), { type: ButtonType.Capsule })
               .height(30).fontSize(this.fs(13)).backgroundColor($r('app.color.native_chat_blue')).fontColor('#FFFFFF')
-              .onClick(() => { this.commitSaveLore(); })
+              .onClick(() => { void this.commitSaveLore(); })
           }
           .width('100%')
 
@@ -1393,8 +1518,8 @@ export struct NativeCreationProjectSheet {
           if (this.editingLoreId) {
             Button(this.label('删除词条', 'Delete Entry'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
               .width('100%').height(36).fontSize(this.fs(13)).fontColor($r('app.color.native_chat_error'))
-              .onClick(() => {
-                if (this.onDeleteWorldbook) this.onDeleteWorldbook(this.editingLoreId);
+              .onClick(async () => {
+                if (!this.onDeleteWorldbook || !await this.onDeleteWorldbook(this.editingLoreId)) return;
                 this.loreEditorOpen = false;
               })
           }

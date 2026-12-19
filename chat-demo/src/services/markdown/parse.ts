@@ -1,3 +1,19 @@
+/**
+ * @fileoverview GFM + LaTeX 数学公式 Markdown AST 解析器、角标节点替换、安全行内 HTML 折叠与双阈值 LRU 缓存。
+ *
+ * 模块职责：
+ * - 基于 `mdast-util-from-markdown`（启用 GFM 与单美元符公式扩展，禁用易误判缩进列表的 `codeIndented`）将文本解析为 `Root` 语法树；
+ * - 将正文中的 `[citation:N]` 替换为绑定 `Source` 的自定义 `CitationNode`，将白名单安全行内 HTML 成对标签（`<u>`、`<sup>`、`<sub>`、`<mark>` 等）折叠为 `InlineHtmlSpanNode`；
+ * - 按 `disableLink` 展平超链接，还原删除线原始波浪线定界符及未处理的引用定义文本，并对无动态引用且 `<= 24,000` 字符的静态消息提供容量受控（48 条 / 18 万字符）的 LRU AST 缓存。
+ *
+ * 调用链与依赖：
+ * - 上游：Markdown 渲染组件、`../chat/sessionStore.ts`（低内存事件触发 `clearMdAstCache`）；
+ * - 下游：`mdast-util-*`、`micromark-extension-*`、`../chat/view.js`（`Source`）。
+ *
+ * 核心约束：
+ * - 含 `[citation:N]` 的正文因依赖本条回复专属 `sources` 对象引用而绝不写入全局 `astCache`，避免跨消息来源串用；
+ * - 流式输出期间尚未闭合的安全行内 HTML 标签（如半截 `<u>文本`）自动包裹后续同级节点，防止原始标签在打字机过程中闪烁裸露。
+ */
 import type { Node as MdAstNode, Nodes, Parent, PhrasingContent, RootContent, Root, Text } from 'mdast'
 import { findAndReplace } from 'mdast-util-find-and-replace'
 import { fromMarkdown } from 'mdast-util-from-markdown'
@@ -13,6 +29,7 @@ export interface CitationNode extends MdAstNode {
   source: Source
 }
 
+/** 允许在正文中折叠渲染为样式化行内元素的白名单安全 HTML 标签名。 */
 export type SafeInlineHtmlTag =
   | 'u'
   | 'sup'

@@ -1,3 +1,11 @@
+/**
+ * 模块职责：RankAI 用户中心与计费资产接口客户端，封装托管密钥确保、钱包构成、积分账单流水、模型调用明细、订阅套餐查询/激活码兑换/超额开关、用户专属模型价目表及 PDF 用量明细单跨端导出。
+ * 调用链与依赖：被设置页「余额与套餐」面板各 Tab 组件调用；底层复用 `rankchordAccount.ts` 的 `rcRawRequest`、`exchangeRankAIManagedKey`、`requireCurrentRankChordSession` 以及 `nativeBridge.ts` 文件保存能力。
+ * 核心约束：
+ * - 所有接口统一通过 `rankAIManagedRequest` 携带设备专属 RankAI 托管 API Key（`Bearer`），遇 HTTP 401 自动强制重新换取一次托管 Key 并重试；
+ * - 每次异步 I/O 前后均校验 `rcGeneration` 与当前托管 Key 一致性，若中途发生账号登出或切换立即抛 `409 account_changed`，杜绝跨账号写入计费模式或触发余额刷新；
+ * - 金额与单价字段保留服务端高精度字符串，经 `formatRankAICredits` / `formatPriceCredits` 格式化展示以避免浮点数精度丢失。
+ */
 import { DeepSeekMigration, isNativeAndroid, isNativeIos } from '../nativeBridge.js'
 import {
   isRankChordSignedIn,
@@ -7,6 +15,7 @@ import {
 import { refreshBalance } from './balance.js'
 import {
   exchangeRankAIManagedKey,
+  requireCurrentRankChordSession,
   parseJsonOrThrow,
   RANKAI_ORIGIN,
   RankChordApiError,
@@ -14,6 +23,7 @@ import {
   type RawHttpResult,
 } from './rankchordAccount.js'
 
+/** RankAI 钱包中的单笔赠金批次信息。 */
 export type RankAIGiftLot = {
   id: string
   remainingCredits: string
@@ -22,6 +32,7 @@ export type RankAIGiftLot = {
   createdAt: string | null
 }
 
+/** RankAI 账户钱包完整资产与消耗统计模型。 */
 export type RankAIWallet = {
   balanceCredits: string
   reservedCredits: string
@@ -40,6 +51,7 @@ export type RankAIWallet = {
   lifetimeConsumedCredits: string
 }
 
+/** RankAI 余额变动账单流水条目。 */
 export type RankAIJournalEntry = {
   id: string
   kind: string
@@ -51,6 +63,7 @@ export type RankAIJournalEntry = {
   createdAt: string
 }
 
+/** 单次模型调用的多模态 Token 与时长消耗明细。 */
 export type RankAIInvocationUsage = {
   inputTokens: number
   outputTokens: number
@@ -62,6 +75,7 @@ export type RankAIInvocationUsage = {
   videoSeconds: number
 }
 
+/** 模型调用查询区间内的聚合汇总指标。 */
 export type RankAIInvocationSummary = {
   invocationCount: number
   succeededCount: number
@@ -73,6 +87,7 @@ export type RankAIInvocationSummary = {
   averageDurationMs: number
 }
 
+/** 单条模型调用历史记录详情。 */
 export type RankAIInvocationItem = {
   id: string
   apiTokenName: string
@@ -89,6 +104,7 @@ export type RankAIInvocationItem = {
   durationMs: number | null
 }
 
+/** 模型调用记录游标分页响应结构。 */
 export type RankAIInvocationPage = {
   from: string
   to: string
@@ -97,6 +113,7 @@ export type RankAIInvocationPage = {
   nextCursor: string | null
 }
 
+/** 用户订阅套餐详情及当前周期剩余额度。 */
 export type RankAISubscription = {
   id: string
   planId: string
@@ -113,6 +130,7 @@ export type RankAISubscription = {
   currentCycleEndsAt: string
 }
 
+/** 激活码兑换订阅套餐结果（含幂等重放标记 `replayed`）。 */
 export type RankAIRedeemResult = {
   subscriptionId: string
   replayed: boolean
@@ -120,6 +138,7 @@ export type RankAIRedeemResult = {
   currentCycleEndsAt: string
 }
 
+/** 模型长上下文阶梯定价档位。 */
 export type RankAIContextTier = {
   minInputTokens: number
   inputTokenCredits: string
@@ -129,6 +148,7 @@ export type RankAIContextTier = {
   reasoningTokenCredits: string
 }
 
+/** 模型分时段或节假日折扣定价规则。 */
 export type RankAITimePricingRule = {
   label: string
   startTime: string
@@ -137,6 +157,7 @@ export type RankAITimePricingRule = {
   dayScope: string
 }
 
+/** 当前用户授权可用的逻辑模型完整价目定义。 */
 export type RankAIModelPrice = {
   logicalModelId: string
   slug: string
@@ -222,6 +243,7 @@ export const formatPriceCredits = (raw: string | number | null | undefined): str
 /** 确保当前 RankChord 账号已持有设备专属 RankAI 托管 API Key */
 export const ensurePersonalRankAIKey = async (forceExchange = false): Promise<string> => {
   const state = useSettings.getState()
+  requireCurrentRankChordSession(state.rcGeneration)
   if (!isRankChordSignedIn(state)) {
     throw new RankChordApiError(401, 'unauthorized', '请先登录 RankChord 账号')
   }
@@ -230,6 +252,7 @@ export const ensurePersonalRankAIKey = async (forceExchange = false): Promise<st
     return existing
   }
   const ok = await exchangeRankAIManagedKey({ force: true, silent: false })
+  requireCurrentRankChordSession(state.rcGeneration)
   const fresh = useSettings.getState().rcRankaiApiKey?.trim()
   if (ok && fresh) {
     return fresh
@@ -251,7 +274,15 @@ const rankAIManagedRequest = async (
     responseBase64?: boolean
   } = {}
 ): Promise<RawHttpResult> => {
+  const { rcGeneration } = useSettings.getState()
   let apiKey = await ensurePersonalRankAIKey(false)
+  const requireOwner = () => {
+    requireCurrentRankChordSession(rcGeneration)
+    if (useSettings.getState().rcRankaiApiKey?.trim() !== apiKey) {
+      throw new RankChordApiError(409, 'account_changed', '账号状态已变化，请重试')
+    }
+  }
+  requireOwner()
   const url = `${RANKAI_ORIGIN}${path}`
   const execute = (key: string) =>
     rcRawRequest(url, {
@@ -263,18 +294,23 @@ const rankAIManagedRequest = async (
     })
 
   let raw = await execute(apiKey)
+  requireOwner()
   if (raw.status === 401) {
     apiKey = await ensurePersonalRankAIKey(true)
+    requireOwner()
     raw = await execute(apiKey)
+    requireOwner()
   }
   return raw
 }
 
 /** GET /v1/user/wallet — 完整钱包构成详情 */
 export const fetchRankAIWallet = async (): Promise<RankAIWallet> => {
+  const { rcGeneration } = useSettings.getState()
   const raw = await rankAIManagedRequest('/v1/user/wallet', { method: 'GET' })
   const data = parseJsonOrThrow<Record<string, unknown>>(raw)
   const billingMode = toStr(data?.billing_mode, 'unlimited').trim() || 'unlimited'
+  requireCurrentRankChordSession(rcGeneration)
   setRankChordDailyQuotaMode(billingMode)
 
   const rawLots = Array.isArray(data?.gift_lots) ? data.gift_lots : []
@@ -489,12 +525,14 @@ export const fetchRankAISubscriptions = async (): Promise<RankAISubscription[]> 
 
 /** POST /v1/user/subscriptions/redeem — 激活码兑换订阅套餐 */
 export const redeemRankAISubscription = async (code: string): Promise<RankAIRedeemResult> => {
+  const { rcGeneration } = useSettings.getState()
   const raw = await rankAIManagedRequest('/v1/user/subscriptions/redeem', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code: code.trim() }),
   })
   const data = parseJsonOrThrow<Record<string, unknown>>(raw)
+  requireCurrentRankChordSession(rcGeneration)
   void refreshBalance({ force: true })
   return {
     subscriptionId: toStr(data?.subscription_id, ''),
@@ -636,6 +674,26 @@ export const exportRankAIUsageStatementPdf = async (params: {
   }
 
   const blob = base64ToBlob(base64, 'application/pdf')
+  if (
+    params.mode === 'share' &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function'
+  ) {
+    const pdfFile = new File([blob], params.fileName, { type: 'application/pdf' })
+    const canShareFiles =
+      typeof navigator.canShare !== 'function' || navigator.canShare({ files: [pdfFile] })
+    if (canShareFiles) {
+      try {
+        await navigator.share({ files: [pdfFile], title: params.fileName })
+        return {}
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') {
+          return {}
+        }
+        // 浏览器系统分享不可用或被拒绝时回退为本地下载
+      }
+    }
+  }
   const url = URL.createObjectURL(blob)
   try {
     const a = document.createElement('a')
@@ -645,7 +703,7 @@ export const exportRankAIUsageStatementPdf = async (params: {
     a.click()
     a.remove()
   } finally {
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    setTimeout(() => URL.revokeObjectURL(url), 10_000)
   }
   return {}
 }

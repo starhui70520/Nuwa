@@ -47,9 +47,16 @@ import kotlin.math.exp
 import kotlin.math.sin
 
 /**
- * Full-width bottom glowing DeepSeek-style aurora voice overlay for Hold-to-Talk ("按住说话"):
- * - Recording: "松手发送，上滑取消" (or "松开手指，取消发送" when slid up) + live 41-bar symmetric waveform
- * - Transcribing: "识别中" + calm traveling shimmer waveform -> auto-sends upon recognition
+ * 模块职责：“按住说话”（Hold-to-Talk）全宽底部极光声波反馈浮层组件。
+ *
+ * 状态流与事件调用链：
+ * - 上游调用方：`ChatScreen` 监听 `ChatViewModel.speechState`（来自 `SpeechService` 实时音量与状态），挂载于聊天底部层之上。
+ * - 状态切换：录音正常态（蓝光极光 + 41 根对称双相位动态波形 + “松手发送，上滑取消”） -> 上滑取消态（平滑过渡至红光警示） ->
+ *   松手转写态（“识别中” + 低幅行波微光动画，识别完成后自动触发 `sendHoldVoiceTranscript` 发送）。
+ *
+ * UI线程与渲染性能约束：
+ * - 仅在 `isHoldToTalk && (isRecording || isTranscribing)` 为真时通过 `AnimatedVisibility` 挂载无限动画转换器，平时完全移出组合树，零后台帧消耗。
+ * - 极光光晕与 41 根高斯钟形包络圆角柱状波形均在纯 `Canvas` 绘制阶段完成，无子微件树重组开销。
  */
 @Composable
 fun HoldToTalkAuroraOverlay(

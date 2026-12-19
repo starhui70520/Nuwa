@@ -13,14 +13,18 @@ import org.json.JSONObject
 import java.util.UUID
 
 /**
- * Bidirectional JSON codec for Nuwa Studio packages (Project + Characters + Memories + Worldbook)
- * AND industry-standard SillyTavern World Info / Lorebook JSON (`{"entries": {...}}`).
+ * 模块职责：Nuwa Studio 创作数据包（全量多项目备份、单项目包）与 SillyTavern 世界书（World Info / Lorebook）及单张角色卡 JSON 的双向序列化与多格式自适应解析器。
+ * 调用链与依赖：导出由工作坊备份/分享功能调用；导入由 Studio 导入入口调用并产出 [StudioPackagePayload] 交由 [StudioImportPlan.build] 规划落库，兜底单卡解析委托 [CharacterCardImageCodec.parseCharacterCardJson]。
+ * 核心约束与容错边界：
+ * 1. 隐私边界：导出 JSON 仅序列化 `avatarPreset` 预设键与纯文本设定/记忆/世界书，绝不导出本机私有 `avatarUri` 绝对路径或会话 ID。
+ * 2. 确定性无 ID 补齐：对缺失 `id` 的外部酒馆世界书或手写词条数组，基于包全文哈希 `packageId`、条目序号与标题正文计算 `UUID.nameUUIDFromBytes` 稳定 ID，确保同一外部文件重复导入能被 [StudioImportPlan] 识别幂等跳过。
  */
 object StudioPackageCodec {
 
     const val FORMAT_NUWA_V1 = "nuwa_studio_package_v1"
     const val FORMAT_NUWA_FULL_BACKUP_V1 = "nuwa_studio_full_backup_v1"
 
+    /** 将工作坊内全部创作项目、角色卡（含长期记忆）及按项目分组的世界书序列化为全量备份 JSON（`nuwa_studio_full_backup_v1`）。 */
     fun exportAllStudioDataJson(
         groups: List<CreationGroup>,
         characters: List<CharacterCard>,
@@ -64,7 +68,8 @@ object StudioPackageCodec {
                     put("name", c.name)
                     put("aliases", JSONArray(c.aliases))
                     put("avatarPreset", c.avatarPreset.key)
-                    put("persona", c.combinedPersona)
+                    put("personality", c.personality)
+                    put("persona", c.persona)
                     put("openingGreeting", c.openingGreeting)
                     put("memories", memArr)
                 }
@@ -96,6 +101,7 @@ object StudioPackageCodec {
         return root.toString(2)
     }
 
+    /** 将单个创作项目 [group]、其关联角色卡及项目世界书序列化为独立分享包 JSON（`nuwa_studio_package_v1`）。 */
     fun exportProjectPackageJson(
         group: CreationGroup,
         characters: List<CharacterCard>,
@@ -134,7 +140,8 @@ object StudioPackageCodec {
                     put("name", c.name)
                     put("aliases", JSONArray(c.aliases))
                     put("avatarPreset", c.avatarPreset.key)
-                    put("persona", c.combinedPersona)
+                    put("personality", c.personality)
+                    put("persona", c.persona)
                     put("openingGreeting", c.openingGreeting)
                     put("memories", memArr)
                 }
@@ -170,7 +177,11 @@ object StudioPackageCodec {
     fun importProjectOrWorldbookJson(
         rawJson: String,
         targetGroupId: String? = null,
-    ): StudioPackagePayload? {
+    ): StudioPackagePayload? = parse(rawJson, targetGroupId)?.copy(targetGroupId = targetGroupId)
+
+    private fun stableId(seed: String) = UUID.nameUUIDFromBytes(seed.toByteArray()).toString()
+
+    private fun parse(rawJson: String, targetGroupId: String?): StudioPackagePayload? {
         val cleaned = rawJson.trim().removePrefix("\uFEFF").let { s ->
             if (s.startsWith("```")) {
                 val firstBrace = s.indexOfFirst { it == '{' || it == '[' }
@@ -180,15 +191,16 @@ object StudioPackageCodec {
         }
         if (cleaned.isEmpty()) return null
 
+        val packageId by lazy { stableId(cleaned) }
         return runCatching {
             val now = System.currentTimeMillis()
             if (cleaned.startsWith("[")) {
                 val arr = JSONArray(cleaned)
-                val gid = targetGroupId ?: UUID.randomUUID().toString()
+                val gid = targetGroupId ?: packageId
                 val entries = parseFlexibleLoreArray(arr, gid, now)
                 if (entries.isEmpty()) return null
                 return StudioPackagePayload(
-                    group = null,
+                    group = if (targetGroupId == null) CreationGroup(id = gid, name = "导入的世界书项目") else null,
                     characters = emptyList(),
                     worldbook = entries,
                     sourceFormat = "lore_array",
@@ -199,15 +211,15 @@ object StudioPackageCodec {
 
             // 1. SillyTavern World Info JSON (`{"entries": { "0": {...} }}` or `{"entries": [...]}`)
             if (root.has("entries") && !root.has("worldbook") && !root.has("characters")) {
-                val gid = targetGroupId ?: UUID.randomUUID().toString()
+                val gid = targetGroupId ?: packageId
                 val entries = parseSillyTavernEntries(root.get("entries"), gid, now)
                 if (entries.isEmpty()) return null
                 val importedGroup = if (targetGroupId == null) {
-                    val gName = root.optString("name", "").trim().ifEmpty { "导入的世界书项目" }
+                    val gName = root.textOr("name", "").trim().ifEmpty { "导入的世界书项目" }
                     CreationGroup(
                         id = gid,
                         name = gName,
-                        description = root.optString("description", "").trim(),
+                        description = root.textOr("description", "").trim(),
                         characterIds = emptyList(),
                         createdAt = now,
                         updatedAt = now,
@@ -223,34 +235,33 @@ object StudioPackageCodec {
 
             // 2. Nuwa Studio Package JSON
             val groupObj = root.optJSONObject("group")
-            val resolvedGroupId = targetGroupId
-                ?: groupObj?.optString("id", "")?.trim()?.takeIf { it.isNotEmpty() }
-                ?: UUID.randomUUID().toString()
+            val resolvedGroupId = groupObj?.textOr("id", "")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: targetGroupId ?: packageId
 
             val parsedChars = mutableListOf<CharacterCard>()
             val charArr = root.optJSONArray("characters")
             if (charArr != null) {
                 for (i in 0 until charArr.length()) {
                     val obj = charArr.optJSONObject(i) ?: continue
-                    val name = obj.optString("name", "").trim()
+                    val name = obj.textOr("name", "").trim()
                     if (name.isEmpty()) continue
-                    val cid = obj.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() }
+                    val cid = obj.textOr("id").trim().ifEmpty { stableId("$packageId/card/$i") }
                     val mems = mutableListOf<CharacterMemoryEntry>()
                     val memArr = obj.optJSONArray("memories")
                     if (memArr != null) {
                         for (j in 0 until memArr.length()) {
                             val mo = memArr.optJSONObject(j) ?: continue
-                            val mContent = mo.optString("content", "").trim()
+                            val mContent = mo.textOr("content", "").trim()
                             if (mContent.isEmpty()) continue
                             mems.add(
                                 CharacterMemoryEntry(
-                                    id = mo.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() },
+                                    id = mo.textOr("id").trim().ifEmpty { stableId("$cid/memory/$j") },
                                     characterId = cid,
                                     content = mContent,
                                     keywords = readStringArray(mo.optJSONArray("keywords")),
-                                    category = mo.optString("category", CharacterMemoryEntry.DEFAULT_CATEGORY)
+                                    category = mo.textOr("category", CharacterMemoryEntry.DEFAULT_CATEGORY)
                                         .trim().ifEmpty { CharacterMemoryEntry.DEFAULT_CATEGORY },
-                                    slotKey = mo.optString("slotKey", mo.optString("slot_key", "")).trim(),
+                                    slotKey = mo.textOr("slotKey", mo.textOr("slot_key", "")).trim(),
                                     isPinned = mo.optBoolean("isPinned", mo.optBoolean("pinned", false)),
                                     createdAt = now + j,
                                     updatedAt = now + j,
@@ -263,11 +274,11 @@ object StudioPackageCodec {
                             id = cid,
                             name = name,
                             aliases = readStringArray(obj.optJSONArray("aliases")),
-                            avatarPreset = CharacterAvatarPreset.fromKey(obj.optString("avatarPreset", "")),
+                            avatarPreset = CharacterAvatarPreset.fromKey(obj.textOr("avatarPreset", "")),
                             avatarUri = null,
-                            personality = obj.optString("personality", "").trim(),
-                            persona = obj.optString("persona", "").trim(),
-                            openingGreeting = obj.optString("openingGreeting", "").trim(),
+                            personality = obj.textOr("personality", "").trim(),
+                            persona = obj.textOr("persona", "").trim(),
+                            openingGreeting = obj.textOr("openingGreeting", "").trim(),
                             memories = mems,
                             createdAt = now + i,
                             updatedAt = now + i,
@@ -276,21 +287,21 @@ object StudioPackageCodec {
                 }
             }
 
-            val parsedLore = root.optJSONArray("worldbook")?.let {
+            val parsedLore by lazy { root.optJSONArray("worldbook")?.let {
                 parseFlexibleLoreArray(it, resolvedGroupId, now)
-            }.orEmpty()
+            }.orEmpty() }
 
             val parsedGroups = mutableListOf<CreationGroup>()
             val groupsArr = root.optJSONArray("groups")
             if (groupsArr != null) {
                 for (i in 0 until groupsArr.length()) {
                     val go = groupsArr.optJSONObject(i) ?: continue
-                    val gid = go.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() }
+                    val gid = go.textOr("id").trim().ifEmpty { stableId("$packageId/group/$i") }
                     parsedGroups.add(
                         CreationGroup(
                             id = gid,
-                            name = go.optString("name", "").trim().ifEmpty { "导入的创作项目" },
-                            description = go.optString("description", "").trim(),
+                            name = go.textOr("name", "").trim().ifEmpty { "导入的创作项目" },
+                            description = go.textOr("description", "").trim(),
                             characterIds = readStringArray(go.optJSONArray("characterIds")).distinct(),
                             createdAt = now + i,
                             updatedAt = now + i,
@@ -299,13 +310,13 @@ object StudioPackageCodec {
                 }
             }
 
-            if (parsedGroups.isNotEmpty() || root.optString("format") == FORMAT_NUWA_FULL_BACKUP_V1) {
+            if (parsedGroups.isNotEmpty() || root.textOr("format") == FORMAT_NUWA_FULL_BACKUP_V1) {
                 // Full Studio backup carrying multiple projects + characters + worldbooks
                 val loreWithOwnGroup = root.optJSONArray("worldbook")?.let { arr ->
                     val list = mutableListOf<WorldbookEntry>()
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
-                        val fallbackGid = obj.optString("groupId", "").trim()
+                        val fallbackGid = obj.textOr("groupId", "").trim()
                             .ifEmpty { parsedGroups.firstOrNull()?.id ?: resolvedGroupId }
                         val parsedOne = parseFlexibleLoreArray(JSONArray().put(obj), fallbackGid, now + i)
                         list.addAll(parsedOne)
@@ -328,8 +339,8 @@ object StudioPackageCodec {
                 val finalCharIds = (explicitCharIds + parsedChars.map { it.id }).distinct()
                 CreationGroup(
                     id = resolvedGroupId,
-                    name = groupObj.optString("name", "").trim().ifEmpty { "导入的创作项目" },
-                    description = groupObj.optString("description", "").trim(),
+                    name = groupObj.textOr("name", "").trim().ifEmpty { "导入的创作项目" },
+                    description = groupObj.textOr("description", "").trim(),
                     characterIds = finalCharIds,
                     createdAt = now,
                     updatedAt = now,
@@ -337,8 +348,8 @@ object StudioPackageCodec {
             } else if (targetGroupId == null && (parsedChars.isNotEmpty() || parsedLore.isNotEmpty())) {
                 CreationGroup(
                     id = resolvedGroupId,
-                    name = root.optString("name", "").trim().ifEmpty { "导入的创作项目" },
-                    description = root.optString("description", "").trim(),
+                    name = root.textOr("name", "").trim().ifEmpty { "导入的创作项目" },
+                    description = root.textOr("description", "").trim(),
                     characterIds = parsedChars.map { it.id },
                     createdAt = now,
                     updatedAt = now,
@@ -351,7 +362,7 @@ object StudioPackageCodec {
                 // 3. Fallback: single SillyTavern Character Card V1/V2/V3 JSON (e.g. `白棠-卡.json`)
                 val singleCard = CharacterCardImageCodec.parseCharacterCardJson(cleaned)
                 if (singleCard != null) {
-                    val cid = UUID.randomUUID().toString()
+                    val cid = stableId("$packageId/card")
                     val card = CharacterCard(
                         id = cid,
                         name = singleCard.name,
@@ -365,7 +376,9 @@ object StudioPackageCodec {
                         createdAt = now,
                         updatedAt = now,
                     )
-                    val loreWithGroup = singleCard.embeddedWorldbook.map { it.copy(groupId = resolvedGroupId) }
+                    val loreWithGroup = singleCard.embeddedWorldbook.mapIndexed { i, entry ->
+                        entry.copy(groupId = resolvedGroupId, id = stableId("$cid/entry/$i"))
+                    }
                     val groupForCard = if (targetGroupId == null && loreWithGroup.isNotEmpty()) {
                         CreationGroup(
                             id = resolvedGroupId,
@@ -398,28 +411,28 @@ object StudioPackageCodec {
         val out = mutableListOf<WorldbookEntry>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val content = obj.optString("content", "").trim()
+            val content = obj.textOr("content", "").trim()
             if (content.isEmpty()) continue
-            val title = obj.optString("title", obj.optString("comment", "")).trim()
+            val title = obj.textOr("title", obj.textOr("comment", "")).trim()
                 .ifEmpty { "设定词条 ${i + 1}" }
             val kws = (readStringArray(obj.optJSONArray("keywords")) +
                 readStringArray(obj.optJSONArray("key")) +
                 readStringArray(obj.optJSONArray("keys"))).distinct()
             val activation = when {
-                obj.has("activationMode") -> LoreActivationMode.fromKey(obj.optString("activationMode"))
+                obj.has("activationMode") -> LoreActivationMode.fromKey(obj.textOr("activationMode"))
                 obj.optBoolean("constant", false) -> LoreActivationMode.ALWAYS
                 else -> LoreActivationMode.KEYWORD
             }
-            val visibility = LoreVisibilityScope.fromKey(obj.optString("visibilityScope", "all"))
+            val visibility = LoreVisibilityScope.fromKey(obj.textOr("visibilityScope", "all"))
             val enabled = if (obj.has("enabled")) obj.optBoolean("enabled", true)
             else !obj.optBoolean("disable", false)
             val priority = obj.optInt("priority", obj.optInt("order", 60)).coerceIn(0, 100)
             out.add(
                 WorldbookEntry(
-                    id = obj.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() },
+                    id = obj.textOr("id").trim().ifEmpty { stableId("$groupId/lore/$i/$title/$content") },
                     groupId = groupId,
                     title = title,
-                    category = obj.optString("category", "设定").trim().ifEmpty { "设定" },
+                    category = obj.textOr("category", "设定").trim().ifEmpty { "设定" },
                     content = content,
                     keywords = kws,
                     activationMode = activation,
@@ -453,19 +466,19 @@ object StudioPackageCodec {
         }
         val out = mutableListOf<WorldbookEntry>()
         items.forEachIndexed { idx, obj ->
-            val content = obj.optString("content", "").trim()
+            val content = obj.textOr("content", "").trim()
             if (content.isEmpty()) return@forEachIndexed
             val keys = (readStringArray(obj.optJSONArray("key")) +
                 readStringArray(obj.optJSONArray("keysecondary"))).distinct()
-            val title = obj.optString("comment", "").trim()
-                .ifEmpty { obj.optString("title", "").trim() }
+            val title = obj.textOr("comment", "").trim()
+                .ifEmpty { obj.textOr("title", "").trim() }
                 .ifEmpty { keys.firstOrNull() ?: "词条 ${idx + 1}" }
             val constant = obj.optBoolean("constant", false)
             val disabled = obj.optBoolean("disable", false)
             val order = obj.optInt("order", 60).coerceIn(0, 100)
             out.add(
                 WorldbookEntry(
-                    id = UUID.randomUUID().toString(),
+                    id = stableId("$groupId/entry/$idx/$title/$content"),
                     groupId = groupId,
                     title = title,
                     category = if (constant) "常驻法则" else "世界书",
@@ -487,7 +500,7 @@ object StudioPackageCodec {
         if (arr == null) return emptyList()
         val out = mutableListOf<String>()
         for (i in 0 until arr.length()) {
-            val s = arr.optString(i, "").trim()
+            val s = arr.textOr(i, "").trim()
             if (s.isNotEmpty()) out.add(s)
         }
         return out.distinct()

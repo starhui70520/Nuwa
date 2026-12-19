@@ -21,9 +21,13 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Real Android SQLite v3 (WAL + contentless FTS4) single-feature performance & correctness
- * stress test for Character Studio Dual-Track Memory, slotKey physical overwrite, and
- * Information Fog hybrid retrieval running on an actual Android emulator/device.
+ * 角色工坊（Character Studio）真机/模拟器 SQLite v3 压测与正确性验证套件。
+ *
+ * - **模块职责**：在真实 Android 运行时（SQLite WAL + 无内容 FTS4 倒排索引）上验证双轨记忆系统、`slotKey` 状态槽物理覆写零膨胀、三层混合知识检索及“信息迷雾”（Information Fog）角色可见性隔离，并校验 1v1 流式多气泡切分逻辑。
+ * - **调用链与依赖**：由 `AndroidJUnit4` 驱动；下游直接调用生产级 [KnowledgeDatabase] 与 [CharacterCreationService.splitStreamingCharacterBubbles]；使用独立临时库 `nuwa_character_studio_stress_test.db` 构建合成角色卡、记忆槽与 120 条混合可见域世界书夹具。
+ * - **核心约束**：
+ *   1. 可变状态槽每次以新 UUID 写入同一 `slotKey` 时，底层 SQLite 必须物理清除旧行，冷重启后总行数严格为 `310 固定事件 + 6 活跃状态槽 = 316`。
+ *   2. 任意角色视角检索严禁泄露 `DIRECTOR_ONLY` 或未授权的 `SPECIFIC_CHARACTERS` 机密条目，且模拟器上槽位覆写（p50 < 10ms, p95 < 25ms, p99 < 80ms）与混合 FTS4 检索（p95 < 30ms）须满足延迟红线。
  */
 @RunWith(AndroidJUnit4::class)
 class CharacterStudioStressEmulatorTest {
@@ -31,6 +35,7 @@ class CharacterStudioStressEmulatorTest {
     private val dbName = "nuwa_character_studio_stress_test.db"
     private lateinit var kb: KnowledgeDatabase
 
+    /** 初始化隔离的压测知识库实例，确保每次测试从干净的 SQLite 文件开始。 */
     @Before
     fun setUp() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
@@ -38,6 +43,7 @@ class CharacterStudioStressEmulatorTest {
         kb = KnowledgeDatabase(ctx, dbName)
     }
 
+    /** 关闭并物理删除临时压测知识库，防止残留 WAL/SHM 文件污染设备环境。 */
     @After
     fun tearDown() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
@@ -45,12 +51,22 @@ class CharacterStudioStressEmulatorTest {
         ctx.deleteDatabase(dbName)
     }
 
+    /**
+     * 从已升序排列的纳秒耗时样本中计算指定分位数的毫秒值。
+     *
+     * @param sortedNanos 已排序的单次操作纳秒耗时列表
+     * @param p 分位比例（0.0 ~ 1.0，如 0.95 表示 P95）
+     */
     private fun percentileMs(sortedNanos: List<Long>, p: Double): Double {
         if (sortedNanos.isEmpty()) return 0.0
         val idx = ((sortedNanos.size - 1) * p).toInt().coerceIn(0, sortedNanos.lastIndex)
         return sortedNanos[idx] / 1_000_000.0
     }
 
+    /**
+     * 压测双轨记忆存储：验证 310 条不可变事件/偏好记忆完整保留，同时对 6 个可变状态槽执行 180 轮新 UUID 覆写后，
+     * 冷重开数据库实现零行数膨胀且各槽位保持最新轮次内容与低尾延迟。
+     */
     @Test
     fun stress_dualTrackMemorySlotOverwrite_zeroBloatAndColdReloadIntegrity() {
         val charId = "char_emulator_stress"
@@ -121,7 +137,8 @@ class CharacterStudioStressEmulatorTest {
         assertEquals("Mutable slot rows must physically overwrite with ZERO bloat (exactly 6)", 6, activeSlots.size)
         for (slot in slots) {
             val row = activeSlots.first { it.slotKey == slot }
-            assertTrue("Slot $slot must hold latest round >= 175 (got ${row.content})", row.content.contains("版本v17") || row.content.contains("版本v180"))
+            val roundVer = Regex("""版本v(\d+)\b""").find(row.content)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+            assertTrue("Slot $slot must hold latest round in 175..180 (got ${row.content})", roundVer in 175..180)
         }
 
         eventNanos.sort()
@@ -141,6 +158,10 @@ class CharacterStudioStressEmulatorTest {
         assertTrue("Slot physical overwrite p99 (incl. WAL checkpoint) must stay < 80ms (was ${slotP99}ms)", slotP99 < 80.0)
     }
 
+    /**
+     * 压测 120 条多可见域世界书在 300 次混合 FTS4 查询（甲角色 / 乙角色 / 导演视角轮询）下的检索延迟与信息迷雾安全性，
+     * 并附带验证流式角色回复按换行拆分为已提交气泡与输入指示器的状态机行为。
+     */
     @Test
     fun stress_hybridFts4RetrievalAndInformationFog_120LoreAnd300Queries() {
         val groupId = "grp_stress_fts"

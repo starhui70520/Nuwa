@@ -20,13 +20,16 @@ import androidx.compose.ui.unit.dp
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 
 /**
- * Native 120fps three-sparkle AI thinking emblem (1:1 port of the staggered tri-sparkle SVG/CSS design).
+ * 模块职责：原生 120fps 三星错位呼吸倾摆 AI 深度思考徽标组件（Tri-Sparkle Thinking Emblem）。
  *
- * - Draws strictly in the Canvas draw phase with a single shared unit four-point Bézier star [Path] (zero per-frame allocations).
- * - Uses monotonic frame-clock modulo phase (44.8s = 10x tilt / 20x breathe) so transitioning between the
- *   pre-token waiting row and the reasoning disclosure header keeps exact phase continuity with zero jump.
- * - Immediately settles smoothly to a crisp static emblem and exits the frame loop when [animating] becomes false,
- *   guaranteeing 0% idle frame cost when scrolling history.
+ * 状态流与事件调用链：
+ * - 上游调用方：`LiveReplyRows`（首包到达前等待占位）与 `ReplyProcessView`（深度思考折叠卡片头部）传入 `animating` 状态驱动动画或静止态。
+ *
+ * UI线程与渲染性能约束：
+ * - 零帧分配绘制：三颗四角星共用同一个在半径 100 坐标系预构建的二次贝塞尔路径 [FourPointStarPath]，通过 `withTransform` 缩放旋转，每帧零 `Path` 对象分配。
+ * - 全局单调时钟相位对齐：基于 `System.nanoTime()` / `withFrameNanos` 对公倍周期 44.8s（10 倍倾摆周期 = 20 倍呼吸周期）取模，
+ *   确保消息从“等待首包”行切换为“思考过程折叠头”时三星相位无缝衔接、零跳帧。
+ * - 零闲置开销：当 [animating] 变为 `false` 时，历经 220ms 平滑收敛回静止姿态后立即退出 `withFrameNanos` 协程循环，使历史消息列表滚动保持 0% 空转帧消耗。
  */
 @Composable
 fun NuwaThinkingSparkles(

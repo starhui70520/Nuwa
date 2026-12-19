@@ -1,3 +1,16 @@
+/// 模块职责：Nuwa iOS 端核心 Capacitor 原生桥插件（JS 名称 `"DeepSeekMigration"`），
+/// 对齐 Android 端同名插件提供 DeepSeek 开放平台 PKCE 登录、官方历史一键导出与持久化待导入队列消费、
+/// 原生语音识别（`SFSpeechRecognizer` + `AVAudioEngine`）、原生语音朗读（`AVSpeechSynthesizer`）、
+/// 后台流式回复短时保活（`UIBackgroundTask`）、本地文件导出/系统分享、iCloud Drive 自动备份、
+/// 公开分享链接拉取与远程归档下载、以及系统相册最近照片缩略图与原图（含 HEIC 转 JPEG）读取能力。
+/// 调用链与依赖：上游由 `SceneDelegate` 注册至 `CapacitorBridge` 并响应前端 `Capacitor.Plugins.DeepSeekMigration` 调用；
+/// 下游协调 `PlatformAuthViewController`、`MigrationWebViewController`、`PendingMigrationExports`，并依赖
+/// Speech、AVFoundation、Photos、UIKit 与 FileManager ubiquity container。
+/// 核心约束：
+/// 1. UI 模态弹出、`PendingMigrationExports` 队列读写、`AVSpeechSynthesizer` 与 `WKWebView.evaluateJavaScript` 均在主线程串行执行；
+/// 2. 语音识别在模拟器等无有效音频输入硬件（`sampleRate == 0 || channelCount == 0`）时跳过 `installTap`，避免 `AVAudioEngine` 崩溃；
+/// 3. 相册原图若为 HEIC/HEIF 格式统一转码为 0.88 质量 JPEG 再回传前端，保证多模型视觉接口兼容；
+/// 4. `setStreamKeepAlive` 申请的 `UIBackgroundTask` 必须在到期回调（expirationHandler）与任务结束时成对调用 `endBackgroundTask` 置回 `.invalid`，防止后台超时被系统强杀。
 import AVFAudio
 import AVFoundation
 import Capacitor
@@ -31,6 +44,7 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "icloudBackupNow", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "fetchShareContent", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "downloadRemoteFile", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "cleanupRemoteFile", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getRecentPhotos", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "readRecentPhoto", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setStreamKeepAlive", returnType: CAPPluginReturnPromise),
@@ -52,9 +66,11 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
     // MARK: 原生朗读（AVSpeechSynthesizer，对齐 Android TextToSpeech）
     private var speechSynthesizer: AVSpeechSynthesizer?
     private var activeUtteranceId: String?
-    private var pendingChunkCount = 0
+    private var utteranceOwners: [ObjectIdentifier: String] = [:]
+    private var utteranceChunkCounts: [String: Int] = [:]
     private var streamBackgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
+    /// 开启或关闭 AI 流式回复期间的防息屏（`isIdleTimerDisabled`）与后台短时延寿任务（`beginBackgroundTask`）。
     @objc func setStreamKeepAlive(_ call: CAPPluginCall) {
         let active = call.getBool("active") ?? false
         DispatchQueue.main.async { [weak self] in
@@ -85,6 +101,7 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// 以全屏模态弹出 `PlatformAuthViewController` 执行 PKCE 授权，直接将换取的 `{ token, accountLabel }` 通过 Promise 返回前端。
     @objc func startPlatformAuth(_ call: CAPPluginCall) {
         if pendingAuthCall != nil {
             call.reject("AUTH_IN_PROGRESS")
@@ -165,7 +182,9 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
             let finalUrl = response?.url?.absoluteString ?? rawUrl
             let contentType = http?.value(forHTTPHeaderField: "Content-Type") ?? ""
             let fileName = response?.suggestedFilename ?? "deepseek_export.zip"
-            let destUrl = FileManager.default.temporaryDirectory.appendingPathComponent("link_import_latest.zip")
+            let destUrl = FileManager.default.temporaryDirectory.appendingPathComponent(
+                "link_import_\(UUID().uuidString).zip"
+            )
             try? FileManager.default.removeItem(at: destUrl)
             if let tempUrl {
                 do {
@@ -185,6 +204,23 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         }.resume()
     }
 
+    /// 清理 `downloadRemoteFile` 在系统临时目录下生成的 `link_import_<UUID>.zip` 文件。
+    @objc func cleanupRemoteFile(_ call: CAPPluginCall) {
+        let rawPath = (call.getString("filePath") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawPath.isEmpty {
+            let tempDir = FileManager.default.temporaryDirectory.standardizedFileURL
+            let target = URL(fileURLWithPath: rawPath).standardizedFileURL
+            let name = target.lastPathComponent
+            if target.deletingLastPathComponent() == tempDir,
+               name.hasPrefix("link_import_"),
+               name.hasSuffix(".zip"),
+               UUID(uuidString: String(name.dropFirst("link_import_".count).dropLast(4))) != nil {
+                try? FileManager.default.removeItem(at: target)
+            }
+        }
+        call.resolve()
+    }
+
     /// 打开内嵌迁移浏览器；导出包落盘后 resolve {filePath, fileName}，取消则 resolve 空对象。
     @objc func openExportBrowser(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
@@ -200,7 +236,8 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
             vc.modalPresentationStyle = .fullScreen
             vc.onResult = { filePath, fileName in
                 if let filePath {
-                    call.resolve(["filePath": filePath, "fileName": fileName ?? "deepseek_data.zip"])
+                    call.resolve(["filePath": filePath, "fileName": fileName ?? "deepseek_data.zip",
+                                  "exportId": URL(fileURLWithPath: filePath).lastPathComponent])
                 } else {
                     call.resolve()
                 }
@@ -209,30 +246,39 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    /// 崩溃/重启兜底：读取持久化的待导入标记（对齐 Android SharedPreferences）。
+    /// 查询和清理均在主线程执行，原生回调与 focus 不会跨任务误删。
     @objc func consumePendingExport(_ call: CAPPluginCall) {
-        let defaults = UserDefaults.standard
-        let path = defaults.string(forKey: MigrationWebViewController.keyPendingPath)
-        let name = defaults.string(forKey: MigrationWebViewController.keyPendingName) ?? "deepseek_data.zip"
-        guard let path, FileManager.default.fileExists(atPath: path) else {
-            defaults.removeObject(forKey: MigrationWebViewController.keyPendingPath)
-            defaults.removeObject(forKey: MigrationWebViewController.keyPendingName)
-            call.resolve(["hasPending": false])
-            return
+        DispatchQueue.main.async {
+            do {
+                let excluded = Set(call.getArray("excludeExportIds", String.self) ?? [])
+                guard let file = try PendingMigrationExports.latest(excluding: excluded) else {
+                    call.resolve(["hasPending": false])
+                    return
+                }
+                call.resolve(["hasPending": true, "filePath": file.path,
+                              "fileName": PendingMigrationExports.displayName(file),
+                              "exportId": file.lastPathComponent])
+            } catch {
+                call.reject("PENDING_EXPORT_READ_FAILED")
+            }
         }
-        call.resolve(["hasPending": true, "filePath": path, "fileName": name])
     }
 
+    /// 在前端成功落库后按 `exportId` 与 `filePath` 校验并清理已消费的待导入 ZIP 文件。
     @objc func clearPendingExport(_ call: CAPPluginCall) {
-        let defaults = UserDefaults.standard
-        if let path = defaults.string(forKey: MigrationWebViewController.keyPendingPath) {
-            try? FileManager.default.removeItem(atPath: path)
+        DispatchQueue.main.async {
+            do {
+                let cleared = try PendingMigrationExports.clear(
+                    id: call.getString("exportId"), expectedPath: call.getString("filePath"))
+                let hasPending = try PendingMigrationExports.latest() != nil
+                call.resolve(["cleared": cleared, "hasPending": hasPending])
+            } catch {
+                call.reject("PENDING_EXPORT_CLEANUP_FAILED")
+            }
         }
-        defaults.removeObject(forKey: MigrationWebViewController.keyPendingPath)
-        defaults.removeObject(forKey: MigrationWebViewController.keyPendingName)
-        call.resolve()
     }
 
+    /// 异步请求开放平台登出接口注销指定 `x-dsh-auth-token`，无论网络成败均 resolve 不阻塞前端退出。
     @objc func logoutPlatformAuth(_ call: CAPPluginCall) {
         guard let token = call.getString("token"), !token.isEmpty else {
             call.resolve()
@@ -273,6 +319,7 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
 
     // MARK: 麦克风权限
 
+    /// 检查或请求 `AVAudioSession` 麦克风录音权限，返回 `{ granted: Bool }`。
     @objc func ensureMicrophonePermission(_ call: CAPPluginCall) {
         switch AVAudioSession.sharedInstance().recordPermission {
         case .granted:
@@ -288,7 +335,16 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
 
     // MARK: 语音识别
 
+    private func restorePlaybackAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        if !(speechSynthesizer?.isSpeaking ?? false) {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
+    }
+
     private func destroySpeechRecognizerInternal() {
+        let hadActiveAudio = audioEngine != nil || recognitionTask != nil || recognitionRequest != nil
         recognitionTask?.cancel()
         recognitionTask = nil
         recognitionRequest?.endAudio()
@@ -301,6 +357,9 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
             audioEngine = nil
         }
         speechRecognizer = nil
+        if hadActiveAudio || AVAudioSession.sharedInstance().category == .record {
+            restorePlaybackAudioSession()
+        }
     }
 
     private func combinedSpeechText() -> String {
@@ -318,6 +377,7 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         stopCall.resolve(["text": text])
     }
 
+    /// 启动基于 `SFSpeechRecognizer` 与 `AVAudioEngine` 的原生实时语音识别，40ms 节流推送 `dsapp:speech-rms` 音量事件。
     @objc func startSpeechRecognition(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
             if AVAudioSession.sharedInstance().recordPermission != .granted {
@@ -446,6 +506,7 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// 结束音频采集并等待识别引擎输出最终片段（最长 0.9s 超时兜底），返回完整识别文本。
     @objc func stopSpeechRecognition(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
             self.speechActive = false
@@ -469,6 +530,7 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// 立即取消语音识别任务、移除音频 Tap 并清空累积文本。
     @objc func cancelSpeechRecognition(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
             self.speechActive = false
@@ -506,9 +568,10 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         return chunks
     }
 
+    /// 按 3800 字符上限切分长文本并交由 `AVSpeechSynthesizer` 队列朗读，返回生成的 `utteranceId`。
     @objc func speakText(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
-            let text = (call.getString("text") ?? "").trimmingCharacters(in: .whitespaces)
+            let text = (call.getString("text") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else {
                 call.reject("EMPTY_TEXT")
                 return
@@ -518,39 +581,77 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
             let synthesizer = self.ensureSynthesizer()
             let utteranceId = UUID().uuidString
             self.activeUtteranceId = utteranceId
+            if synthesizer.isSpeaking || synthesizer.isPaused {
+                synthesizer.stopSpeaking(at: .immediate)
+            }
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
+            try? session.setActive(true)
 
             let chunks = self.splitTtsChunks(text, maxLen: 3800)
-            self.pendingChunkCount = chunks.count
+            self.utteranceChunkCounts[utteranceId] = chunks.count
             for chunk in chunks {
                 let utterance = AVSpeechUtterance(string: chunk)
                 utterance.voice = AVSpeechSynthesisVoice(language: language)
+                self.utteranceOwners[ObjectIdentifier(utterance)] = utteranceId
                 synthesizer.speak(utterance)
             }
             call.resolve(["utteranceId": utteranceId])
         }
     }
 
+    /// 立即终止当前正在播报的 `AVSpeechSynthesizer` 语音队列。
     @objc func stopSpeaking(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
             self.activeUtteranceId = nil
-            self.pendingChunkCount = 0
             self.speechSynthesizer?.stopSpeaking(at: .immediate)
+            if !self.speechActive {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
             call.resolve()
         }
     }
 
     // MARK: 导出文件（iCloud Drive / 本地存储，系统文件面板，无需开发者账号）
 
+    /// 净化导出或备份文件名，剥离路径分隔符与 `..` 目录穿越段。
+    private static func sanitizeSingleFileName(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return nil
+        }
+        var cleaned = trimmed
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        while cleaned.contains("..") {
+            cleaned = cleaned.replacingOccurrences(of: "..", with: "_")
+        }
+        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: ". ").union(.whitespacesAndNewlines))
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return nil
+        }
+        return cleaned
+    }
+
+    /// 将 Base64 数据写入临时目录并根据 `mode` 拉起系统分享面板（`UIActivityViewController`）或文件导出选择器（`UIDocumentPickerViewController`）。
     @objc func saveFileToDocuments(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
-            let name = (call.getString("name") ?? "").trimmingCharacters(in: .whitespaces)
+            let rawName = call.getString("name") ?? ""
             let base64 = call.getString("data") ?? ""
             let mode = call.getString("mode") ?? "save"
-            guard !name.isEmpty, let data = Data(base64Encoded: base64) else {
+            guard let safeName = Self.sanitizeSingleFileName(rawName),
+                  let data = Data(base64Encoded: base64) else {
                 call.reject("INVALID_DATA")
                 return
             }
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            let baseDir = FileManager.default.temporaryDirectory.standardizedFileURL
+            let url = baseDir.appendingPathComponent(safeName).standardizedFileURL
+            guard url.deletingLastPathComponent() == baseDir else {
+                call.reject("INVALID_DATA")
+                return
+            }
             do {
                 try data.write(to: url, options: .atomic)
             } catch {
@@ -595,16 +696,19 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         FileManager.default.url(forUbiquityContainerIdentifier: nil)?.appendingPathComponent("Documents")
     }
 
+    /// 检测当前应用签名与系统账户是否已具备可用的 iCloud Documents Ubiquity Container。
     @objc func icloudStatus(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
             call.resolve(["available": self.icloudContainer != nil])
         }
     }
 
+    /// 在后台队列将最新备份快照原子覆盖写入 iCloud Ubiquity Container 的 `Documents` 目录。
     @objc func icloudBackupNow(_ call: CAPPluginCall) {
-        let name = (call.getString("name") ?? "").trimmingCharacters(in: .whitespaces)
+        let rawName = call.getString("name") ?? ""
         let base64 = call.getString("data") ?? ""
-        guard !name.isEmpty, let data = Data(base64Encoded: base64) else {
+        guard let safeName = Self.sanitizeSingleFileName(rawName),
+              let data = Data(base64Encoded: base64) else {
             call.reject("INVALID_DATA")
             return
         }
@@ -612,12 +716,18 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("ICLOUD_UNAVAILABLE")
             return
         }
+        let baseDir = container.standardizedFileURL
+        let targetUrl = baseDir.appendingPathComponent(safeName).standardizedFileURL
+        guard targetUrl.deletingLastPathComponent() == baseDir else {
+            call.reject("INVALID_DATA")
+            return
+        }
         DispatchQueue.global(qos: .utility).async {
             do {
-                try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
                 // 固定文件名：每次自动备份覆盖同一份，云端只保留最新快照
-                try data.write(to: container.appendingPathComponent(name), options: .atomic)
-                call.resolve(["path": name])
+                try data.write(to: targetUrl, options: .atomic)
+                call.resolve(["path": safeName])
             } catch {
                 call.reject("WRITE_FAILED: \(error.localizedDescription)")
             }
@@ -626,6 +736,7 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
 
     // MARK: 最近相册照片（对齐 Android MediaStore，用于底部附件面板横向缩略图条）
 
+    /// 读取或申请系统相册访问权限后，按创建时间倒序抓取最近最多 30 张图片的 220x220 JPEG Base64 缩略图。
     @objc func getRecentPhotos(_ call: CAPPluginCall) {
         let limit = max(1, min(30, call.getInt("limit") ?? 16))
         let requestPermission = call.getBool("requestPermission") ?? true
@@ -693,6 +804,7 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// 按 `PHAsset.localIdentifier` 读取相册原图数据（HEIC/HEIF 自动转码为通用 JPEG）并返回 Base64 编码内容。
     @objc func readRecentPhoto(_ call: CAPPluginCall) {
         let id = (call.getString("id") ?? "").trimmingCharacters(in: .whitespaces)
         guard !id.isEmpty else {
@@ -745,28 +857,35 @@ public class DeepSeekMigrationPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 }
 
+/// `AVSpeechSynthesizerDelegate` 代理扩展：按每个 `utteranceId` 独立追踪分块朗读生命周期并向 Web 层派发 `dsapp:tts-state` 状态变更。
 extension DeepSeekMigrationPlugin: AVSpeechSynthesizerDelegate {
+    private func handleUtteranceChunkFinished(_ utterance: AVSpeechUtterance) {
+        guard let ownerId = utteranceOwners.removeValue(forKey: ObjectIdentifier(utterance)) else { return }
+        let remaining = max(0, (utteranceChunkCounts[ownerId] ?? 1) - 1)
+        if remaining > 0 {
+            utteranceChunkCounts[ownerId] = remaining
+            return
+        }
+        utteranceChunkCounts.removeValue(forKey: ownerId)
+        guard ownerId == activeUtteranceId else { return }
+        activeUtteranceId = nil
+        if !speechActive {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        emitTtsState(ownerId, "done")
+    }
+
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
-        if let id = activeUtteranceId {
-            emitTtsState(id, "playing")
+        if let ownerId = utteranceOwners[ObjectIdentifier(utterance)], ownerId == activeUtteranceId {
+            emitTtsState(ownerId, "playing")
         }
     }
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        guard let id = activeUtteranceId else { return }
-        pendingChunkCount = max(0, pendingChunkCount - 1)
-        if pendingChunkCount == 0 {
-            activeUtteranceId = nil
-            emitTtsState(id, "done")
-        }
+        handleUtteranceChunkFinished(utterance)
     }
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        guard let id = activeUtteranceId else { return }
-        pendingChunkCount = max(0, pendingChunkCount - 1)
-        if pendingChunkCount == 0 {
-            activeUtteranceId = nil
-            emitTtsState(id, "done")
-        }
+        handleUtteranceChunkFinished(utterance)
     }
 }

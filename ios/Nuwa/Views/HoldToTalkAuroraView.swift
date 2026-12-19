@@ -1,8 +1,10 @@
 import SwiftUI
 
-/// Full-width bottom glowing DeepSeek-style aurora voice overlay for Hold-to-Talk ("按住说话"):
-/// - Recording: "松手发送，上滑取消" (or "松开手指，取消发送" when slid up) + live 41-bar symmetric waveform
-/// - Transcribing: "识别中" + calm traveling shimmer waveform -> auto-sends upon recognition
+/// 模块职责：渲染“按住说话（Hold-to-Talk）”激活期间覆盖在屏幕底部的全宽极光渐变与 41 柱对称动态声波浮层（`HoldToTalkAuroraOverlayView`）。
+/// 调用链与依赖：上游由 `ChatView` 底部浮层挂载；局部独立订阅 `SpeechService` 状态与 `SpeechMeterStore` 实时音频电平。
+/// 核心约束：
+/// 1. 零手势拦截：浮层固定设置 `.allowsHitTesting(false)`，绝不打断底层输入栏或语音按钮正在持续追踪的按住与上滑取消触摸序列。
+/// 2. 30FPS 轻量绘制：通过 `TimelineView(.animation(minimumInterval: 1.0 / 30.0))` + 单一 `Canvas` 绘制高斯包络对称声波柱（正常录音态为宝蓝极光随音量跳动，上滑取消态切为警示绯红极光，松手转写态切为平稳行波微光）。
 struct HoldToTalkAuroraOverlayView: View {
     @ObservedObject var speech: SpeechService
     @ObservedObject var meter: SpeechMeterStore
@@ -101,6 +103,7 @@ struct HoldToTalkAuroraOverlayView: View {
     }
 }
 
+/// 基于高斯空间包络与双频正余弦相位合成的 41 柱对称圆角声波 `Canvas` 渲染组件。
 private struct AuroraSymmetricWaveformCanvas: View {
     let time: TimeInterval
     let level: Double

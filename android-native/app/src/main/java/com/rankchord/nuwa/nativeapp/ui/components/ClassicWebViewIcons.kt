@@ -11,11 +11,15 @@ import androidx.compose.ui.graphics.vector.group
 import androidx.compose.ui.unit.dp
 
 /**
- * Pixel-faithful Compose ImageVector icons ported 1:1 from Nuwa v0.1.39 WebView
- * (`chat-demo/src/components/base/icons.tsx`, plus v0.1.42 attachment/billing icons).
+ * 模块职责：Nuwa v0.1 经典旧版 WebView UI 风格的像素级 1:1 原生 Compose 矢量图标库（Classic WebView Vector Icon Registry）。
  *
- * Every icon is lazily constructed once and cached as an immutable singleton, so
- * Classic UI incurs zero per-frame allocation overhead.
+ * 状态流与事件调用链：
+ * - 上游调用方：当 `LocalNuwaClassicUi.current == true` 时，由 `ChatScreen`、`SessionDrawer`、`ChatComposer`、`ReplyProcessView`、`SettingsSheet` 等按需引用；
+ *   风格切换过渡期间由 `TimelineProjection.prepareStyle` 触发 [prewarm] 后台预解析全部 SVG 路径。
+ *
+ * UI线程与内存性能约束：
+ * - 全部 53 枚 `ImageVector` 均通过 `by lazy` 构建为进程级不可变单例，经典模式下列表滚动与流式吐字实现每帧零 `PathNode` 分配。
+ * - [allForVerification] 导出全量图标集合供后台预热与 JVM 单元测试校验 SVG 路径合法性。
  */
 object ClassicWebViewIcons {
     private val Ink = SolidColor(Color.Black)

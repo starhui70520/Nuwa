@@ -1,3 +1,11 @@
+/**
+ * 模块职责：API 异常与 HTTP 状态码统一语义分类、可重试性判定、失效服务端 `file_id` 提取与 Files API 配额/解析错误识别。
+ * 调用链与依赖：依赖 `api/client.ts` 的 `ApiError`；被 `attachments.ts`、`openaiFiles.ts`、`chat/describe.ts`、`chat/requestFiles.ts`、语音服务等统一调用以决策自动重传自愈或展示场景化提示。
+ * 核心约束：
+ * - 本模块只输出结构化条件枚举（`ApiErrorCondition` / `FileErrorCode` / `UploadErrorInfo`），不硬编码具体 UI 文案；
+ * - `getFileErrorCode` 仅匹配 HTTP 400/404/410/422 中明确属于 `file_id` 不存在、过期或格式非法的响应，配合 `extractFileIds` 实现仅对失效附件精准重传自愈；
+ * - 401/402/413/400 参数错误判定为不可重试（`isRetryableApiError = false`），仅网络错误、429 限流与 5xx 繁忙允许重试。
+ */
 import { ApiError } from './client.js'
 
 /**
@@ -33,6 +41,7 @@ export const classifyStatus = (status: number | undefined): ApiErrorCondition =>
   return 'other'
 }
 
+/** 将任意捕获异常归类为标准 `ApiErrorCondition`（非 `ApiError` 归为 `'other'`，无状态码的网络失败归为 `'network'`）。 */
 export const classifyApiError = (error: unknown): ApiErrorCondition => {
   if (!(error instanceof ApiError)) {
     return 'other'
@@ -60,16 +69,16 @@ export type FileErrorCode = 'fileIdMissing' | 'fileDataMissing' | 'invalidFileId
 /** 400 只带 message 文本，按文案前缀区分；顺序无关，互不重叠 */
 const FILE_ERROR_PATTERNS: ReadonlyArray<readonly [FileErrorCode, RegExp]> = [
   ['fileIdMissing', /file_ids? do(?:es)? not exist or (?:are|is) not created under your account/i],
-  ['fileDataMissing', /file data not found for file_id|file_id.*not found/i],
+  ['fileDataMissing', /file data not found for file_id|file_id.*(?:not found|does not exist)|\bfile (?:has )?expired\b|(?:file_id|\bfile[-_ ](?:rk-|api-)?[\w-]+).*\bexpired\b|expired file(?:_| )id/i],
   ['invalidFileId', /(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id/i],
 ]
 
 /**
- * 只识别「附件 file_id 失效」这一类 400 / 422：服务端查不到文件、文件数据丢失、file_id 格式非法。
+ * 只识别「附件 file_id 失效」这一类 400 / 404 / 410 / 422：服务端查不到文件、文件数据丢失、file_id 格式非法。
  * 其余错误（限流、余额、purpose 不合规等）不在这里处理，保持原有失败提示。
  */
 export const getFileErrorCode = (error: unknown): FileErrorCode | null => {
-  if (!(error instanceof ApiError) || (error.status !== 400 && error.status !== 422)) {
+  if (!(error instanceof ApiError) || ![400, 404, 410, 422].includes(error.status ?? 0)) {
     return null
   }
   return FILE_ERROR_PATTERNS.find(([, pattern]) => pattern.test(error.message))?.[0] ?? null
@@ -77,12 +86,13 @@ export const getFileErrorCode = (error: unknown): FileErrorCode | null => {
 
 /** 从报错文案里取出服务端 file_id（兼容 DeepSeek file-api-、RankAI file-rk- 及 OpenAI file-），用于只重置真正失效的附件 */
 export const extractFileIds = (message: string): string[] => [
-  ...new Set(message.match(/file-(?:api|rk)-[\w-]+|\bfile-[a-zA-Z0-9_-]{12,}\b/g) ?? []),
+  ...new Set(message.match(/\bfile-[a-zA-Z0-9_-]+\b/g) ?? []),
 ]
 
 /** 上传失败里能识别出具体原因的情况；其余统一按「上传失败」处理 */
 export type UploadErrorCode = 'fileCountLimit' | 'storageLimit' | 'parseFailed'
 
+/** Files API 400 上传错误解析结果（含错误原因码及配额上限数值字符串）。 */
 export type UploadErrorInfo = { code: UploadErrorCode; limit?: string }
 
 /** 服务端无法解析文件内容：图片损坏或尺寸过大、格式不受支持、加密、文档解析失败 */

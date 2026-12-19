@@ -3,7 +3,7 @@ package com.rankchord.nuwa;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
-import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -18,6 +18,7 @@ import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebStorage;
 import android.webkit.WebView;
@@ -32,9 +33,24 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
+/**
+ * 模块职责：DeepSeek 官方网页版（chat.deepseek.com）历史对话一键自动导出与下载接管 Activity。
+ * 调用链与依赖：上游由 {@link DeepSeekMigrationPlugin#openExportBrowser} 携带 clearSession / forceReExport 参数启动；
+ * 页面登录后自动注入 DOM 引导脚本点击「设置 -> 数据管理 -> 导出/重新导出 -> 下载」，拦截 HTTP/HTTPS 与 blob: 下载流，
+ * 校验 ZIP 魔数与目录完整性后通过 {@link PendingMigrationExports#publish} 原子入队，返回 {@link MainActivity} 供前端消费导入。
+ * 核心约束：
+ * 1. HTTP 下载支持 HTTP Range 断点续传（最多 3 次尝试，416 越界自动清零重下），且仅在 *.deepseek.com 域名下附带 Cookie 与 Referer；
+ * 2. 所有下载产物必须同时通过 PK\x03\x04 魔数检查（isZipMagic）与 ZipFile 中央目录可读性校验（isZipComplete）才允许入队；
+ * 3. finishWithFile 通过实例级 synchronized 与 completed 标志保证单次 Activity 生命周期最多发布一份导出包，并发竞败分片立即自删；
+ * 4. 换号或 clearSession 时同步清理 WebView 缓存、WebStorage、Cookie 及页面 localStorage/sessionStorage/IndexedDB，避免串号导出。
+ */
 public class MigrationWebViewActivity extends Activity {
     private static final String TAG = "DSAPP_MIGRATION";
     public static final String PREFS_NAME = "dsapp_migration";
@@ -68,6 +84,7 @@ public class MigrationWebViewActivity extends Activity {
         }
     };
 
+    /** 初始化顶部引导操作栏（换号/自动导出/关闭）与配置了 JS 桥及下载拦截器的内嵌 WebView。 */
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -132,7 +149,9 @@ public class MigrationWebViewActivity extends Activity {
         ));
 
         webView = new WebView(this);
-        WebView.setWebContentsDebuggingEnabled(true);
+        WebView.setWebContentsDebuggingEnabled(
+            (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        );
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -147,9 +166,23 @@ public class MigrationWebViewActivity extends Activity {
         webView.addJavascriptInterface(new MigrationJsBridge(), "AndroidMigrationBridge");
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (request == null || !request.isForMainFrame()) {
+                    return false;
+                }
+                return handleTopLevelNavigation(view, request.getUrl());
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return handleTopLevelNavigation(view, url != null ? Uri.parse(url) : null);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
-                if (pendingStorageClear && url != null && url.contains("deepseek.com")) {
+                if (pendingStorageClear && isTrustedChatUrl(url)) {
                     pendingStorageClear = false;
                     view.evaluateJavascript(
                         "(function(){"
@@ -161,7 +194,7 @@ public class MigrationWebViewActivity extends Activity {
                     );
                     return;
                 }
-                if (!autoExportTriggered) {
+                if (!autoExportTriggered && isTrustedChatUrl(url)) {
                     checkLoginState();
                 }
             }
@@ -169,7 +202,7 @@ public class MigrationWebViewActivity extends Activity {
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
-                if (!pendingStorageClear && !autoExportTriggered) {
+                if (!pendingStorageClear && !autoExportTriggered && isTrustedChatUrl(url)) {
                     checkLoginState();
                 }
             }
@@ -200,6 +233,7 @@ public class MigrationWebViewActivity extends Activity {
         }
     }
 
+    /** 清理当前 DeepSeek 登录会话并重新加载登录页，允许用户切换其他账号导出历史。 */
     private void switchAccount() {
         if (webView == null || completed) {
             return;
@@ -219,6 +253,7 @@ public class MigrationWebViewActivity extends Activity {
         );
     }
 
+    /** 清空 WebView 缓存、chat.deepseek.com 域下 WebStorage 与全局 Cookie，并在完成后回调主线程继续导航。 */
     private void clearDeepSeekSession(Runnable afterClear) {
         pendingStorageClear = true;
         if (webView != null) {
@@ -234,6 +269,7 @@ public class MigrationWebViewActivity extends Activity {
         });
     }
 
+    /** 轮询检测页面是否已进入 chat.deepseek.com 已登录主对话态（存在输入框且无密码框），命中后回调 JS 桥触发自动导出。 */
     private void checkLoginState() {
         if (webView == null || autoExportTriggered || completed || pendingStorageClear) {
             return;
@@ -251,6 +287,10 @@ public class MigrationWebViewActivity extends Activity {
         webView.evaluateJavascript(js, null);
     }
 
+    /**
+     * 向页面注入定时器状态机脚本，自动依次打开侧边栏/个人资料栏、系统设置、数据管理标签页，
+     * 并根据 forceReExport 参数处理「重新导出 -> 确认 -> 等待生成 -> 下载」全链路点击（刻意排除删除等危险按钮）。
+     */
     private void runAutoExportScript(boolean manualTrigger) {
         if (webView == null || completed) {
             return;
@@ -431,10 +471,103 @@ public class MigrationWebViewActivity extends Activity {
         webView.evaluateJavascript(js, null);
     }
 
+    /** 将 dp 值按当前屏幕像素密度换算为 px。 */
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
+    /** 严格校验目标地址是否为受信任的 https://chat.deepseek.com 默认 443 源。 */
+    private static boolean isTrustedChatUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) {
+            return false;
+        }
+        try {
+            URL parsed = new URL(rawUrl);
+            int port = parsed.getPort();
+            String host = parsed.getHost() != null ? parsed.getHost().toLowerCase(Locale.ROOT) : "";
+            return "https".equalsIgnoreCase(parsed.getProtocol())
+                && (parsed.getUserInfo() == null || parsed.getUserInfo().isEmpty())
+                && (port == -1 || port == 443)
+                && "chat.deepseek.com".equals(host);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** 校验目标地址是否为允许承接导出包重定向下载的华为云 OBS HTTPS 443 域名（*.myhuaweicloud.com）。 */
+    private static boolean isTrustedHuaweiObsUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) {
+            return false;
+        }
+        try {
+            URL parsed = new URL(rawUrl);
+            int port = parsed.getPort();
+            String host = parsed.getHost() != null ? parsed.getHost().toLowerCase(Locale.ROOT) : "";
+            return "https".equalsIgnoreCase(parsed.getProtocol())
+                && (parsed.getUserInfo() == null || parsed.getUserInfo().isEmpty())
+                && (port == -1 || port == 443)
+                && host.length() > ".myhuaweicloud.com".length()
+                && host.endsWith(".myhuaweicloud.com");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** 校验 HTTP(S) 导出下载链接是否属于受信任的 chat.deepseek.com 或 *.myhuaweicloud.com HTTPS 443 地址。 */
+    private static boolean isTrustedExportDownloadUrl(String rawUrl) {
+        return isTrustedChatUrl(rawUrl) || isTrustedHuaweiObsUrl(rawUrl);
+    }
+
+    /** 在主线程安全读取当前顶层 WebView 页面 URL，并校验其仍处于 https://chat.deepseek.com 受信任源。 */
+    private boolean isWebViewOnTrustedChatOrigin() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return webView != null && isTrustedChatUrl(webView.getUrl());
+        }
+        final AtomicReference<String> currentUrl = new AtomicReference<>(null);
+        final CountDownLatch latch = new CountDownLatch(1);
+        mainHandler.post(() -> {
+            try {
+                if (webView != null) {
+                    currentUrl.set(webView.getUrl());
+                }
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            if (!latch.await(2, TimeUnit.SECONDS)) {
+                return false;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        return isTrustedChatUrl(currentUrl.get());
+    }
+
+    /** 拦截顶层导航：仅放行 https://chat.deepseek.com，将华为云 OBS 导出跳转直接转交后台无 Cookie 下载并阻断其余外部域。 */
+    private boolean handleTopLevelNavigation(WebView view, Uri uri) {
+        String target = uri != null ? uri.toString() : null;
+        if (isTrustedChatUrl(target)) {
+            return false;
+        }
+        if (isTrustedHuaweiObsUrl(target) && view != null && isTrustedChatUrl(view.getUrl())) {
+            String ua = view.getSettings() != null ? view.getSettings().getUserAgentString() : "";
+            String guessed = URLUtil.guessFileName(target, null, "application/zip");
+            final String fileName = guessed != null && guessed.toLowerCase(Locale.ROOT).endsWith(".zip")
+                ? guessed
+                : "deepseek_data.zip";
+            runOnUiThread(() ->
+                Toast.makeText(MigrationWebViewActivity.this, "正在接管导出文件，请稍候...", Toast.LENGTH_SHORT).show()
+            );
+            executor.execute(() -> downloadHttpFile(target, ua, fileName));
+            return true;
+        }
+        Log.w(TAG, "Blocked untrusted top-level navigation in MigrationWebViewActivity");
+        return true;
+    }
+
+    /** WebView 下载监听器：接管 blob: 协议（注入 fetch+FileReader 转 Base64 回传）与普通 HTTP(S) 导出包下载。 */
     private class ExportDownloadListener implements DownloadListener {
         @Override
         public void onDownloadStart(
@@ -444,16 +577,23 @@ public class MigrationWebViewActivity extends Activity {
             String mimetype,
             long contentLength
         ) {
+            if (!isWebViewOnTrustedChatOrigin()) {
+                Log.w(TAG, "Ignored download from untrusted WebView origin");
+                return;
+            }
             String guessedName = URLUtil.guessFileName(url, contentDisposition, mimetype);
-            final String fileName = guessedName != null && guessedName.toLowerCase().endsWith(".zip")
+            final String fileName = guessedName != null && guessedName.toLowerCase(Locale.ROOT).endsWith(".zip")
                 ? guessedName
                 : "deepseek_data.zip";
 
-            runOnUiThread(() ->
-                Toast.makeText(MigrationWebViewActivity.this, "正在接管导出文件，请稍候...", Toast.LENGTH_SHORT).show()
-            );
-
             if (url != null && url.startsWith("blob:")) {
+                if (!url.toLowerCase(Locale.ROOT).startsWith("blob:https://chat.deepseek.com/")) {
+                    Log.w(TAG, "Blocked untrusted blob download origin");
+                    return;
+                }
+                runOnUiThread(() ->
+                    Toast.makeText(MigrationWebViewActivity.this, "正在接管导出文件，请稍候...", Toast.LENGTH_SHORT).show()
+                );
                 String safeUrl = Uri.encode(url);
                 String js = "(function(){"
                     + "fetch(decodeURIComponent('" + safeUrl + "'))"
@@ -473,16 +613,24 @@ public class MigrationWebViewActivity extends Activity {
                 return;
             }
 
+            if (!isTrustedExportDownloadUrl(url)) {
+                Log.w(TAG, "Blocked untrusted HTTP download target");
+                return;
+            }
+            runOnUiThread(() ->
+                Toast.makeText(MigrationWebViewActivity.this, "正在接管导出文件，请稍候...", Toast.LENGTH_SHORT).show()
+            );
             executor.execute(() -> downloadHttpFile(url, userAgent, fileName));
         }
     }
 
+    /**
+     * 在后台线程执行支持重定向追踪（最多 5 跳）、同域 Cookie 透传、Range 断点续传与进度刷新的 HTTP ZIP 下载，
+     * 落盘后校验文件长度、ZIP 魔数与目录完整性，成功后发布至待导入队列。
+     */
     private void downloadHttpFile(String urlStr, String userAgent, String fileName) {
         final int maxAttempts = 3;
-        File partFile = new File(getFilesDir(), "pending_migration.zip.part");
-        File outFile = new File(getFilesDir(), "pending_migration.zip");
-        //noinspection ResultOfMethodCallIgnored
-        partFile.delete();
+        File partFile = PendingMigrationExports.staging(this);
 
         Exception lastError = null;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -494,13 +642,15 @@ public class MigrationWebViewActivity extends Activity {
                 long existingBytes = partFile.exists() ? partFile.length() : 0L;
 
                 while (true) {
+                    if (!isTrustedExportDownloadUrl(currentUrl)) {
+                        throw new SecurityException("Untrusted export download URL");
+                    }
                     URL url = new URL(currentUrl);
                     conn = (HttpURLConnection) url.openConnection();
                     conn.setInstanceFollowRedirects(false);
                     conn.setConnectTimeout(20000);
                     conn.setReadTimeout(60000);
-                    String host = url.getHost() != null ? url.getHost().toLowerCase() : "";
-                    if (host.endsWith("deepseek.com")) {
+                    if (isTrustedChatUrl(currentUrl)) {
                         String cookies = CookieManager.getInstance().getCookie(currentUrl);
                         if (cookies != null && !cookies.isEmpty()) {
                             conn.setRequestProperty("Cookie", cookies);
@@ -526,7 +676,11 @@ public class MigrationWebViewActivity extends Activity {
                         if (location == null || location.isEmpty() || redirects >= 5) {
                             throw new RuntimeException("HTTP " + code);
                         }
-                        currentUrl = new URL(url, location).toString();
+                        String nextUrl = new URL(url, location).toString();
+                        if (!isTrustedExportDownloadUrl(nextUrl)) {
+                            throw new SecurityException("Blocked redirect to untrusted download host");
+                        }
+                        currentUrl = nextUrl;
                         redirects++;
                         continue;
                     }
@@ -605,19 +759,11 @@ public class MigrationWebViewActivity extends Activity {
                     throw new java.io.IOException("导出包校验不完整");
                 }
 
-                logZipSummary(partFile);
-                if (outFile.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    outFile.delete();
-                }
-                if (!partFile.renameTo(outFile)) {
-                    throw new java.io.IOException("保存导出包失败");
-                }
-                finishWithFile(outFile, fileName);
+                finishWithFile(partFile, fileName);
                 return;
             } catch (Exception e) {
                 lastError = e;
-                Log.e(TAG, "downloadHttpFile attempt " + attempt + " failed: " + e.getMessage(), e);
+                Log.e(TAG, "downloadHttpFile attempt " + attempt + " failed");
                 if (attempt < maxAttempts) {
                     final int nextAttempt = attempt + 1;
                     runOnUiThread(() -> {
@@ -651,36 +797,17 @@ public class MigrationWebViewActivity extends Activity {
         });
     }
 
+    /** 使用 ZipFile 解析中央目录结构且至少包含 1 个条目，确保 ZIP 归档未截断损坏。 */
     private static boolean isZipComplete(File file) {
         try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(file)) {
             return zf.size() > 0;
         } catch (Exception e) {
-            Log.e(TAG, "isZipComplete check failed: " + e.getMessage());
+            Log.e(TAG, "ZIP completeness check failed");
             return false;
         }
     }
 
-    private static void logZipSummary(File file) {
-        try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(file)) {
-            java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zf.entries();
-            StringBuilder sb = new StringBuilder();
-            int total = 0;
-            while (entries.hasMoreElements()) {
-                java.util.zip.ZipEntry e = entries.nextElement();
-                if (total < 6) {
-                    if (total > 0) {
-                        sb.append(", ");
-                    }
-                    sb.append(e.getName()).append("(").append(e.getSize()).append(")");
-                }
-                total++;
-            }
-            Log.d(TAG, "ZIP summary: total=" + total + " first=[" + sb + "]");
-        } catch (Exception e) {
-            Log.e(TAG, "logZipSummary failed: " + e.getMessage());
-        }
-    }
-
+    /** 读取文件前 4 个字节校验是否为标准 ZIP Local File Header 魔数（0x50 0x4B 0x03 0x04）。 */
     private static boolean isZipMagic(File file) {
         if (file == null || !file.exists() || file.length() < 4) {
             return false;
@@ -696,6 +823,7 @@ public class MigrationWebViewActivity extends Activity {
         }
     }
 
+    /** 校验内存字节数组头部是否为标准 ZIP 魔数（PK\x03\x04）。 */
     private static boolean isZipMagic(byte[] bytes) {
         return bytes != null
             && bytes.length >= 4
@@ -705,15 +833,23 @@ public class MigrationWebViewActivity extends Activity {
             && bytes[3] == 0x04;
     }
 
+    /** 暴露给内嵌迁移网页的 JavascriptInterface 桥，接收登录就绪、自动点击步骤、导出等待及 blob 二进制回传事件。 */
     private class MigrationJsBridge {
         @JavascriptInterface
         public void onLoggedIn() {
+            if (!isWebViewOnTrustedChatOrigin()) {
+                return;
+            }
             Log.d(TAG, "onLoggedIn triggered, autoExportTriggered=" + autoExportTriggered);
             if (autoExportTriggered || completed) {
                 return;
             }
             autoExportTriggered = true;
             mainHandler.post(() -> {
+                if (webView == null || !isTrustedChatUrl(webView.getUrl())) {
+                    autoExportTriggered = false;
+                    return;
+                }
                 guideView.setText("已检测到登录，正在自动打开设置并导出...");
                 runAutoExportScript(false);
             });
@@ -721,11 +857,17 @@ public class MigrationWebViewActivity extends Activity {
 
         @JavascriptInterface
         public void onStep(String msg) {
-            Log.d(TAG, "AutoExport step: " + msg);
+            if (!isWebViewOnTrustedChatOrigin()) {
+                return;
+            }
+            Log.d(TAG, "AutoExport step");
         }
 
         @JavascriptInterface
         public void onWaitingExport() {
+            if (!isWebViewOnTrustedChatOrigin()) {
+                return;
+            }
             Log.d(TAG, "Waiting for DeepSeek server export to complete...");
             mainHandler.post(() ->
                 guideView.setText("已触发官方导出，正在等待生成导出包（约需 1-3 分钟，生成后将自动下载）...")
@@ -734,6 +876,9 @@ public class MigrationWebViewActivity extends Activity {
 
         @JavascriptInterface
         public void onAutoExportTimeout() {
+            if (!isWebViewOnTrustedChatOrigin()) {
+                return;
+            }
             Log.w(TAG, "AutoExport timed out");
             if (completed) {
                 return;
@@ -745,6 +890,10 @@ public class MigrationWebViewActivity extends Activity {
 
         @JavascriptInterface
         public void onBlobDownloaded(String base64Data, String fileName) {
+            if (!isWebViewOnTrustedChatOrigin()) {
+                Log.w(TAG, "Rejected onBlobDownloaded from untrusted WebView origin");
+                return;
+            }
             try {
                 byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
                 Log.d(TAG, "onBlobDownloaded: bytes=" + bytes.length);
@@ -755,13 +904,21 @@ public class MigrationWebViewActivity extends Activity {
                     );
                     return;
                 }
-                File outFile = new File(getFilesDir(), "pending_migration.zip");
+                File outFile = PendingMigrationExports.staging(MigrationWebViewActivity.this);
                 try (FileOutputStream out = new FileOutputStream(outFile)) {
                     out.write(bytes);
                 }
+                if (!isZipComplete(outFile)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                    runOnUiThread(() ->
+                        Toast.makeText(MigrationWebViewActivity.this, "导出包校验不完整，请重试", Toast.LENGTH_LONG).show()
+                    );
+                    return;
+                }
                 finishWithFile(outFile, fileName);
             } catch (Exception e) {
-                Log.e(TAG, "onBlobDownloaded failed", e);
+                Log.e(TAG, "onBlobDownloaded failed");
                 runOnUiThread(() ->
                     Toast.makeText(MigrationWebViewActivity.this, "解析导出包失败", Toast.LENGTH_LONG).show()
                 );
@@ -770,24 +927,25 @@ public class MigrationWebViewActivity extends Activity {
 
         @JavascriptInterface
         public void onBlobError(String error) {
+            if (!isWebViewOnTrustedChatOrigin()) {
+                return;
+            }
             runOnUiThread(() ->
                 Toast.makeText(MigrationWebViewActivity.this, "导出失败: " + error, Toast.LENGTH_LONG).show()
             );
         }
     }
 
-    private synchronized void finishWithFile(File file, String fileName) {
+    /** 互斥完成入口：首次调用将临时分片原子发布至 PendingMigrationExports 并结束 Activity；后续重复完成将清理自身临时文件。 */
+    private synchronized void finishWithFile(File part, String fileName) throws java.io.IOException {
         if (completed) {
+            // This attempt lost to another download. It owns only its own staging file.
+            //noinspection ResultOfMethodCallIgnored
+            part.delete();
             return;
         }
+        File file = PendingMigrationExports.publish(this, part, fileName);
         completed = true;
-        // 持久化待导入标记，避免系统回收或重启 MainActivity 时丢失回调
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        prefs.edit()
-            .putString(KEY_PENDING_PATH, file.getAbsolutePath())
-            .putString(KEY_PENDING_NAME, fileName)
-            .apply();
-
         Intent result = new Intent();
         result.putExtra(EXTRA_FILE_PATH, file.getAbsolutePath());
         result.putExtra(EXTRA_FILE_NAME, fileName);
@@ -795,6 +953,7 @@ public class MigrationWebViewActivity extends Activity {
         runOnUiThread(this::finish);
     }
 
+    /** 返回键优先回退内嵌网页历史栈，顶层页面返回时以取消状态退出。 */
     @Override
     public void onBackPressed() {
         if (webView != null && webView.canGoBack()) {
@@ -805,6 +964,7 @@ public class MigrationWebViewActivity extends Activity {
         super.onBackPressed();
     }
 
+    /** 销毁时移除登录轮询任务、立即中断后台下载线程，并从父容器摘除和销毁 WebView 防止内存泄漏。 */
     @Override
     protected void onDestroy() {
         mainHandler.removeCallbacks(loginPollTask);

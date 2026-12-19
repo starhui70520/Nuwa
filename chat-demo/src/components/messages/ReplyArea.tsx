@@ -1,3 +1,15 @@
+/**
+ * @file ReplyArea.tsx
+ * @description AI 深度思考链与 Agent 工具调用步骤时间线组件（模块职责：可折叠渲染模型思考推理过程、中间过程文本，以及联网搜索 `search`、打开网页 `open`、页内检索 `find`、读取用户链接 `read_link` 四类工具执行轨迹）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`AssistantMessage.tsx`（位于主回复 Markdown 正文上方）。
+ * - 下游依赖：`services/chat/view.js`（步骤模型与标题生成）、`Markdown`、`SiteThumbnails`、`toggleSearchPanel` / `useSearchPanel`、`Tooltip` 与 `handleExternalAnchorClick`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 实时计时与轮播：思考进行中尚未产出正文时通过 1 秒周期 `useTicker` 驱动「已思考 N 秒」实时刷新；多检索词并行搜索中（`wip`）通过 2 秒周期轮播当前检索词。
+ * - 链接隔离：思考块内部的 `<Markdown>` 显式传入 `disableLink` 禁用可点击链接，防止未定稿推理草稿中的幻觉链接诱导误点；过程文本块与网页浏览卡片则走安全清洗后的外链打开通道。
+ */
 import { useTranslate } from '../../i18n/index.js'
 import clsx from 'clsx'
 import { memo, useEffect, useState, type ReactNode } from 'react'
@@ -15,6 +27,7 @@ import {
   IconThinkOutline16,
 } from '../base/icons.js'
 import type { AssistantMessage } from '../../services/chat/types.js'
+import { handleExternalAnchorClick, safeExternalUrl } from '../../services/externalLink.js'
 import {
   getAreaTitle,
   isDeepSearchKind,
@@ -104,11 +117,13 @@ export const ReplyArea = memo(function ReplyArea({
   )
 })
 
+/** 生成时间线步骤列表的稳定 React `key` */
 const stepKey = (step: Step, index: number) =>
   step.type === 'thinking' || step.type === 'text' || step.type === 'search'
     ? step.key
     : `${step.type}-${index}`
 
+/** 单个推理或工具调用步骤的分发渲染组件 */
 const StepItem = ({
   step,
   message,
@@ -276,6 +291,7 @@ const ToolRow = ({
   </div>
 )
 
+/** 单个浏览网页条目胶囊链接（失败态降级为带失败原因 Tooltip 的纯文本） */
 const PageLink = ({ page, failedTip }: { page: PageItem; failedTip?: string }) => (
   <span
     className={clsx(styles.page, page.status === 'failed' ? styles.pageFailed : styles.pageDone)}
@@ -285,7 +301,13 @@ const PageLink = ({ page, failedTip }: { page: PageItem; failedTip?: string }) =
         <span className={styles.pageText}>{page.title}</span>
       </Tooltip>
     ) : (
-      <a className={styles.pageText} href={page.url} target="_blank" rel="noreferrer">
+      <a
+        className={styles.pageText}
+        href={safeExternalUrl(page.url)}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(event) => handleExternalAnchorClick(event, page.url)}
+      >
         {page.title}
       </a>
     )}

@@ -1,5 +1,16 @@
+/**
+ * 模块职责：OpenAI Chat Completions 兼容协议（覆盖 OpenAI 官方、DeepSeek `/v1`、RankAI 网关及第三方中转站）的端点解析、多风格文件/搜索请求体构建及 SSE 流事件归一化。
+ * 调用链与依赖：上游被 `api/client.ts` 调用；下游依赖 `usage.ts`、`reminders.ts`、`openaiFiles.ts`、`sse.ts` 与 `types.ts`。
+ * 核心约束：
+ * - 文件内容块支持两种协议变体：`deepseek-flat`（`{ type: 'file', file_id }`）与 `openai-nested`（`{ type: 'file', file: { file_id } }`）；
+ * - 联网搜索参数支持 `deepseek-tools`（`deepseek_web_search` + `deepseek_read_url`）、`openai-web-search-options`（`web_search_options: {}`）与 `none` 三档切换；
+ * - `parseOpenAIStream` 兼容 `delta.reasoning_content` / `delta.reasoning` 思考流、`server_tool_event` / `delta.server_tool_calls` 分步工具关联，以及仅有顶层 `search_results`/`citations`/`annotations` 时的合成搜索结果块回填；
+ * - 未收到 `finish_reason` 且无 `[DONE]` 时抛流不完整异常；压缩模式（`requireExplicitFinish = true`）下必须收到明确 `finish_reason === 'stop'` 方可提交摘要。
+ */
+import { mergeOpenAIUsage } from './usage.js'
+import { withInlineReminders } from './reminders.js'
 import type { OpenAIFileBlockStyle, OpenAISearchMode } from './openaiFiles.js'
-import { readServerSentEvents } from './sse.js'
+import { readServerSentEvents, readStreamPayload } from './sse.js'
 import type {
   CreateMessageRequest,
   MessageParam,
@@ -114,29 +125,35 @@ type OpenAIChunk = {
   }
 }
 
-/** 规范化第三方 OpenAI 兼容接口地址，自动补全 /v1/chat/completions、/models 或 /files */
+/** 规范化第三方 OpenAI 兼容接口地址，自动补全 /v1/chat/completions、/models 或 /files，保留查询参数 */
 export const resolveOpenAIEndpoint = (
   rawBaseUrl: string,
   endpoint: 'chat/completions' | 'models' | 'files'
 ): string => {
-  const trimmed = rawBaseUrl.trim().replace(/\/+$/, '')
+  const trimmed = rawBaseUrl.trim()
   if (!trimmed) {
     return `/v1/${endpoint}`
-  }
-  if (trimmed.endsWith('/chat/completions')) {
-    return endpoint === 'chat/completions'
-      ? trimmed
-      : `${trimmed.slice(0, -'/chat/completions'.length)}/${endpoint}`
   }
   try {
     const parsed = new URL(trimmed)
     const pathname = parsed.pathname.replace(/\/+$/, '')
-    if (!pathname) {
-      return `${trimmed}/v1/${endpoint}`
+    if (/\/chat\/completions$/i.test(pathname)) {
+      parsed.pathname =
+        endpoint === 'chat/completions'
+          ? pathname
+          : `${pathname.slice(0, -'/chat/completions'.length)}/${endpoint}`
+      return parsed.toString()
     }
-    return `${trimmed}/${endpoint}`
+    parsed.pathname = pathname ? `${pathname}/${endpoint}` : `/v1/${endpoint}`
+    return parsed.toString()
   } catch {
-    return `${trimmed}/${endpoint}`
+    const normalized = trimmed.replace(/\/+$/, '')
+    if (/\/chat\/completions$/i.test(normalized)) {
+      return endpoint === 'chat/completions'
+        ? normalized
+        : `${normalized.slice(0, -'/chat/completions'.length)}/${endpoint}`
+    }
+    return `${normalized}/${endpoint}`
   }
 }
 
@@ -179,12 +196,18 @@ const buildOpenAIUserContent = (
   return text ? [...mediaParts, { type: 'text', text }] : mediaParts
 }
 
+/**
+ * 将应用统一 `CreateMessageRequest` 转换为 OpenAI `/chat/completions` 流式请求体。
+ * @param body 统一对话请求参数
+ * @param options 思考开关、文件块序列化风格、联网搜索工具模式及是否请求流式用量统计
+ */
 export const buildOpenAIChatBody = (
   body: CreateMessageRequest,
   options?: {
     includeThinking?: boolean
     fileBlockStyle?: OpenAIFileBlockStyle
     searchMode?: OpenAISearchMode
+    includeUsage?: boolean
   }
 ) => {
   const fileBlockStyle = options?.fileBlockStyle ?? 'deepseek-flat'
@@ -193,10 +216,7 @@ export const buildOpenAIChatBody = (
   if (body.system.trim()) {
     messages.push({ role: 'system', content: body.system })
   }
-  for (const message of body.messages) {
-    if (message.role === 'latest_reminder') {
-      continue
-    }
+  for (const message of withInlineReminders(body.messages)) {
     if (message.role === 'user') {
       const content = buildOpenAIUserContent(message.content, fileBlockStyle)
       if (content) {
@@ -224,16 +244,25 @@ export const buildOpenAIChatBody = (
     model: body.model,
     messages,
     stream: true,
+    ...(options?.includeUsage !== false ? { stream_options: { include_usage: true } } : {}),
     ...(options?.includeThinking && body.thinking ? { thinking: body.thinking } : {}),
     ...searchPayload,
   }
 }
 
 const toStopReason = (finishReason: string | null | undefined): StopReason => {
-  if (finishReason === 'length') {
+  if (
+    finishReason === 'length' ||
+    finishReason === 'max_tokens' ||
+    finishReason === 'max_output_tokens'
+  ) {
     return 'max_tokens'
   }
-  if (finishReason === 'content_filter') {
+  if (
+    finishReason === 'content_filter' ||
+    finishReason === 'refusal' ||
+    finishReason === 'safety'
+  ) {
     return 'refusal'
   }
   return 'end_turn'
@@ -272,7 +301,10 @@ const toWebSearchResult = (item: OpenAISearchSourceItem): WebSearchResult | null
   }
 }
 
-const toServerToolUseBlock = (call: OpenAIServerToolCall, fallbackId: string): ServerToolUseBlock => {
+const toServerToolUseBlock = (
+  call: OpenAIServerToolCall,
+  fallbackId: string
+): ServerToolUseBlock => {
   const actionType = (call.action?.type ?? call.action?.action ?? '').toLowerCase()
   const isReadUrl =
     call.type === 'deepseek_read_url' ||
@@ -352,7 +384,7 @@ const toServerToolResultBlock = (
       content: { type: 'web_fetch_tool_result_error', error_code: 'unavailable' },
     }
   }
-  const fetchedUrl = call.result?.url || (useBlock.input.action !== 'find_in_page' ? useBlock.input.url : '')
+  const fetchedUrl = call.result?.url || useBlock.input.url
   return {
     type: 'web_fetch_tool_result',
     tool_use_id: useBlock.id,
@@ -390,9 +422,11 @@ const parseOpenAIAnnotation = (item: OpenAIAnnotation): OpenAITextAnnotation | n
 export async function* parseOpenAIStream(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-  createStreamError: (message: string) => Error
+  createStreamError: (message: string) => Error,
+  requireExplicitFinish = false
 ): AsyncGenerator<MessageStreamEvent> {
   let started = false
+  let receivedDone = false
   let blockIndex = 0
   let thinkingIndex: number | null = null
   let textIndex: number | null = null
@@ -401,7 +435,9 @@ export async function* parseOpenAIStream(
   let usage: MessageUsage | undefined
   let syntheticToolSeq = 0
 
-  const emittedToolUseIds = new Set<string>()
+  const uses = new Map<string, ServerToolUseBlock>()
+  const toolIds = new Map<string, string>()
+  const pendingTools = new Set<string>()
   const emittedToolResultIds = new Set<string>()
   const deferredToolBlocks: ServerToolBlock[] = []
   const collectedAnnotations: OpenAITextAnnotation[] = []
@@ -435,20 +471,46 @@ export async function* parseOpenAIStream(
 
   const processServerToolCall = function* (
     call: OpenAIServerToolCall,
-    forceComplete: boolean
+    forceComplete: boolean,
+    step?: number
   ): Generator<MessageStreamEvent> {
-    const fallbackId = `srvtoolu_oai_${call.index ?? syntheticToolSeq++}`
-    const useBlock = toServerToolUseBlock(call, fallbackId)
-    if (!emittedToolUseIds.has(useBlock.id)) {
-      emittedToolUseIds.add(useBlock.id)
+    // 部分代理把动作放在开始帧、结果放在完成帧；显式 ID 优先，其次按索引或步骤关联。
+    const key = Number.isInteger(call.index)
+      ? 'index:' + call.index
+      : Number.isInteger(step)
+        ? 'step:' + step
+        : undefined
+    const complete = forceComplete || call.status === 'completed' || call.status === 'failed'
+    const previousId = key && toolIds.get(key)
+    let id =
+      call.id?.trim() ||
+      (previousId && (complete || pendingTools.has(previousId)) ? previousId : undefined)
+    if (!id && complete && pendingTools.size) {
+      const url = (call.action?.url ?? call.result?.url)?.trim()
+      const match = url
+        ? [...pendingTools].find((pending) => {
+            const input = uses.get(pending)?.input
+            return Boolean(input && 'url' in input && input.url === url)
+          })
+        : undefined
+      id = match ?? (!url && pendingTools.size === 1 ? pendingTools.values().next().value : undefined)
+    }
+    id ||= 'srvtoolu_oai_auto_' + syntheticToolSeq++
+    if (key) {
+      toolIds.set(key, id)
+    }
+    const useBlock = uses.get(id) ?? toServerToolUseBlock(call, id)
+    if (!uses.has(id)) {
+      uses.set(id, useBlock)
+      pendingTools.add(id)
       yield* emitToolBlock(useBlock)
     }
-    if (!emittedToolResultIds.has(useBlock.id)) {
-      const normalizedCall =
-        forceComplete && !call.status ? { ...call, status: 'completed' } : call
+    if (!emittedToolResultIds.has(id)) {
+      const normalizedCall = forceComplete && !call.status ? { ...call, status: 'completed' } : call
       const resultBlock = toServerToolResultBlock(normalizedCall, useBlock)
       if (resultBlock) {
-        emittedToolResultIds.add(useBlock.id)
+        pendingTools.delete(id)
+        emittedToolResultIds.add(id)
         yield* emitToolBlock(resultBlock)
       }
     }
@@ -470,21 +532,20 @@ export async function* parseOpenAIStream(
     }
   }
 
-  for await (const { event: eventName, data } of readServerSentEvents(body, signal)) {
-    if (data === '[DONE]') {
-      break
+  for await (const event of readServerSentEvents(body, signal, () => receivedDone)) {
+    const chunk = readStreamPayload(event, createStreamError) as OpenAIChunk | undefined
+    if (event.data.trim() === '[DONE]') {
+      receivedDone = true
+      continue
     }
-    let chunk: OpenAIChunk
-    try {
-      chunk = JSON.parse(data) as OpenAIChunk
-    } catch {
-      if (eventName === 'error') {
-        throw createStreamError(data)
+    if (!chunk) {
+      if (requireExplicitFinish && event.data.trim()) {
+        throw new Error('Malformed compaction stream')
       }
       continue
     }
-    if (chunk.error?.message) {
-      throw createStreamError(chunk.error.message)
+    if (receivedDone) {
+      continue
     }
     if (!started) {
       started = true
@@ -499,22 +560,7 @@ export async function* parseOpenAIStream(
     recordFallbackSources(chunk.search_results)
     recordFallbackSources(chunk.citations)
     if (chunk.usage) {
-      const totalPrompt = chunk.usage.prompt_tokens ?? 0
-      const cached = Math.min(
-        totalPrompt,
-        Math.max(
-          0,
-          chunk.usage.prompt_tokens_details?.cached_tokens ??
-            chunk.usage.prompt_cache_hit_tokens ??
-            0
-        )
-      )
-      usage = {
-        input_tokens: Math.max(0, totalPrompt - cached),
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: cached,
-        output_tokens: chunk.usage.completion_tokens ?? 0,
-      }
+      usage = mergeOpenAIUsage(usage, chunk.usage)
     }
     const choice = chunk.choices?.[0]
     if (!choice) {
@@ -527,7 +573,8 @@ export async function* parseOpenAIStream(
       const evType = choice.server_tool_event.type
       yield* processServerToolCall(
         choice.server_tool_event.call,
-        evType === 'call_completed'
+        evType === 'call_completed',
+        choice.server_tool_event.step
       )
     }
     const reasoning = choice.delta?.reasoning_content ?? choice.delta?.reasoning
@@ -580,6 +627,14 @@ export async function* parseOpenAIStream(
     }
   }
 
+  // 网络正常 EOF 也可能丢失末帧，不能凭已有正文伪造成功结束。压缩还需要明确的完成原因。
+  if (
+    !started ||
+    (!finishReason && !receivedDone) ||
+    (requireExplicitFinish && finishReason !== 'stop' && toStopReason(finishReason) === 'end_turn')
+  ) {
+    throw new Error('Incomplete OpenAI stream')
+  }
   yield* closeThinking()
   yield* closeText()
 

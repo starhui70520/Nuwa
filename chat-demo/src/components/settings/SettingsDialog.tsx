@@ -1,5 +1,23 @@
+/**
+ * @file SettingsDialog.tsx
+ * @description 全局应用设置中心弹窗与多级子页导航容器（模块职责：以分组卡片形式集中管理多渠道账号与自定义模型协议、RankAI 钱包入口、界面语言/亮暗主题/字号/地理位置、全局上下文自动压缩与平台授权、多端 TTS 音色与 ASR 语音引擎、版本检查更新/历史更新日志/问题反馈，以及一键迁移、分享链接导入、ZIP 导入导出、iOS iCloud 自动备份与全量清空等数据生命周期管理）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：应用根布局常驻挂载 `<SettingsDialog />`，由 `Sider`、`AssistantMessage`、`ChatInput`、`UserMessage` 等通过 `settingsDialogState.ts`（`openSettings` / `ensureApiKey`）唤起。
+ * - 下游依赖：`Modal`、`Select`、`Button`、`ExportActionModal`、`ApiKeyField`、`RankChordAuthForm`、`RankAIBalancePage`、`FeedbackReportPage`、`useSettings`、`useChatStore`、`backup.js`、`migrationBridge.js`、`appUpdate.js` 与 `nativeBridge.js`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 跨开关任务保持：`useHistoryImport` 提升在外层 `SettingsDialog` 持有，确保用户在大型归档后台导入途中临时关闭又重开设置面板时仍能查看导入进度或中止任务；正在执行全量删除（`historyDelete.busy`）时禁止关闭弹窗。
+ * - 移动端原生级手势与返回栈：移动端以底部抽屉形态呈现，支持顶栏或内容滚至顶部时的方向锁定跟手下拉（位移 >96px 或速度 >0.45px/ms 触发 240ms 平滑滑出退场）；子页打开时按 Esc 或 Android 物理返回键通过 `Modal.onBack` 优先退回 `root` 根页而非直接关闭整个设置。
+ */
+import {
+  compactionScope,
+  mayAutoCompact,
+  needsCompactionConsent,
+  setPlatformCompactionEnabled,
+} from '../../services/chat/compactionConsent.js'
 import clsx from 'clsx'
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { useIsMobile } from '../../app/viewport.js'
 import { useTranslate, type TranslationKey, type TranslationMessage } from '../../i18n/index.js'
 import {
@@ -10,6 +28,7 @@ import {
   type ReleaseHistoryItem,
 } from '../../services/appUpdate.js'
 import { refreshBalance, useBalance } from '../../services/api/balance.js'
+import { canUseCloudAsr } from '../../services/api/speech.js'
 import {
   logoutDeepSeekAccount,
   PlatformAuthUnavailableError,
@@ -32,7 +51,10 @@ import {
   type ExportDestination,
 } from '../../services/chat/backup.js'
 import {
+  hasDeferredMigration,
   hasUsedOneClickMigration,
+  retryDeferredMigration,
+  subscribeDeferredMigration,
   triggerOneClickMigration,
 } from '../../services/chat/migrationBridge.js'
 import { importFromLink } from '../../services/chat/history/importShareLink.js'
@@ -40,6 +62,7 @@ import {
   clearAllHistoryCompactions,
   disableAllAutoCompact,
   inspectAllSessionsCompaction,
+  retryNativeCleanup,
   useChatStore,
 } from '../../services/chat/store.js'
 import { getRegionName, provinces, regionCodes } from '../../services/location.js'
@@ -53,10 +76,8 @@ import {
   isUsingDeepSeekAccount,
   isUsingRankAIFree,
   RANKCHORD_ACCOUNT_ORIGIN,
-  setApiBaseUrl,
-  setApiKey,
-  setApiModel,
-  setApiProtocol,
+  clearApiKey,
+  setApiModel as saveApiModel,
   setAuthMode,
   setAutoCompactEnabled,
   setChatFontSize,
@@ -111,9 +132,12 @@ import { RankChordAuthForm } from './RankChordAuthForm.js'
 import styles from './Settings.module.css'
 import { closeSettings, useSettingsDialog } from './settingsDialogState.js'
 
+/** 设置弹窗内部多级导航页面标识 */
 type SettingsPage = 'root' | 'account' | 'balance' | 'data' | 'changelog' | 'feedback'
 
+/** DeepSeek 官方开发文档地址 */
 const DOCS_URL = 'https://api-docs.deepseek.com/zh-cn/'
+/** DeepSeek 开放平台充值页地址 */
 const TOP_UP_URL = 'https://platform.deepseek.com/top_up'
 
 /**
@@ -123,19 +147,38 @@ const TOP_UP_URL = 'https://platform.deepseek.com/top_up'
  */
 export const SettingsDialog = () => {
   const open = useSettingsDialog((state) => state.open)
-  return open ? <SettingsContent /> : null
+  // Keep the cancel handle and completion status when the dialog is reopened.
+  const historyImport = useHistoryImport()
+  return open ? <SettingsContent historyImport={historyImport} /> : null
 }
 
-const SettingsContent = () => {
+/** 设置中心主体视图组件（仅在弹窗打开期间挂载，承载手势关闭与子页面路由切换） */
+const SettingsContent = ({
+  historyImport,
+}: {
+  historyImport: ReturnType<typeof useHistoryImport>
+}) => {
   const t = useTranslate()
   const isMobile = useIsMobile()
-  const initialSection = useSettingsDialog.getState().section
+  const section = useSettingsDialog((state) => state.section)
+  const requestId = useSettingsDialog((state) => state.requestId)
   const [page, setPage] = useState<SettingsPage>(() =>
-    initialSection === 'general' ? 'root' : initialSection
+    section === 'general' ? 'root' : section
   )
+  const lastTargetRef = useRef({ requestId, section })
+
+  useEffect(() => {
+    if (
+      lastTargetRef.current.requestId !== requestId ||
+      lastTargetRef.current.section !== section
+    ) {
+      lastTargetRef.current = { requestId, section }
+      setPage(section === 'general' ? 'root' : section)
+    }
+  }, [requestId, section])
   const apiKeyEditor = useApiKeyEditor()
-  const historyImport = useHistoryImport()
   const historyDelete = useHistoryDelete()
+  const vaultCleanupPending = useChatStore((state) => state.vaultCleanupPending)
   const replacingHistory = useChatStore((state) => state.importingHistory)
   const sessionCount = useChatStore((state) => state.sessions.length)
   const isAccount = useSettings((state) => isUsingDeepSeekAccount(state))
@@ -291,15 +334,33 @@ const SettingsContent = () => {
       }
     }
 
+    const onTouchCancel = () => {
+      if (!active) {
+        canDrag = false
+        return
+      }
+      active = false
+      canDrag = false
+      currentY = 0
+      dialog.classList.remove(styles.dialogDragging)
+      dialog.style.transition = ''
+      dialog.style.transform = ''
+      const overlay = dialog.parentElement
+      if (overlay) {
+        overlay.style.transition = 'background-color 0.26s ease-out'
+        overlay.style.backgroundColor = ''
+      }
+    }
+
     dialog.addEventListener('touchstart', onTouchStart, { passive: true })
     dialog.addEventListener('touchmove', onTouchMove, { passive: false })
     dialog.addEventListener('touchend', onTouchEnd, { passive: true })
-    dialog.addEventListener('touchcancel', onTouchEnd, { passive: true })
+    dialog.addEventListener('touchcancel', onTouchCancel, { passive: true })
     return () => {
       dialog.removeEventListener('touchstart', onTouchStart)
       dialog.removeEventListener('touchmove', onTouchMove)
       dialog.removeEventListener('touchend', onTouchEnd)
-      dialog.removeEventListener('touchcancel', onTouchEnd)
+      dialog.removeEventListener('touchcancel', onTouchCancel)
     }
   }, [isMobile, closing, historyDelete.busy, requestClose])
 
@@ -319,14 +380,14 @@ const SettingsContent = () => {
           : page === 'changelog'
             ? t('settingsReleaseNotes')
             : page === 'feedback'
-              ? '日志上报与问题反馈'
+              ? t('feedbackPageTitle')
               : t('settings')
 
   const onSignOutAll = () => {
     void logoutDeepSeekAccount()
     void logoutRankChordAccount()
-    setApiKey(null)
-    setAuthMode('api-key')
+    clearApiKey()
+    setAuthMode('signed-out')
     closeSettings()
   }
 
@@ -477,6 +538,7 @@ const SettingsContent = () => {
                   <LocationInlineSelect />
                 </div>
                 <GlobalAutoCompactRow />
+                <PlatformCompactionSwitch compact />
               </div>
 
               <div className={styles.groupTitle}>{t('settingsGroupVoice')}</div>
@@ -553,7 +615,7 @@ const SettingsContent = () => {
                   <span className={styles.rowIcon}>
                     <IconInfoCircleOutline18 />
                   </span>
-                  <span className={styles.rowLabel}>问题反馈与日志上报</span>
+                  <span className={styles.rowLabel}>{t('settingsFeedbackEntry')}</span>
                   <span className={styles.rowChevron}>
                     <IconChevronRightOutline14 />
                   </span>
@@ -623,7 +685,7 @@ const SettingsContent = () => {
                 <DeepSeekAccountSetting />
               </div>
               <div className={clsx(styles.groupCard, styles.cardGap)}>
-                <ApiProviderSettings />
+                <ApiProviderSettings form={apiKeyEditor.form} />
                 <ApiKeyField editor={apiKeyEditor} />
               </div>
               {isMobile ? <ApiKeyConfirm editor={apiKeyEditor} /> : null}
@@ -658,6 +720,17 @@ const SettingsContent = () => {
                 <GlobalCompactionManagement disabled={historyBusy} />
               </div>
               <div className={clsx(styles.groupCard, styles.cardGap)}>
+                {vaultCleanupPending ? (
+                  <SettingCell
+                    label={t('vaultCleanupPending')}
+                    status={null}
+                    action={
+                      <Button size="m" disabled={historyBusy} onClick={() => void retryNativeCleanup()}>
+                        {t('retry')}
+                      </Button>
+                    }
+                  />
+                ) : null}
                 <SettingCell
                   label={t('deleteAllSessions')}
                   status={null}
@@ -810,7 +883,9 @@ const useHistoryDelete = () => {
     try {
       await clearHistory()
       setOpened(false)
-      showToast({ key: 'historyDeleted' })
+      showToast(useChatStore.getState().vaultCleanupPending
+        ? { key: 'vaultCleanupPending', type: 'error' }
+        : { key: 'historyDeleted' })
     } catch {
       showToast({ key: 'historyDeleteFailed', type: 'error' })
     } finally {
@@ -845,6 +920,7 @@ const showLegacyWebViewToast = () => {
   }
 }
 
+/** DeepSeek 官方账号登录、启用切换与退出设置行组件 */
 const DeepSeekAccountSetting = () => {
   const t = useTranslate()
   const authMode = useSettings((state) => state.authMode)
@@ -955,6 +1031,7 @@ const formatLotExpiryLabel = (expiresAt: string | null, locale: string): string 
   return `${mm}-${dd} ${hh}:${min}`
 }
 
+/** RankChord 免费额度账号登录、资料头像编辑、赠金过期提醒与退出设置行组件 */
 const RankChordAccountSetting = () => {
   const t = useTranslate()
   const locale = useSettings((state) => state.locale)
@@ -1232,9 +1309,12 @@ const RankChordAccountSetting = () => {
   )
 }
 
+/** 历史数据一键迁移与延迟迁移重试设置行组件 */
 const OneClickMigrateSetting = ({ disabled }: { disabled: boolean }) => {
   const t = useTranslate()
   const [choosingAccount, setChoosingAccount] = useState(false)
+  const [retrying, setRetrying] = useState(false)
+  const deferred = useSyncExternalStore(subscribeDeferredMigration, hasDeferredMigration)
   const hasSessions = useChatStore((state) => state.sessions.length > 0)
   const legacyWebView = isLegacyWebView()
 
@@ -1273,6 +1353,25 @@ const OneClickMigrateSetting = ({ disabled }: { disabled: boolean }) => {
           </Button>
         }
       />
+      {deferred && (isNativeAndroid() || isNativeIos()) ? (
+        <SettingCell
+          label={t('migrationDeferredLabel')}
+          description={t('migrationDeferredDesc')}
+          status={null}
+          action={
+            <Button
+              size="m"
+              disabled={disabled || retrying}
+              onClick={() => {
+                setRetrying(true)
+                void retryDeferredMigration().catch(() => {}).finally(() => setRetrying(false))
+              }}
+            >
+              {t('retry')}
+            </Button>
+          }
+        />
+      ) : null}
       {choosingAccount ? (
         <Modal
           title={t('historyMigrationAccountTitle')}
@@ -1305,11 +1404,10 @@ const OneClickMigrateSetting = ({ disabled }: { disabled: boolean }) => {
   )
 }
 
-const ApiProviderSettings = () => {
+/** 自定义 API 协议（OpenAI / Anthropic / Gemini）、Base URL 与模型名称联动配置组件 */
+const ApiProviderSettings = ({ form }: { form: ReturnType<typeof useApiKeyEditor>['form'] }) => {
   const t = useTranslate()
-  const apiProtocol = useSettings((state) => state.apiProtocol)
-  const apiBaseUrl = useSettings((state) => state.apiBaseUrl)
-  const apiModel = useSettings((state) => state.apiModel)
+  const { apiProtocol, apiBaseUrl, apiModel, setApiProtocol, setApiBaseUrl, setApiModel } = form
 
   return (
     <>
@@ -1387,7 +1485,12 @@ const ApiProviderSettings = () => {
               autoComplete="off"
               spellCheck={false}
               value={apiModel}
-              onChange={(event) => setApiModel(event.target.value)}
+              onChange={(event) => {
+                if (!form.bindingChanged && !form.verifying) {
+                  saveApiModel(event.target.value)
+                }
+                setApiModel(event.target.value)
+              }}
             />
           </div>
         </div>
@@ -1396,6 +1499,7 @@ const ApiProviderSettings = () => {
   )
 }
 
+/** 地理位置内联选择器（中文浏览器环境展示省/市二级联动，国际环境展示国家/地区列表） */
 const LocationInlineSelect = () => {
   const t = useTranslate()
   const locale = useSettings((state) => state.locale)
@@ -1511,11 +1615,11 @@ const FontSizeInlineSelect = () => {
   )
 }
 
-/** 语音引擎行：仅原生壳且已配置 API Key 时提供选择（无 Key 时固定走设备原生） */
+/** 语音引擎行：仅原生壳且当前生效凭据支持云端 ASR 时提供选择（否则固定走设备原生） */
 const SpeechEngineRow = () => {
   const t = useTranslate()
-  const hasApiKey = useSettings((state) => Boolean(state.apiKey))
-  if ((!isNativeAndroid() && !isNativeIos()) || !hasApiKey) {
+  const cloudAsrAvailable = useSettings(() => canUseCloudAsr())
+  if ((!isNativeAndroid() && !isNativeIos()) || !cloudAsrAvailable) {
     return null
   }
   return (
@@ -1661,6 +1765,7 @@ const errorStatus = (key: TranslationKey, error: unknown): Status => ({
   error: true,
 })
 
+/** 设置项标准左右分栏布局单元组件（左侧标题与状态/描述，右侧交互控件） */
 const SettingCell = ({
   label,
   description,
@@ -1697,28 +1802,39 @@ const useHistoryImport = () => {
   const [file, setFile] = useState<File | null>(null)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<Status>(null)
-  const importing = useRef(false)
+  const importing = useRef<AbortController | null>(null)
 
   const confirm = async () => {
     if (!file || importing.current) {
       return
     }
-    importing.current = true
+    const controller = new AbortController()
+    importing.current = controller
     setFile(null)
     setBusy(true)
     setStatus(null)
     try {
-      const count = await importHistory(file)
+      const count = await importHistory(file, controller.signal)
       setStatus({ key: count === 1 ? 'historyImportedOne' : 'historyImported', params: { count } })
     } catch {
-      setStatus({ key: 'historyImportFailed', error: true })
+      if (!controller.signal.aborted) {
+        setStatus({ key: 'historyImportFailed', error: true })
+      }
     } finally {
-      importing.current = false
+      importing.current = null
       setBusy(false)
     }
   }
 
-  return { file, busy, status, select: setFile, cancel: () => setFile(null), confirm }
+  return {
+    file,
+    busy,
+    status,
+    select: setFile,
+    cancel: () => setFile(null),
+    abort: () => importing.current?.abort(),
+    confirm,
+  }
 }
 
 /** 通过 DeepSeek 分享链接或官方数据导出 ZIP 下载链接直接导入对话 */
@@ -1758,7 +1874,7 @@ const ShareLinkImportSetting = ({ disabled }: { disabled: boolean }) => {
       } else {
         showToast({
           key: 'historyImportedOne',
-          params: { count: result.session.messages.length },
+          params: { count: 1 },
         })
       }
     } catch (error) {
@@ -1867,11 +1983,11 @@ const ImportHistory = ({
             variant="outlined"
             size="m"
             className={clsx(styles.cellButton, styles.uploadButton)}
-            disabled={disabled}
-            onClick={() => inputRef.current?.click()}
+            disabled={disabled && !historyImport.busy}
+            onClick={historyImport.busy ? historyImport.abort : () => inputRef.current?.click()}
           >
-            <IconUploadOutline14 />
-            {importingHistory ? '导入中…' : t('upload')}
+            {!historyImport.busy && <IconUploadOutline14 />}
+            {historyImport.busy ? t('cancel') : importingHistory ? '导入中…' : t('upload')}
           </Button>
           <input
             ref={inputRef}
@@ -1949,8 +2065,71 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
   )
 }
 
+/** 平台级上下文压缩知情同意开关组件（支持应用组紧凑行与数据管理页完整行双形态） */
+const PlatformCompactionSwitch = ({ compact = false }: { compact?: boolean }) => {
+  const t = useTranslate()
+  const [pending, setPending] = useState<string | null>(null)
+  const visible = useSettings(needsCompactionConsent)
+  const enabled = useSettings(mayAutoCompact)
+  if (!visible) {return null}
+  const action = (
+    <>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={enabled}
+      aria-label={t('platformCompactionLabel')}
+      className={clsx(styles.switchTrack, enabled && styles.switchTrackOn)}
+      onClick={() => {
+        if (enabled) {
+          setPlatformCompactionEnabled(false)
+        } else {
+          setPending(compactionScope())
+        }
+      }}
+    >
+      <span className={styles.switchThumb} />
+    </button>
+    {pending && (
+      <Modal
+        title={t('platformCompactionLabel')}
+        className={styles.deleteConfirm}
+        onClose={() => setPending(null)}
+        footer={
+          <div className={styles.deleteActions}>
+            <Button variant="outlined" onClick={() => setPending(null)}>{t('cancel')}</Button>
+            <Button variant="primary" onClick={() => {
+              if (pending === compactionScope()) {setPlatformCompactionEnabled(true)}
+              setPending(null)
+            }}>{t('autoCompactCautionConfirmBtn')}</Button>
+          </div>
+        }
+      >
+        {t('platformCompactionNotice')}
+      </Modal>
+    )}
+    </>
+  )
+  return compact ? (
+    <div className={styles.groupRow}>
+      <span className={styles.rowIcon}><IconDocOutline18 /></span>
+      <span className={styles.rowLabel}>{t('platformCompactionLabel')}</span>
+      {action}
+    </div>
+  ) : (
+    <SettingCell
+      label={t('platformCompactionLabel')}
+      description={t('platformCompactionNotice')}
+      status={null}
+      action={action}
+    />
+  )
+}
+
+/** 应用设置分组内的全局上下文自动压缩快捷开关行组件 */
 const GlobalAutoCompactRow = () => {
   const t = useTranslate()
+  const needsConsent = useSettings(needsCompactionConsent)
   const enabled = useSettings((state) => state.autoCompactEnabled)
   const [busy, setBusy] = useState(false)
   const [confirmOnOpen, setConfirmOnOpen] = useState(false)
@@ -2004,6 +2183,7 @@ const GlobalAutoCompactRow = () => {
                 variant="primary"
                 onClick={() => {
                   setConfirmOnOpen(false)
+                  if (needsConsent) {setPlatformCompactionEnabled(true)}
                   setAutoCompactEnabled(true)
                   showToast({ key: 'settingsAutoCompactOnToast' })
                 }}
@@ -2014,6 +2194,7 @@ const GlobalAutoCompactRow = () => {
           }
         >
           {t('autoCompactCautionDesc')}
+          {needsConsent && <p>{t('platformCompactionNotice')}</p>}
         </Modal>
       ) : null}
     </>
@@ -2023,6 +2204,7 @@ const GlobalAutoCompactRow = () => {
 /** 数据管理页内的「上下文自动压缩与记忆」总控：支持开关启停（开启前风险提醒）+ 无损停用全部历史压缩块 */
 const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
   const t = useTranslate()
+  const needsConsent = useSettings(needsCompactionConsent)
   const enabled = useSettings((state) => state.autoCompactEnabled)
   const [stats, setStats] = useState<{ withAutoCompact: number; withCompactions: number } | null>(
     null
@@ -2102,6 +2284,7 @@ const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
           </button>
         }
       />
+      <PlatformCompactionSwitch />
       <SettingCell
         label={t('settingsClearAllCompactionsLabel')}
         description={clearDesc}
@@ -2132,6 +2315,7 @@ const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
                 variant="primary"
                 onClick={() => {
                   setConfirmOnOpen(false)
+                  if (needsConsent) {setPlatformCompactionEnabled(true)}
                   setAutoCompactEnabled(true)
                   showToast({ key: 'settingsAutoCompactOnToast' })
                   reloadStats()
@@ -2143,6 +2327,7 @@ const GlobalCompactionManagement = ({ disabled }: { disabled: boolean }) => {
           }
         >
           {t('autoCompactCautionDesc')}
+          {needsConsent && <p>{t('platformCompactionNotice')}</p>}
         </Modal>
       ) : null}
       {confirmOpen ? (

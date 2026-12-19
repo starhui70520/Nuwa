@@ -1,3 +1,12 @@
+/**
+ * 模块职责：实现 RankAI 托管通道的钱包与账单数据客户端（`NativeRankAIBalanceClient`）及五合一“额度与账单中心”视图组件（`NativeRankAIBalanceView`：概览、套餐兑换与超额顺延、流水账单、调用明细分页、专属模型阶梯/分时价目表与 PDF 对账单导出）。
+ * 调用链与依赖：
+ * - 上游由设置页或账号余额详情页挂载 `NativeRankAIBalanceView`；
+ * - 下游依赖 `@kit.RemoteCommunicationKit`（`rcp` 零重定向请求）、`@kit.CoreFileKit`（保存 PDF）、`@kit.ShareKit`（分享 PDF）、`NativeRankChordAccount.ets`（托管密钥自动置换与每日签到）、`NativeFileSystem.ets`、`NativeImmersiveUI.ets` 与 `NativeLocation.ets`。
+ * 核心约束：
+ * 1. 托管密钥懒置换与 401 自愈：所有 RankAI 用户账单接口统一使用设备绑定的 `rankaiApiKey` 鉴权；若密钥缺失或返回 HTTP 401，自动调用 `exchangeManagedRankAIKey(..., force=true)` 刷新托管密钥并透明重试一次，同时在每次跨异步点通过 `currentRankChordSession` 强校验会话世代未切换。
+ * 2. 东八区时间对齐：每日签到、账单短日期与“本月”PDF 导出起点均严格按北京时间（UTC+8）自然日/自然月零点对齐。
+ */
 import { common } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
@@ -15,12 +24,14 @@ import {
   NativeRankChordSession,
   RANKAI_API_ORIGIN,
   RANKAI_CONSOLE_URL,
-  saveNativeRankChordSession,
+  currentRankChordSession,
+  setRankChordQuotaMode,
 } from './NativeRankChordAccount';
 
 type BalanceTabId = 'overview' | 'subscriptions' | 'journal' | 'invocations' | 'prices';
 type PdfRangeId = '7d' | '30d' | 'month';
 
+/** 单笔 RankAI 有效赠金批次记录。 */
 export interface NativeRankAIGiftLot {
   id: string;
   remainingCredits: string;
@@ -28,6 +39,7 @@ export interface NativeRankAIGiftLot {
   channelScope: string;
 }
 
+/** RankAI 钱包全景状态（总可用、充值、赠金、预扣、计费模式、超额顺延开关、赠金批次及今日/本月/累计消耗）。 */
 export interface NativeRankAIWallet {
   balanceCredits: string;
   reservedCredits: string;
@@ -44,6 +56,7 @@ export interface NativeRankAIWallet {
   lifetimeConsumedCredits: string;
 }
 
+/** 单条余额变动流水账单条目。 */
 export interface NativeRankAIJournalEntry {
   id: string;
   kind: string;
@@ -53,6 +66,7 @@ export interface NativeRankAIJournalEntry {
   createdAt: string;
 }
 
+/** 模型调用记录列表顶部的汇总统计指标。 */
 export interface NativeRankAIInvocationSummary {
   invocationCount: number;
   succeededCount: number;
@@ -63,6 +77,7 @@ export interface NativeRankAIInvocationSummary {
   settledCredits: string;
 }
 
+/** 单次模型调用明细记录（模型名、状态、输入/输出/缓存命中 Token、结算金额、错误码与耗时）。 */
 export interface NativeRankAIInvocationItem {
   id: string;
   logicalModel: string;
@@ -77,12 +92,14 @@ export interface NativeRankAIInvocationItem {
   durationMs: number;
 }
 
+/** 模型调用记录游标分页响应。 */
 export interface NativeRankAIInvocationPage {
   summary: NativeRankAIInvocationSummary;
   items: NativeRankAIInvocationItem[];
   nextCursor: string;
 }
 
+/** 用户已开通或历史订阅套餐条目。 */
 export interface NativeRankAISubscription {
   id: string;
   name: string;
@@ -95,17 +112,20 @@ export interface NativeRankAISubscription {
   currentCycleEndsAt: string;
 }
 
+/** 激活码兑换订阅套餐结果（含幂等重放标记 `replayed`）。 */
 export interface NativeRankAIRedeemResult {
   subscriptionId: string;
   replayed: boolean;
 }
 
+/** 模型长上下文阶梯定价档位。 */
 export interface NativeRankAIContextTier {
   minInputTokens: number;
   inputTokenCredits: string;
   outputTokenCredits: string;
 }
 
+/** 模型分时段或节假日倍率折扣规则。 */
 export interface NativeRankAITimePricingRule {
   label: string;
   startTime: string;
@@ -113,6 +133,7 @@ export interface NativeRankAITimePricingRule {
   multiplierBps: number;
 }
 
+/** 单个已授权逻辑模型的完整价目表配置。 */
 export interface NativeRankAIModelPrice {
   id: string;
   slug: string;
@@ -372,6 +393,9 @@ function parseRcpError(status: number, body: string): NativeRankChordApiError {
   return new NativeRankChordApiError(status, code, message);
 }
 
+/**
+ * RankAI 钱包、套餐、账单、调用记录、模型定价与 PDF 用量对账单 API 客户端。
+ */
 export class NativeRankAIBalanceClient {
   private controller: NativeRankChordController = new NativeRankChordController();
 
@@ -423,14 +447,15 @@ export class NativeRankAIBalanceClient {
     forceExchange: boolean,
     onSessionUpdated: (next: NativeRankChordSession) => void
   ): Promise<NativeRankChordSession> {
-    if (!session) {
+    const active = currentRankChordSession(session);
+    if (!active) {
       throw new NativeRankChordApiError(401, 'unauthorized', '请先登录 RankChord 账号');
     }
-    if (!forceExchange && session.rankaiApiKey.trim().length > 0) {
-      return session;
+    if (active.rankaiApiKey.trim() && (!forceExchange || active.rankaiApiKey !== session?.rankaiApiKey)) {
+      return active;
     }
-    const updated = await this.controller.exchangeManagedRankAIKey(context, session, true);
-    if (updated && updated.rankaiApiKey.trim().length > 0) {
+    const updated = await this.controller.exchangeManagedRankAIKey(context, active, true);
+    if (updated && currentRankChordSession(updated) && updated.rankaiApiKey.trim().length > 0) {
       onSessionUpdated(updated);
       return updated;
     }
@@ -465,11 +490,17 @@ export class NativeRankAIBalanceClient {
       };
     };
     const url = `${RANKAI_API_ORIGIN}${path}`;
+    const requireActive = (): void => {
+      if (!currentRankChordSession(active)) throw new NativeRankChordApiError(401, 'user_changed', '登录状态已变化');
+    };
+    requireActive();
     let res = await this.rcpFetch(url, method, buildHeaders(active.rankaiApiKey.trim()), body, binary);
     if (res.status === 401) {
       active = await this.ensureSessionKey(context, active, true, onSessionUpdated);
+      requireActive();
       res = await this.rcpFetch(url, method, buildHeaders(active.rankaiApiKey.trim()), body, binary);
     }
+    requireActive();
     if (res.status < 200 || res.status >= 300) {
       throw parseRcpError(res.status, res.text);
     }
@@ -483,21 +514,13 @@ export class NativeRankAIBalanceClient {
   ): Promise<NativeRankAIWallet> {
     const res = await this.managedCall(context, session, onSessionUpdated, '/v1/user/wallet', 'GET');
     const raw = JSON.parse(res.text) as RawWallet;
-    const mode = (raw.billing_mode ?? 'unlimited').trim() || 'unlimited';
-    if (session && session.dailyQuotaMode !== mode) {
-      const next: NativeRankChordSession = {
-        accessToken: session.accessToken,
-        refreshToken: session.refreshToken,
-        accessExpiresAt: session.accessExpiresAt,
-        sessionId: session.sessionId,
-        user: session.user,
-        rankaiApiKey: session.rankaiApiKey,
-        rankaiKeyId: session.rankaiKeyId,
-        dailyQuotaMode: mode,
-      };
-      await saveNativeRankChordSession(context, next).catch(() => {});
-      onSessionUpdated(next);
+    const mode = (raw.billing_mode ?? '').trim() || (raw.unlimited === true ? 'unlimited' : '');
+    if (!session) throw new NativeRankChordApiError(401, 'unauthorized', '请先登录 RankChord 账号');
+    const latest = await setRankChordQuotaMode(context, session, mode);
+    if (!latest || !currentRankChordSession(latest)) {
+      throw new NativeRankChordApiError(401, 'user_changed', '登录状态已变化');
     }
+    onSessionUpdated(latest);
 
     const lots: NativeRankAIGiftLot[] = [];
     const rawLots = raw.gift_lots ?? [];
@@ -517,7 +540,7 @@ export class NativeRankAIBalanceClient {
       availableCredits: asStr(raw.available_credits, '0'),
       cashAvailableCredits: asStr(raw.cash_available_credits ?? raw.cash_remaining_credits, '0'),
       giftAvailableCredits: asStr(raw.gift_available_credits ?? raw.gift_remaining_credits, '0'),
-      billingMode: mode,
+      billingMode: mode || latest.dailyQuotaMode,
       unlimited: raw.unlimited === true,
       planAllowOverage: raw.plan_allow_overage === true,
       giftLots: lots,
@@ -797,6 +820,9 @@ export class NativeRankAIBalanceClient {
   }
 }
 
+/**
+ * RankAI 账户额度、套餐兑换、流水账单、调用历史与模型价目五标签页管理视图组件。
+ */
 @Component
 export struct NativeRankAIBalanceView {
   @Prop locale: NativeLocale = 'zh-CN';
@@ -1085,7 +1111,8 @@ export struct NativeRankAIBalanceView {
   }
 
   private modeBadgeText(): string {
-    if (!this.wallet || this.wallet.unlimited || this.wallet.billingMode === 'unlimited') {
+    if (!this.wallet?.billingMode) return this.text('计费模式待确认', 'Billing mode pending');
+    if (this.wallet.billingMode === 'unlimited') {
       return this.text('免费使用中', 'Free access');
     }
     if (isRankAIDailyGrantMode(this.wallet.billingMode)) {

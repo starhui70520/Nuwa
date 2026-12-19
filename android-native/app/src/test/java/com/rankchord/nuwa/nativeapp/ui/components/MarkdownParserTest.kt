@@ -4,8 +4,23 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * 原生 Markdown 解析器、LaTeX 格式化、引用气泡与 Favicon ICO 解码综合测试套件（`MarkdownParserTest`）。
+ *
+ * - 模块职责：验证 `splitMarkdownSegments`（CRLF/未闭合围栏/`~~~`/四反引号嵌套）、`parseInlineParts`（粗斜体/行内代码/删除线/链接/`[citation:N]`）、
+ *   `parseMarkdownBlocks`（标题/引用/列表/表格/公式）、`LatexFormatter`（可读数学符号与 `\colorbox` 状态卡片）、`splitStreamingMarkdownPrefix`、
+ *   LRU 内存修剪、`ReplyPresentation.convertInlineNumericCitations`，以及 Windows `.ico` 32bpp DIB 像素解码。
+ * - 调用链与依赖：覆盖 `NativeMarkdownView`、`ReplyPresentation`、`FaviconSource` 与 `FaviconIco` 核心渲染前置逻辑。
+ * - 核心约束：
+ *   1. 流式输入中尚未闭合的围栏代码块或 `$$` 公式块在 `splitStreamingMarkdownPrefix` 中必须整体留在活跃尾部，严禁在内部空行处被错误切断。
+ *   2. `[citation:N]` 仅在非代码区间转换为 `InlinePart.Citation(N)`，裸 `[3]` 或反引号内的 `` `[citation:4]` `` 绝不误转；`convertInlineNumericCitations` 必须避开代码块、Markdown 链接文本与数组下标 `a[2]`。
+ *   3. `.ico` 32bpp 未压缩 BGRA 位图按自底向上扫描线准确还原为 `0xAARRGGBB` 像素数组。
+ */
 class MarkdownParserTest {
 
+    /**
+     * 验证 `splitMarkdownSegments` 正确归一化 CRLF 换行并切分已闭合与流式未闭合的围栏代码块。
+     */
     @Test
     fun splitMarkdownSegments_handlesCrlfAndClosedAndUnclosedFences() {
         val raw = "# 标题\r\n正文第一段\r\n```kotlin\r\nval x = 1\r\n```\r\n尾部说明"
@@ -29,6 +44,9 @@ class MarkdownParserTest {
         )
     }
 
+    /**
+     * 验证 `parseInlineParts` 对粗体、斜体、粗斜体、行内代码、删除线与超链接的组合解析顺序与结构。
+     */
     @Test
     fun parseInlineParts_supportsRichInlineFormats() {
         val line = "这是 **粗体**、*斜体*、***粗斜***、`code`、~~删除~~ 和 [Nuwa官网](https://rankchord.com)！"
@@ -52,6 +70,9 @@ class MarkdownParserTest {
         )
     }
 
+    /**
+     * 验证二级标题、引用块、无序/有序列表、GFM 表格、多行数学公式块的解析，以及 `LatexFormatter.toReadableMath` 希腊字母与运算符美化。
+     */
     @Test
     fun parseMarkdownBlocks_parsesTablesMathBlockquotesAndLists() {
         val md = """
@@ -83,6 +104,9 @@ class MarkdownParserTest {
         assertTrue(formatted.contains("∞"))
     }
 
+    /**
+     * 验证波浪号围栏（`~~~`）、四反引号包裹三反引号嵌套代码块，以及 `LatexFormatter.extractColorboxCard` 彩色状态卡片提取。
+     */
     @Test
     fun splitMarkdownSegments_supportsTildeAndFourBacktickFencesAndColorboxLatex() {
         val tilde = "说明\n~~~ts\nconst block = ```inner```;\n~~~\n结束"
@@ -100,6 +124,9 @@ class MarkdownParserTest {
         assertEquals("状态：正常", box!!.body)
     }
 
+    /**
+     * 验证流式增量前缀切分不会破坏内部含空行的未闭合代码块或未闭合 `$$` 数学公式块。
+     */
     @Test
     fun splitStreamingMarkdownPrefix_splitsCompletedBlocksWithoutBreakingOpenCodeOrMath() {
         val simple = "第一段内容\n\n第二段内容\n\n正在流式打字的第三段"
@@ -120,6 +147,9 @@ class MarkdownParserTest {
         assertTrue(t3.startsWith("$$"))
     }
 
+    /**
+     * 验证 `parseMarkdownBlocksCached` 在常规与激进两档 `trimMarkdownMemoryCaches` 内存回收前后保持解析结果完全一致。
+     */
     @Test
     fun parseMarkdownBlocksCached_andTrimMarkdownMemoryCaches_stayConsistentUnderPressure() {
         val chapter = "## 第十章 风起长安\n\n" + "青石长街雨落如织，**玄铁剑**在袖中微微作响。\n\n".repeat(40)
@@ -135,6 +165,9 @@ class MarkdownParserTest {
         assertEquals(first, parseMarkdownBlocksCached(chapter))
     }
 
+    /**
+     * 验证行内 `[citation:N]` 解析为引用气泡组件，而普通方括号 `[3]` 与行内代码中的 `[citation:4]` 保持原义。
+     */
     @Test
     fun parseInlineParts_preservesCitationBubblesWithoutBracketFallback() {
         val line = "今日天气晴朗[citation:1][citation:2]，参考[3]和`[citation:4]`"
@@ -152,6 +185,9 @@ class MarkdownParserTest {
         assertEquals(listOf(NuwaMdBlock.Paragraph("搜索结论[citation:1]")), blocks)
     }
 
+    /**
+     * 验证 `ReplyPresentation.convertInlineNumericCitations` 将正文中合法的角标 `[1] [2]` 转为 `[citation:N]`（并在纯文本复制版中剔除），且不误伤代码、超链接与数组索引。
+     */
     @Test
     fun replyPresentation_convertsBareNumericCitationsAndStripsCopyAnswer() {
         val raw = "最新数据显示增长 12% [1] [2]，代码 `arr[1]` 与链接 [1](https://example.com) 不受影响，数组 a[2] 也不变。"
@@ -166,6 +202,9 @@ class MarkdownParserTest {
         )
     }
 
+    /**
+     * 验证协议相对图标 URL（`//cdn...`）与子域名站点的 Favicon 候选回退链，以及合成 1x1 32bpp Windows `.ico` 容器的 BGRA -> ARGB 像素解码。
+     */
     @Test
     fun faviconHelper_buildsFallbackCandidatesAndDecodesIcoPayloads() {
         val urls = buildFaviconCandidateUrls("//cdn.example.com/icon.png", "https://news.example.com/article/1")
@@ -175,8 +214,6 @@ class MarkdownParserTest {
                 "https://news.example.com/favicon.ico",
                 "https://www.example.com/favicon.ico",
                 "https://example.com/favicon.ico",
-                "https://favicon.im/news.example.com",
-                "https://favicon.im/example.com",
                 "https://news.example.com/favicon.png",
             ),
             urls,
@@ -185,7 +222,7 @@ class MarkdownParserTest {
         assertEquals(
             listOf(
                 "https://www.zhihu.com/favicon.ico",
-                "https://favicon.im/www.zhihu.com",
+                "https://zhihu.com/favicon.ico",
                 "https://www.zhihu.com/favicon.png",
             ),
             urlsNoSiteIcon,
@@ -220,6 +257,9 @@ class MarkdownParserTest {
         assertEquals(0xFF332211.toInt(), decoded.third[0])
     }
 
+    /**
+     * 验证页面 URL 含有未转义中文、空格、竖线与方括号时仍能安全提取域名生成干净的 Favicon 候选列表。
+     */
     @Test
     fun buildFaviconCandidateUrls_handlesUnescapedChineseAndSpacesInPageUrl() {
         val urls = buildFaviconCandidateUrls(
@@ -228,6 +268,6 @@ class MarkdownParserTest {
         )
         assertTrue(urls.contains("https://baike.baidu.com/favicon.ico"))
         assertTrue(urls.contains("https://www.baidu.com/favicon.ico"))
-        assertTrue(urls.contains("https://favicon.im/baike.baidu.com"))
+        assertTrue(urls.all { "favicon.im" !in it && "2026" !in it })
     }
 }

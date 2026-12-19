@@ -1,3 +1,15 @@
+/**
+ * @file ApiKeyField.tsx
+ * @description API Key 掩码展示、原地编辑与多端确认提交组件（模块职责：协调 API Key 的星号脱敏只读态、一键切换启用 `api-key` 鉴权模式、密码输入框编辑态，以及桌面端行内「确定」与移动端独立底部通栏「确定」按钮）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`SettingsDialog.tsx`（「账号管理」子页调用 `useApiKeyEditor` 并分别挂载 `ApiKeyField` 与移动端 `ApiKeyConfirm`）。
+ * - 下游依赖：`useApiKeyForm`（草稿隔离与在线校验）、`useSettings` / `setAuthMode`、`useIsMobile`、`Button` 与 `IconButton`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 焦点保持与自动收起：点击「确定」按钮在 `onMouseDown` 中调用 `event.preventDefault()` 阻止输入框失焦，避免先触发 `onBlur` 退出编辑态而吞掉点击提交；若已有保存 Key 且未输入新内容直接失焦，则自动退回掩码只读态。
+ * - 绑定变更强提示：当用户修改了 API 协议或 Base URL（`form.bindingChanged === true`）时强制切入重输态并提示重新输入目标服务对应的 API Key，防止旧密钥误发往新端点。
+ */
 import { useState } from 'react'
 import { IconEditOutline16 } from '../base/icons.js'
 import { setAuthMode, useSettings } from '../../services/settings.js'
@@ -13,7 +25,7 @@ export const useApiKeyEditor = () => {
   const apiKey = useSettings((state) => state.apiKey)
   const [editing, setEditing] = useState(false)
   const form = useApiKeyForm(() => setEditing(false))
-  return { apiKey, editing, setEditing, form, showInput: !apiKey || editing }
+  return { apiKey, editing, setEditing, form, showInput: !apiKey || editing || form.bindingChanged }
 }
 
 type ApiKeyEditor = ReturnType<typeof useApiKeyEditor>
@@ -29,7 +41,7 @@ export const ApiKeyField = ({ editor }: { editor: ApiKeyEditor }) => {
     <div className={styles.cell}>
       <div className={styles.apiKey}>
         <div className={styles.label}>{t('apiKeyStart')}</div>
-        {apiKey && !editing ? (
+        {!showInput && apiKey ? (
           <div className={styles.apiKeySaved}>
             <span className={styles.apiKeyMask}>{'*'.repeat(apiKey.length)}</span>
             <span className={styles.apiKeyActions}>
@@ -56,6 +68,7 @@ export const ApiKeyField = ({ editor }: { editor: ApiKeyEditor }) => {
               // 移动端打开设置时不弹键盘，点编辑后才聚焦
               autoFocus={!isMobile || editing}
               value={form.value}
+              disabled={form.verifying}
               onChange={(event) => form.setValue(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
@@ -86,6 +99,9 @@ export const ApiKeyField = ({ editor }: { editor: ApiKeyEditor }) => {
             ) : null}
           </div>
         )}
+        {apiKey && form.bindingChanged ? (
+          <div className={styles.description}>{t('apiProviderReenterKey')}</div>
+        ) : null}
         {showInput && form.error ? <div className={styles.error}>{form.error}</div> : null}
       </div>
     </div>

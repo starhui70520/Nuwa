@@ -1,4 +1,13 @@
+/**
+ * 模块职责：DeepSeek 开放平台账号（DSH）跨端 OAuth 2.0 PKCE 授权登录、回调令牌换取、原生挂起结果消费与远端登出吊销。
+ * 调用链与依赖：被引导页 `OnboardingScreen`、设置页账号管理及 `migrationBridge` 调用；跨端对接 Android / iOS Capacitor `DeepSeekMigration` 插件、HarmonyOS `window.__NUWA_HARMONY__` 桥接与 Web `/auth-api` 代理接口，成功后写入 `settings.ts`。
+ * 核心约束：
+ * - `deepSeekAuthorizationUrl` 强制白名单校验授权跳转地址必须为 `https://platform.deepseek.com/dsh/authorize*` 且无内嵌账号密码，严防开放重定向攻击；
+ * - Web 端 PKCE `verifier` 与随机 `state` 仅暂存于当前标签页 `sessionStorage`，回调读取后立即销毁并用 `history.replaceState` 抹除 URL 中的一次性 `code`；
+ * - 退出登录时先清除本地 `dshToken` 确保 UI 即时生效，再尽力通知原生层或远端 `/auth-api/v0/users/logout` 吊销令牌。
+ */
 import { showToast } from '../../components/base/toastState.js'
+import { recordAppLog } from '../errorLog.js'
 import {
   DeepSeekMigration,
   isNativeAndroid,
@@ -22,6 +31,7 @@ declare global {
   }
 }
 
+/** 检测当前宿主是否注入了鸿蒙原生平台授权桥接（`window.__NUWA_HARMONY__.startPlatformAuth`）。 */
 export const hasHarmonyBridge = (): boolean =>
   typeof window !== 'undefined' && Boolean(window.__NUWA_HARMONY__?.startPlatformAuth)
 
@@ -50,6 +60,26 @@ const platformClientHeaders = (): Record<string, string> => ({
   'x-client-timezone-offset': String(-new Date().getTimezoneOffset() * 60 || 0),
 })
 
+/** 校验并规范化服务端下发的 DeepSeek 授权跳转 URL，非官方 `https://platform.deepseek.com/dsh/authorize` 路径一律拒绝并返回 `null`。 */
+export const deepSeekAuthorizationUrl = (input: unknown): string | null => {
+  if (typeof input !== 'string') {
+    return null
+  }
+  try {
+    const target = new URL(input)
+    return target.protocol === 'https:' &&
+      target.origin === 'https://platform.deepseek.com' &&
+      !target.username &&
+      !target.password &&
+      (target.pathname === '/dsh/authorize' || target.pathname.startsWith('/dsh/authorize/'))
+      ? target.href
+      : null
+  } catch {
+    return null
+  }
+}
+
+/** Web 静态环境缺少 `/auth-api` 反向代理或 `crypto.subtle` 不可用时抛出的平台授权不可用异常。 */
 export class PlatformAuthUnavailableError extends Error {
   constructor(message = 'Web PKCE auth endpoint unavailable') {
     super(message)
@@ -132,43 +162,75 @@ export const handleWebOAuthCallback = async (): Promise<boolean> => {
   window.history.replaceState(null, '', '/')
 
   if (!code || !state || !rawSaved) {
+    recordAppLog('warn', 'auth.dsh.callback', 'Missing OAuth callback parameters or PKCE state')
+    showToast({ key: 'dshLoginFailed', type: 'error' })
     return false
   }
-  const saved = JSON.parse(rawSaved) as {
-    verifier: string
-    state: string
-    redirectUri: string
-  }
-  if (saved.state !== state) {
+  let saved: { verifier?: unknown; state?: unknown; redirectUri?: unknown } | null
+  try {
+    saved = JSON.parse(rawSaved)
+  } catch {
+    recordAppLog('warn', 'auth.dsh.callback', 'Corrupted OAuth PKCE session state')
+    showToast({ key: 'dshLoginFailed', type: 'error' })
     return false
   }
-  const res = await fetch('/auth-api/v0/dsh/auth_exchange', {
-    method: 'POST',
-    headers: {
-      ...platformClientHeaders(),
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      code,
-      code_verifier: saved.verifier,
-      redirect_uri: saved.redirectUri,
-      device_id: getOrCreateWebDeviceId(),
-      device_model: 'Web-Browser',
-      os_version: navigator.platform || 'Web',
-    }),
-  })
-  if (!res.ok) {
+  if (
+    !saved ||
+    saved.state !== state ||
+    typeof saved.verifier !== 'string' ||
+    saved.redirectUri !== window.location.origin + '/oauth/callback'
+  ) {
+    recordAppLog('warn', 'auth.dsh.callback', 'OAuth PKCE state or redirect URI mismatch')
+    showToast({ key: 'dshLoginFailed', type: 'error' })
     return false
   }
-  const payload = (await res.json()) as {
+  let payload: {
     code?: number
     data?: { biz_code?: number; biz_data?: { token?: string; user?: unknown } }
   }
-  const token = payload.data?.biz_data?.token
-  if (payload.code !== 0 || payload.data?.biz_code !== 0 || !token) {
+  try {
+    const res = await fetch('/auth-api/v0/dsh/auth_exchange', {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        ...platformClientHeaders(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        code,
+        code_verifier: saved.verifier,
+        redirect_uri: saved.redirectUri,
+        device_id: getOrCreateWebDeviceId(),
+        device_model: 'Web-Browser',
+        os_version: navigator.platform || 'Web',
+      }),
+    })
+    if (!res.ok) {
+      recordAppLog('error', 'auth.dsh.callback', `Auth exchange HTTP ${res.status}`)
+      showToast({ key: 'dshLoginFailed', type: 'error' })
+      return false
+    }
+    payload = (await res.json()) as {
+      code?: number
+      data?: { biz_code?: number; biz_data?: { token?: string; user?: unknown } }
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    recordAppLog('error', 'auth.dsh.callback', `Auth exchange request failed: ${detail}`)
+    showToast({ key: 'dshLoginFailed', type: 'error' })
     return false
   }
-  setDeepSeekAccountAuth(token, extractUserLabel(payload.data.biz_data?.user))
+  const token = payload.data?.biz_data?.token
+  if (payload.code !== 0 || payload.data?.biz_code !== 0 || typeof token !== 'string' || !token.trim()) {
+    recordAppLog(
+      'error',
+      'auth.dsh.callback',
+      `Auth exchange rejected (code=${String(payload.code ?? 'unknown')}, biz_code=${String(payload.data?.biz_code ?? 'unknown')})`
+    )
+    showToast({ key: 'dshLoginFailed', type: 'error' })
+    return false
+  }
+  setDeepSeekAccountAuth(token, extractUserLabel(payload.data?.biz_data?.user))
   showToast({ key: 'dshLoginSuccess' })
   return true
 }
@@ -204,6 +266,7 @@ export const startDeepSeekAccountLogin = async (): Promise<void> => {
   try {
     res = await fetch('/auth-api/v0/dsh/auth_init', {
       method: 'POST',
+      redirect: 'error',
       headers: {
         ...platformClientHeaders(),
         'Content-Type': 'application/json',
@@ -232,7 +295,7 @@ export const startDeepSeekAccountLogin = async (): Promise<void> => {
   } catch {
     throw new PlatformAuthUnavailableError()
   }
-  const authorizeUrl = payload.data?.biz_data?.authorize_url
+  const authorizeUrl = deepSeekAuthorizationUrl(payload.data?.biz_data?.authorize_url)
   if (payload.code !== 0 || payload.data?.biz_code !== 0 || !authorizeUrl) {
     throw new PlatformAuthUnavailableError()
   }
@@ -257,6 +320,7 @@ export const logoutDeepSeekAccount = async (): Promise<void> => {
   }
   await fetch('/auth-api/v0/users/logout', {
     method: 'POST',
+    redirect: 'error',
     headers: {
       ...platformClientHeaders(),
       'x-dsh-auth-token': token,

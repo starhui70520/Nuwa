@@ -1,12 +1,14 @@
 /**
- * 朗读按钮 loading / playing 两态的动画竖条（4 根，SVG 绘制，随 mode 换动画与颜色）。
+ * @file ReadingBars.tsx
+ * @description 语音朗读按钮 `loading` / `playing` 双态四柱声波动画组件（模块职责：在 16x16 SVG 视口中渲染加载扫光蒙层或 SMIL 错峰律动音频条，并严格响应系统减弱动态效果偏好）。
  *
- * playing 波形通过 SMIL 同步改变 rect 的 height 与 y，保持圆角形状和竖直居中。
- * 两个高度极值之间使用 ease-in-out 插值；prefers-reduced-motion 启用时显示静态帧。
+ * 调用链与组件层级：
+ * - 上游调用方：`ReadAloudButton.tsx`（当该条消息处于 `loading` 或 `playing` 状态时替代静态扬声器图标）。
+ * - 下游依赖：浏览器 SVG SMIL `<animate>` 引擎、`matchMedia('(prefers-reduced-motion: reduce)')` 与 `ReadingBars.module.css`。
  *
- * SVG 在两种状态间保持挂载，使 SMIL 时间轴连续运行，涵盖 Chromium 的容器启动延迟。
- * 挂载时调用 unpauseAnimations()，确保 WebKit 中的动画时间轴启动。
- * 入场相位取决于容器当前时间，相邻竖条的相位差由 begin 决定。
+ * 核心交互与无障碍/渲染状态约束：
+ * - 跨浏览器时间轴兼容：`<svg>` 在 `loading` 与 `playing` 切换时保持同一 DOM 实例不断开时间轴，挂载后显式调用 `unpauseAnimations()` 兼容 WebKit 初始暂停特性。
+ * - 无障碍动效降级：开启系统 `prefers-reduced-motion: reduce` 时停用无限循环 SMIL 动画，改用错落有致的静态高度帧（`STATIC_PLAYING_HEIGHTS`），并标记 `aria-hidden="true"`。
  */
 
 import { Fragment, useEffect, useRef, useState } from 'react'
@@ -29,6 +31,7 @@ const EASE_IN_OUT = '0.42 0 0.58 1'
 /** loading 扫光蒙层逐条一份高斯 keyframes（峰对齐条的几何位置），见 module.css */
 const SWEEP_CLASSES = [styles.sweep1, styles.sweep2, styles.sweep3, styles.sweep4]
 
+/** 朗读状态四柱动态声波 SVG 组件 */
 export function ReadingBars({ mode }: { mode: 'loading' | 'playing' }) {
   const reducedMotion = usePrefersReducedMotion()
   const playing = mode === 'playing'
@@ -98,8 +101,10 @@ export function ReadingBars({ mode }: { mode: 'loading' | 'playing' }) {
   )
 }
 
+/** 系统减弱动画偏好媒体查询表达式 */
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
 
+/** 订阅用户系统级 `prefers-reduced-motion` 无障碍减弱动画偏好的内部钩子 */
 function usePrefersReducedMotion() {
   const [reduced, setReduced] = useState(() => window.matchMedia(REDUCED_MOTION_QUERY).matches)
   useEffect(() => {

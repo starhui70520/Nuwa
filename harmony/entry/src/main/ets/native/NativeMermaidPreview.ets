@@ -1,3 +1,10 @@
+/**
+ * 模块职责：通过完全离线隔离的无痕内嵌 `Web` 组件渲染 Markdown 中的 Mermaid 流程图/时序图代码块，并自适应图表高度与深浅主题。
+ * 调用链与依赖：上游由 `NativeMarkdown.ets` 在遇到 `lang === 'mermaid'` 代码块且处于“图表”视图时挂载；下游依赖 `@kit.ArkWeb`（加载 `resource://rawfile/mermaid/index.html` 并调用 `window.NuwaMermaid.draw/status`）、`NativeLocation.ets` 与 `NativeSettings.ets`。
+ * 核心约束：
+ * 1. 严格离线沙箱：开启 `blockNetwork(true)`、`fileAccess(false)`、`domStorageAccess(false)`，请求拦截白名单仅放行 `mermaid/` 目录下的 4 个内置静态资源，其余一律 403 拒绝。
+ * 2. 流式防抖与高度钳制：流式输入（`loading === true`）按 100ms 间隔合并重绘且绘图失败时保持上一帧有效图形不闪烁；源码上限 50,000 字符，单次渲染超时 8000ms，视口高度钳制在 `[40, 580] vp`。
+ */
 import { webview } from '@kit.ArkWeb';
 import { util } from '@kit.ArkTS';
 import { NativeLocale } from './NativeLocation';
@@ -17,6 +24,9 @@ interface PreviewRequest {
   loading: boolean;
 }
 
+/**
+ * 原生离线沙箱 Mermaid 图表预览渲染组件。
+ */
 @Component
 export struct NativeMermaidPreview {
   @Prop @Watch('startPreview') source: string = '';
@@ -27,7 +37,7 @@ export struct NativeMermaidPreview {
 
   @State private phase: PreviewPhase = 'loading';
   @State private previewHeight: number = 1;
-  private readonly controller: webview.WebviewController = new webview.WebviewController();
+  private controller: webview.WebviewController = new webview.WebviewController();
   private pageReady: boolean = false;
   private active: boolean = false;
   private generation: number = 0;
@@ -69,8 +79,9 @@ export struct NativeMermaidPreview {
     this.clearRenderTimers();
     this.drawing = false;
     if (phase === 'empty' || phase === 'failed') {
-      // A failed preview can be remounted from the code switch.
+      // 失败或清空后换一个新的控制器，避免下一次挂载复用已经退出的 WebView。
       this.pageReady = false;
+      this.controller = new webview.WebviewController();
     }
     if (phase !== 'ready') {
       this.previewHeight = 1;

@@ -1,13 +1,27 @@
+/**
+ * 模块职责：基于 `@kit.AudioKit`（`AudioRenderer`）的 24kHz 单声道 16-bit 小端原始 PCM 流式音频回放器（服务于云端 TTS 边下边播）。
+ * 调用链与依赖：
+ * - 上游：由 `HarmonyTextToSpeech.ets` 在 `startCloud()` 中实例化，接收 `HarmonyCloudSpeech.synthesize` 推送的音频分块并向字幕时间轴上报实时播放进度；
+ * - 下游：依赖 `@kit.AudioKit`（`audio.createAudioRenderer`）与 `@kit.BasicServicesKit`（`deviceInfo.sdkApiVersion`）。
+ * 核心约束：
+ * 1. 跨网络分片 2 字节采样对齐：HTTP 流分块可能在奇数长度处切开单个 16-bit 采样点，`write()` 使用 `trailing` 暂存落单尾字节与下一块首部拼接，且在 `drain()` 时若仍有残余半采样或从未成功写入则判定音频流不完整并抛错；
+ * 2. 精确播放进度追踪：墙钟估算与 API 19+ 硬件 `getAudioTimestampInfoSync().framePos` 结合，检测音频路由切换引起的硬件帧位置回退并通过 `devicePositionOffset` 累加补偿，上界始终钳制在 `writtenFrames` 以内；
+ * 3. 音频焦点打断响应：监听系统 `audioInterrupt` 的 `INTERRUPT_HINT_STOP` 事件自动停止渲染器并回调 `onInterrupted`。
+ */
 import { audio } from '@kit.AudioKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 
 const PCM_SAMPLE_RATE = 24000;
 
+/** PCM 流当前已播放秒数与已写入底层缓冲区的总秒数快照。 */
 export interface HarmonySpeechPlaybackProgress {
   playedSeconds: number;
   bufferedSeconds: number;
 }
 
+/**
+ * 24kHz S16LE 单声道 PCM 推流播放器，内置奇偶字节对齐、背压分片写入与硬件播放帧位置单调追踪。
+ */
 export class HarmonySpeechPcm {
   private renderer?: audio.AudioRenderer;
   private stopped: boolean = false;
@@ -26,6 +40,7 @@ export class HarmonySpeechPcm {
     this.onInterrupted = onInterrupted;
   }
 
+  /** 将网络接收到的 PCM 分块对齐为双字节采样后按底层背压循环写入 `AudioRenderer`，首帧写入成功时触发 `onPlaying`。 */
   async write(data: ArrayBuffer): Promise<void> {
     if (this.stopped || data.byteLength === 0) {
       return;
@@ -71,6 +86,7 @@ export class HarmonySpeechPcm {
     }
   }
 
+  /** 读取当前已播放时长与已缓冲时长（API 19+ 优先校准硬件时间戳并处理声道切换帧计数重置）。 */
   progress(): HarmonySpeechPlaybackProgress {
     this.advanceEstimate();
     const renderer = this.renderer;
@@ -101,6 +117,7 @@ export class HarmonySpeechPcm {
     this.estimateAt = now;
   }
 
+  /** 校验流已完整对齐并阻塞等待 `AudioRenderer` 排空底层剩余硬件缓冲。 */
   async drain(): Promise<void> {
     if (!this.started || this.trailing >= 0) {
       throw new Error('Incomplete PCM audio');
@@ -110,6 +127,7 @@ export class HarmonySpeechPcm {
     }
   }
 
+  /** 幂等标记停止并异步关闭底层 `AudioRenderer` 实例。 */
   stop(): void {
     this.stopped = true;
     const renderer = this.renderer;

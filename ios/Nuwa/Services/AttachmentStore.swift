@@ -1,10 +1,14 @@
+/// 模块职责：管理本地聊天附件的持久化存储（`Application Support/Nuwa/files`）、上传前图片格式/分辨率流式归一化（HEIC 等转 JPEG 并限制 ≤4096px）、带并发上限与协程取消门控的内存缓存缩略图解码队列，以及供上下文压缩使用的本地文本/DOCX 有界摘要提取。
+/// 调用链与依赖：被 `ChatStore`、`DraftStore`、`AIClient+AttachmentDelivery`、`ContextCompaction`、`IOS15Compatibility` 及消息附件视图调用；DOCX 解包复用 `DeepSeekZipImporter.extractBoundedEntry`，文本裁剪复用 `CompactionRules.excerpt`。
+/// 核心约束与不变量：主线程严禁同步解码磁盘原图；缩略图解码通过限流 `OperationQueue`（4GB 设备最多 2 并发）+ `CancellableDecodeGate` 保证快速滑过数百张图片时不堆积线程且 `CheckedContinuation` 必被精确恢复一次；参与上下文压缩的附件读取必须遵守 `excludeFromMemory != true` 隐私标记并严格限制读取字节数。超限文本的头尾切片按 UTF-8 码点边界对齐，UTF-8 替换符过多时回退 GB18030 与 UTF-16，仍乱码则放弃该段。
+
 import Foundation
 import ImageIO
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Local file storage + HEIC normalization + memory-cached thumbnail loader (zero main-thread disk I/O jank).
+/// 本地聊天附件存储、ImageIO 无损/降采样归一化、异步可取消缩略图缓存及压缩文本提取服务。
 enum AttachmentStore {
     static let maxSizeMB = 64
     static let maxFileBytes = maxSizeMB * 1024 * 1024
@@ -38,6 +42,7 @@ enum AttachmentStore {
         "ttf", "otf", "woff", "woff2", "eot", "sqlite", "db", "psd", "ai", "sketch", "fig",
     ]
 
+    /// 通过采样前 4KB 是否不含空字节且可解码为 UTF-8，启发式判定 ≤2 MiB 的未知文件是否为纯文本。
     static func isLikelyUTF8Text(_ data: Data) -> Bool {
         guard !data.isEmpty, data.count <= 2 * 1024 * 1024 else { return false }
         let sample = data.prefix(4096)
@@ -45,6 +50,7 @@ enum AttachmentStore {
         return String(data: sample, encoding: .utf8) != nil
     }
 
+    /// 判断从 ZIP 压缩包解出的单个子条目是否可作为聊天附件导入（过滤二进制音视频/嵌套压缩包，自动为无扩展名纯文本文件补齐 `.txt`）。
     static func normalizedChatFileForZipEntry(name: String, data: Data) -> (fileName: String, isImage: Bool)? {
         let ext = fileExtension(of: name)
         if !ext.isEmpty {
@@ -83,6 +89,7 @@ enum AttachmentStore {
         return queue
     }()
 
+    /// 线程安全的单次恢复门控器：协调 Swift 结构化并发取消（`onCancel`）与 `OperationQueue` 队列取消，确保 `CheckedContinuation` 不泄漏且不重复恢复。
     private final class CancellableDecodeGate: @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<UIImage?, Never>?
@@ -145,11 +152,13 @@ enum AttachmentStore {
         }
     }
 
+    /// 收到系统内存警告时取消所有排队中的缩略图解码任务并清空内存 `NSCache`。
     static func purgeThumbnailCache() {
         thumbnailDecodeQueue.cancelAllOperations()
         thumbnailCache.removeAllObjects()
     }
 
+    /// 本地聊天附件持久化根目录（`Application Support/Nuwa/files`）。
     static var filesDirectory: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("Nuwa/files", isDirectory: true)
@@ -165,6 +174,15 @@ enum AttachmentStore {
         imageExts.contains(fileExtension(of: name))
     }
 
+    static func isRegularChatFile(_ name: String) -> Bool {
+        let ext = fileExtension(of: name)
+        guard !imageExts.contains(ext), !unsupportedBinaryExts.contains(ext) else { return false }
+        if let type = UTType(filenameExtension: ext),
+           type.conforms(to: .movie) || type.conforms(to: .audio) || type.conforms(to: .image) { return false }
+        return true
+    }
+
+    /// 根据文件名与图片标识推导 DeepSeek / OpenAI 文件上传接口的 `purpose` 字段（版式文档使用 `rich_layout_recognition`，其余非图文件使用 `user_data`）。
     static func uploadPurpose(fileName: String, isImage: Bool) -> String? {
         if isImage { return nil }
         return layoutRecognitionExts.contains(fileExtension(of: fileName))
@@ -172,6 +190,7 @@ enum AttachmentStore {
             : "user_data"
     }
 
+    /// 安全解析附件在本地 `filesDirectory` 下的文件 URL（剥离目录前缀并拒绝 `.` / `..` 防路径穿越）。
     static func localURL(for attachment: FileAttachment) -> URL? {
         guard let rawName = attachment.localFileName else { return nil }
         let fileName = (rawName as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -210,6 +229,7 @@ enum AttachmentStore {
         }
     }
 
+    /// 异步加载指定最大像素边长的图片缩略图（命中缓存则同步返回，否则排入有界后台队列解码并支持任务取消即刻中止）。
     static func thumbnail(for attachment: FileAttachment, maxPixels: Int) async -> UIImage? {
         if let cached = cachedThumbnail(for: attachment, maxPixels: maxPixels) {
             return cached
@@ -361,6 +381,7 @@ enum AttachmentStore {
         return (data, fileName, supportedMime ?? inferMimeType(fileName: fileName, isImage: true))
     }
 
+    /// 将图片或文档原子写入本地 `filesDirectory`（图片写入前自动执行 `normalizeImageForUpload`），返回构建好的 `FileAttachment` 与最终落盘字节。
     static func saveLocally(data: Data, originalName: String, isImage: Bool) throws -> (FileAttachment, Data) {
         var finalData = data
         var finalName = originalName
@@ -407,7 +428,15 @@ enum AttachmentStore {
     }
 
     static let maxCompactionExtractChars = 6_000
+    static let maxRuleOriginalChars = 16_000
     private static let maxDocxXmlBytes = 512 * 1024
+    private static let maxRuleDocxXmlBytes = 2 * 1024 * 1024
+
+    struct ExtractedDocumentText: Equatable, Sendable {
+        let text: String
+        let complete: Bool
+    }
+
     private static let compactionPlainTextExts: Set<String> = [
         "txt", "md", "markdown", "mkd", "csv", "tsv", "json", "json5", "jsonl", "yaml", "yml",
         "toml", "ini", "cfg", "conf", "env", "log", "xml", "html", "htm", "css", "scss", "less",
@@ -421,7 +450,36 @@ enum AttachmentStore {
         for attachment: FileAttachment,
         maxChars: Int = maxCompactionExtractChars
     ) -> String? {
-        guard !attachment.isImage, maxChars > 0, let url = localURL(for: attachment) else { return nil }
+        readTextWithCompleteness(for: attachment, maxChars: maxChars, maxDocxXmlBytes: maxDocxXmlBytes)?.text
+    }
+
+    /// 读取用于规则原文顶部锚定的本地文档正文（纯文本与 `.docx` 均按 `16,000` 字上限读取），并在任何字节或字符截断时返回 `complete: false`。
+    static func readRuleOriginal(
+        for attachment: FileAttachment,
+        maxChars: Int = maxRuleOriginalChars
+    ) -> ExtractedDocumentText? {
+        readTextWithCompleteness(for: attachment, maxChars: maxChars, maxDocxXmlBytes: maxRuleDocxXmlBytes)
+    }
+
+    /// 仅在确认全文完整未截断时返回规则原文；发生任何截断、缺失或标记 `excludeFromMemory` 时返回 `nil`，迫使投影回退为原实体附件。
+    static func readCompleteRuleOriginal(
+        for attachment: FileAttachment,
+        maxChars: Int = maxRuleOriginalChars
+    ) -> String? {
+        guard let extracted = readRuleOriginal(for: attachment, maxChars: maxChars),
+              extracted.complete else {
+            return nil
+        }
+        return extracted.text
+    }
+
+    private static func readTextWithCompleteness(
+        for attachment: FileAttachment,
+        maxChars: Int,
+        maxDocxXmlBytes: Int
+    ) -> ExtractedDocumentText? {
+        guard !attachment.isImage, attachment.excludeFromMemory != true,
+              maxChars > 0, let url = localURL(for: attachment) else { return nil }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let fileSizeNum = attrs[.size] as? NSNumber else { return nil }
         let fileSize = fileSizeNum.intValue
@@ -431,61 +489,194 @@ enum AttachmentStore {
             // Cap raw .docx load to 12MB to prevent OOM on giant media-heavy Word files
             guard fileSize <= 12 * 1024 * 1024,
                   let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-            return extractDocxPlainText(from: data, maxChars: maxChars)
+            return extractDocxPlainTextWithCompleteness(from: data, maxChars: maxChars, maxXmlBytes: maxDocxXmlBytes)
         }
         let byteCap = min(64 * 1024, max(4_096, maxChars * 4))
         let isKnownText = !ext.isEmpty && compactionPlainTextExts.contains(ext)
+        if !isKnownText && fileSize > byteCap { return nil }
+        // 已声明文本且在工作上限内时整文件按同一编码解码，GB18030/UTF-16 不从头尾中段猜测字符边界，避免尾片错位乱码。
+        if fileSize <= legacyWholeDecodeLimit {
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                  let decoded = decodeWholeCompactionText(data, allowLegacy: isKnownText) else { return nil }
+            let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let complete = trimmed.count <= maxChars
+            let text = complete ? trimmed : CompactionRules.excerpt(trimmed, limit: maxChars)
+            return ExtractedDocumentText(text: text, complete: complete)
+        }
+        // 超大 UTF-8 文本仍采用有界头尾双窗口读取，避免整文件解码占用数倍内存；不支持的超大旧编码安全返回 nil，绝不输出乱码。
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         let probeLen = min(fileSize, 4_096)
         guard let probe = try? handle.read(upToCount: probeLen), !probe.isEmpty else { return nil }
         if probe.contains(0) { return nil }
-        if !isKnownText && fileSize > byteCap { return nil }
-
-        let rawText: String?
-        if fileSize <= byteCap {
-            var full = probe
-            if fileSize > probe.count, let rest = try? handle.read(upToCount: fileSize - probe.count) {
-                full.append(rest)
-            }
-            rawText = String(data: full, encoding: .utf8)
-        } else {
-            let headLen = (byteCap * 7) / 10
-            let tailLen = byteCap - headLen
-            var headData = probe
-            if headLen > probe.count, let more = try? handle.read(upToCount: headLen - probe.count) {
-                headData.append(more)
-            } else if headLen < probe.count {
-                headData = probe.prefix(headLen)
-            }
-            try? handle.seek(toOffset: UInt64(max(0, fileSize - tailLen)))
-            let tailData = (try? handle.read(upToCount: tailLen)) ?? Data()
-            let headStr = String(decoding: headData, as: UTF8.self)
-            let tailStr = String(decoding: tailData, as: UTF8.self)
-            rawText = "\(headStr)\n...[中间内容已省略，原文件共 \(formatByteSize(fileSize))]...\n\(tailStr)"
+        let headLen = (byteCap * 7) / 10
+        let tailLen = byteCap - headLen
+        var headData = probe
+        if headLen > probe.count, let more = try? handle.read(upToCount: headLen - probe.count) {
+            headData.append(more)
+        } else if headLen < probe.count {
+            headData = probe.prefix(headLen)
         }
-        guard let trimmed = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
-        }
-        if trimmed.count <= maxChars { return trimmed }
-        return String(trimmed.prefix(maxChars)) + "\n...[已截断]"
+        try? handle.seek(toOffset: UInt64(max(0, fileSize - tailLen)))
+        let tailData = (try? handle.read(upToCount: tailLen)) ?? Data()
+        let alignedHead = alignedCompactionSlice(headData, dropLeadingContinuation: false)
+        let alignedTail = alignedCompactionSlice(tailData, dropLeadingContinuation: true)
+        guard let headStr = String(data: alignedHead, encoding: .utf8),
+              let tailStr = String(data: alignedTail, encoding: .utf8),
+              compactionDecodedTextIsUsable(headStr), compactionDecodedTextIsUsable(tailStr) else { return nil }
+        let rawText = "\(headStr)\n...[中间内容已省略，原文件共 \(formatByteSize(fileSize))]...\n\(tailStr)"
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return ExtractedDocumentText(text: CompactionRules.excerpt(trimmed, limit: maxChars), complete: false)
     }
 
+    /// 把头尾字节切到完整 UTF-8 序列上。尾部丢掉起始续字节，两端都丢掉末尾残缺序列。
+    static func alignedCompactionSlice(_ data: Data, dropLeadingContinuation: Bool) -> Data {
+        var bytes = [UInt8](data)
+        if dropLeadingContinuation {
+            while let first = bytes.first, (0x80...0xBF).contains(first) {
+                bytes.removeFirst()
+            }
+        }
+        var index = 0
+        while index < bytes.count {
+            let lead = bytes[index]
+            let width: Int
+            if lead < 0x80 {
+                width = 1
+            } else if lead & 0xE0 == 0xC0 {
+                width = 2
+            } else if lead & 0xF0 == 0xE0 {
+                width = 3
+            } else if lead & 0xF8 == 0xF0 {
+                width = 4
+            } else {
+                bytes.removeSubrange(index...)
+                break
+            }
+            if index + width > bytes.count {
+                bytes.removeSubrange(index...)
+                break
+            }
+            index += width
+        }
+        return Data(bytes)
+    }
+
+    private static let gb18030Encoding = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        )
+    )
+    /// 旧编码整文件有界解码上限：16 MiB 文本足以覆盖规则文档，同时避免无界读入；MIME 仍是普通 UTF-8 有界切片。
+    private static let legacyWholeDecodeLimit = 16 * 1024 * 1024
+
+    /// 识别 UTF-16 字节序：BOM 优先；无 BOM 时根据 ASCII 文本每隔一字节为零的密度判定小端/大端（纯随机二进制不会通过后续控制符校验）。
+    private static func utf16EncodingHint(_ data: Data) -> String.Encoding? {
+        guard data.count >= 2 else { return nil }
+        let prefix = [UInt8](data.prefix(2))
+        if prefix[0] == 0xFF && prefix[1] == 0xFE { return .utf16 }
+        if prefix[0] == 0xFE && prefix[1] == 0xFF { return .utf16 }
+        let sample = [UInt8](data.prefix(min(data.count, 4_096)))
+        guard sample.count >= 4 else { return nil }
+        var evenZeros = 0
+        var oddZeros = 0
+        for (index, byte) in sample.enumerated() where byte == 0 {
+            if index % 2 == 0 { evenZeros += 1 } else { oddZeros += 1 }
+        }
+        let dense = max(evenZeros, oddZeros) * 8 >= sample.count
+        guard dense, evenZeros != oddZeros else { return nil }
+        return oddZeros > evenZeros ? .utf16LittleEndian : .utf16BigEndian
+    }
+
+    /// 解码结果必须非空、无替换符且不含 NUL/非文本控制符，防止二进制字节被旧编码回退误当成可读正文。
+    private static func compactionDecodedTextIsUsable(_ text: String) -> Bool {
+        guard !text.isEmpty, !compactionTextLooksGarbled(text) else { return false }
+        for scalar in text.unicodeScalars {
+            let value = scalar.value
+            if value == 0xFFFD { return false }
+            if value < 0x20 && value != 0x09 && value != 0x0A && value != 0x0D { return false }
+            if value >= 0x7F && value <= 0x9F { return false }
+        }
+        return true
+    }
+
+    /// 对已完整读入的有界文本按同一编码解码：严格 UTF-8 优先；已知文本类型才回退 GB18030/UTF-16，避免修改二进制被误认成正文。
+    private static func decodeWholeCompactionText(_ data: Data, allowLegacy: Bool) -> String? {
+        guard !data.isEmpty else { return nil }
+        let bomOnly = CharacterSet(charactersIn: "\u{FEFF}")
+        if allowLegacy, let encoding = utf16EncodingHint(data),
+           let decoded = String(data: data, encoding: encoding) {
+            let text = decoded.trimmingCharacters(in: bomOnly)
+            if compactionDecodedTextIsUsable(text) { return text }
+        }
+        if let decoded = String(data: data, encoding: .utf8) {
+            let text = decoded.trimmingCharacters(in: bomOnly)
+            if compactionDecodedTextIsUsable(text) { return text }
+        }
+        guard allowLegacy else { return nil }
+        if let decoded = String(data: data, encoding: gb18030Encoding) {
+            let text = decoded.trimmingCharacters(in: bomOnly)
+            if compactionDecodedTextIsUsable(text) { return text }
+        }
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+            if let decoded = String(data: data, encoding: encoding) {
+                let text = decoded.trimmingCharacters(in: bomOnly)
+                if compactionDecodedTextIsUsable(text) { return text }
+            }
+        }
+        return nil
+    }
+
+    private static func compactionTextLooksGarbled(_ text: String) -> Bool {
+        let scalars = Array(text.unicodeScalars)
+        guard scalars.count >= 8 else { return false }
+        let broken = scalars.reduce(into: 0) { count, scalar in
+            if scalar.value == 0xFFFD { count += 1 }
+        }
+        return broken * 5 > scalars.count
+    }
+
+    /// 从 `.docx` 字节流中有界提取 `word/document.xml`（上限 512KB）并解析出纯文本段落摘要。
     static func extractDocxPlainText(from data: Data, maxChars: Int = maxCompactionExtractChars) -> String? {
+        extractDocxPlainTextWithCompleteness(from: data, maxChars: maxChars, maxXmlBytes: maxDocxXmlBytes)?.text
+    }
+
+    /// 从 `.docx` 字节流中提取 `word/document.xml` 并返回完整度标记；XML 超限、UTF-8 损坏或正文超字数上限均返回 `complete: false`。
+    static func extractDocxPlainTextWithCompleteness(
+        from data: Data,
+        maxChars: Int = maxRuleOriginalChars,
+        maxXmlBytes: Int = maxRuleDocxXmlBytes
+    ) -> ExtractedDocumentText? {
         guard maxChars > 0,
-              let xmlData = DeepSeekZipImporter.extractBoundedEntry(
+              let xmlEntry = DeepSeekZipImporter.extractBoundedEntryResult(
                   from: data,
                   targetPathLowercased: "word/document.xml",
-                  maxBytes: maxDocxXmlBytes
+                  maxBytes: maxXmlBytes
               ),
-              !xmlData.isEmpty else {
+              !xmlEntry.data.isEmpty else {
             return nil
         }
-        return extractPlainTextFromWordXml(String(decoding: xmlData, as: UTF8.self), maxChars: maxChars)
+        let strictUtf8 = String(data: xmlEntry.data, encoding: .utf8)
+        let xml = strictUtf8 ?? String(decoding: xmlEntry.data, as: UTF8.self)
+        guard let extracted = extractPlainTextFromWordXmlWithCompleteness(xml, maxChars: maxChars) else {
+            return nil
+        }
+        let complete = xmlEntry.complete && strictUtf8 != nil && extracted.complete
+        return ExtractedDocumentText(text: extracted.text, complete: complete)
     }
 
-    /// Single-pass O(N) streaming XML text extractor with strict early-exit at `maxChars`.
+    /// The ZIP reader limits XML bytes before this scan. Keep both ends of
+    /// the extracted text so a final paragraph can contain binding rules.
     static func extractPlainTextFromWordXml(_ xml: String, maxChars: Int = maxCompactionExtractChars) -> String? {
+        extractPlainTextFromWordXmlWithCompleteness(xml, maxChars: maxChars)?.text
+    }
+
+    static func extractPlainTextFromWordXmlWithCompleteness(
+        _ xml: String,
+        maxChars: Int = maxRuleOriginalChars
+    ) -> ExtractedDocumentText? {
         guard !xml.isEmpty, maxChars > 0 else { return nil }
         let scalars = Array(xml.unicodeScalars)
         let n = scalars.count
@@ -493,7 +684,6 @@ enum AttachmentStore {
         out.reserveCapacity(min(maxChars + 16, 4096))
         var outChars = 0
         var consecutiveNewlines = 0
-        var truncated = false
 
         @inline(__always)
         func appendNewline() {
@@ -533,10 +723,6 @@ enum AttachmentStore {
 
         var i = 0
         while i < n {
-            if outChars >= maxChars {
-                truncated = true
-                break
-            }
             let sc = scalars[i]
             if sc == "<" {
                 var closeIdx = i + 1
@@ -603,22 +789,14 @@ enum AttachmentStore {
         }
         let cleaned = out.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
-        return truncated ? "\(cleaned)\n...[已截断]" : cleaned
+        let complete = cleaned.count <= maxChars
+        let text = complete ? cleaned : CompactionRules.excerpt(cleaned, limit: maxChars)
+        return ExtractedDocumentText(text: text, complete: complete)
     }
 
-    static func deleteAllLocalFiles() {
-        thumbnailCache.removeAllObjects()
-        let dir = filesDirectory
-        DispatchQueue.global(qos: .utility).async {
-            if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                for url in items {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
-        }
-    }
 }
 
+/// 自动按屏幕像素倍率（`displayScale`）请求缓存或异步解码本地图片缩略图的通用 SwiftUI 包装视图。
 struct AttachmentThumbnail<Content: View>: View {
     let file: FileAttachment
     let pointSize: CGFloat

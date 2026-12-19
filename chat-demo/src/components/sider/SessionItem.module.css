@@ -35,12 +35,25 @@
     }
 
     &:hover,
+    &:focus-within,
     &.active {
       .action {
         display: flex;
       }
     }
   }
+
+  &:has(.itemMain:focus-visible) {
+    box-shadow: inset 0 0 0 2px var(--dsw-alias-button-primary-fill);
+  }
+}
+
+.itemMain {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  outline: none;
 }
 
 .checkbox {

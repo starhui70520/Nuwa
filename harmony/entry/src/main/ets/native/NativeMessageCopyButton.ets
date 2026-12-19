@@ -1,3 +1,8 @@
+/**
+ * 模块职责：提供消息底部操作栏（圆形纯图标模式）与 Markdown 围栏代码块顶栏（图标+文字胶囊模式）复用的复制到系统剪贴板按钮组件。
+ * 调用链与依赖：上游由消息气泡工具栏与 `NativeMarkdown.ets` 代码块头部挂载；下游依赖 `@kit.BasicServicesKit`（`pasteboard`）、`NativeIconTint.ets` 与 `NativeImmersiveUI.ets`。
+ * 核心约束：通过单调递增 `writeId` 防止异步剪贴板写入完成前组件已卸载或代码块文本已变更引发的过期状态回写；卸载时强制清理 `feedbackTimer` 定时器。
+ */
 import { pasteboard } from '@kit.BasicServicesKit';
 import { nativeIconTint } from './NativeIconTint';
 import { NATIVE_ICON_CLICK_EFFECT, triggerNativeHaptic } from './NativeImmersiveUI';
@@ -5,6 +10,9 @@ import { NATIVE_ICON_CLICK_EFFECT, triggerNativeHaptic } from './NativeImmersive
 const COPY_FEEDBACK_MS = 1000;
 const CODE_COPY_FEEDBACK_MS = 1500;
 
+/**
+ * 原生消息与代码块复制按钮组件。
+ */
 @Component
 export struct NativeMessageCopyButton {
   @Prop @Watch('onTextChanged') text: string = '';

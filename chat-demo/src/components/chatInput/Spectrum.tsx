@@ -1,3 +1,16 @@
+/**
+ * @file Spectrum.tsx
+ * @description 语音录入实时音频频谱可视化组件（模块职责：将 Web Audio `AnalyserNode` 频域能量或原生桥接归一化音量映射为按人声对数频段分布的动态律动柱状图）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`ChatInput.tsx`（移动端或手表模式下处于 `recording` 录音状态时替代文本输入区展示）。
+ * - 下游依赖：`ResizeObserver`（自适应容器宽度计算柱数）与 `requestAnimationFrame` 逐帧渲染循环。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 性能约束：仅在容器尺寸变化改变柱数 `count` 时触发 React 状态更新；60fps 律动循环直接写 DOM `style.transform = scaleY(...)`，零 React 虚拟 DOM 重绘开销。
+ * - 声学平滑：覆盖 100Hz-4000Hz 人声核心频段，叠加 +4dB/Octave 高频倾斜补偿、相邻柱空间平滑及快起慢落（0.8 / 0.35）包络滤波；当原生识别无 `AnalyserNode` 时自动回退至 `getLevel()` 正弦波纹合成模式。
+ * - 标记 `aria-hidden` 避免屏幕阅读器检索纯视觉装饰柱节点。
+ */
 import { useEffect, useRef, useState } from 'react'
 import styles from './Spectrum.module.css'
 
@@ -127,6 +140,7 @@ export const Spectrum = ({
   )
 }
 
+/** 单个频谱柱对应的 FFT 频域索引区间与几何中心频点位置 */
 type Range = { from: number; to: number; center: number }
 
 /** 把 [FREQ_LOW, FREQ_HIGH] 按对数切成 n 段，返回每段的 bin 区间及中心位置（以 bin 为单位） */

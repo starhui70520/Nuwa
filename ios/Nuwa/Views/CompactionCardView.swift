@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Inline lightweight compaction divider rendered inside ChatTimeline right after a compacted span's end message
-/// (1:1 chat-demo/src/components/messages/CompactionCard.tsx).
+/// 模块职责：在聊天时间线被压缩轮次末尾消息正下方渲染内联的轻量级“已整理记忆”分割线与可展开/编辑/撤销卡片（与 Web 端 `CompactionCard.tsx` 1:1 对齐）。
+/// 调用链与依赖：上游由 `ChatView.messageRow` 按 `compactionAfterMessage` 映射表挂载；下游复用 `CompactionSummaryEditor`、`L10n` 与 `CompactionSpan`。
+/// 核心约束：展开/折叠动作通过父层传入的无动画锚定回调（`onToggleExpanded`）驱动以保持时间线视口不跳变；卡片被外部折叠时自动退出编辑态（`editing = false`），禁止保存纯空白摘要文本。
 struct CompactionCardView: View {
     let span: CompactionSpan
     let locale: AppLocale

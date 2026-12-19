@@ -1,3 +1,16 @@
+/**
+ * @file Sider.tsx
+ * @description 桌面端主侧边栏与移动端推拉抽屉会话导航中心（模块职责：编排新建对话、标题同步过滤 + IndexedDB 全文异步防抖检索、按置顶与自然日跨午夜自动刷新的时间分组列表、滚动增量分页渲染、批量多选置顶/导出/删除及底部账号资料与实时余额入口）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：应用根布局（桌面端常驻挂载 `<Sider />`，移动端底层挂载 `<MobileSider />`）。
+ * - 下游依赖：`useChatStore`、`searchSessionIdsByContent`（`db.js`）、`groupSessions`、`exportAndSaveSessions`、`useBalance` / `refreshBalance`、`useSettings`、`SessionItem`、`ExportActionModal`、`Modal` 与 `openSettings`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 双阶段无阻塞检索：输入搜索词立即同步过滤标题命中项，同时经 180ms（低端设备 200ms）防抖 + `AbortController` 启动 IndexedDB 消息正文流式检索，关键字变更时旧批次结果即时作废。
+ * - 增量虚拟窗口与跨天自动刷新：列表按每批 60 条（低端设备 30 条）懒加载，首屏未撑满视口时自动补批；精准定时至本地午夜 00:00 及页面恢复可见/聚焦时重算「今天/昨天/7天内」分组并刷新余额。
+ * - 移动端抽屉无障碍：`MobileSider` 在收起且非拖拽态下标注 `aria-hidden={true}`，抽屉关闭时自动退出批量多选模式并回收分页上限。
+ */
 import clsx from 'clsx'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { isLowPerfDevice } from '../../app/devicePerf.js'
@@ -39,6 +52,7 @@ import { closeMobileSider, useMobileSider } from './mobileSiderState.js'
 import { SessionItem } from './SessionItem.js'
 import styles from './Sider.module.css'
 
+/** 根据设备性能档位返回侧边栏会话列表单批渲染与全文检索的条数上限 */
 const getSiderBatchSize = () => (isLowPerfDevice() ? 30 : 60)
 
 /** 展开的侧边栏：搜索框 / 会话列表 / 底部账号入口 */
@@ -57,9 +71,13 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   const [now, setNow] = useState(Date.now)
   const [query, setQuery] = useState('')
   const [contentSearch, setContentSearch] = useState<{
-    keyword: string
-    ids: Set<string>
+    titles: SessionSummary[]
+    matches: SessionSummary[] | null
+    fetchedLimit: number
+    exhausted: boolean
   } | null>(null)
+  const contentSearchRef = useRef(contentSearch)
+  contentSearchRef.current = contentSearch
   const [deleting, setDeleting] = useState<SessionSummary | null>(null)
   const [deletePending, setDeletePending] = useState(false)
   const [selectMode, setSelectMode] = useState(false)
@@ -69,59 +87,100 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   const [batchExportMode, setBatchExportMode] = useState<ExportDestination | null>(null)
   const [renderLimit, setRenderLimit] = useState(getSiderBatchSize)
   const listRef = useRef<HTMLDivElement | null>(null)
-  const sessionsRef = useRef(sessions)
-  sessionsRef.current = sessions
 
   const normalizedQuery = query.trim().toLowerCase()
+  const titleMatches = useMemo(() => {
+    if (!normalizedQuery) {
+      return sessions
+    }
+    const untitled = t('untitledChat')
+    return sessions.filter((session) =>
+      (session.title || untitled).toLowerCase().includes(normalizedQuery)
+    )
+  }, [sessions, normalizedQuery, t])
 
   useEffect(() => {
     setRenderLimit(getSiderBatchSize())
   }, [normalizedQuery])
 
+  const searchLimit = Math.max(60, renderLimit + 30)
+
   useEffect(() => {
-    if (!normalizedQuery) {
+    if (!normalizedQuery || titleMatches.length === sessions.length) {
+      setContentSearch(null)
+      return
+    }
+    const existing = contentSearchRef.current
+    const isPagination = existing?.titles === titleMatches && existing.matches !== null
+    if (
+      isPagination &&
+      existing &&
+      (existing.exhausted ||
+        (existing.matches?.length ?? 0) >= searchLimit ||
+        existing.fetchedLimit >= searchLimit)
+    ) {
       return
     }
     const controller = new AbortController()
-    const debounceMs = isLowPerfDevice() ? 200 : 180
+    const debounceMs = isPagination ? 0 : isLowPerfDevice() ? 200 : 180
     const timer = setTimeout(() => {
-      const titleMatched = new Set<string>()
-      const untitled = t('untitledChat').toLowerCase()
-      const currentSessions = sessionsRef.current
-      for (let i = 0; i < currentSessions.length; i++) {
-        const s = currentSessions[i]
-        const title = s.title ? s.title.toLowerCase() : untitled
-        if (title.includes(normalizedQuery)) {
-          titleMatched.add(s.id)
+      const titleMatched = new Set(titleMatches.map((session) => session.id))
+      const showPreview = (matches: SessionSummary[]) => {
+        if (!controller.signal.aborted) {
+          setContentSearch((prev) => ({
+            titles: titleMatches,
+            matches:
+              prev?.titles === titleMatches && (prev.matches?.length ?? 0) > matches.length
+                ? prev.matches
+                : matches,
+            fetchedLimit: searchLimit,
+            exhausted: false,
+          }))
         }
       }
-      void searchSessionIdsByContent(normalizedQuery, controller.signal, titleMatched)
+      void searchSessionIdsByContent(normalizedQuery, controller.signal, titleMatched, sessions, {
+        limit: searchLimit,
+        show: showPreview,
+      })
         .then((ids) => {
-          if (!controller.signal.aborted) {
-            setContentSearch({ keyword: normalizedQuery, ids })
+          if (controller.signal.aborted) {
+            return
           }
+          const matches = ids.size
+            ? sessions.filter((session) => ids.has(session.id) || titleMatched.has(session.id))
+            : titleMatches
+          const exhausted =
+            ids.size < searchLimit && matches.length !== searchLimit
+          setContentSearch({
+            titles: titleMatches,
+            matches,
+            fetchedLimit: Math.max(searchLimit, matches.length),
+            exhausted: matches.length !== searchLimit && ids.size !== searchLimit ? true : exhausted,
+          })
         })
         .catch(() => {
-          // 检索中断时保留当前标题匹配结果
+          if (!controller.signal.aborted) {
+            setContentSearch({
+              titles: titleMatches,
+              matches: null,
+              fetchedLimit: searchLimit,
+              exhausted: true,
+            })
+          }
         })
     }, debounceMs)
     return () => {
       clearTimeout(timer)
       controller.abort()
     }
-  }, [normalizedQuery, t])
+  }, [normalizedQuery, sessions, titleMatches, searchLimit])
 
-  const filteredSessions = useMemo(() => {
-    if (!normalizedQuery) {
-      return sessions
-    }
-    const contentIds =
-      contentSearch && contentSearch.keyword === normalizedQuery ? contentSearch.ids : null
-    return sessions.filter((session) => {
-      const title = (session.title || t('untitledChat')).toLowerCase()
-      return title.includes(normalizedQuery) || Boolean(contentIds?.has(session.id))
-    })
-  }, [sessions, normalizedQuery, contentSearch, t])
+  // 关键字或会话目录变化时，上一轮结果立即失效，标题仍可直接显示。
+  const currentSearch = contentSearch?.titles === titleMatches ? contentSearch : null
+  const filteredSessions = currentSearch?.matches ?? titleMatches
+  const hasMoreSearchMatches = Boolean(
+    currentSearch?.matches && !currentSearch.exhausted
+  )
 
   const visibleSessions = useMemo(
     () =>
@@ -135,7 +194,7 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
 
   // 大屏或低性能档位初始 30 条尚未填满视口时自动补齐，避免无法触发滚动导致剩余对话不可见
   useEffect(() => {
-    if (renderLimit >= filteredSessions.length) {
+    if (renderLimit >= filteredSessions.length && !hasMoreSearchMatches) {
       return
     }
     const el = listRef.current
@@ -144,9 +203,12 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
     }
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 320) {
       const step = getSiderBatchSize()
-      setRenderLimit((prev) => Math.min(filteredSessions.length, prev + step))
+      const cap = hasMoreSearchMatches ? sessions.length : filteredSessions.length
+      if (renderLimit < cap) {
+        setRenderLimit((prev) => Math.min(cap, prev + step))
+      }
     }
-  }, [renderLimit, filteredSessions.length, mobileOpen])
+  }, [renderLimit, filteredSessions.length, hasMoreSearchMatches, sessions.length, mobileOpen])
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>
@@ -363,19 +425,28 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
             </button>
           </div>
         ) : filteredSessions.length === 0 ? (
-          <div className={styles.emptySearch}>{t('siderSearchEmpty')}</div>
+          <div className={styles.emptySearch} role="status">
+            {!currentSearch
+              ? t('siderSearching')
+              : currentSearch.matches
+                ? t('siderSearchEmpty')
+                : t('siderSearchFailed')}
+          </div>
         ) : (
           <div
             ref={listRef}
             className={styles.list}
             onScroll={(event) => {
-              if (renderLimit >= filteredSessions.length) {
+              if (renderLimit >= filteredSessions.length && !hasMoreSearchMatches) {
                 return
               }
               const el = event.currentTarget
               if (el.scrollHeight - el.scrollTop - el.clientHeight < 320) {
                 const step = getSiderBatchSize()
-                setRenderLimit((prev) => Math.min(filteredSessions.length, prev + step))
+                const cap = hasMoreSearchMatches ? sessions.length : filteredSessions.length
+                if (renderLimit < cap) {
+                  setRenderLimit((prev) => Math.min(cap, prev + step))
+                }
               }
             }}
           >
@@ -438,40 +509,39 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
             </button>
           </div>
         ) : (
-          <button type="button" className={styles.settings} onClick={() => openSettings('general')}>
-            <img src={profileAvatarUrl} alt="" className={styles.profileAvatar} />
-            <span className={styles.profileMain}>
+          <div className={styles.settings} onClick={() => openSettings('general')}>
+            <button
+              type="button"
+              className={styles.settingsTrigger}
+              onClick={(event) => {
+                event.stopPropagation()
+                openSettings('general')
+              }}
+            >
+              <img src={profileAvatarUrl} alt="" className={styles.profileAvatar} />
               <span className={styles.settingsLabel}>{profileName}</span>
-              {visibleBalance ? (
-                <span
-                  role="button"
-                  tabIndex={0}
-                  className={clsx(
-                    styles.profileBalance,
-                    (!visibleBalance.isAvailable || Number(visibleBalance.totalBalance) <= 0) &&
-                      styles.profileBalanceLow
-                  )}
-                  title={t('accountBalanceTooltip', { amount: visibleBalance.formatted })}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    onOpenBalance()
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault()
-                      event.stopPropagation()
-                      onOpenBalance()
-                    }
-                  }}
-                >
-                  {visibleBalance.formatted}
-                </span>
-              ) : null}
-            </span>
-            <span className={styles.profileMore}>
+            </button>
+            {visibleBalance ? (
+              <button
+                type="button"
+                className={clsx(
+                  styles.profileBalance,
+                  (!visibleBalance.isAvailable || Number(visibleBalance.totalBalance) <= 0) &&
+                    styles.profileBalanceLow
+                )}
+                title={t('accountBalanceTooltip', { amount: visibleBalance.formatted })}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onOpenBalance()
+                }}
+              >
+                {visibleBalance.formatted}
+              </button>
+            ) : null}
+            <span className={styles.profileMore} aria-hidden="true">
               <IconEllipsisOutline16 />
             </span>
-          </button>
+          </div>
         )}
       </div>
 

@@ -92,11 +92,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactileClickable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -106,6 +109,22 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+/**
+ * 模块职责：聊天输入栏下方内嵌停靠的 28dp 圆角实时 CameraX 取景器、点按测光对焦与冻结样张审阅托盘（Inline CameraX Viewfinder & Review Tray）。
+ *
+ * 状态流与事件调用链：
+ * - 上游调用方：[ChatComposer] 在用户点击附件面板中的“相机”磁贴时展开本组件，并托管 `capturedPhoto` 状态。
+ * - 状态切换：实时预览态（CameraX `Preview` + `ImageCapture`、点按 AF/AE 测光对焦框、前后置切换、闪光灯三态循环、转全屏系统相机） <->
+ *   冻结审阅态（展示 EXIF 摆正降采样后的样张，“重拍”回到实时预览，“使用照片”回传 JPEG 字节流加入草稿）。
+ *
+ * UI线程、硬件生命周期与手势阻尼约束：
+ * - 采用 `PreviewView.ImplementationMode.COMPATIBLE`（`TextureView` 管线），确保 `RoundedCornerShape(28.dp)` 在所有 Android GPU 上均能无黑边裁切实时画面。
+ * - `DisposableEffect` 仅在拥有相机权限且处于实时取景态（`capturedPhoto == null`）时绑定相机生命周期，进入样张审阅或关闭托盘时立即 `unbindAll()` 释放传感器功耗。
+ * - 顶部半透明抓手支持 0.78 阻尼系数的垂直下拉手势，下拉超过 72dp 松手触发触觉反馈并收起相机托盘。
+ * - 拍摄原图在 `Dispatchers.IO` 执行 `inJustDecodeBounds` 二幂次采样与 EXIF 旋转矩阵校正（上传边长上限 2048px / 86% JPEG 质量，预览位图上限 1280px），及时 `recycle()` 中间位图防 OOM。
+ */
+
+/** 内嵌相机单次拍摄并完成 EXIF 方向校正与降采样压缩后的内存照片载荷。 */
 class InlineCapturedPhotoData(
     val id: String,
     val jpegBytes: ByteArray,
@@ -113,6 +132,7 @@ class InlineCapturedPhotoData(
     val fileName: String,
 )
 
+/** 内嵌停靠式实时相机取景与照片确认托盘组件。 */
 @Composable
 fun InlineCameraTray(
     capturedPhoto: InlineCapturedPhotoData?,
@@ -143,6 +163,10 @@ fun InlineCameraTray(
         )
     }
     var requestedPermOnce by remember { mutableStateOf(false) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        hasCameraPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+    }
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasCameraPerm = granted
@@ -187,8 +211,12 @@ fun InlineCameraTray(
     var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
     var boundCameraRef by remember { mutableStateOf<Camera?>(null) }
+    val activeCaptureTempFiles = remember { java.util.Collections.synchronizedSet(HashSet<String>()) }
 
     LaunchedEffect(context) {
+        withContext(Dispatchers.IO) {
+            cleanStaleInlineCameraFiles(context.cacheDir, activeCaptureTempFiles)
+        }
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener(
             {
@@ -206,6 +234,15 @@ fun InlineCameraTray(
             },
             ContextCompat.getMainExecutor(context),
         )
+    }
+
+    DisposableEffect(context) {
+        onDispose {
+            val cacheRoot = context.cacheDir
+            Thread {
+                cleanStaleInlineCameraFiles(cacheRoot, activeCaptureTempFiles)
+            }.start()
+        }
     }
 
     // Bind CameraX only while permission is granted and we are in Live Preview mode (capturedPhoto == null).
@@ -496,7 +533,8 @@ fun InlineCameraTray(
                         }
 
                         val tempDir = File(context.cacheDir, "inline_camera").apply { mkdirs() }
-                        val tempFile = File(tempDir, "raw_${System.currentTimeMillis()}.jpg")
+                        val tempFile = File(tempDir, "raw_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}.jpg")
+                        activeCaptureTempFiles.add(tempFile.absolutePath)
                         val metadata = ImageCapture.Metadata().apply {
                             isReversedHorizontal = (lensFacing == CameraSelector.LENS_FACING_FRONT)
                         }
@@ -504,28 +542,53 @@ fun InlineCameraTray(
                             .setMetadata(metadata)
                             .build()
 
-                        capture.takePicture(
-                            outputOptions,
-                            ContextCompat.getMainExecutor(context),
-                            object : ImageCapture.OnImageSavedCallback {
-                                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                                    scope.launch {
-                                        val processed = withContext(Dispatchers.IO) {
-                                            decodeAndDownsampleCapturedFile(tempFile)
+                        try {
+                            capture.takePicture(
+                                outputOptions,
+                                ContextCompat.getMainExecutor(context),
+                                object : ImageCapture.OnImageSavedCallback {
+                                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                        if (!scope.isActive) {
+                                            activeCaptureTempFiles.remove(tempFile.absolutePath)
+                                            runCatching { tempFile.delete() }
+                                            isCapturing = false
+                                            return
                                         }
-                                        isCapturing = false
-                                        if (processed != null) {
-                                            onCapturedPhotoChange(processed)
+                                        try {
+                                            val job = scope.launch {
+                                                val processed = withContext(Dispatchers.IO) {
+                                                    decodeAndDownsampleCapturedFile(tempFile)
+                                                }
+                                                isCapturing = false
+                                                if (processed != null) {
+                                                    onCapturedPhotoChange(processed)
+                                                }
+                                            }
+                                            job.invokeOnCompletion {
+                                                activeCaptureTempFiles.remove(tempFile.absolutePath)
+                                                if (tempFile.exists()) {
+                                                    runCatching { tempFile.delete() }
+                                                }
+                                            }
+                                        } catch (_: Throwable) {
+                                            activeCaptureTempFiles.remove(tempFile.absolutePath)
+                                            runCatching { tempFile.delete() }
+                                            isCapturing = false
                                         }
                                     }
-                                }
 
-                                override fun onError(exception: ImageCaptureException) {
-                                    runCatching { tempFile.delete() }
-                                    isCapturing = false
-                                }
-                            },
-                        )
+                                    override fun onError(exception: ImageCaptureException) {
+                                        activeCaptureTempFiles.remove(tempFile.absolutePath)
+                                        runCatching { tempFile.delete() }
+                                        isCapturing = false
+                                    }
+                                },
+                            )
+                        } catch (_: Throwable) {
+                            activeCaptureTempFiles.remove(tempFile.absolutePath)
+                            runCatching { tempFile.delete() }
+                            isCapturing = false
+                        }
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -702,6 +765,9 @@ fun InlineCameraTray(
     }
 }
 
+/**
+ * 在后台线程解码相机拍摄的临时 JPEG 文件：读取 EXIF 朝向并合成旋转/镜像与缩放矩阵，输出不超 2048px 的压缩 JPEG 字节流及不超 1280px 的预览位图，最后在 `finally` 中删除磁盘临时原片。
+ */
 private fun decodeAndDownsampleCapturedFile(tempFile: File): InlineCapturedPhotoData? {
     try {
         if (!tempFile.exists() || tempFile.length() <= 0L) return null
@@ -799,5 +865,19 @@ private fun decodeAndDownsampleCapturedFile(tempFile: File): InlineCapturedPhoto
         return null
     } finally {
         runCatching { tempFile.delete() }
+    }
+}
+
+/** 清理 `cacheDir/inline_camera` 下未处于活跃快门写入集合中的残留临时照片文件。 */
+private fun cleanStaleInlineCameraFiles(cacheDir: File, activePaths: Set<String>) {
+    runCatching {
+        val dir = File(cacheDir, "inline_camera")
+        if (!dir.isDirectory) return
+        val children = dir.listFiles() ?: return
+        for (f in children) {
+            if (f.isFile && f.absolutePath !in activePaths) {
+                runCatching { f.delete() }
+            }
+        }
     }
 }

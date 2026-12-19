@@ -1,0 +1,78 @@
+package com.rankchord.nuwa.nativeapp.viewmodel
+
+import com.rankchord.nuwa.nativeapp.model.ChatMessage
+import com.rankchord.nuwa.nativeapp.model.ChatSession
+import com.rankchord.nuwa.nativeapp.model.UiStyle
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import org.junit.Assert.*
+import org.junit.Test
+
+/**
+ * 活跃会话时间线投影与首屏尾部 Markdown 预热器（`TimelineProjection`）单元测试。
+ *
+ * - 模块职责：验证 `TimelineProjection.build` 与 `prepareStyle` 仅针对当前选定分支构建可见消息链、
+ *   首屏打开仅预热尾部最近窗口（最多 30 条助手回复）以避免长会话阻塞、切换到经典 UI 时按需预热 SVG 图标与 Markdown AST，以及多线程并发构建下版本号（`version`）严格单调唯一。
+ * - 调用链与依赖：被 `ChatViewModel` 在切换会话、导入历史及切换现代/经典 UI 风格时在后台线程调用，产出不可变的 `ActiveTimeline` 快照。
+ * - 核心约束：
+ *   1. 多分支对话树中仅被 `selectedChildId` 选中的活跃分支参与 `prebuiltPresentations` 构建与 Markdown 预热，未选中兄弟分支保留在 `session.messages` 中但零预热开销。
+ *   2. 默认 `prewarmInitialWindow = false` 时零预构建开销；开启首屏预热时对 40 轮（80 条消息）会话仅预热最后 30 条助手回复（`reply 11..40`）。
+ *   3. 并发导入与会话切换调用 `build` 时，每次产出的 `ActiveTimeline.version` 必须全局互异（原子递增），杜绝 UI 状态缓存版本号碰撞。
+ */
+class TimelineProjectionTest {
+    /**
+     * 验证多回复分支会话仅预热当前选中的 `"second"` 分支，准备现代 UI 风格时不加载经典图标，准备经典 UI 风格时触发一次图标预热与活跃时间线 Markdown 预热。
+     */
+    @Test fun onlyTheSelectedBranchWarmsTheCache() {
+        val session = ChatSession(id = "s", rootMessageId = "question", messages = listOf(
+            ChatMessage(id = "question", role = "user", content = "request", selectedChildId = "second"),
+            ChatMessage(id = "first", parentId = "question", role = "assistant", content = "hidden"),
+            ChatMessage(id = "second", parentId = "question", role = "assistant", content = "shown"),
+        ))
+        val values = mutableListOf<String>()
+        var icons = 0
+        val projection = TimelineProjection({ values += it }, { icons++ })
+        val snapshot = projection.build(session, prewarmInitialWindow = true)
+        assertEquals(listOf("question", "second"), snapshot.messages.map { it.id })
+        assertEquals(setOf("second"), snapshot.prebuiltPresentations.keys)
+        assertEquals(listOf("shown"), values)
+        projection.prepareStyle(UiStyle.MODERN, null)
+        assertEquals(0, icons)
+        projection.prepareStyle(UiStyle.CLASSIC, snapshot)
+        assertEquals(1, icons)
+        assertEquals(listOf("shown", "shown"), values)
+        assertEquals(3, session.messages.size)
+    }
+
+    /**
+     * 验证 40 轮（80 条消息）长会话在不开启首屏预热时不产生预构建项，开启 `prewarmInitialWindow = true` 时仅预热尾部最后 30 条助手消息。
+     */
+    @Test fun aNewTimelineOnlyPreparesTheTail() {
+        val session = ChatSession(id = "s", messages = (1..40).flatMap { i ->
+            listOf(ChatMessage(role = "user", content = "turn"),
+                ChatMessage(role = "assistant", content = "reply $i"))
+        })
+        val values = mutableListOf<String>()
+        val projection = TimelineProjection(warmMarkdown = { values += it })
+        assertTrue(projection.build(session).prebuiltPresentations.isEmpty())
+        assertTrue(values.isEmpty())
+        val result = projection.build(session, prewarmInitialWindow = true)
+        assertEquals(80, result.messages.size)
+        assertEquals((11..40).map { "reply $it" }, values)
+    }
+
+    /**
+     * 验证 4 线程池并发执行 160 次 `projection.build` 时生成的全部 160 个 `version` 修订号无一重复。
+     */
+    @Test fun concurrentImportAndNavigationUseDistinctCacheRevisions() {
+        val projection = TimelineProjection()
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val session = ChatSession(id = "s")
+            val revisions = pool.invokeAll(List(160) { Callable { projection.build(session).version } })
+            assertEquals(160, revisions.map { it.get() }.toSet().size)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+}

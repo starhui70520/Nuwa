@@ -1,3 +1,12 @@
+/**
+ * 模块职责：会话内多分支消息树（编辑重发/重新生成兄弟版本）的拓扑规范化、活跃路径线性化、零分配版本映射构建、版本切换与整会话深拷贝分支创建。
+ * 调用链与依赖：被 `sessionStore.ts`、`compaction.ts`、`compactionCoordinator.ts`、`backup.ts` 及消息列表渲染层高频调用；依赖 `chat/reply.ts`（`settleReply`）与 `utils/id.ts`。
+ * 核心约束：
+ * - `getVisibleMessages` 通过 `byId.delete(id)` 防止历史损坏数据中的父子环路导致死循环，确保界面可见路径与发往模型的上下文路径 100% 同源；
+ * - `buildMessageVersions` 使用 `WeakMap` 缓存上一次树拓扑快照：流式输出仅变更末条消息正文而未改变节点 ID 与 `parentId` 时直接复用原 `Map` 引用，避免长会话高频流式帧触发 O(N) 重分配与子组件无效重绘；
+ * - `cloneSessionAsBranch` 为全部消息与 `CompactionSpan` 重新生成全新 UUID 并同步重映射 `rootMessageId`、`parentId`、`selectedChildId` 与压缩块起止消息锚点，同时复用底层本地附件 `file.id`（配合 IndexedDB `fileIds` 引用计数实现零磁盘冗余安全共享），并将源会话未结束的 `pending/streaming` 回复结算为 `stopped`。
+ */
+import { settleReply } from './reply.js'
 import { createId } from '../../utils/id.js'
 import type { CompactionSpan, Message, Session } from './types.js'
 
@@ -39,6 +48,7 @@ export const getVisibleMessages = (session: Session): Message[] => {
   return path
 }
 
+/** 单个消息节点在其同一父节点下的全部兄弟版本 ID 列表及当前选中下标（0-based）。 */
 export type MessageVersions = { ids: string[]; index: number }
 
 type TopologyEntry = { id: string; key: string | null | undefined }
@@ -218,12 +228,13 @@ export const cloneSessionAsBranch = (
     }
 
     const status = msg.status === 'pending' || msg.status === 'streaming' ? 'stopped' : msg.status
+    const settled = settleReply(msg, status, now, msg.error)
     return {
-      ...msg,
+      ...settled,
       ...branchFields,
       id: newId,
       status,
-      blocks: msg.blocks.map((block) =>
+      blocks: settled.blocks.map((block) =>
         block.type === 'text' && block.citations
           ? { ...block, citations: block.citations.map((c) => ({ ...c })) }
           : { ...block }
@@ -257,6 +268,7 @@ export const cloneSessionAsBranch = (
         startMessageId,
         endMessageId,
         ...(span.keywords ? { keywords: [...span.keywords] } : {}),
+        ...(span.docTypes ? { docTypes: { ...span.docTypes } } : {}),
       })
     }
     if (remapped.length > 0) {
@@ -284,7 +296,11 @@ export const cloneSessionAsBranch = (
     messages,
     ...(rootMessageId !== undefined ? { rootMessageId } : {}),
     ...(compactions ? { compactions } : {}),
+    ...(source.excludedHistoryImages
+      ? { excludedHistoryImages: source.excludedHistoryImages.map((item) => ({ ...item })) }
+      : {}),
     ...(source.compactionsUpdatedAt ? { compactionsUpdatedAt: source.compactionsUpdatedAt } : {}),
     ...(source.autoCompact !== undefined ? { autoCompact: source.autoCompact } : {}),
+    ...(source.autoCompactNeedsConsent ? { autoCompactNeedsConsent: true } : {}),
   }
 }

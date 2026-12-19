@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -39,6 +40,17 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+/**
+ * 模块职责：DeepSeek 开放平台（platform.deepseek.com）OAuth2 PKCE 原生内嵌 WebView 授权登录页 Activity。
+ * 调用链与依赖：上游由 {@link DeepSeekMigrationPlugin#startPlatformAuth} 启动，授权成功后将换取到的 token 与账号标签
+ * 同步写入私有 SharedPreferences（{@link #AUTH_PREFS}），回到 {@link MainActivity} 后由前端监听 dsapp:native-resume
+ * 调用 {@link DeepSeekMigrationPlugin#consumePendingPlatformAuth} 一次性取出；同时为插件提供统一的开放平台请求头构造方法。
+ * 核心约束：
+ * 1. 全程采用 S256 PKCE（32 字节随机 verifier + state）校验回调参数，防止授权码拦截或 CSRF 跨站绑定；
+ * 2. 强制校验 auth_init 返回的 authorize_url 必须以 https://platform.deepseek.com/dsh/authorize 开头，杜绝开放重定向；
+ * 3. 拦截随机本地回环端口 http://127.0.0.1:<port>/oauth/callback 的 WebView 导航以提取 code，不开启真实本地监听套接字；
+ * 4. 持久化 token 采用同步 commit() 确保 Activity finish 返回主界面前数据已落盘；若用户中途退出未完成授权，在 onDestroy 中异步发送 auth_cancel 作废本次授权会话。
+ */
 public class PlatformAuthActivity extends Activity {
     private static final String TAG = "DSAPP_PLATFORM_AUTH";
     private static final String CLIENT_VERSION = "0.2.2";
@@ -59,6 +71,7 @@ public class PlatformAuthActivity extends Activity {
     private String redirectUri;
     private String authorizeId;
 
+    /** 构建顶部状态横幅与去除了 "; wv" 标识的内嵌授权 WebView，并启动 PKCE 握手初始化。 */
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -106,7 +119,9 @@ public class PlatformAuthActivity extends Activity {
         ));
 
         webView = new WebView(this);
-        WebView.setWebContentsDebuggingEnabled(true);
+        WebView.setWebContentsDebuggingEnabled(
+            (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        );
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -152,11 +167,13 @@ public class PlatformAuthActivity extends Activity {
         startPkceInit();
     }
 
+    /** 按系统当前语言映射开放平台协议要求的区域标识（zh_CN 或 en_US）。 */
     public static String platformWireLocale() {
         String lang = Locale.getDefault().getLanguage();
         return lang != null && lang.toLowerCase(Locale.ROOT).startsWith("zh") ? "zh_CN" : "en_US";
     }
 
+    /** 为开放平台 HTTP 连接注入标准客户端版本、平台、语种与时区偏移请求头。 */
     public static void applyPlatformClientHeaders(HttpURLConnection conn) {
         int offsetSeconds = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000;
         conn.setRequestProperty("x-client-bundle-id", "");
@@ -166,22 +183,26 @@ public class PlatformAuthActivity extends Activity {
         conn.setRequestProperty("x-client-timezone-offset", String.valueOf(offsetSeconds));
     }
 
+    /** 将 dp 单位按屏幕密度四舍五入转换为像素值。 */
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
+    /** 使用密码学安全随机数生成器（SecureRandom）生成无填充的 Base64URL 随机字符串。 */
     private String randomBase64Url(int byteCount) {
         byte[] bytes = new byte[byteCount];
         new SecureRandom().nextBytes(bytes);
         return Base64.encodeToString(bytes, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
     }
 
+    /** 计算输入 ASCII 字符串的 SHA-256 摘要并编码为无填充 Base64URL（PKCE S256 code_challenge）。 */
     private String sha256Base64Url(String input) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         byte[] hash = digest.digest(input.getBytes(StandardCharsets.US_ASCII));
         return Base64.encodeToString(hash, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
     }
 
+    /** 读取或首次生成持久化的开放平台逻辑设备 UUID。 */
     private String getOrCreateDeviceId() {
         SharedPreferences prefs = getSharedPreferences(AUTH_PREFS, MODE_PRIVATE);
         String id = prefs.getString(KEY_DEVICE_ID, null);
@@ -192,6 +213,7 @@ public class PlatformAuthActivity extends Activity {
         return id;
     }
 
+    /** 在后台线程生成 PKCE 参数并调用开放平台 auth_init 获取授权页 URL，校验域名后在 WebView 中加载。 */
     private void startPkceInit() {
         executor.execute(() -> {
             try {
@@ -233,6 +255,7 @@ public class PlatformAuthActivity extends Activity {
         });
     }
 
+    /** 拦截匹配本地回环 redirect_uri 的跳转请求，校验 OAuth state 一致且未并发重复换取后发起授权码交换。 */
     private boolean handleIntercept(String url) {
         if (url == null || redirectUri == null) {
             return false;
@@ -260,6 +283,7 @@ public class PlatformAuthActivity extends Activity {
         return true;
     }
 
+    /** 调用开放平台 auth_exchange 用授权码与 code_verifier 换取账号令牌，持久化保存后关闭授权页；失败时自动重新初始化 PKCE。 */
     private void exchangeCode(String code) {
         executor.execute(() -> {
             try {
@@ -297,6 +321,7 @@ public class PlatformAuthActivity extends Activity {
         });
     }
 
+    /** 从开放平台返回的用户资料对象中按昵称、手机号、邮箱优先级提取可读账号显示标签。 */
     private String extractLabel(JSONObject user) {
         if (user == null) {
             return "DeepSeek API 账号";
@@ -317,6 +342,7 @@ public class PlatformAuthActivity extends Activity {
         return "DeepSeek API 账号";
     }
 
+    /** 发送开放平台 `/auth-api/v0/dsh/<method>` POST JSON 请求并校验双层业务状态码（code == 0 && biz_code == 0）。 */
     private JSONObject postPlatform(String method, JSONObject body) throws Exception {
         HttpURLConnection conn = null;
         try {
@@ -361,6 +387,7 @@ public class PlatformAuthActivity extends Activity {
         }
     }
 
+    /** 将输入流完整读取为 UTF-8 字符串（输入流为空时返回空串）。 */
     private String readAll(InputStream in) throws Exception {
         if (in == null) {
             return "";
@@ -374,6 +401,7 @@ public class PlatformAuthActivity extends Activity {
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
 
+    /** 处理系统返回键：WebView 有历史记录时优先后退网页，否则按取消授权关闭当前 Activity。 */
     @Override
     public void onBackPressed() {
         if (webView != null && webView.canGoBack()) {
@@ -384,6 +412,7 @@ public class PlatformAuthActivity extends Activity {
         super.onBackPressed();
     }
 
+    /** Activity 销毁收尾：若未完成授权则通知服务端 auth_cancel 作废挂起会话，并关闭线程池与 WebView。 */
     @Override
     protected void onDestroy() {
         if (!completed && authorizeId != null && verifier != null) {

@@ -1,8 +1,6 @@
 package com.rankchord.nuwa.nativeapp.ui.components
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -119,28 +117,29 @@ import com.rankchord.nuwa.nativeapp.ui.theme.contextPressureColor
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.net.URI
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+/**
+ * 模块职责：AI 回复推理过程时间线（深度思考三态预览/展开、联网搜索与网页阅读步骤）、上下文压力环、历史记忆召回胶囊、分支切换器、压缩摘要分隔卡及全屏双指缩放图片灯箱。
+ *
+ * 状态流与事件调用链：
+ * - 上游调用方：`ChatScreen`、`ChatTimelineRows`、`LiveReplyRows` 将 `ReplyPresentation`、`ContextStats`、`MessageVersionInfo`、`CompactionSpan` 传入本模块各组件。
+ * - 下游依赖：调用 [NativeMarkdownView] / [InlineMarkdownText] 渲染思考段落，调用 [FaviconLoader] 并发加载搜索来源站点图标，点击引用或来源时弹出 [SearchSourcesSheet]。
+ *
+ * UI线程、手势阻尼与重组性能约束：
+ * - 流式思考防抖视窗（[LiveThinkingPreviewWindow]）：思考进行中默认锁定 152dp 最大高度，内部由 `withFrameNanos` + `snapshotFlow` 驱动单调向前平滑追帧滚动，
+ *   追平后立即挂起（0% 空转 CPU），上下遮罩仅在绘制阶段改变 `graphicsLayer.alpha`，彻底消除长思考吐字引发的外层 `LazyColumn` 高度抖动。
+ * - 增量思考分段（[LiveThoughtParagraphs]）：缓存已闭合的前序段落（`stableParas`），每帧仅切分并渐显末尾活跃段落，避免 5,000+ 字思考从下标 0 重复全量正则切分。
+ * - 历史超长思考虚拟化（[LazyThoughtBlockRow] / [LazyToolStepRow]）：展开的历史思考步骤可拆解为独立 `LazyColumn` 子行，使上万字推理过程仅组合与绘制屏幕可见的 3~4 个块。
+ */
+
 // MARK: - Context Status Ring (Header Trigger)
 
+/** 顶部导航栏上下文窗口压力进度环：空闲时按占用率映射绿/黄/橙/红圆弧，后台压缩进行中切换为品牌蓝无限旋转弧。 */
 @Composable
 fun ContextStatusRing(
     pressure: Double,
@@ -188,6 +187,7 @@ fun ContextStatusRing(
 
 // MARK: - Recalled Memory Pill
 
+/** 助手回复顶部的本地 0ms 历史压缩记忆召回提示胶囊（展示本轮自动召回的原始轮次编号）。 */
 @Composable
 fun RecalledMemoryPill(
     recalled: RecalledMemory,
@@ -222,6 +222,7 @@ fun RecalledMemoryPill(
 
 // MARK: - Reply Process View (DeepSeek-Style Live Fading Preview Window + Full Expandable Disclosure)
 
+/** 深度思考与工具调用区域的展示状态：折叠态（`COLLAPSED`）、流式固定窗预览态（`PREVIEW`）与完整展开态（`EXPANDED`）。 */
 enum class ThinkingDisplayMode {
     COLLAPSED,
     PREVIEW,
@@ -280,6 +281,10 @@ internal fun ClassicWaitingDots(modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * 助手回复的思考与联网工具执行过程主组件：
+ * 根据流式进行态、用户手动折叠覆盖及全局“始终展开思考”/经典 UI 偏好自动裁决三态视图，折叠态下仍单独外露联网搜索结果入口行。
+ */
 @Composable
 fun ReplyProcessView(
     presentation: ReplyPresentation,
@@ -1267,451 +1272,6 @@ private fun PageStepRow(
     }
 }
 
-private val faviconBitmapCache = object : LruCache<String, Bitmap>(160) {}
-private val faviconScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-private val faviconInFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
-private val failedFaviconUrls = object : LinkedHashMap<String, Long>(128, 0.75f, true) {
-    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 256
-}
-private val failedFaviconLock = Any()
-
-private val faviconHttpClient: OkHttpClient by lazy {
-    OkHttpClient.Builder()
-        .connectTimeout(2500, TimeUnit.MILLISECONDS)
-        .readTimeout(3500, TimeUnit.MILLISECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .retryOnConnectionFailure(true)
-        .build()
-}
-
-private const val FAVICON_USER_AGENT =
-    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-
-fun trimFaviconMemoryCache() {
-    faviconBitmapCache.evictAll()
-    synchronized(failedFaviconLock) { failedFaviconUrls.clear() }
-}
-
-private fun isFaviconMarkedFailed(url: String): Boolean = synchronized(failedFaviconLock) {
-    val failedAt = failedFaviconUrls[url] ?: return false
-    if (System.currentTimeMillis() - failedAt > 5 * 60_000L) {
-        failedFaviconUrls.remove(url)
-        return false
-    }
-    true
-}
-
-private fun markFaviconFailed(url: String) = synchronized(failedFaviconLock) {
-    failedFaviconUrls[url] = System.currentTimeMillis()
-}
-
-private val SECOND_LEVEL_TLDS = setOf(
-    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "co.jp", "com.hk", "com.tw", "com.au",
-)
-
-private fun deriveApexHost(host: String): String? {
-    val clean = host.lowercase().removePrefix("www.")
-    val parts = clean.split('.').filter { it.isNotEmpty() }
-    if (parts.size <= 2) return null
-    val lastTwo = "${parts[parts.size - 2]}.${parts.last()}"
-    val keepCount = if (lastTwo in SECOND_LEVEL_TLDS && parts.size >= 3) 3 else 2
-    if (parts.size <= keepCount) return null
-    return parts.takeLast(keepCount).joinToString(".")
-}
-
-internal fun extractHostFromUrl(raw: String?): String? {
-    val trimmed = raw?.trim().orEmpty()
-    if (trimmed.isEmpty()) return null
-    val normalized = if (trimmed.startsWith("//")) "https:$trimmed" else trimmed
-    runCatching { URI(normalized).host?.trim()?.lowercase() }
-        .getOrNull()
-        ?.takeIf { it.isNotEmpty() }
-        ?.let { return it }
-    val afterScheme = normalized.substringAfter("://", missingDelimiterValue = "")
-    if (afterScheme.isEmpty()) return null
-    val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
-    val hostPort = authority.substringAfterLast('@')
-    val host = hostPort.substringBefore(':').trim().lowercase()
-    return host.takeIf { it.isNotEmpty() && '.' in it }
-}
-
-internal fun buildFaviconCandidateUrls(siteIcon: String?, pageUrl: String): List<String> {
-    val candidates = ArrayList<String>(6)
-    fun addUnique(u: String) {
-        if (u.isNotEmpty() && u !in candidates) candidates.add(u)
-    }
-    val rawIcon = siteIcon?.trim()
-    if (!rawIcon.isNullOrEmpty()) {
-        val normalized = if (rawIcon.startsWith("//")) "https:$rawIcon" else rawIcon
-        if (normalized.startsWith("http://")) {
-            addUnique("https://${normalized.removePrefix("http://")}")
-            addUnique(normalized)
-        } else if (normalized.startsWith("https://")) {
-            addUnique(normalized)
-        }
-    }
-    val host = extractHostFromUrl(pageUrl)
-    if (!host.isNullOrEmpty()) {
-        addUnique("https://$host/favicon.ico")
-        val apex = deriveApexHost(host)
-        if (apex != null) {
-            addUnique("https://www.$apex/favicon.ico")
-            addUnique("https://$apex/favicon.ico")
-        }
-        addUnique("https://favicon.im/$host")
-        if (apex != null) {
-            addUnique("https://favicon.im/$apex")
-        }
-        addUnique("https://$host/favicon.png")
-    }
-    return candidates
-}
-
-private fun readU16Le(bytes: ByteArray, offset: Int): Int =
-    (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
-
-private fun readU32Le(bytes: ByteArray, offset: Int): Int =
-    (bytes[offset].toInt() and 0xFF) or
-        ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
-        ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
-        ((bytes[offset + 3].toInt() and 0xFF) shl 24)
-
-internal data class ParsedIcoPayload(
-    val isPng: Boolean,
-    val width: Int,
-    val height: Int,
-    val offset: Int,
-    val size: Int,
-)
-
-/**
- * Pure-Kotlin Windows `.ico` directory parser (extracts best embedded PNG or uncompressed DIB entry).
- * Separated from Android `BitmapFactory` so it can be unit-tested cleanly on JVM.
- */
-internal fun selectBestIcoEntry(bytes: ByteArray): ParsedIcoPayload? {
-    if (bytes.size < 22) return null
-    val reserved = readU16Le(bytes, 0)
-    val iconType = readU16Le(bytes, 2)
-    val count = readU16Le(bytes, 4).coerceAtMost(32)
-    if (reserved != 0 || iconType != 1 || count <= 0) return null
-
-    var best: ParsedIcoPayload? = null
-    var bestScore = Int.MIN_VALUE
-    for (idx in 0 until count) {
-        val entryOff = 6 + idx * 16
-        if (entryOff + 16 > bytes.size) break
-        val w = (bytes[entryOff].toInt() and 0xFF).let { if (it == 0) 256 else it }
-        val h = (bytes[entryOff + 1].toInt() and 0xFF).let { if (it == 0) 256 else it }
-        val bpp = readU16Le(bytes, entryOff + 6)
-        val imgSize = readU32Le(bytes, entryOff + 8)
-        val imgOffset = readU32Le(bytes, entryOff + 12)
-        if (imgSize <= 0 || imgOffset < 6 || imgOffset + imgSize > bytes.size) continue
-
-        val isPng = imgSize >= 8 &&
-            (bytes[imgOffset].toInt() and 0xFF) == 0x89 &&
-            bytes[imgOffset + 1] == 0x50.toByte() &&
-            bytes[imgOffset + 2] == 0x4E.toByte() &&
-            bytes[imgOffset + 3] == 0x47.toByte()
-        // Prefer PNG entries, then sweet-spot 32..64px icons with higher color depth.
-        val sizeScore = when {
-            w in 32..64 -> 1000 + w
-            w in 16..128 -> 600 + w
-            else -> 200
-        }
-        val score = (if (isPng) 2000 else 0) + sizeScore + bpp * 4
-        if (score > bestScore) {
-            bestScore = score
-            best = ParsedIcoPayload(isPng = isPng, width = w, height = h, offset = imgOffset, size = imgSize)
-        }
-    }
-    return best
-}
-
-/**
- * Decodes uncompressed BI_RGB DIB payload from a Windows `.ico` entry into ARGB_8888 pixels.
- * Supports 32bpp BGRA, 24bpp BGR, 8bpp/4bpp/1bpp palette + 1bpp AND transparency mask.
- */
-internal fun decodeIcoDibToArgb(bytes: ByteArray, entry: ParsedIcoPayload): Triple<Int, Int, IntArray>? {
-    val off = entry.offset
-    if (entry.size < 40 || off + 40 > bytes.size) return null
-    val headerSize = readU32Le(bytes, off)
-    if (headerSize < 40 || off + headerSize > bytes.size) return null
-    val biWidth = readU32Le(bytes, off + 4)
-    val biHeight = readU32Le(bytes, off + 8)
-    val bpp = readU16Le(bytes, off + 14)
-    val compression = readU32Le(bytes, off + 16)
-    val clrUsed = readU32Le(bytes, off + 32)
-    if (compression != 0) return null
-
-    val w = if (biWidth > 0) biWidth else entry.width
-    val h = if (biHeight > 0) (biHeight / 2).coerceAtLeast(1) else entry.height
-    if (w !in 1..256 || h !in 1..256) return null
-
-    val paletteCount = when {
-        bpp <= 8 -> if (clrUsed > 0) clrUsed.coerceAtMost(1 shl bpp) else (1 shl bpp)
-        else -> 0
-    }
-    val paletteStart = off + headerSize
-    val xorStart = paletteStart + paletteCount * 4
-    val xorRowStride = ((w * bpp + 31) / 32) * 4
-    val andStart = xorStart + xorRowStride * h
-    val andRowStride = ((w + 31) / 32) * 4
-    if (xorStart + xorRowStride * h > off + entry.size) return null
-    val hasAndMask = andStart + andRowStride * h <= off + entry.size
-
-    val pixels = IntArray(w * h)
-    var anyAlphaNonZero = false
-    for (y in 0 until h) {
-        val srcRow = h - 1 - y // Bottom-up DIB
-        val rowOff = xorStart + srcRow * xorRowStride
-        val andRowOff = andStart + srcRow * andRowStride
-        for (x in 0 until w) {
-            val maskedOut = if (hasAndMask) {
-                val maskByte = bytes[andRowOff + (x ushr 3)].toInt() and 0xFF
-                ((maskByte ushr (7 - (x and 7))) and 1) != 0
-            } else false
-
-            val argb = when (bpp) {
-                32 -> {
-                    val p = rowOff + x * 4
-                    val b = bytes[p].toInt() and 0xFF
-                    val g = bytes[p + 1].toInt() and 0xFF
-                    val r = bytes[p + 2].toInt() and 0xFF
-                    val a = bytes[p + 3].toInt() and 0xFF
-                    if (a != 0) anyAlphaNonZero = true
-                    (a shl 24) or (r shl 16) or (g shl 8) or b
-                }
-                24 -> {
-                    val p = rowOff + x * 3
-                    val b = bytes[p].toInt() and 0xFF
-                    val g = bytes[p + 1].toInt() and 0xFF
-                    val r = bytes[p + 2].toInt() and 0xFF
-                    val a = if (maskedOut) 0 else 0xFF
-                    (a shl 24) or (r shl 16) or (g shl 8) or b
-                }
-                8 -> {
-                    val idx = bytes[rowOff + x].toInt() and 0xFF
-                    if (idx < paletteCount) {
-                        val p = paletteStart + idx * 4
-                        val b = bytes[p].toInt() and 0xFF
-                        val g = bytes[p + 1].toInt() and 0xFF
-                        val r = bytes[p + 2].toInt() and 0xFF
-                        val a = if (maskedOut) 0 else 0xFF
-                        (a shl 24) or (r shl 16) or (g shl 8) or b
-                    } else 0
-                }
-                4 -> {
-                    val byteVal = bytes[rowOff + (x ushr 1)].toInt() and 0xFF
-                    val idx = if ((x and 1) == 0) (byteVal ushr 4) else (byteVal and 0x0F)
-                    if (idx < paletteCount) {
-                        val p = paletteStart + idx * 4
-                        val b = bytes[p].toInt() and 0xFF
-                        val g = bytes[p + 1].toInt() and 0xFF
-                        val r = bytes[p + 2].toInt() and 0xFF
-                        val a = if (maskedOut) 0 else 0xFF
-                        (a shl 24) or (r shl 16) or (g shl 8) or b
-                    } else 0
-                }
-                1 -> {
-                    val byteVal = bytes[rowOff + (x ushr 3)].toInt() and 0xFF
-                    val idx = (byteVal ushr (7 - (x and 7))) and 1
-                    if (idx < paletteCount) {
-                        val p = paletteStart + idx * 4
-                        val b = bytes[p].toInt() and 0xFF
-                        val g = bytes[p + 1].toInt() and 0xFF
-                        val r = bytes[p + 2].toInt() and 0xFF
-                        val a = if (maskedOut) 0 else 0xFF
-                        (a shl 24) or (r shl 16) or (g shl 8) or b
-                    } else 0
-                }
-                else -> return null
-            }
-            pixels[y * w + x] = argb
-        }
-    }
-    // Legacy 32bpp ICOs sometimes leave alpha channel = 0 everywhere and rely on the AND mask.
-    if (bpp == 32 && !anyAlphaNonZero) {
-        for (y in 0 until h) {
-            val srcRow = h - 1 - y
-            val andRowOff = andStart + srcRow * andRowStride
-            for (x in 0 until w) {
-                val maskedOut = if (hasAndMask) {
-                    val maskByte = bytes[andRowOff + (x ushr 3)].toInt() and 0xFF
-                    ((maskByte ushr (7 - (x and 7))) and 1) != 0
-                } else false
-                pixels[y * w + x] = if (maskedOut) 0 else (pixels[y * w + x] or (0xFF shl 24))
-            }
-        }
-    }
-    return Triple(w, h, pixels)
-}
-
-private fun decodeDataUriFavicon(raw: String?): Bitmap? {
-    val trimmed = raw?.trim() ?: return null
-    if (!trimmed.startsWith("data:image/", ignoreCase = true)) return null
-    val comma = trimmed.indexOf(',')
-    if (comma <= 0 || !trimmed.substring(0, comma).contains(";base64", ignoreCase = true)) return null
-    val bytes = runCatching {
-        android.util.Base64.decode(trimmed.substring(comma + 1), android.util.Base64.DEFAULT)
-    }.getOrNull() ?: return null
-    return decodeFaviconBitmap(bytes)
-}
-
-private fun decodeFaviconBitmap(bytes: ByteArray): Bitmap? {
-    if (bytes.isEmpty() || bytes.size > 512 * 1024) return null
-    // Reject HTML / XML / SVG / JSON error payloads immediately.
-    val firstNonWs = bytes.firstOrNull { it != 0x20.toByte() && it != 0x09.toByte() && it != 0x0A.toByte() && it != 0x0D.toByte() }
-    if (firstNonWs == '<'.code.toByte() || firstNonWs == '{'.code.toByte()) return null
-    val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: run {
-        val ico = selectBestIcoEntry(bytes) ?: return null
-        if (ico.isPng) {
-            BitmapFactory.decodeByteArray(bytes, ico.offset, ico.size)
-        } else {
-            val (w, h, pixels) = decodeIcoDibToArgb(bytes, ico) ?: return null
-            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
-        }
-    } ?: return null
-    return if (rawBmp.width > 96 || rawBmp.height > 96) {
-        val scaled = Bitmap.createScaledBitmap(rawBmp, 64, 64, true)
-        if (scaled !== rawBmp) rawBmp.recycle()
-        scaled
-    } else {
-        rawBmp
-    }
-}
-
-private fun fetchFaviconBitmap(url: String): Bitmap? {
-    if (isFaviconMarkedFailed(url)) return null
-    val bmp = runCatching {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", FAVICON_USER_AGENT)
-            .header("Accept", "image/avif,image/webp,image/png,image/jpeg,image/x-icon,image/*;q=0.8")
-            .get()
-            .build()
-        faviconHttpClient.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) return@use null
-            val body = res.body ?: return@use null
-            val contentLen = body.contentLength()
-            if (contentLen > 512 * 1024) return@use null
-            val bytes = body.bytes()
-            decodeFaviconBitmap(bytes)
-        }
-    }.onFailure { err ->
-        if (err is CancellationException) throw err
-    }.getOrNull()
-    if (bmp == null) markFaviconFailed(url)
-    return bmp
-}
-
-private fun faviconHostKey(pageUrl: String): String? =
-    extractHostFromUrl(pageUrl)?.let { "host:$it" }
-
-private fun cacheFavicon(cacheKey: String, hostKey: String?, sourceUrl: String?, bmp: Bitmap): Bitmap {
-    sourceUrl?.let { faviconBitmapCache.put(it, bmp) }
-    faviconBitmapCache.put(cacheKey, bmp)
-    hostKey?.let { faviconBitmapCache.put(it, bmp) }
-    return bmp
-}
-
-private fun prefetchFavicons(items: List<WebSearchResultItem>) {
-    for (item in items) {
-        val candidates = buildFaviconCandidateUrls(item.siteIcon, item.url)
-        val hostKey = faviconHostKey(item.url)
-        val cacheKey = candidates.firstOrNull() ?: hostKey ?: item.url
-        val cached = faviconBitmapCache.get(cacheKey)
-            ?: hostKey?.let { faviconBitmapCache.get(it) }
-            ?: candidates.firstNotNullOfOrNull { faviconBitmapCache.get(it) }
-        if (cached == null && (candidates.isNotEmpty() || !item.siteIcon.isNullOrBlank())) {
-            loadFaviconCoalesced(cacheKey, hostKey, item.siteIcon, candidates)
-        }
-    }
-}
-
-private fun loadFaviconCoalesced(
-    cacheKey: String,
-    hostKey: String?,
-    siteIcon: String?,
-    candidates: List<String>,
-): Deferred<Bitmap?> {
-    return faviconInFlight.computeIfAbsent(cacheKey) {
-        faviconScope.async {
-            try {
-                decodeDataUriFavicon(siteIcon)?.let { bmp ->
-                    return@async cacheFavicon(cacheKey, hostKey, null, bmp)
-                }
-                for (url in candidates) {
-                    faviconBitmapCache.get(url)?.let { bmp ->
-                        return@async cacheFavicon(cacheKey, hostKey, url, bmp)
-                    }
-                }
-                val (fallbackCandidates, directCandidates) = candidates.partition {
-                    it.startsWith("https://favicon.im/", ignoreCase = true)
-                }
-                if (directCandidates.isEmpty() || fallbackCandidates.isEmpty()) {
-                    for (url in candidates) {
-                        val bmp = fetchFaviconBitmap(url)
-                        if (bmp != null) return@async cacheFavicon(cacheKey, hostKey, url, bmp)
-                    }
-                    return@async null
-                }
-                coroutineScope {
-                    val winner = CompletableDeferred<Bitmap?>()
-                    val directDone = CompletableDeferred<Unit>()
-                    val fallbackDone = CompletableDeferred<Unit>()
-
-                    val directJob = launch {
-                        try {
-                            for (url in directCandidates) {
-                                if (winner.isCompleted) return@launch
-                                val bmp = fetchFaviconBitmap(url)
-                                if (bmp != null) {
-                                    winner.complete(cacheFavicon(cacheKey, hostKey, url, bmp))
-                                    return@launch
-                                }
-                            }
-                        } finally {
-                            directDone.complete(Unit)
-                        }
-                    }
-
-                    val fallbackJob = launch {
-                        try {
-                            withTimeoutOrNull(350L) { directDone.await() }
-                            if (winner.isCompleted) return@launch
-                            for (url in fallbackCandidates) {
-                                if (winner.isCompleted) return@launch
-                                val bmp = fetchFaviconBitmap(url)
-                                if (bmp != null) {
-                                    winner.complete(cacheFavicon(cacheKey, hostKey, url, bmp))
-                                    return@launch
-                                }
-                            }
-                        } finally {
-                            fallbackDone.complete(Unit)
-                        }
-                    }
-
-                    val closerJob = launch {
-                        directDone.await()
-                        fallbackDone.await()
-                        winner.complete(null)
-                    }
-
-                    val resolved = winner.await()
-                    directJob.cancel()
-                    fallbackJob.cancel()
-                    closerJob.cancel()
-                    resolved
-                }
-            } finally {
-                faviconInFlight.remove(cacheKey)
-            }
-        }
-    }
-}
-
 @Composable
 private fun SourceFaviconBadge(
     item: WebSearchResultItem,
@@ -1792,6 +1352,7 @@ private fun SourceFaviconBadge(
     }
 }
 
+/** 搜索结果前 4 个站点图标的负间距叠放徽标组。 */
 @Composable
 fun SourceBadgesOverlap(items: List<WebSearchResultItem>) {
     val palette = LocalNuwaPalette.current
@@ -1810,6 +1371,7 @@ fun SourceBadgesOverlap(items: List<WebSearchResultItem>) {
     }
 }
 
+/** 回复正文底部的联网搜索参考来源汇总胶囊按钮（点击唤起 [SearchSourcesSheet]）。 */
 @Composable
 fun SearchSourcesSummaryButton(
     results: List<WebSearchResultItem>,
@@ -1852,6 +1414,7 @@ fun SearchSourcesSummaryButton(
 
 // MARK: - Search Sources Bottom Sheet
 
+/** 联网搜索引用来源详情列表半屏抽屉（支持从正文角标点击自动滚动定位并高亮对应编号条目，列表挂载 [nuwaSheetTopDetent] 二段吸顶阻尼）。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchSourcesSheet(
@@ -2003,6 +1566,7 @@ fun SearchSourcesSheet(
 
 // MARK: - Branch Version Switcher (< 1/2 >)
 
+/** 多分支对话树的兄弟版本切换胶囊（`< 1/2 >`），等宽数字排版防止翻页宽度抖动。 */
 @Composable
 fun BranchSwitcherPill(
     versionInfo: MessageVersionInfo,
@@ -2068,6 +1632,7 @@ fun BranchSwitcherPill(
 
 // MARK: - Inline Compaction Divider Card
 
+/** 时间线内嵌的上下文压缩摘要分隔卡片：支持展开查看摘要全文、在线编辑保存摘要以及一键停用压缩还原原始对话（角色单聊隐藏还原入口）。 */
 @Composable
 fun CompactionDividerCard(
     span: CompactionSpan,
@@ -2225,6 +1790,7 @@ fun CompactionDividerCard(
 
 // MARK: - Full-Screen Pinch-Zoom Image Lightbox
 
+/** 全屏沉浸式图片预览灯箱对话框：支持 1x~4x 双指捏合缩放拖拽、双击 2.4x 放大/复位及单击背景关闭。 */
 @Composable
 fun ImageLightboxDialog(
     bitmap: Bitmap,

@@ -1,7 +1,16 @@
+/**
+ * 模块职责：将助手消息（`AssistantMessage`）的结构化错误、连接中断、内容安全拒绝（`refusal`）及导入归档模板片段映射为气泡底部统一提示模型（`Notice`）。
+ * 调用链与依赖：被消息气泡组件渲染助手回复状态时调用；依赖 `i18n/index.ts` 与 `api/errors.ts` 的 `classifyStatus`。
+ * 核心约束：
+ * - 优先翻译结构化 `localMessage.key`（经 `isTranslationKey` 校验通过后），对旧版或外部导入无法识别的 key 回退展示持久化时的 `error.message` 原文；
+ * - 401 鉴权失败与 402 余额不足自动附带快捷恢复动作（`action: 'apiKey' | 'topUp'`）；
+ * - `stopReason === 'refusal'` 或正常状态的 `TEMPLATE_RESPONSE` 设置 `presentation: 'response'` 按普通答复气泡样式渲染，其余错误态按红色警示条渲染。
+ */
 import { isTranslationKey, translate } from '../../i18n/index.js'
 import { classifyStatus } from '../api/errors.js'
 import type { AssistantMessage } from './types.js'
 
+/** 助手回复异常、拒绝或服务端模板答复的界面展示描述对象。 */
 export type Notice = {
   text: string
   /** 模板答复使用正文样式；其余统一为红色错误提示。 */

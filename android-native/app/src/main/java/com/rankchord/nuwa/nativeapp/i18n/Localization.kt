@@ -2,7 +2,17 @@ package com.rankchord.nuwa.nativeapp.i18n
 
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 
+/**
+ * 模块职责：Android 原生客户端的轻量级内存多语言（简体中文 / 英文）词条表与格式化工具。
+ * 调用链与依赖：被 Compose UI 各页面/弹窗（ChatScreen、SettingsScreenDialog、ContextMemorySheet 等）调用，
+ * 依赖 [AppLocale] 决定目标语种。
+ * 核心约束：所有词条均为编译期只读 Map，无磁盘 I/O 与锁竞争，可在主线程重组（Recomposition）中高频调用；
+ * 英文表缺失时回退至中文表，中文表仍缺失时原样返回 key 以保证零崩溃。
+ */
 object L10n {
+    /**
+     * 按当前 [locale] 查询国际化文案；缺失词条时执行 `enTable -> zhTable -> key` 三级无损兜底。
+     */
     fun t(key: String, locale: AppLocale): String {
         if (locale == AppLocale.EN_US) {
             enTable[key]?.let { return it }
@@ -10,9 +20,13 @@ object L10n {
         return zhTable[key] ?: key
     }
 
+    /**
+     * 根据数量 [n] 选择单复数词条键，并将模板中的 `{count}` 占位符替换为数值字符串。
+     */
     fun count(n: Int, singular: String, plural: String, locale: AppLocale): String =
         t(if (n == 1) singular else plural, locale).replace("{count}", n.toString())
 
+    /** 简体中文（默认兜底）文案映射表。 */
     private val zhTable = mapOf(
         "close" to "关闭",
         "messageSearchSummary" to "1 个网页",
@@ -130,8 +144,13 @@ object L10n {
         "compactMemoryRestoredToast" to "已撤销整理，恢复原始上下文",
         "recalledMemoryBadge" to "已回溯第 {rounds} 轮历史细节",
         "contextStatusModalTitle" to "上下文记忆",
-        "contextStatusCurrentTokens" to "上下文：{tokens} tokens",
-        "contextStatusBreakdown" to "共 {total} 轮 · 已整理 {compacted} 轮 · 保留近期 {tail} 轮",
+        "contextStatusCurrentTokens" to "历史文字估算  {tokens} tokens",
+        "contextStatusBreakdown" to "共 {total} 轮 · 已整理 {compacted} 轮 · 原文 {raw} 轮（含近期 {tail} 轮）",
+        "contextStatusMeasured" to "第 {round} 轮服务端输入  {tokens} tokens",
+        "contextStatusOlder" to "（记忆变更前）",
+        "contextStatusMissing" to "暂无服务端输入记录",
+        "contextStatusGaps" to "较早的未整理原文（轮次）  {ranges}",
+        "contextStatusNote" to "估算不含附件、系统提示和请求包装。摘要关联 {docs} 个文档、{images} 张图片，实际输入以服务端报告为准。",
         "contextStatusMemoryListTitle" to "已整理记忆（{count}）",
         "contextStatusMemoryEmptyManual" to "暂无已整理的记忆。当前默认不自动压缩，可开启上方「自动压缩上下文」或随时点击下方「立即整理」。",
         "contextStatusAutoCompactLabel" to "自动压缩上下文",
@@ -146,7 +165,7 @@ object L10n {
         "compactMemoryNowButton" to "立即整理",
         "compactMemoryStopButton" to "停止整理",
         "compactMemoryProgress" to "正在分批整理（{done}/{total}）...",
-        "compactMemoryPartial" to "已整理 {succeeded}/{total} 段记忆，其余失败：{reason}",
+        "compactMemoryPartial" to "已整理 {succeeded}/{total} 段，{remaining} 段保留原文，可重试（{reason}）",
         "compactMemoryFailedDetail" to "整理记忆失败：{reason}",
         "compactMemoryAborted" to "已停止整理",
         "compactMemoryStoppedPartial" to "已停止整理，已保存 {succeeded} 段记忆",
@@ -220,6 +239,7 @@ object L10n {
         "aiDisclaimer" to "本回答由 AI 生成，内容仅供参考，请仔细甄别",
     )
 
+    /** 英文（en-US）文案映射表。 */
     private val enTable = mapOf(
         "close" to "Close",
         "messageSearchSummary" to "1 web page",
@@ -337,8 +357,13 @@ object L10n {
         "compactMemoryRestoredToast" to "Compaction undone; original context restored",
         "recalledMemoryBadge" to "Recalled turn {rounds} details",
         "contextStatusModalTitle" to "Context Memory",
-        "contextStatusCurrentTokens" to "Context: {tokens} tokens",
-        "contextStatusBreakdown" to "{total} turns · {compacted} compacted · {tail} recent kept",
+        "contextStatusCurrentTokens" to "Estimated history text  {tokens} tokens",
+        "contextStatusBreakdown" to "{total} turns · {compacted} summarized · {raw} original ({tail} recent)",
+        "contextStatusMeasured" to "Server input at turn {round}  {tokens} tokens",
+        "contextStatusOlder" to " (before memory changed)",
+        "contextStatusMissing" to "No server input reported yet",
+        "contextStatusGaps" to "Older turns kept in full  {ranges}",
+        "contextStatusNote" to "The estimate excludes attachments, system prompts and request formatting. Summaries reference {docs} documents and {images} images. Actual input comes from server usage.",
         "contextStatusMemoryListTitle" to "Memory Blocks ({count})",
         "contextStatusMemoryEmptyManual" to "No memory blocks yet. Auto-compaction is off by default — enable it above or tap Compact now below.",
         "contextStatusAutoCompactLabel" to "Auto-compact context",
@@ -353,7 +378,7 @@ object L10n {
         "compactMemoryNowButton" to "Compact now",
         "compactMemoryStopButton" to "Stop",
         "compactMemoryProgress" to "Compacting ({done}/{total})...",
-        "compactMemoryPartial" to "Compacted {succeeded}/{total} blocks; remaining failed: {reason}",
+        "compactMemoryPartial" to "Summarized {succeeded}/{total} blocks. {remaining} kept in full for retry ({reason})",
         "compactMemoryFailedDetail" to "Compaction failed: {reason}",
         "compactMemoryAborted" to "Compaction stopped",
         "compactMemoryStoppedPartial" to "Stopped; saved {succeeded} memory blocks",

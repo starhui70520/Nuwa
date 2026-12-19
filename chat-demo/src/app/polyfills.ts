@@ -1,3 +1,12 @@
+/**
+ * 模块职责：老旧浏览器与低版本 Android / iOS 系统 WebView（Chrome 58+ / Safari 15+）运行时 API 垫片集合。
+ * 调用链与依赖：必须在 `src/main.tsx` 第一行作为首个副作用模块导入，早于 React、Zustand 及所有业务服务执行。
+ * 核心约束：
+ * - 所有原型扩展（`Array.prototype.at/toSorted/toReversed/toSpliced/with/findLast/flat/flatMap`、`String.prototype.at/replaceAll/trimStart/trimEnd`、`Promise.prototype.finally`）均通过 `Object.defineProperty` 设为 `enumerable: false`，严禁污染 `for...in` 遍历；
+ * - 仅在宿主缺失对应原生实现时按需挂载，绝不覆盖现代引擎已有的高性能原生实现；
+ * - 补齐 Chrome 66~99 缺失的 `AbortSignal.prototype.throwIfAborted`、老旧环境缺失的 `crypto.randomUUID`、`AbortController`、`ResizeObserver` 与 `Intl.DisplayNames`。
+ */
+/** 兼容缺失 ES2022 `Object.hasOwn` 静态方法的构造器扩展类型。 */
 type ObjectConstructorWithHasOwn = ObjectConstructor & {
   hasOwn?: (target: object, property: PropertyKey) => boolean
 }

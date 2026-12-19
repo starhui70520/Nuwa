@@ -1,3 +1,12 @@
+/**
+ * 模块职责：Anthropic / DeepSeek Messages API 流式事件（`MessageStreamEvent`）的运行时结构校验与容错净化器。
+ * 调用链与依赖：被 `api/client.ts` 在消费 Anthropic 兼容 SSE 流时逐帧调用；依赖 `usage.ts` 的 `readUsagePatch` 与 `types.ts` 协议类型。
+ * 核心约束：
+ * - 只校验 UI 渲染与上下文回传必需的字段结构，保留服务端附加的未知字段与加密 `signature` 原样透传；
+ * - 数组内的非法引用项（`citations`）或非法搜索结果条目会被局部过滤剔除，而未识别的新增事件类型或损坏帧静默返回 `null` 丢弃，不中断整条回答流；
+ * - 客户端 `tool_use` 块不展示工具内容，原样放行交由上游归并层关闭该条回复的续写能力。
+ */
+import { readUsagePatch } from './usage.js'
 import type {
   ContentBlockDelta,
   MessageStreamEvent,
@@ -49,13 +58,43 @@ const readBlock = (value: unknown): OutputBlockStart | null => {
       } as OutputBlockStart
     case 'server_tool_use': {
       const input = value.input
+      const name = value.name
       if (
         !isString(value.id) ||
+        !['deepseek_web_search', 'deepseek_read_url', 'web_search'].includes(name as string) ||
+        !isRecord(input)
+      ) {
+        return null
+      }
+      if (name === 'web_search') {
+        const validKinds = ['search', 'deep_search', 'read_link', 'image_search', 'deep_image_search']
+        const kind =
+          isString(value.kind) && validKinds.includes(value.kind) ? value.kind : 'search'
+        const query = isString(input.query) && input.query.trim() ? input.query.trim() : undefined
+        const queries =
+          Array.isArray(input.queries) && input.queries.every(isString)
+            ? input.queries
+            : query
+              ? [query]
+              : []
+        return {
+          ...value,
+          type: 'server_tool_use',
+          id: value.id,
+          name: 'web_search',
+          kind,
+          caller: { type: 'direct' },
+          input: {
+            action: 'search',
+            ...(query ? { query } : {}),
+            queries,
+          },
+        } as OutputBlockStart
+      }
+      if (
         !['search', 'deep_search', 'read_link', 'image_search', 'deep_image_search'].includes(
           value.kind as string
-        ) ||
-        !['deepseek_web_search', 'deepseek_read_url'].includes(value.name as string) ||
-        !isRecord(input)
+        )
       ) {
         return null
       }
@@ -81,26 +120,35 @@ const readBlock = (value: unknown): OutputBlockStart | null => {
       }
       break
     }
-    case 'web_search_tool_result':
-      if (
-        !isString(value.tool_use_id) ||
-        !['search', 'deep_search', 'image_search', 'deep_image_search'].includes(
-          value.kind as string
-        ) ||
-        !Array.isArray(value.content)
-      ) {
+    case 'web_search_tool_result': {
+      const validSearchKinds = ['search', 'deep_search', 'image_search', 'deep_image_search']
+      const resolvedKind =
+        value.kind === undefined
+          ? 'search'
+          : isString(value.kind) && validSearchKinds.includes(value.kind)
+            ? value.kind
+            : null
+      const rawItems = Array.isArray(value.content)
+        ? value.content
+        : isRecord(value.content) && value.content.type === 'web_search_tool_result_error'
+          ? [value.content]
+          : null
+      if (!isString(value.tool_use_id) || !resolvedKind || !rawItems) {
         return null
       }
       return {
         ...value,
-        content: value.content.filter((item) => {
+        type: 'web_search_tool_result',
+        tool_use_id: value.tool_use_id,
+        kind: resolvedKind,
+        content: rawItems.flatMap((item) => {
           if (!isRecord(item)) {
-            return false
+            return []
           }
           if (item.type === 'web_search_tool_result_error') {
-            return isString(item.error_code)
+            return isString(item.error_code) ? [item] : []
           }
-          return (
+          if (
             item.type === 'web_search_result' &&
             isString(item.url) &&
             isString(item.title) &&
@@ -108,9 +156,25 @@ const readBlock = (value: unknown): OutputBlockStart | null => {
             isNullableString(item.site_name) &&
             isNullableString(item.site_icon) &&
             isNullableString(item.page_age)
-          )
+          ) {
+            return [
+              {
+                ...item,
+                type: 'web_search_result' as const,
+                url: item.url,
+                title: item.title,
+                snippet: isString(item.snippet) ? item.snippet : '',
+                site_name: isString(item.site_name) ? item.site_name : null,
+                site_icon: isString(item.site_icon) ? item.site_icon : null,
+                page_age: isString(item.page_age) ? item.page_age : null,
+                encrypted_content: isString(item.encrypted_content) ? item.encrypted_content : '',
+              },
+            ]
+          }
+          return []
         }),
       } as OutputBlockStart
+    }
     case 'web_fetch_tool_result': {
       const content = value.content
       if (
@@ -160,16 +224,12 @@ const readDelta = (value: unknown): ContentBlockDelta | null => {
       return isString(value.signature) ? (value as ContentBlockDelta) : null
     case 'citations_delta':
       return isCitation(value.citation) ? (value as ContentBlockDelta) : null
+    case 'input_json_delta':
+      return isString(value.partial_json) ? (value as ContentBlockDelta) : null
     default:
       return null
   }
 }
-
-const isUsage = (value: unknown) =>
-  isRecord(value) &&
-  ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'].every(
-    (key) => typeof value[key] === 'number' && Number.isFinite(value[key])
-  )
 
 /** 未识别或无法安全消费的事件静默丢弃，不影响后续有效内容与正常结束。 */
 export const readMessageEvent = (value: unknown): MessageStreamEvent | null => {
@@ -185,7 +245,7 @@ export const readMessageEvent = (value: unknown): MessageStreamEvent | null => {
         ...value,
         message: {
           ...value.message,
-          usage: isUsage(value.message.usage) ? value.message.usage : undefined,
+          usage: readUsagePatch(value.message.usage),
         },
       } as MessageStreamEvent
     case 'content_block_start': {
@@ -208,7 +268,7 @@ export const readMessageEvent = (value: unknown): MessageStreamEvent | null => {
     case 'message_delta':
       if (
         !isRecord(value.delta) ||
-        !['end_turn', 'max_tokens', 'tool_use', 'refusal'].includes(
+        !['end_turn', 'max_tokens', 'tool_use', 'refusal', 'pause_turn', 'stop_sequence'].includes(
           value.delta.stop_reason as string
         )
       ) {
@@ -220,7 +280,7 @@ export const readMessageEvent = (value: unknown): MessageStreamEvent | null => {
           ...value.delta,
           title: isOptionalString(value.delta.title) ? value.delta.title : undefined,
         },
-        usage: isUsage(value.usage) ? value.usage : undefined,
+        usage: readUsagePatch(value.usage),
       } as MessageStreamEvent
     case 'message_stop':
       break

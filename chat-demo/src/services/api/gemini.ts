@@ -1,4 +1,14 @@
-import { readServerSentEvents } from './sse.js'
+/**
+ * 模块职责：Google Gemini 原生 `v1beta` REST / SSE 协议适配器，负责端点规范化、多模态 `inlineData` 类型推断、`generateContent` 请求体构造、思考/Google Search 拒收错误识别及 SSE 流事件归一化。
+ * 调用链与依赖：上游被 `api/client.ts`、`chat/providerMessages.ts` 及发送降级流调用；下游依赖 `uploadExts.ts`、`reminders.ts`、`sse.ts` 与 `types.ts`。
+ * 核心约束：
+ * - Gemini 要求 `contents` 严格按 `user` / `model` 角色交替，`buildGeminiRequestBody` 自动合并相邻同角色消息并将 `latest_reminder` 前置内联；
+ * - Gemini 不走 `/files` 预上传，图片、PDF、音频与视频均通过 Base64 `inlineData` 直传（单文件上限 `MAX_GEMINI_INLINE_FILE_BYTES = 18 MiB`）；
+ * - `parseGeminiStream` 将 `part.thought === true` 映射为 `thinking` 内容块，将 `groundingMetadata` 转换为统一 `openai_tool_blocks`（搜索来源）与 `openai_text_annotations`（UTF-8 字节偏移转码点偏移后的内联角标），流提前断开未收到 `finishReason` / `blockReason` 时显式抛错。
+ */
+import { GEMINI_MEDIA_EXTS } from '../uploadExts.js'
+import { withInlineReminders } from './reminders.js'
+import { readServerSentEvents, readStreamPayload } from './sse.js'
 import type {
   CreateMessageRequest,
   MessageParam,
@@ -10,13 +20,14 @@ import type {
   WebSearchResult,
 } from './types.js'
 
+/** Google Gemini 官方 API 默认根域名。 */
 export const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com'
+/** 未配置自定义模型名时的默认 Gemini 模型标识。 */
 export const DEFAULT_GEMINI_MODEL = 'gemini-flash-latest'
+/** Gemini 原生 `inlineData` 单文件二进制字节数安全上限（18 MiB，预留 Base64 膨胀余量以防触发 20MB 请求体上限）。 */
 export const MAX_GEMINI_INLINE_FILE_BYTES = 18 * 1024 * 1024
 
-type GeminiPart =
-  | { text: string }
-  | { inlineData: { mimeType: string; data: string } }
+type GeminiPart = { text: string } | { inlineData: { mimeType: string; data: string } }
 
 type GeminiContent = {
   role: 'user' | 'model'
@@ -74,25 +85,59 @@ type GeminiResponseChunk = {
   }
 }
 
-/** 规范化 Google Gemini 原生 API Base URL，自动补全 /v1beta，兼容官方域名与第三方反向代理 */
+/** 规范化 Google Gemini 原生 API Base URL，自动补全 /v1beta，兼容官方域名、第三方反向代理及查询参数 */
 export const resolveGeminiBaseUrl = (rawBaseUrl: string): string => {
-  const trimmed = rawBaseUrl.trim().replace(/\/+$/, '') || DEFAULT_GEMINI_BASE_URL
-  const withoutTail = trimmed
-    .replace(/:(?:streamGenerateContent|generateContent)$/i, '')
-    .replace(/\/models(?:\/[^/]+)?$/i, '')
-    .replace(/\/+$/, '')
-  if (/\/v1(?:beta|alpha)?$/i.test(withoutTail)) {
-    return withoutTail
+  const trimmed = rawBaseUrl.trim() || DEFAULT_GEMINI_BASE_URL
+  try {
+    const url = new URL(trimmed)
+    const withoutTail = url.pathname
+      .replace(/\/+$/, '')
+      .replace(/:(?:streamGenerateContent|generateContent)$/i, '')
+      .replace(/\/models(?:\/[^/]+)?$/i, '')
+      .replace(/\/+$/, '')
+    url.pathname = /\/v1(?:beta|alpha)?$/i.test(withoutTail)
+      ? withoutTail
+      : `${withoutTail}/v1beta`
+    return url.toString()
+  } catch {
+    const withoutTail = trimmed
+      .replace(/\/+$/, '')
+      .replace(/:(?:streamGenerateContent|generateContent)$/i, '')
+      .replace(/\/models(?:\/[^/]+)?$/i, '')
+      .replace(/\/+$/, '')
+    if (/\/v1(?:beta|alpha)?$/i.test(withoutTail)) {
+      return withoutTail
+    }
+    return `${withoutTail}/v1beta`
   }
-  return `${withoutTail}/v1beta`
 }
 
-export const resolveGeminiModelsUrl = (rawBaseUrl: string): string =>
-  `${resolveGeminiBaseUrl(rawBaseUrl)}/models?pageSize=1`
+/** 生成用于校验 Gemini API Key 有效性的最小代价 `GET /models?pageSize=1` 地址。 */
+export const resolveGeminiModelsUrl = (rawBaseUrl: string): string => {
+  const base = resolveGeminiBaseUrl(rawBaseUrl)
+  try {
+    const url = new URL(base)
+    url.pathname = `${url.pathname.replace(/\/+$/, '')}/models`
+    url.searchParams.set('pageSize', '1')
+    return url.toString()
+  } catch {
+    return `${base.replace(/\/+$/, '')}/models?pageSize=1`
+  }
+}
 
+/** 生成指定 Gemini 模型的 SSE 流式生成地址（`:streamGenerateContent?alt=sse`）。 */
 export const resolveGeminiStreamUrl = (rawBaseUrl: string, rawModel: string): string => {
   const cleanModel = (rawModel.trim() || DEFAULT_GEMINI_MODEL).replace(/^models\//i, '')
-  return `${resolveGeminiBaseUrl(rawBaseUrl)}/models/${encodeURIComponent(cleanModel)}:streamGenerateContent?alt=sse`
+  const base = resolveGeminiBaseUrl(rawBaseUrl)
+  const suffix = `/models/${encodeURIComponent(cleanModel)}:streamGenerateContent`
+  try {
+    const url = new URL(base)
+    url.pathname = `${url.pathname.replace(/\/+$/, '')}${suffix}`
+    url.searchParams.set('alt', 'sse')
+    return url.toString()
+  } catch {
+    return `${base.replace(/\/+$/, '')}${suffix}?alt=sse`
+  }
 }
 
 /** 判断本地附件 MIME 类型是否可直接通过 Gemini inlineData 原生传入（图片 / PDF / 音频 / 视频） */
@@ -108,11 +153,10 @@ export const isGeminiNativeBinaryMime = (mimeType: string, fileName: string): bo
   }
   const dot = fileName.lastIndexOf('.')
   const ext = dot > 0 ? fileName.slice(dot + 1).toLowerCase() : ''
-  return ['pdf', 'mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'mp4', 'mov', 'webm', 'mpeg', 'mpg'].includes(
-    ext
-  )
+  return ext === 'pdf' || GEMINI_MEDIA_EXTS.includes(ext)
 }
 
+/** 推断附件用于 Gemini `inlineData.mimeType` 的精确 MIME 类型（浏览器给出空或通用二进制流时按文件扩展名补齐）。 */
 export const inferGeminiMimeType = (mimeType: string, fileName: string): string => {
   const trimmed = mimeType.trim().toLowerCase()
   if (trimmed && trimmed !== 'application/octet-stream') {
@@ -213,10 +257,7 @@ export const buildGeminiRequestBody = (
     contents.push({ role, parts })
   }
 
-  for (const message of body.messages) {
-    if (message.role === 'latest_reminder') {
-      continue
-    }
+  for (const message of withInlineReminders(body.messages)) {
     if (message.role === 'user') {
       pushTurn('user', buildGeminiUserParts(message.content))
       continue
@@ -227,7 +268,7 @@ export const buildGeminiRequestBody = (
     }
   }
 
-  const systemText = options?.customSystemPrompt?.trim()
+  const systemText = (options?.customSystemPrompt ?? body.system ?? '').trim()
   const includeThoughts = options?.enableThinking === true && body.thinking?.type === 'enabled'
   const enableSearch = options?.enableSearch === true
 
@@ -249,8 +290,12 @@ export const buildGeminiRequestBody = (
   }
 }
 
+/** 判断 HTTP 400/422 错误是否为目标 Gemini 模型或代理不支持 `thinkingConfig` / `includeThoughts` 参数。 */
 export const isGeminiThinkingRejectedError = (error: unknown): boolean => {
-  const status = typeof error === 'object' && error !== null && 'status' in error ? (error as { status?: number }).status : undefined
+  const status =
+    typeof error === 'object' && error !== null && 'status' in error
+      ? (error as { status?: number }).status
+      : undefined
   if (status !== 400 && status !== 422) {
     return false
   }
@@ -260,12 +305,13 @@ export const isGeminiThinkingRejectedError = (error: unknown): boolean => {
   )
 }
 
+/** 判断 HTTP 400/422 错误是否为目标 Gemini 模型或代理不支持 `google_search` 联网搜索工具。 */
 export const isGeminiSearchRejectedError = (error: unknown): boolean => {
-  const status = typeof error === 'object' && error !== null && 'status' in error ? (error as { status?: number }).status : undefined
+  const status =
+    typeof error === 'object' && error !== null && 'status' in error
+      ? (error as { status?: number }).status
+      : undefined
   const msg = error instanceof Error ? error.message : String(error)
-  if (status === 429 && /exceeded your current quota|RESOURCE_EXHAUSTED/i.test(msg)) {
-    return true
-  }
   if (status !== 400 && status !== 422) {
     return false
   }
@@ -293,12 +339,12 @@ const toGeminiStopReason = (finishReason?: string, blockReason?: string): StopRe
   }
 }
 
-const utf8ByteOffsetToCodePointOffset = (text: string, byteOffset: number): number => {
+const utf8ByteOffsetToUtf16Offset = (text: string, byteOffset: number): number => {
   if (byteOffset <= 0 || !text) {
     return 0
   }
   let bytes = 0
-  let codePoints = 0
+  let utf16Units = 0
   for (const ch of text) {
     const cp = ch.codePointAt(0) ?? 0
     const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4
@@ -306,9 +352,9 @@ const utf8ByteOffsetToCodePointOffset = (text: string, byteOffset: number): numb
       break
     }
     bytes += charBytes
-    codePoints += 1
+    utf16Units += ch.length
   }
-  return codePoints
+  return utf16Units
 }
 
 /** 将 Google Gemini SSE 流转换为应用统一的 MessageStreamEvent */
@@ -330,8 +376,11 @@ export async function* parseGeminiStream(
   const seenQueries = new Set<string>()
   const searchResults: WebSearchResult[] = []
   const seenUrls = new Set<string>()
-  const groundingChunksByIndex: Array<{ url: string; title: string | null } | null> = []
-  const rawSupports: GeminiGroundingSupport[] = []
+  let latestGroundingChunks: Array<{ url: string; title: string | null } | null> = []
+  const scopedSupports: Array<{
+    support: GeminiGroundingSupport
+    chunks: ReadonlyArray<{ url: string; title: string | null } | null>
+  }> = []
 
   const closeThinking = function* (): Generator<MessageStreamEvent> {
     if (thinkingIndex !== null) {
@@ -347,22 +396,15 @@ export async function* parseGeminiStream(
     }
   }
 
-  for await (const { event: eventName, data } of readServerSentEvents(body, signal)) {
-    const trimmed = data.trim()
-    if (!trimmed || trimmed === '[DONE]') {
+  let receivedDone = false
+  for await (const event of readServerSentEvents(body, signal, () => receivedDone)) {
+    const chunk = readStreamPayload(event, createStreamError) as GeminiResponseChunk | undefined
+    if (event.data.trim() === '[DONE]') {
+      receivedDone = true
       continue
     }
-    let chunk: GeminiResponseChunk
-    try {
-      chunk = JSON.parse(trimmed) as GeminiResponseChunk
-    } catch {
-      if (eventName === 'error') {
-        throw createStreamError(trimmed)
-      }
+    if (!chunk || receivedDone) {
       continue
-    }
-    if (chunk.error?.message) {
-      throw createStreamError(chunk.error.message)
     }
     if (!started) {
       started = true
@@ -379,7 +421,10 @@ export async function* parseGeminiStream(
     }
     if (chunk.usageMetadata) {
       const totalPrompt = chunk.usageMetadata.promptTokenCount ?? 0
-      const cached = Math.min(totalPrompt, Math.max(0, chunk.usageMetadata.cachedContentTokenCount ?? 0))
+      const cached = Math.min(
+        totalPrompt,
+        Math.max(0, chunk.usageMetadata.cachedContentTokenCount ?? 0)
+      )
       const output =
         (chunk.usageMetadata.candidatesTokenCount ?? 0) +
         (chunk.usageMetadata.thoughtsTokenCount ?? 0)
@@ -452,13 +497,15 @@ export async function* parseGeminiStream(
         }
       }
       if (Array.isArray(grounding.groundingChunks)) {
+        const frameChunks: Array<{ url: string; title: string | null } | null> = []
         grounding.groundingChunks.forEach((gc, idx) => {
           const uri = gc.web?.uri?.trim()
           const title = gc.web?.title?.trim() || null
           if (!uri) {
+            frameChunks[idx] = null
             return
           }
-          groundingChunksByIndex[idx] = { url: uri, title }
+          frameChunks[idx] = { url: uri, title }
           if (!seenUrls.has(uri)) {
             seenUrls.add(uri)
             searchResults.push({
@@ -473,13 +520,19 @@ export async function* parseGeminiStream(
             })
           }
         })
+        latestGroundingChunks = frameChunks
       }
       if (Array.isArray(grounding.groundingSupports)) {
-        rawSupports.push(...grounding.groundingSupports)
+        for (const support of grounding.groundingSupports) {
+          scopedSupports.push({ support, chunks: latestGroundingChunks })
+        }
       }
     }
   }
 
+  if (!started || (!finishReason && !blockReason)) {
+    throw new Error('Incomplete Gemini stream')
+  }
   yield* closeThinking()
   yield* closeText()
 
@@ -504,27 +557,31 @@ export async function* parseGeminiStream(
     yield { type: 'openai_tool_blocks', blocks }
   }
 
-  if (rawSupports.length > 0 && groundingChunksByIndex.length > 0) {
+  if (scopedSupports.length > 0) {
     const annotations: OpenAITextAnnotation[] = []
-    for (const support of rawSupports) {
+    for (const entry of scopedSupports) {
+      const { support } = entry
+      const chunks = entry.chunks.length > 0 ? entry.chunks : latestGroundingChunks
       const indices = support.groundingChunkIndices
-      if (!Array.isArray(indices) || indices.length === 0) {
+      if (!Array.isArray(indices) || indices.length === 0 || chunks.length === 0) {
         continue
       }
       const rawEndByte = support.segment?.endIndex
-      const endCodePoint =
+      const endUtf16Offset =
         typeof rawEndByte === 'number' && Number.isFinite(rawEndByte)
-          ? utf8ByteOffsetToCodePointOffset(accumulatedAnswerText, rawEndByte)
+          ? utf8ByteOffsetToUtf16Offset(accumulatedAnswerText, rawEndByte)
           : undefined
       for (const chunkIdx of indices) {
-        const ref = groundingChunksByIndex[chunkIdx]
+        const ref = chunks[chunkIdx]
         if (!ref) {
           continue
         }
         annotations.push({
           url: ref.url,
           title: ref.title,
-          ...(endCodePoint !== undefined && endCodePoint > 0 ? { end_index: endCodePoint } : {}),
+          ...(endUtf16Offset !== undefined && endUtf16Offset > 0
+            ? { end_index: endUtf16Offset }
+            : {}),
         })
       }
     }

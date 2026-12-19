@@ -1,15 +1,24 @@
+/**
+ * 模块职责：提供官网“研究与技术发布”列表页（`ResearchListPage`，支持按标签聚合过滤）与单篇文章阅读详情页（`ResearchDetailPage`，支持 Markdown 安全渲染与封面展示）。
+ * 调用链与依赖：依赖 `src/researchContent.ts`（`renderArticle` DOMPurify 消毒渲染）、`ArticleStatus.tsx` 与 `src/utils.ts`；由 `App.tsx` 在 `/research` 与 `/research/:slug` 路由下挂载。
+ * 核心约束：
+ *   1. 富文本 XSS 防护：`ResearchDetailPage` 注入 `dangerouslySetInnerHTML` 的 HTML 必须经过 `renderArticle`（`marked` + `DOMPurify` 严格标签/属性白名单）净化。
+ *   2. 双键路由兼容：详情页按 `a.slug === slug || a.id === slug` 匹配文章，确保历史 ID 书签与语义化短链接均可正常打开。
+ */
 import { useMemo, useState } from 'react';
-import { marked } from 'marked';
+import { renderArticle } from '../researchContent';
 import type { ArticleItem } from '../types';
+import { ArticleStatus, type ArticleStatusProps } from './ArticleStatus';
 import { formatDate } from '../utils';
 
-interface ResearchListPageProps {
+/** 研究文章列表页组件属性 */
+interface ResearchListPageProps extends ArticleStatusProps {
   articles: ArticleItem[];
-  loading: boolean;
   onNavigate: (path: string) => void;
 }
 
-export function ResearchListPage({ articles, loading, onNavigate }: ResearchListPageProps) {
+/** 研究与技术发布列表页：提取全量文章标签生成筛选胶囊栏并按时间序展示文章摘要卡片 */
+export function ResearchListPage({ articles, onNavigate, ...status }: ResearchListPageProps) {
   const [activeTag, setActiveTag] = useState<string>('all');
 
   const allTags = useMemo(() => {
@@ -65,10 +74,8 @@ export function ResearchListPage({ articles, loading, onNavigate }: ResearchList
         )}
       </section>
 
-      {loading ? (
-        <div className="border-t border-[#e8e8e8] py-12 text-[14px] text-[#686d74]">
-          正在加载文章列表…
-        </div>
+      {status.loading || status.error ? (
+        <ArticleStatus {...status} />
       ) : filtered.length === 0 ? (
         <div className="border-t border-b border-[#e8e8e8] py-12 text-[14px] text-[#5d6168]">
           暂无符合条件的文章。
@@ -124,13 +131,18 @@ export function ResearchListPage({ articles, loading, onNavigate }: ResearchList
   );
 }
 
-interface ResearchDetailPageProps {
+/** 研究文章详情页组件属性 */
+interface ResearchDetailPageProps extends ArticleStatusProps {
   slug: string;
   articles: ArticleItem[];
   onNavigate: (path: string) => void;
 }
 
-export function ResearchDetailPage({ slug, articles, onNavigate }: ResearchDetailPageProps) {
+/** 研究文章阅读详情页：处理加载/错误态、未命中 404 回退以及封面图与消毒后 Markdown 正文排版 */
+export function ResearchDetailPage({ slug, articles, onNavigate, ...status }: ResearchDetailPageProps) {
+  if (status.loading || status.error) {
+    return <div className="site-container py-[48px]"><ArticleStatus {...status} /></div>;
+  }
   const article = articles.find((a) => a.slug === slug || a.id === slug);
 
   if (!article) {
@@ -150,7 +162,7 @@ export function ResearchDetailPage({ slug, articles, onNavigate }: ResearchDetai
     );
   }
 
-  const html = marked.parse(article.content || '', { async: false }) as string;
+  const html = renderArticle(article.content || '');
 
   return (
     <article className="site-container pb-[104px]">

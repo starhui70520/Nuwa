@@ -3,6 +3,12 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// 模块职责：Nuwa iOS 客户端主聊天工作台根视图（`ChatView`），统筹响应式侧边栏抽屉（紧凑屏手势抽屉 + 宽屏常驻分栏）、悬浮液态玻璃顶栏、高性能消息时间线、底部多模态输入栏、按住说话极光浮层、靠近隔空投送（“碰一碰”）桥接以及设置/上下文记忆/角色工坊/世界书/导出等全量二级面板生命周期。
+/// 调用链与依赖：上游由应用根场景在已完成鉴权后挂载；下游编排 `ChatStore`、`DraftStore`、`SessionListStore`、`CharacterStudioStore`、`SettingsStore`、`SpeechService`、`ChatTimeline`、`SessionDrawerView`、`ChatComposerView` 与 `ProximitySessionShareCoordinator`。
+/// 核心约束：
+/// 1. 高频状态重绘隔离：流式正文增量包裹在独立观察 `LiveReplyStore` 的 `LiveReplyRow` 内，打字草稿与录音状态包裹在 `ChatComposerContainer` 内，15Hz 录音电平包裹在 `HoldToTalkAuroraOverlayView` 内，确保打字、说话与 120Hz 流式生成均不触发 `ChatView` 整树重算。
+/// 2. 键盘与抽屉几何防抖：抽屉展开或侧栏搜索框刚收起（`holdKeyboardFreeze` 380ms 窗口）期间临时启用 `.ignoresSafeArea(.keyboard)`，避免键盘退场动画与弹簧抽屉位移叠加引发布局抖动。
+/// 3. iOS 15 多文件选择器避坑：两个 `.fileImporter`（历史归档导入与普通附件选择）分别挂载在独立的零尺寸 `Color.clear` 锚点节点上，规避同一节点链式调用导致内层选择器静默失效的系统缺陷；多附件采取带前置体积检查的串行安全作用域读取，防止 4GB 设备并发读入大文件 OOM。
 struct ChatView: View {
     @ObservedObject var chatStore: ChatStore
     let draftStore: DraftStore
@@ -193,7 +199,7 @@ struct ChatView: View {
                                 },
                                 onDeleteSession: { chatStore.deleteSession($0) },
                                 onDeleteSessions: { chatStore.deleteSessions($0) },
-                                onSearch: { await chatStore.searchSessions(query: $0) },
+                                onSearch: { await chatStore.searchDrawer(query: $0) },
                                 onClose: { if !wide { closeDrawer() } },
                                 onOpenSettings: { openSettingsFromDrawer(initialPage: .root) },
                                 onOpenBalance: { openSettingsFromDrawer(initialPage: .balance) },
@@ -236,9 +242,6 @@ struct ChatView: View {
                             )
                             .padding(.top, topSafe)
                             .padding(.leading, leadingSafe)
-                            .task {
-                                if wide { await settings.refreshBalance() }
-                            }
                         } surface: {
                             mainSurface(
                                 sidebarShown: showSidebar,
@@ -268,7 +271,6 @@ struct ChatView: View {
                             MigrationPromptModalView(
                                 settings: settings,
                                 onStartOneClickMigration: {
-                                    settings.hasUsedOneClickMigration = true
                                     showMigrationWeb = true
                                 },
                                 onStartZipImport: { showZipImporter = true }
@@ -319,11 +321,13 @@ struct ChatView: View {
                     chatStore.maybeAutoBackupToIcloud(settings: settings)
                     syncProximityShare()
                 } else if phase == .background {
+                    speech.cancelRecording()
                     chatStore.flushPendingSave()
                 }
             }
             .nuwaOnChange(of: chatStore.activeSessionId) { _ in
                 speech.stopSpeaking()
+                speech.cancelRecording()
                 editingMessageId = nil
                 isAttachmentPanelOpen = false
                 isInlineCameraOpen = false
@@ -393,7 +397,7 @@ struct ChatView: View {
         )
         let visualTierValue = settings.effectiveVisualTier
         return content
-            .sheet(isPresented: $showSettings) {
+            .sheet(isPresented: $showSettings, onDismiss: { settingsInitialPage = .root }) {
                 SettingsView(settings: settings, chatStore: chatStore, initialPage: settingsInitialPage)
                     .environment(\.nuwaFontScale, fontScale)
                     .environment(\.nuwaVisualTier, visualTierValue)
@@ -649,6 +653,7 @@ struct ChatView: View {
                 DeepSeekMigrationSheet { filePath, _ in
                     showMigrationWeb = false
                     if let filePath {
+                        settings.hasUsedOneClickMigration = true
                         chatStore.importFromFilePath(filePath)
                     }
                 }
@@ -742,34 +747,32 @@ struct ChatView: View {
                 regularFileURLs.append(url)
             }
             guard !regularFileURLs.isEmpty else { return }
+            let selection = AttachmentRequestContext(settings: settings)
             // Read picked files sequentially with an upfront size check to prevent concurrent OOM spikes on 4GB devices.
-            Task.detached(priority: .userInitiated) {
-                for url in regularFileURLs {
+            let selectedURLs = regularFileURLs
+            draftStore.readFiles(for: targetSession) { token in
+                for url in selectedURLs {
                     let name = url.lastPathComponent
                     let accessed = url.startAccessingSecurityScopedResource()
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-                       fileSize > AttachmentStore.maxFileBytes {
-                        await MainActor.run {
-                            chatStore.showToast("文件过大（上限 64MB）：\(name)")
-                        }
-                        continue
-                    }
-                    let loadedData: Data? = autoreleasepool {
-                        try? Data(contentsOf: url, options: [.mappedIfSafe])
-                    }
-                    if let data = loadedData {
-                        await MainActor.run {
-                            draftStore.addFile(
+                    do {
+                        let data = try selection.policy.read(url, name: name, isImage: AttachmentStore.isImageName(name))
+                        let copy = await MainActor.run { () -> Task<Bool, Never>? in
+                            guard draftStore.isReading(token) else { return nil }
+                            return draftStore.addFile(
                                 data: data,
                                 fileName: name,
                                 isImage: AttachmentStore.isImageName(name),
+                                selectedContext: selection,
                                 for: targetSession,
                                 settings: settings,
                                 onToast: { chatStore.showToast($0) }
                             )
                         }
-                        await Task.yield()
+                        _ = await copy?.value
+                    } catch {
+                        let reason = (error as? AttachmentDeliveryError)?.localizedDescription ?? "无法读取附件，请重新选择"
+                        await MainActor.run { chatStore.showToast(reason) }
                     }
                 }
             }
@@ -1039,8 +1042,7 @@ struct ChatView: View {
             : nil
         let creationCast: [CharacterCard] = {
             guard let grp = creationGroup else { return [] }
-            let pinned = grp.characterIds.compactMap { studioStore.characterById($0) }
-            return pinned.isEmpty ? studioStore.characters : pinned
+            return studioStore.cast(for: grp)
         }()
 
         return VStack(spacing: 4) {
@@ -1070,6 +1072,11 @@ struct ChatView: View {
                     || chatStore.activeSessionIsLoading || chatStore.activeSessionLoadFailed,
                 allowPressEffect: allowComposerPress,
                 onSend: sendMessage,
+                isBusyNow: {
+                    chatStore.isActiveSessionGenerating || chatStore.importingHistory || !chatStore.historyLoaded
+                        || chatStore.activeSessionIsLoading || chatStore.activeSessionLoadFailed
+                },
+                currentSession: { chatStore.activeSessionId },
                 onStop: {
                     speech.stopSpeaking()
                     chatStore.stopGenerating()
@@ -1290,6 +1297,12 @@ struct ChatView: View {
                     .font(NuwaFont.sized(19, weight: .semibold, scale: fontScale))
                     .foregroundStyle(Color.nuwaLabelPrimary)
                     .multilineTextAlignment(.center)
+                if let report = chatStore.scaleStartupReport {
+                    Text(verbatim: "Scale run")
+                        .font(.caption)
+                        .accessibilityIdentifier("nuwa.scale.startup")
+                        .accessibilityLabel(Text(verbatim: report))
+                }
             }
             Spacer()
         }
@@ -1316,7 +1329,6 @@ struct ChatView: View {
         let charModeKey: String? = isCharacterSession
             ? "\(activeChar?.id ?? "char")_\(activeChar?.updatedAt ?? 0)"
             : nil
-        let invocationsRevision = studioStore.invocationsByMessageId.values.reduce(0) { $0 + $1.count + ($1.last?.characterReply.count ?? 0) }
         return ChatTimeline(
             sessionId: sessionId,
             isAtBottom: $isAtBottom,
@@ -1336,7 +1348,8 @@ struct ChatView: View {
                 searchBlinkMessageID: searchBlinkMessageId,
                 searchBlinkToken: searchBlinkToken,
                 characterModeKey: charModeKey,
-                invocationsRevision: invocationsRevision
+                extractingMemoryCharacterId: studioStore.extractingMemoryCharacterId,
+                invocations: studioStore.invocationsByMessageId
             ),
             topInset: headerHeight,
             bottomInset: composerHeight,
@@ -1400,6 +1413,30 @@ struct ChatView: View {
             .frame(maxWidth: 748)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 24)
+            .overlay(alignment: .trailing) {
+#if NUWA_STUDIO_LAB
+                // A character title alone cannot identify which conversation opened.
+                // Include the handled query only on the actual target message.
+                if message.role == .assistant {
+                    let jump = message.id == searchBlinkMessageId ? searchBlinkQuery : nil
+                    Text(verbatim: "✓")
+                        .font(.caption)
+                        .accessibilityIdentifier("nuwa.studio.reply")
+                        .accessibilityLabel(Text(verbatim: message.content + " " + (jump ?? "-")))
+                }
+#else
+                // A visible reply alone does not prove that the timeline handled the
+                // search jump. Label only the matching assistant row in a scale run.
+                if chatStore.scaleStartupReport != nil,
+                   message.id == searchBlinkMessageId, message.role == .assistant,
+                   let query = searchBlinkQuery, message.content.contains(query) {
+                    Text(verbatim: "✓")
+                        .font(.caption)
+                        .accessibilityIdentifier("nuwa.scale.jump")
+                        .accessibilityLabel(Text(verbatim: query))
+                }
+#endif
+            }
         }
     }
 
@@ -1420,7 +1457,7 @@ struct ChatView: View {
             let isEditing = !isCharacterSession && editingMessageId == message.id
             VStack(alignment: .trailing, spacing: 6) {
                 if !message.files.isEmpty {
-                    userFilesStrip(message.files)
+                    userFilesStrip(message.files, messageID: message.id, sessionID: chatStore.activeSessionId)
                 }
 
                 if isEditing {
@@ -1519,6 +1556,7 @@ struct ChatView: View {
             }
         } else if isCharacterSession {
             let reply = ReplyPresentation(message)
+            VStack(alignment: .leading, spacing: 4) {
             CharacterIMMessageRowView(
                 message: message,
                 reply: reply,
@@ -1550,6 +1588,13 @@ struct ChatView: View {
                     searchPanelResults = items
                 }
             )
+            if versionInfo.count > 1 {
+                BranchSwitcherView(versionInfo: versionInfo) { targetId in
+                    chatStore.selectVersion(messageId: targetId)
+                }
+                .padding(.leading, 44)
+            }
+            }
         } else {
             let refused = message.stopReason == "refusal"
             let reply = ReplyPresentation(message)
@@ -1561,11 +1606,12 @@ struct ChatView: View {
                 if !charCalls.isEmpty {
                     CharacterInvocationTimelineView(
                         records: charCalls,
+                        mayExtractMemory: CharacterCreationService.isCompletedReplyForMemory(message),
                         extractingCharacterId: studioStore.extractingMemoryCharacterId
                     ) { rec in
                         chatStore.extractCharacterMemoriesFromActiveSession(
                             characterId: rec.characterId,
-                            transcriptOverride: "【情境】\(rec.promptToCharacter)\n【\(rec.characterName)回应】\(rec.characterReply)",
+                            invocation: rec,
                             settings: settings
                         )
                     }
@@ -1666,6 +1712,7 @@ struct ChatView: View {
                         HStack(spacing: 12) {
                             if error.contains("API Key") || error.contains("401") {
                                 Button {
+                                    settingsInitialPage = .account
                                     showSettings = true
                                 } label: {
                                     Text("更换 API Key")
@@ -1676,9 +1723,15 @@ struct ChatView: View {
                                 }
                                 .buttonStyle(NuwaTactileButtonStyle())
                             }
-                            if error.contains("余额不足") || error.contains("402") {
+                            if (error.contains("余额不足") || error.contains("402"))
+                                && (settings.isRankAIChannelActive || settings.isDeepSeekChannelActive) {
                                 Button {
-                                    openURL(topUpURL)
+                                    if settings.isRankAIChannelActive {
+                                        settingsInitialPage = .balance
+                                        showSettings = true
+                                    } else if settings.isDeepSeekChannelActive {
+                                        openURL(topUpURL)
+                                    }
                                 } label: {
                                     Text("前往充值")
                                         .font(NuwaFont.sized(12, weight: .semibold, scale: fontScale))
@@ -1835,10 +1888,10 @@ struct ChatView: View {
     }
 
     @ViewBuilder
-    private func userFilesStrip(_ files: [FileAttachment]) -> some View {
+    private func userFilesStrip(_ files: [FileAttachment], messageID: UUID, sessionID: UUID?) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(Array(files.enumerated()), id: \.offset) { _, file in
+                ForEach(Array(files.enumerated()), id: \.offset) { index, file in
                     AttachmentThumbnail(file: file, pointSize: 72) { image in
                         if let thumb = image {
                             Button {
@@ -1879,6 +1932,29 @@ struct ChatView: View {
                             .padding(.vertical, 8)
                             .background(Color.nuwaBubbleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if file.excludeFromMemory == true {
+                            Image(systemName: "eye.slash.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.white)
+                                .padding(4)
+                                .background(Color.black.opacity(0.65), in: Circle())
+                                .accessibilityLabel(Text(settings.locale == .enUS ? "Excluded from memory" : "已排除出记忆"))
+                        }
+                    }
+                    .contextMenu {
+                        let exclude = file.excludeFromMemory != true
+                        Button {
+                            chatStore.setAttachmentMemoryExcluded(exclude, sessionID: sessionID,
+                                messageID: messageID, fileIndex: index, fileID: file.id)
+                        } label: {
+                            Label(settings.locale == .enUS
+                                ? (exclude ? "Exclude from future memory" : "Include in future memory")
+                                : (exclude ? "从后续历史与压缩中排除" : "允许后续历史与压缩使用"),
+                                systemImage: exclude ? "eye.slash" : "eye")
+                        }
+                        .disabled(chatStore.importingHistory || chatStore.isGenerating || chatStore.draftStore.preparingSend)
                     }
                 }
             }
@@ -2031,6 +2107,7 @@ struct ChatView: View {
     }
 }
 
+/// 记录侧边栏搜索框当前焦点状态及最近失焦时间戳的引用盒子，供抽屉收起或跳转设置页时判断是否需要短暂冻结键盘布局。
 private final class SidebarSearchFocusBox {
     var isFocused = false
     var lastDismissedAt: Date?
@@ -2045,6 +2122,7 @@ private enum DrawerHaptics {
     @MainActor static let impact = UIImpactFeedbackGenerator(style: .light)
 }
 
+/// 响应式聊天抽屉容器：宽屏（≥680pt）呈现并排分栏，紧凑屏呈现带视差缩放、临界阻尼速度承接（`damping: 37`）与延迟 420ms 卸载非可见侧栏的侧滑抽屉。
 private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
     let size: CGSize
     let drawerWidth: CGFloat
@@ -2280,8 +2358,7 @@ private struct ChatDrawerLayout<Sidebar: View, Surface: View>: View {
     }
 }
 
-/// UIKit `UIPanGestureRecognizer` bridge for iOS 15–17 that fails synchronously in `gestureRecognizerShouldBegin`
-/// for taps and vertical scrolls, completely preventing the SwiftUI `DragGesture` button-tap cancellation bug on iOS 15.
+/// 面向 iOS 15–17 的 UIKit `UIPanGestureRecognizer` 抽屉手势桥接器：在 `gestureRecognizerShouldBegin` 中同步拒绝点击与纵向滚动，彻底规避早期 SwiftUI `DragGesture` 吞噬按钮点击的缺陷。
 private struct LegacyDrawerPanInstaller: UIViewRepresentable {
     let enabled: Bool
     let canBegin: (CGPoint, CGPoint) -> Bool
@@ -2318,6 +2395,7 @@ private struct LegacyDrawerPanInstaller: UIViewRepresentable {
     }
 }
 
+/// 向上攀爬响应链至 `ChatView` 根宿主视图并安装水平抽屉拖拽手势的零交互探测视图，支持在水平拖拽确认瞬间主动取消并行的 `UIScrollView` 纵向滚动手势。
 private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDelegate {
     private struct WeakScrollPan {
         weak var recognizer: UIPanGestureRecognizer?
@@ -2494,6 +2572,7 @@ private final class LegacyDrawerPanHostProbeView: UIView, UIGestureRecognizerDel
     }
 }
 
+/// 面向 iOS 18+ 原生 `UIGestureRecognizerRepresentable` 的紧凑屏水平抽屉拖拽手势实现。
 @available(iOS 18.0, *)
 private struct ChatDrawerPan: UIGestureRecognizerRepresentable {
     let enabled: Bool
@@ -2607,6 +2686,7 @@ private struct ChatDrawerPan: UIGestureRecognizerRepresentable {
     }
 }
 
+/// 局部隔离订阅 `LiveReplyStore` 的流式末尾消息行包装器：仅刷新正在流式输出的最后一行并通知时间线合并贴底，避免牵连历史行重绘。
 private struct LiveReplyRow<Content: View>: View {
     @ObservedObject var store: LiveReplyStore
     let fallback: ChatMessage
@@ -2623,6 +2703,7 @@ private struct LiveReplyRow<Content: View>: View {
 }
 // MARK: - Isolated Floating Liquid Glass Header
 
+/// 悬浮液态玻璃顶栏：承载侧边栏开关、会话标题（双击回顶/角色对方正在输入提示）、四色上下文压力圆环、朗读静音开关及新建会话快捷键（`Cmd+N`）。
 private struct ChatHeaderView: View {
     @ObservedObject var speech: SpeechService
     @ObservedObject var settings: SettingsStore
@@ -2687,8 +2768,7 @@ private struct ChatHeaderView: View {
             }
 
             HStack(spacing: 2) {
-                if !isCharacterSession,
-                   let stats = contextStats,
+                if let stats = contextStats,
                    stats.totalRounds >= 1 || !stats.activeCompactions.isEmpty || compactProgress != nil || autoCompactEnabled {
                     ContextStatusTriggerButton(
                         stats: stats,
@@ -2745,6 +2825,7 @@ private struct ChatHeaderView: View {
 
 // MARK: - Isolated Composer Container (Typing & Audio Level NEVER Trigger ChatView Re-renders!)
 
+/// 局部隔离订阅 `DraftStore` 与 `SpeechService` 的输入栏容器：将文本键入、草稿附件变化与按住说话状态与 `ChatView` 主视图解耦。
 private struct ChatComposerContainer: View {
     @ObservedObject var draftStore: DraftStore
     @ObservedObject var settings: SettingsStore
@@ -2756,6 +2837,8 @@ private struct ChatComposerContainer: View {
     let isImporting: Bool
     let allowPressEffect: Bool
     let onSend: () -> Void
+    let isBusyNow: () -> Bool
+    let currentSession: () -> UUID?
     let onStop: () -> Void
     let onPickFiles: () -> Void
     let onRequireCredential: () -> Void
@@ -2773,6 +2856,8 @@ private struct ChatComposerContainer: View {
         ChatComposerView(
             text: textBinding,
             attachments: currentDraft.attachments,
+            sessionID: sessionId,
+            providerID: settings.providerGeneration,
             thinkingEnabled: $settings.thinkingEnabled,
             searchEnabled: $settings.searchEnabled,
             isAttachmentPanelOpen: $isAttachmentPanelOpen,
@@ -2786,38 +2871,35 @@ private struct ChatComposerContainer: View {
             isHoldToTalk: speech.isHoldToTalk,
             hapticFeedbackEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
             allowPressEffect: allowPressEffect,
+            isBusyNow: {
+                isBusyNow() || speech.isRecording || speech.isTranscribing
+            },
             onSend: onSend,
             onStop: onStop,
             onStartHoldVoice: {
+                guard !isBusyNow(), !speech.isRecording, !speech.isTranscribing else { return }
                 guard settings.hasActiveCredential else {
                     onRequireCredential()
                     return
                 }
-                let capturedPrefix = draftStore.draft(for: sessionId).text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let targetSession = sessionId
+                let ticket = draftStore.beginVoiceInput(for: sessionId)
+                let provider = settings.providerGeneration
                 speech.startHoldRecording(settings: settings) { transcript in
-                    let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !clean.isEmpty else { return }
-                    let combined = capturedPrefix.isEmpty ? clean : "\(capturedPrefix) \(clean)"
-                    draftStore.setText(combined, for: targetSession)
-                    if draftStore.canSend(for: targetSession, isBusy: isImporting || isGenerating) {
-                        onSend()
-                    }
+                    guard settings.providerGeneration == provider,
+                          draftStore.acceptVoiceInput(transcript, ticket: ticket, activeSession: currentSession()) else { return }
+                    if draftStore.canSend(for: sessionId, isBusy: isBusyNow()) { onSend() }
                 }
             },
             onHoldCancelChange: { speech.setHoldCanceling($0) },
             onReleaseHoldVoice: { speech.releaseHoldRecording() },
-            onPickPhotos: { items in handlePickedPhotos(items) },
-            onPickRecentPhoto: { data, fileName, assetId in
-                draftStore.addFile(
-                    data: data,
-                    fileName: fileName,
-                    isImage: true,
-                    sourcePhotoAssetId: assetId,
-                    for: sessionId,
-                    settings: settings,
-                    onToast: onToast
-                )
+            beginPhotoSelection: {
+                let selection = AttachmentRequestContext(settings: settings)
+                return draftStore.beginPhotoSelection(for: sessionId, onToast: onToast) { data, fileName, assetId in
+                    draftStore.addFile(
+                        data: data, fileName: fileName, isImage: true, sourcePhotoAssetId: assetId,
+                        selectedContext: selection, for: sessionId, settings: settings, onToast: onToast
+                    )
+                }
             },
             onPickFiles: onPickFiles,
             onRetryAttachment: { fileId in
@@ -2834,23 +2916,11 @@ private struct ChatComposerContainer: View {
         }
     }
 
-    private func handlePickedPhotos(_ items: [NuwaLegacyPickedImage]) {
-        let targetSession = sessionId
-        for item in items {
-            draftStore.addFile(
-                data: item.data,
-                fileName: item.fileName,
-                isImage: true,
-                for: targetSession,
-                settings: settings,
-                onToast: onToast
-            )
-        }
-    }
 }
 
 // MARK: - Isolated Inline User Message Editor (Zero ChatView / UIHostingConfiguration Rebuilds While Typing!)
 
+/// 消息行内嵌的用户历史提问编辑器：在组件内部持有独立 `@State draftText`，确保编辑打字期间零触发外层 `ChatView` 或 `UIHostingConfiguration` 重建。
 private struct InlineUserMessageEditor: View {
     let initialText: String
     let hasFiles: Bool
@@ -2947,6 +3017,7 @@ private struct InlineUserMessageEditor: View {
 
 // MARK: - Isolated Per-Message ReadAloud Button
 
+/// 单条助手回复底部的独立朗读/停止按钮：局部观察 `SpeechService.speakingMessageId` 以切换喇叭图标高亮态。
 private struct MessageReadAloudButton: View {
     @ObservedObject var speech: SpeechService
     let messageId: UUID

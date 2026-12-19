@@ -1,21 +1,30 @@
+//
+//  StressTests.swift
+//  NuwaUITests
+//
+//  模块职责：针对真机与模拟器极限负载数据集（1,200 轮主会话 + 600 轮副会话 + 50,000 历史抽屉会话）执行高强度交互折磨测试与 CPU/内存/时钟基准度量。
+//  调用链与依赖：StressTests (XCTest Runner) -> XCUIApplication (`-NUWA_UI_TEST_STRESS`) ->
+//              聊天时间线 / 图片灯箱 / 侧边栏抽屉与上下文记忆面板 / 视觉模式(Liquid Glass)与字号外观设置 / 离线流式模拟器 / 角色工坊 1v1 IM 气泡。
+//  核心约束：
+//  1. 仅在 `!NUWA_STUDIO_LAB` 构建下启用；应用必须在 25 秒内于超大规模离线数据集下完成首屏时间线可交互挂载，且全流程严禁发生崩溃或退后台；
+//  2. 侧边栏高速滚动后，会话行底部严禁穿透或重叠至左下角用户资料栏（`profileButton`）下方；1v1 角色直聊模式必须隐藏上下文环与新建会话按钮并渲染多气泡回复。
+//
+
+#if !NUWA_STUDIO_LAB
 import XCTest
 
-/// Extreme real-device XCUITest torture & performance benchmark suite for Nuwa iOS.
+/// Nuwa iOS 极限规模真机 XCUITest 折磨压测与性能基准套件。
 ///
-/// Launched with `-NUWA_UI_TEST_STRESS`, the app boots offline into an extreme production-scale
-/// dataset:
-///   - Primary session #0: 1,200 turns (2,400 messages, ~2M+ chars) with thinking traces,
-///     Markdown tables, fenced code blocks, inline/block LaTeX, 16+ local 1440×1080 JPEG attachments,
-///     and 12 compacted memory spans.
-///   - Secondary session #1: 600 turns (1,200 messages, ~1M chars) for violent cross-session swaps.
-///   - 50,000 total historical sessions in the drawer across all date buckets (representing
-///     hundreds of thousands of historical messages).
+/// 通过 `-NUWA_UI_TEST_STRESS` 启动离线大规模生产级合成数据集：
+/// - 主会话 #0：1,200 轮（2,400 条消息，超 200 万字符），含思考链、表格、代码围栏、LaTeX 公式、16+ 张本地高清 JPEG 附件及 12 段压缩记忆；
+/// - 副会话 #1：600 轮（1,200 条消息，约 100 万字符），用于跨大体积会话乒乓切换压测；
+/// - 侧边栏抽屉共 50,000 条跨日期分桶的历史会话。
 ///
-/// Designed to run across a progressive hardware downgrade ladder on Firebase Test Lab:
-///   Tier 1 (iPhone 16 Pro / iOS 18.3, 8GB) -> Tier 2 (iPhone SE 3 / iOS 18.4, 4GB) -> Tier 3 (iPhone SE 3 / iOS 26.3, 4GB).
+/// 设计用于 Firebase Test Lab 多档硬件阶梯验证（iPhone 16 Pro 8GB -> iPhone SE 3 4GB）。
 final class StressTests: XCTestCase {
     private var app: XCUIApplication!
 
+    /// 以极限压测参数启动应用，并断言 2,400 消息时间线在 25 秒超时前成功呈现。
     override func setUpWithError() throws {
         try super.setUpWithError()
         continueAfterFailure = false
@@ -30,6 +39,7 @@ final class StressTests: XCTestCase {
         )
     }
 
+    /// 终止宿主被测应用进程并释放引用。
     override func tearDownWithError() throws {
         app?.terminate()
         app = nil
@@ -38,6 +48,7 @@ final class StressTests: XCTestCase {
 
     // MARK: - 1. 1,200-Turn Mega Novel Violent Scroll, Image Lightbox, Thinking Toggles & Pull-Up New Chat
 
+    /// 压测一：在 1,200 轮巨型长篇会话上连续执行原图灯箱缩放、18 轮双向暴力快滑、思考块折叠切换、双击标题回顶/悬浮回底及底部粘滞上拉新建对话。
     func test01_Extreme1200TurnNovelScrollImageAndDisclosureTorture() {
         let timeline = app.collectionViews["nuwa.timeline.collectionView"]
         XCTAssertTrue(timeline.waitForExistence(timeout: 15))
@@ -132,6 +143,7 @@ final class StressTests: XCTestCase {
 
     // MARK: - 2. 1,200-Turn <-> 600-Turn Mega Session Ping-Pong & 50,000-Session Drawer/Search Torture
 
+    /// 压测二：在 1,200 轮会话、600 轮会话与懒加载归档会话间高频乒乓切换，穿插 50,000 会话抽屉快滑、12 段上下文记忆面板开关与实时搜索。
     func test02_MegaSessionPingPongAnd50kDrawerSearchTorture() {
         let drawerBtn = app.buttons["nuwa.header.drawerButton"]
         let contextBtn = app.buttons["nuwa.header.contextButton"]
@@ -213,6 +225,7 @@ final class StressTests: XCTestCase {
 
     // MARK: - 3. Dynamic Visual Mode (Liquid Glass / Smooth), Theme & Font-Size Re-Layout Torture on 1,200 Turns
 
+    /// 压测三：在 1,200 轮会话挂载状态下动态切换视觉层级（Liquid Glass / 流畅 / 自动）、字号（22/12/16px）、深浅色外观及设置二级子页以压测全量重排重绘。
     func test03_DynamicVisualTierThemeAndFontSizeReLayoutTorture() {
         let drawerBtn = app.buttons["nuwa.header.drawerButton"]
         let timeline = app.collectionViews["nuwa.timeline.collectionView"]
@@ -220,11 +233,7 @@ final class StressTests: XCTestCase {
         // 1. Switch Visual Mode: visual (Liquid Glass) -> violent scroll -> smooth -> violent scroll -> auto.
         for mode in ["visual", "smooth", "auto"] {
             openSettings(drawerButton: drawerBtn)
-            let modeBtn = app.buttons["nuwa.settings.visualMode.\(mode)"]
-            if modeBtn.waitForExistence(timeout: 4) && modeBtn.isHittable {
-                modeBtn.tap()
-                assertAppAlive("Selected visual mode \(mode)")
-            }
+            chooseVisualMode(mode)
             closeSettingsAndDrawer(drawerButton: drawerBtn)
 
             XCTAssertTrue(timeline.waitForExistence(timeout: 10))
@@ -277,6 +286,7 @@ final class StressTests: XCTestCase {
 
     // MARK: - 4. Concurrent Heavy Streaming + Mid-Stream Violent Scroll, Thinking Preview & Stop Stress
 
+    /// 压测四：在 1,200 轮会话末尾连续发起 3 轮重度带思考流式输出，并发执行流中快滑、流中展开实时思考预览并中途点击停止打断。
     func test04_ConcurrentStreamingScrollPreviewAndComposerTorture() {
         let thinkingPill = app.buttons["nuwa.composer.thinkingToggle"]
         let timeline = app.collectionViews["nuwa.timeline.collectionView"]
@@ -326,6 +336,7 @@ final class StressTests: XCTestCase {
                 while stopBtn.exists && Date() < deadline {
                     RunLoop.current.run(until: Date().addingTimeInterval(0.25))
                 }
+                XCTAssertFalse(stopBtn.exists, "Stream did not finish before the stress round deadline")
                 assertAppAlive("Completed heavy stream round \(round)")
             }
         }
@@ -333,18 +344,21 @@ final class StressTests: XCTestCase {
 
     // MARK: - 5. Performance Baseline #1: 1,200-Turn Scroll + 50,000-Session Drawer + 600-Turn Swap (Auto Tier)
 
+    /// 压测五（性能基线 #1）：在默认自动视觉档位下采集 1,200 轮快滑 + 600/1,200 轮跨卷切换 + 记忆面板开关的时钟/CPU/内存 XCTMetric 指标。
     func test05_PerformanceBaseline1200TurnsAnd50kHistory() {
         runPerformanceBenchmark(forceVisualLiquidGlass: false)
     }
 
     // MARK: - 6. Performance Baseline #2: Forced Liquid Glass ('visual') Extreme Stress Comparison
 
+    /// 压测六（性能基线 #2）：强制开启 Liquid Glass（`visual`）高特效模式执行同等 3 轮性能采集以对比渲染开销。
     func test06_PerformanceBaselineForcedVisualLiquidGlass() {
         runPerformanceBenchmark(forceVisualLiquidGlass: true)
     }
 
     // MARK: - 7. Performance Baseline #3: Always-Expand Thinking Torture
 
+    /// 压测七（性能基线 #3）：开启全局“始终展开思考过程”后遍历外观切换快滑，并采集全部思考链展开态下的 3 轮 CPU/内存基准。
     func test07_AlwaysExpandThinkingPerformanceBenchmark() {
         let drawerBtn = app.buttons["nuwa.header.drawerButton"]
         let timeline = app.collectionViews["nuwa.timeline.collectionView"]
@@ -352,11 +366,7 @@ final class StressTests: XCTestCase {
 
         // 1. Enable alwaysExpandThinking and torture 1,200-turn violent scrolling + theme switches.
         openSettings(drawerButton: drawerBtn)
-        let expandToggle = app.switches["nuwa.settings.toggle.alwaysExpandThinking"]
-        if expandToggle.waitForExistence(timeout: 4) && expandToggle.isHittable {
-            expandToggle.tap()
-            assertAppAlive("Enabled alwaysExpandThinking toggle")
-        }
+        setThinkingExpanded(true)
         closeSettingsAndDrawer(drawerButton: drawerBtn)
 
         for themeId in ["dark", "light", "system"] {
@@ -375,15 +385,13 @@ final class StressTests: XCTestCase {
 
         // 3. Restore alwaysExpandThinking OFF.
         openSettings(drawerButton: drawerBtn)
-        if expandToggle.waitForExistence(timeout: 4) && expandToggle.isHittable {
-            expandToggle.tap()
-            assertAppAlive("Restored alwaysExpandThinking toggle")
-        }
+        setThinkingExpanded(false)
         closeSettingsAndDrawer(drawerButton: drawerBtn)
     }
 
     // MARK: - 8. Character Studio, Creation Project, 1v1 IM Multi-Bubble & Bottom-Left Sidebar Bleed Verification
 
+    /// 压测八：校验 50,000 会话侧边栏滚动零左下角穿透（保存截图）、新建角色卡进入 1v1 IM 多气泡流式对话与点击头像回跳编辑器，以及新建创作企划与跨分区检索。
     func test08_CharacterStudioProjectAndSidebarBleedVerification() {
         let drawerBtn = app.buttons["nuwa.header.drawerButton"]
 
@@ -483,6 +491,7 @@ final class StressTests: XCTestCase {
         while stopBtn.exists && Date() < streamDeadline {
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         }
+        XCTAssertFalse(stopBtn.exists, "Character IM reply stream did not finish before the deadline")
         let charShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         charShot.name = "08_CharacterIM_MultiBubbleChat"
         charShot.lifetime = .keepAlways
@@ -536,6 +545,8 @@ final class StressTests: XCTestCase {
         assertAppAlive("Completed Character Studio, Project & Bottom-Left Bleed E2E verification")
     }
 
+    /// 统一执行 3 轮 `XCTClockMetric`、`XCTCPUMetric` 与 `XCTMemoryMetric` 度量闭环（快滑 -> 切 600 轮卷 -> 快滑 -> 切回 1,200 轮卷 -> 开关上下文记忆抽屉）。
+    /// - Parameter forceVisualLiquidGlass: 是否在测试前强制锁定 `visual` 液态玻璃模式并在结束后恢复 `auto`。
     private func runPerformanceBenchmark(forceVisualLiquidGlass: Bool) {
         let drawerBtn = app.buttons["nuwa.header.drawerButton"]
         let timeline = app.collectionViews["nuwa.timeline.collectionView"]
@@ -545,10 +556,7 @@ final class StressTests: XCTestCase {
 
         if forceVisualLiquidGlass {
             openSettings(drawerButton: drawerBtn)
-            let visualBtn = app.buttons["nuwa.settings.visualMode.visual"]
-            if visualBtn.waitForExistence(timeout: 4) && visualBtn.isHittable {
-                visualBtn.tap()
-            }
+            chooseVisualMode("visual")
             closeSettingsAndDrawer(drawerButton: drawerBtn)
         } else {
             // Brief settle before attaching XCTCPUMetric on iOS 18.3 to avoid Apple's MetricMeasurement
@@ -572,39 +580,23 @@ final class StressTests: XCTestCase {
             timeline.swipeUp(velocity: .fast)
             timeline.swipeUp(velocity: .fast)
 
-            // 2. Open 50,000-session drawer & switch to 600-turn mega session #1, then switch back to #0.
-            openDrawerIfNeeded(drawerButton: drawerBtn, context: "benchmark switch #1")
-            let rows = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
-            if rows.element(boundBy: 1).waitForExistence(timeout: 6) && rows.element(boundBy: 1).isHittable {
-                rows.element(boundBy: 1).tap()
-            } else if rows.element(boundBy: 0).exists {
-                rows.element(boundBy: 0).tap()
-            }
-            _ = timeline.waitForExistence(timeout: 8)
+            // A visible timeline alone can still belong to the previous session.
+            self.openBenchmarkSession("第二卷·深海档案馆600轮·150图设定集", drawer: drawerBtn)
             timeline.swipeDown(velocity: .fast)
+            self.openBenchmarkSession("长篇连载《潮汐钟楼》1200轮·500图极限卷", drawer: drawerBtn)
 
-            openDrawerIfNeeded(drawerButton: drawerBtn, context: "benchmark switch #0")
-            if rows.element(boundBy: 0).waitForExistence(timeout: 6) && rows.element(boundBy: 0).isHittable {
-                rows.element(boundBy: 0).tap()
-            }
-            _ = timeline.waitForExistence(timeout: 8)
-
-            // 3. Open & dismiss 12-span Context Memory sheet.
-            if contextBtn.waitForExistence(timeout: 4) && contextBtn.isHittable {
-                contextBtn.tap()
-                let closeBtn = app.buttons["nuwa.contextSheet.closeButton"]
-                if closeBtn.waitForExistence(timeout: 4) {
-                    closeBtn.tap()
-                }
-            }
+            // Include the memory sheet in every iteration, including on a small display.
+            XCTAssertTrue(self.waitForVisibleButton(contextBtn), "Missing context menu after switching back")
+            contextBtn.tap()
+            let closeBtn = self.app.buttons["nuwa.contextSheet.closeButton"]
+            XCTAssertTrue(self.waitForVisibleButton(closeBtn), "Missing context memory sheet")
+            closeBtn.tap()
+            self.assertDismissed(closeBtn, "Context memory sheet stayed open")
         }
 
         if forceVisualLiquidGlass {
             openSettings(drawerButton: drawerBtn)
-            let autoBtn = app.buttons["nuwa.settings.visualMode.auto"]
-            if autoBtn.waitForExistence(timeout: 4) && autoBtn.isHittable {
-                autoBtn.tap()
-            }
+            chooseVisualMode("auto")
             closeSettingsAndDrawer(drawerButton: drawerBtn)
         }
         assertAppAlive("Post performance benchmark (forceVisual=\(forceVisualLiquidGlass))")
@@ -612,6 +604,57 @@ final class StressTests: XCTestCase {
 
     // MARK: - Helpers
 
+    /// 打开侧边栏并点击包含指定标题的置顶基准会话，等待顶部标题与时间线切换就绪。
+    private func openBenchmarkSession(_ title: String, drawer: XCUIElement) {
+        openDrawerIfNeeded(drawerButton: drawer, context: "benchmark session switch")
+        let row = app.buttons.matching(identifier: "nuwa.drawer.sessionRow")
+            .matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+        XCTAssertTrue(benchmarkReady { row.exists && row.isHittable }, "Target pinned session missing")
+        row.tap()
+        let header = app.staticTexts.matching(identifier: "nuwa.header.title")
+            .matching(NSPredicate(format: "label == %@", title)).firstMatch
+        XCTAssertTrue(header.waitForExistence(timeout: 12), "Opened a different session")
+        XCTAssertTrue(app.collectionViews["nuwa.timeline.collectionView"].waitForExistence(timeout: 12))
+    }
+
+    /// 在 8 秒时间窗口内以 100ms 步进轮询给定条件闭包是否就绪。
+    private func benchmarkReady(_ ready: () -> Bool) -> Bool {
+        let end = ProcessInfo.processInfo.systemUptime + 8
+        repeat {
+            if ready() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.10))
+        } while ProcessInfo.processInfo.systemUptime < end
+        return false
+    }
+
+    /// 在设置表单中最多上滑 5 次以将目标控件滚动至屏幕可点击区域。
+    private func revealSetting(_ control: XCUIElement) {
+        for _ in 0..<5 {
+            if control.exists && control.isHittable { return }
+            app.swipeUp()
+        }
+        XCTAssertTrue(waitForVisibleButton(control), "Required benchmark setting unavailable")
+    }
+
+    /// 滚动查找并选中指定的视觉模式按钮（`visual` / `smooth` / `auto`）。
+    private func chooseVisualMode(_ mode: String) {
+        let button = app.buttons["nuwa.settings.visualMode.\(mode)"]
+        revealSetting(button)
+        button.tap()
+        XCTAssertTrue(benchmarkReady { button.exists && button.isSelected }, "Visual mode not selected")
+    }
+
+    /// 切换设置页中的“始终展开思考过程”开关至预期布尔状态。
+    private func setThinkingExpanded(_ enabled: Bool) {
+        let control = app.switches.matching(identifier: "nuwa.settings.toggle.alwaysExpandThinking").firstMatch
+        revealSetting(control)
+        let expected = enabled ? "1" : "0"
+        if (control.value as? String) != expected { control.tap() }
+        XCTAssertTrue(benchmarkReady { control.exists && (control.value as? String) == expected },
+                      "Thinking toggle did not change")
+    }
+
+    /// 确保侧边栏打开并进入设置弹窗。
     private func openSettings(drawerButton: XCUIElement) {
         openDrawerIfNeeded(drawerButton: drawerButton, context: "openSettings")
         let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
@@ -621,26 +664,59 @@ final class StressTests: XCTestCase {
         XCTAssertTrue(closeBtn.waitForExistence(timeout: 6), "Settings sheet failed to open")
     }
 
+    /// 关闭设置弹窗并收起侧边栏抽屉。
     private func closeSettingsAndDrawer(drawerButton: XCUIElement) {
         let closeBtn = app.buttons["nuwa.settings.closeButton"]
-        if closeBtn.waitForExistence(timeout: 3) && closeBtn.isHittable {
-            closeBtn.tap()
-        }
+        XCTAssertTrue(waitForVisibleButton(closeBtn), "Settings close button did not become interactive")
+        closeBtn.tap()
+        assertDismissed(closeBtn, "Settings sheet did not close")
         closeDrawerIfOpen(drawerButton: drawerButton)
     }
 
-    private func selectSettingsDropdown(rowIdentifier: String, optionId: String) {
-        let row = app.buttons[rowIdentifier]
-        guard row.waitForExistence(timeout: 4) else { return }
-        if !row.isHittable { app.swipeUp() }
-        guard row.isHittable else { return }
-        row.tap()
-        let opt = app.buttons["nuwa.settings.dropdown.\(optionId)"]
-        if opt.waitForExistence(timeout: 3) && opt.isHittable {
-            opt.tap()
-        }
+    /// 等待目标无障碍元素在关闭动画完成后彻底从视图树中消失（仅检查 `exists == false` 以避免退场期间查询几何边框引发竞态异常）。
+    private func assertDismissed(_ element: XCUIElement, _ message: String) {
+        // Once dismissal starts, the accessibility element can disappear between
+        // any two queries. Only test existence here, never its frame or hit point.
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 8), .completed, message)
     }
 
+    /// 在 8 秒超时内等待按钮进入屏幕可视边界且处于 `isHittable` 可点击状态。
+    private func waitForVisibleButton(_ element: XCUIElement) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 8
+        repeat {
+            if isOnScreenAndHittable(element) { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return false
+    }
+
+    /// 打开指定设置下拉菜单行并点选给定选项 ID。
+    private func selectSettingsDropdown(rowIdentifier: String, optionId: String) {
+        let row = app.buttons[rowIdentifier]
+        guard row.waitForExistence(timeout: 4) else {
+            XCTFail("Missing settings row \(rowIdentifier)")
+            return
+        }
+        if !row.isHittable { app.swipeUp() }
+        guard row.isHittable else {
+            XCTFail("Settings row \(rowIdentifier) is not hittable")
+            return
+        }
+        row.tap()
+        let opt = app.buttons["nuwa.settings.dropdown.\(optionId)"]
+        guard opt.waitForExistence(timeout: 3) else {
+            XCTFail("Missing settings option \(optionId)")
+            return
+        }
+        guard opt.isHittable else {
+            XCTFail("Settings option \(optionId) is not hittable")
+            return
+        }
+        opt.tap()
+    }
+
+    /// 判断无障碍元素的几何尺寸是否非空（>= 16x16）且完全位于应用窗口屏幕边界之内。
     private func isOnScreenFrame(_ element: XCUIElement) -> Bool {
         guard element.exists else { return false }
         let frame = element.frame
@@ -654,11 +730,13 @@ final class StressTests: XCTestCase {
             && frame.maxY <= bounds.height + 2
     }
 
+    /// 判断元素是否同时处于屏幕几何可视范围内且可响应点击。
     private func isOnScreenAndHittable(_ element: XCUIElement) -> Bool {
         guard isOnScreenFrame(element) else { return false }
         return element.isHittable
     }
 
+    /// 若侧边栏尚未展开则点击顶栏抽屉按钮并等待左下角设置入口就绪。
     private func openDrawerIfNeeded(drawerButton: XCUIElement, context: String) {
         let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
         if isOnScreenAndHittable(settingsBtn) {
@@ -666,28 +744,25 @@ final class StressTests: XCTestCase {
         }
         XCTAssertTrue(drawerButton.waitForExistence(timeout: 8), "Drawer button missing (\(context))")
         drawerButton.tap()
-        _ = settingsBtn.waitForExistence(timeout: 6)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertTrue(waitForVisibleButton(settingsBtn), "Drawer failed to open (\(context))")
     }
 
+    /// 若侧边栏当前处于打开状态则点击抽屉按钮或右侧蒙层将其收起，并确认聊天顶栏恢复可交互。
     private func closeDrawerIfOpen(drawerButton: XCUIElement) {
         let settingsBtn = app.buttons["nuwa.drawer.settingsButton"]
-        guard settingsBtn.waitForExistence(timeout: 2) && isOnScreenFrame(settingsBtn) else { return }
-        if isOnScreenAndHittable(drawerButton) {
-            drawerButton.tap()
-        } else {
-            let rightEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
-            rightEdge.tap()
+        if settingsBtn.waitForExistence(timeout: 3) {
+            if isOnScreenAndHittable(drawerButton) {
+                drawerButton.tap()
+            } else {
+                let rightEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
+                rightEdge.tap()
+            }
         }
-        // Poll pure frame geometry while sliding out so iOS 26 XCTest never throws
-        // "Activation point invalid" on a mid-animation partially clipped button.
-        let deadline = Date().addingTimeInterval(4)
-        while isOnScreenFrame(settingsBtn) && Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
-        }
-        RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+        assertDismissed(settingsBtn, "Drawer remained accessible after dismissal")
+        XCTAssertTrue(waitForVisibleButton(drawerButton), "Chat header did not become interactive after closing the drawer")
     }
 
+    /// 按 `textViews` -> `textFields` -> 通用后代元素的优先序解析底部输入框元素。
     private func composerInputElement() -> XCUIElement {
         let textView = app.textViews["nuwa.composer.input"]
         if textView.exists { return textView }
@@ -696,6 +771,7 @@ final class StressTests: XCTestCase {
         return app.descendants(matching: .any)["nuwa.composer.input"]
     }
 
+    /// 断言宿主应用当前仍稳定运行于前台（`.runningForeground`），未发生内存溢出强杀或崩溃退后台。
     private func assertAppAlive(_ context: String, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(
             app.state,
@@ -706,3 +782,4 @@ final class StressTests: XCTestCase {
         )
     }
 }
+#endif

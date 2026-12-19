@@ -1,7 +1,16 @@
+/**
+ * 模块职责：实现聊天消息时间线的 ArkUI `LazyForEach` 虚拟列表数据源（`NativeMessageList`）与分页窗口区间计算，保障流式回复完成瞬间与向上翻页加载历史时的节点零闪烁复用。
+ * 调用链与依赖：上游由聊天主界面消息滚动列表持有并绑定至 `LazyForEach`；下游仅依赖 `NativeConversation.ets` 的 `NativeConversationMessage`。
+ * 核心约束：
+ * 1. 流式到完结平滑过渡：当同一位置助手消息在生成态（`pending`/`streaming`）与终态（`done`/`stopped`/`error`）之间切换时，原位更新 `@Observed` 的 `NativeMessageRow.message` 而不更换 `row.key`，保留已挂载 `NativeMarkdown` 的渐进分块与 WebView 图表实例。
+ * 2. 向上加载零重建：精确识别头部纯前置插入（`isPurePrepend`）并派发 `DataOperationType.ADD(index: 0)`，避免 `RELOAD` 导致当前视口内的已解码图片与公式闪烁重绘。
+ */
 import { NativeConversationMessage } from './NativeConversation';
 
+/** 消息列表单次分页加载的默认条数。 */
 export const CHAT_PAGE_SIZE = 40;
 
+/** 供 `LazyForEach` 观察追踪的单行消息包装实体（`key` 稳定不变时原位响应式刷新子组件）。 */
 @Observed
 export class NativeMessageRow {
   readonly key: number;
@@ -15,11 +24,13 @@ export class NativeMessageRow {
   }
 }
 
+/** 可见消息路径上的半开分页切片区间 `[start, end)`。 */
 export interface NativeMessageRange {
   start: number;
   end: number;
 }
 
+/** 计算从消息树路径顶部或底部截取至多 `count` 条消息的分页下标区间。 */
 export function nativeMessageRange(total: number, count: number, fromTop: boolean): NativeMessageRange {
   return fromTop ? { start: 0, end: Math.min(total, count) } :
     { start: Math.max(0, total - count), end: total };
@@ -34,6 +45,9 @@ function isSettledReply(message: NativeConversationMessage): boolean {
     (message.status === 'done' || message.status === 'error' || message.status === 'stopped');
 }
 
+/**
+ * 聊天消息虚拟列表 `IDataSource` 实现：将路径切片差异精确映射为尾部 `ADD`、头部 `ADD` 或全量 `RELOAD` 数据集变更通知。
+ */
 export class NativeMessageList implements IDataSource {
   private rows: NativeMessageRow[] = [];
   private listeners: DataChangeListener[] = [];

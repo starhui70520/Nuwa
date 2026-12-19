@@ -1,3 +1,11 @@
+/**
+ * 模块职责：响应式视口断点订阅（移动端 `<768px`、极小方屏手表 `<=340px`）、移动端整页橡皮筋滚动拦截与软键盘弹出时的 `visualViewport` 动态跟随。
+ * 调用链与依赖：被 `App.tsx`、`Sider`、`SessionView`、弹窗等布局组件调用；依赖 `services/nativeBridge.ts` 区分 Android 原生 WebView 与 iOS Safari 键盘视口行为。
+ * 核心约束：
+ * - `MediaQueryList` 监听同时兼容标准 `addEventListener` 与旧版 WebView 的 `addListener`；
+ * - `usePreventPageScroll` 仅拦截单指且祖先链无实际可滚动溢出区域的 `touchmove`，保留内部滚动容器与双指缩放；
+ * - `useMobileViewport` 在 `visualViewport.scale !== 1`（双指放大态）时不改写尺寸，输入框失焦时立即清除内联 `--app-viewport-height/top` 恢复全高布局，且在 Android 原生壳内固定取 `window.innerHeight` 与 `top = 0` 避免与原生 `adjustResize` 双重偏移。
+ */
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react'
 import { isNativeAndroid } from '../services/nativeBridge.js'
 
@@ -13,6 +21,7 @@ const subscribe = (onChange: () => void) => {
   return () => query.removeListener(onChange)
 }
 
+/** 订阅当前视口是否窄于 768px（移动端抽屉与顶栏布局断点）。 */
 export const useIsMobile = () => useSyncExternalStore(subscribe, () => query.matches)
 
 /** 小方屏手表 / 极紧凑视口（宽 <= 340px，不依赖高度避免软键盘弹出误触发） */
@@ -27,6 +36,7 @@ const subscribeCompact = (onChange: () => void) => {
   return () => compactQuery.removeListener(onChange)
 }
 
+/** 订阅当前视口是否为宽度 `<= 340px` 的小方屏手表或极紧凑窗口。 */
 export const useIsCompactWatch = () =>
   useSyncExternalStore(subscribeCompact, () => compactQuery.matches)
 

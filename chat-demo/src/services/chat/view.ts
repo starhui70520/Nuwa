@@ -1,3 +1,19 @@
+/**
+ * @fileoverview 助手回复内容块（`ReplyBlock[]`）到前端渲染视图模型（`ReplyView`）的纯函数派生器。
+ *
+ * 模块职责：
+ * - 将原始协议内容块推导为按时序聚合的思考与工具调用时间线（`steps`）、带 `[citation:N]` 角标标记的回答正文（`answer`）及统一按 URL 去重编号的引用来源表（`sources` / `searchResults`）；
+ * - 兼容结构化 `TextCitation` 与 OpenAI 兼容网关在正文中直接输出的裸 `[1]`、`[2]` 数字角标（自动避开代码块、行内代码、数组下标及 Markdown 链接定义）；
+ * - 计算折叠区总思考秒数（`getTotalThinkingSeconds`）与动态状态标题（`getAreaTitle`）。
+ *
+ * 调用链与依赖：
+ * - 上游：助手消息气泡、思考/搜索折叠步骤面板、引用角标与来源抽屉组件、`../markdown/parse.ts`；
+ * - 下游：`../../i18n/index.js`（`translate`）、`../api/types.js`、`./types.js`。
+ *
+ * 核心约束：
+ * - 全程纯函数只读派生，绝不原地修改 `AssistantMessage.blocks`（原始块及加密签名须保持原样供后续轮次请求回传与归档导出）；
+ * - `isTemplate: true` 的服务端提示文本块由 `describeReply` 单独展示，严禁混入 `steps` 或 `answer`。
+ */
 import { translate } from '../../i18n/index.js'
 import type {
   ServerToolKind,
@@ -13,6 +29,7 @@ import type { AssistantMessage, ThinkingPart } from './types.js'
  * 只做纯计算，不改动内容块（内容块要原样回传）。
  */
 
+/** 去重并从 1 连续编号的可引用网页来源实体。 */
 export type Source = {
   url: string
   title: string
@@ -27,14 +44,18 @@ export type Source = {
   index: number
 }
 
+/** 服务端工具调用步骤的归一化执行状态：进行中、已完成、失败。 */
 export type ToolStatus = 'wip' | 'done' | 'failed'
 
+/** 判断工具类别是否属于边想边搜（深度搜索 / 深度图搜）。 */
 export const isDeepSearchKind = (kind: ServerToolKind) =>
   kind === 'deep_search' || kind === 'deep_image_search'
 
+/** 判断工具类别是否属于以图搜图。 */
 export const isImageSearchKind = (kind: ServerToolKind) =>
   kind === 'image_search' || kind === 'deep_image_search'
 
+/** 网页搜索或图搜时间线步骤。 */
 export type SearchStep = {
   type: 'search'
   /** 该步骤首次调用的 ID，空查询的图搜也有稳定标识 */
@@ -45,6 +66,7 @@ export type SearchStep = {
   status: ToolStatus
 }
 
+/** 打开网页或阅读链接步骤中的单个页面条目。 */
 export type PageItem = {
   id: string
   url: string
@@ -52,22 +74,28 @@ export type PageItem = {
   status: ToolStatus
 }
 
+/** 边想边搜中的批量打开网页步骤。 */
 export type OpenStep = { type: 'open'; pages: PageItem[] }
 
+/** 边想边搜中的页内关键词查找步骤。 */
 export type FindStep = {
   type: 'find'
   patterns: { id: string; pattern: string; status: ToolStatus }[]
 }
 
+/** 进行态的阅读用户链接步骤（完成后隐藏，仅保留底层签名供上下文回传）。 */
 export type ReadLinkStep = { type: 'read_link'; links: PageItem[] }
 
+/** 合并相邻思考块后的深度思考步骤。 */
 export type ThinkingStep = { type: 'thinking'; key: string; blocks: ThinkingPart[] }
 
 /** 工具调用前输出的说明文字 */
 export type PreambleStep = { type: 'text'; key: string; markdown: string }
 
+/** 思考与工具折叠面板中的单步联合类型。 */
 export type Step = SearchStep | OpenStep | FindStep | ReadLinkStep | ThinkingStep | PreambleStep
 
+/** 派生后的单条助手回复完整渲染视图模型。 */
 export type ReplyView = {
   steps: Step[]
   /** 最后一个思考或工具块之后的正文；markdown 里在引用处插入了 [citation:N] */
@@ -78,6 +106,7 @@ export type ReplyView = {
   searchResults: Source[]
 }
 
+/** 从合法 URL 中提取去掉 `www.` 前缀的站点域名，非法 URL 返回空字符串。 */
 export const getSiteName = (url: string) => {
   try {
     return new URL(url).hostname.replace(/^www\./, '')
@@ -348,6 +377,7 @@ const joinTextBlocks = (
   return { markdown, text }
 }
 
+/** 由助手回复消息与当前是否仍在流式接收中，构建供消息气泡直接渲染的 `ReplyView`。 */
 export const buildReplyView = (reply: AssistantMessage, streaming: boolean): ReplyView => {
   const results = new Map<string, WebSearchToolResultBlock | WebFetchToolResultBlock>()
   for (const block of reply.blocks) {
@@ -415,7 +445,8 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
       if (mergedThinking) {
         mergedThinking.blocks.push(block)
       } else if (block.thinking) {
-        flushPreamble()
+        // 仅工具调用前的短暂过渡文本才算 preamble；思考块不触发回退，
+        // 否则思考模式下续写产生的 [Thinking_1, Text_1, Thinking_2, Text_2] 会把已落定的 Text_1 吞进折叠思考区（FL-03）。
         mergedThinking = { type: 'thinking', key: `thinking-${index}`, blocks: [block] }
         steps.push(mergedThinking)
       }

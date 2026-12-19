@@ -42,10 +42,22 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+/**
+ * 模块职责：Nuwa Android 宿主主界面 Activity（继承自 Capacitor {@link BridgeActivity}），
+ * 负责注册原生插件、开启高刷显示与沉浸式全面屏、调优 WebView 渲染及低内存降级策略、接管系统返回键与渲染进程崩溃自愈。
+ * 调用链与依赖：作为 Android Launcher 启动入口承载前端 SPA WebView，注册并联动 {@link DeepSeekMigrationPlugin}
+ * 与 {@link InAppBrowserHelper}；通过 evaluateJavascript 向前端派发 dsapp:native-resume、dsapp:low-memory 事件并调用 __NUWA_HANDLE_BACK__。
+ * 核心约束：
+ * 1. registerPlugin(DeepSeekMigrationPlugin.class) 必须在 super.onCreate 之前调用，否则 Capacitor Bridge 初始化时无法挂载插件；
+ * 2. 低内存（<=4.6GB 物理 RAM）/旧系统/低核数机型关闭 WebView 离屏预光栅化并注入 data-low-webview 属性，降低 GPU 瓦片显存压力；
+ * 3. WebView 渲染进程被系统查杀（onRenderProcessGone）时以 3 秒冷却间隔自动 recreate Activity，防止无限重启风暴；
+ * 4. 文件选择器 onShowFileChooser 清洗未知扩展名为合法 MIME（或 * / *），规避老版本 WebView/Capacitor 数组越界崩溃。
+ */
 public class MainActivity extends BridgeActivity {
     private static final Pattern CHROME_MAJOR_PATTERN = Pattern.compile("Chrome/(\\d+)");
     private static long lastRecreateMs = 0L;
 
+    /** Activity 创建入口：注册 Capacitor 原生桥插件，初始化高刷、全面屏 Insets、WebView 策略、返回键拦截及外链预热器。 */
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(DeepSeekMigrationPlugin.class);
@@ -58,6 +70,7 @@ public class MainActivity extends BridgeActivity {
         InAppBrowserHelper.getInstance().init(getApplicationContext());
     }
 
+    /** 注册系统返回键回调：优先询问前端 window.__NUWA_HANDLE_BACK__() 消化弹窗/抽屉，未消费时退入后台而不销毁页面。 */
     private void setupBackNavigation() {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -79,6 +92,7 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    /** 回到前台时向 WebView 派发 dsapp:native-resume 事件，触发待导入导出包检查、授权令牌同步与流状态恢复。 */
     @Override
     public void onResume() {
         super.onResume();
@@ -90,6 +104,7 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    /** 响应系统内存裁剪通知：向前端派发 dsapp:low-memory 释放内存缓存，并在紧急或后台内存压力下清理 WebView HTTP 磁盘之外的内存缓存。 */
     @Override
     @SuppressWarnings("deprecation")
     public void onTrimMemory(int level) {
@@ -120,6 +135,7 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    /** 同步状态栏、导航栏及根窗口背景色与图标深浅样式，消除切换深色/浅色主题时的白边闪烁。 */
     public void applySystemBarsStyle(boolean dark) {
         Window window = getWindow();
         if (window == null) {
@@ -139,6 +155,7 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    /** 在 AI 流式生成期间动态开关屏幕常亮标志（FLAG_KEEP_SCREEN_ON）并提升 WebView 渲染进程优先级。 */
     public void setStreamKeepAliveUi(boolean active) {
         Window window = getWindow();
         if (window != null) {
@@ -168,6 +185,7 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    /** 在保持当前物理分辨率不变的前提下匹配屏幕支持的最高刷新率模式（如 90Hz/120Hz/144Hz）。 */
     private void enableHighRefreshRate() {
         Window window = getWindow();
         if (window == null) {
@@ -199,6 +217,7 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    /** 兼容 Android 11+ 与旧版 API 获取当前窗口关联的 Display 实例。 */
     @SuppressWarnings("deprecation")
     private Display getActiveDisplay() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -211,6 +230,7 @@ public class MainActivity extends BridgeActivity {
         return wm != null ? wm.getDefaultDisplay() : null;
     }
 
+    /** 配置沉浸式全面屏、刘海屏短边延伸以及过滤系统 IME Insets（交由前端 CSS 视口自行处理软键盘避让）。 */
     @SuppressWarnings("deprecation")
     private void setupEdgeToEdgeAndInsets() {
         Window window = getWindow();
@@ -245,6 +265,7 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    /** 配置 WebView 硬件加速、字号锁定、媒体免手势播放、麦克风权限透传、安全文件选择器及渲染进程崩溃恢复监听。 */
     @SuppressLint("SetJavaScriptEnabled")
     private void configureWebView() {
         if (getBridge() == null || getBridge().getWebView() == null) {
@@ -336,6 +357,7 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    /** 解析当前系统 Android System WebView / Chrome 内核的主版本号，失败时返回 0。 */
     private int getCurrentWebViewMajorVersion(WebView view) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -364,6 +386,7 @@ public class MainActivity extends BridgeActivity {
         return 0;
     }
 
+    /** 判断当前设备是否为 ActivityManager 标记的 Low-RAM 设备或物理总内存不超过约 4GB 的机型。 */
     private boolean isLowRamDevice() {
         try {
             ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
@@ -382,6 +405,7 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    /** 综合内存容量、Android 系统版本、WebView 内核版本与 CPU 核心数判定是否启用低性能档位优化。 */
     private boolean isLowPerformanceDevice(int webViewMajor) {
         if (isLowRamDevice()) {
             return true;

@@ -1,10 +1,19 @@
+/**
+ * 模块职责：React 渲染树顶层异常捕获边界（ErrorBoundary），防止未捕获渲染错误导致整页白屏，并提供一键刷新、返回恢复及附带诊断日志的异常上报入口。
+ * 调用链与依赖：由 `src/main.tsx` 包裹根组件 `App`；捕获异常时调用 `services/errorLog.ts` 的 `recordAppLog` 落盘，用户提交反馈时调用 `submitIssueReport` 上报并返回记录码。
+ * 核心约束：
+ * - 兜底界面完全使用内联样式与 CSS 变量默认值，不依赖外部业务组件库或 i18n Store，确保在状态仓库或样式模块损坏时依然可靠可交互；
+ * - 提交日志期间禁用重复点击，成功后展示唯一 `reportCode` 供开发者排障。
+ */
 import { Component, type ErrorInfo, type ReactNode } from 'react'
 import { recordAppLog, submitIssueReport } from '../services/errorLog.js'
 
+/** 顶层错误边界组件属性。 */
 type ErrorBoundaryProps = {
   children: ReactNode
 }
 
+/** 顶层错误边界内部状态（捕获的错误对象及日志上报表单状态）。 */
 type ErrorBoundaryState = {
   error: Error | null
   showReportForm: boolean
@@ -14,6 +23,9 @@ type ErrorBoundaryState = {
   reportError: string | null
 }
 
+/**
+ * 顶层 React 异常边界类组件：拦截子树渲染期同步抛错并展示自愈与日志上报面板。
+ */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   override state: ErrorBoundaryState = {
     error: null,
@@ -33,6 +45,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     recordAppLog('error', 'ErrorBoundary', error.message || 'React render error', detail)
   }
 
+  /** 提交用户补充说明与自动收集的应用错误日志至诊断服务。 */
   private handleSubmitReport = async () => {
     const { error, description } = this.state
     this.setState({ submitting: true, reportError: null })

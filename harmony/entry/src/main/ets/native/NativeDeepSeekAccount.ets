@@ -1,3 +1,12 @@
+/**
+ * 模块职责：实现 DeepSeek 开放平台原生 OAuth2 + PKCE（S256）账号授权初始化、本地回环重定向校验、授权码换取令牌（`auth_exchange`）、取消授权与远端登出控制器。
+ * 调用链与依赖：
+ * - 上游由账号登录流程与 `NativeOAuthLoopbackServer.ets` / 内嵌授权 WebView 调用；
+ * - 下游依赖 `@kit.CryptoArchitectureKit`（CSPRNG 随机挑战与 SHA-256 摘要）、`@kit.NetworkKit`（`http` 零重定向直连请求）、`@kit.ArkData`（持久化稳定 `deviceId`）与 `@kit.BasicServicesKit`（设备型号读取）。
+ * 核心约束：
+ * 1. PKCE 与回调地址白名单：每次登录生成 32 字节随机 `verifier` 与 `state`；`redirectUri` 严格限定为 `http://127.0.0.1:<1024..65535>/oauth/callback`；服务端返回的 `authorize_url` 强校验为 `https://platform.deepseek.com/dsh/authorize*` 且禁止非 443 端口与内嵌凭据。
+ * 2. 世代号防重入与取消：所有网络请求携带单调递增的 `generation` 并设置 `maxRedirects: 0`；取消登录时立即销毁在途 HTTP 请求并异步发送 `auth_cancel` 作废授权会话。
+ */
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
@@ -9,16 +18,19 @@ const PLATFORM_ORIGIN: string = 'https://platform.deepseek.com';
 const CLIENT_VERSION: string = '0.2.2';
 const DEVICE_PREFERENCES: string = 'nuwa_native_account';
 
+/** PKCE 登录初始化成功后返回的受信任授权页地址及预期本地回环回调 URI。 */
 export interface NativeDeepSeekAuthChallenge {
   authorizeUrl: string;
   redirectUri: string;
 }
 
+/** 换取令牌成功后返回的 DeepSeek 账号凭据与脱敏展示标签（昵称/手机/邮箱）。 */
 export interface NativeDeepSeekAccount {
   token: string;
   label: string;
 }
 
+/** 授权码换取账号令牌阶段失败时抛出的专用异常类型。 */
 export class NativeDeepSeekExchangeError extends Error {
   constructor(message: string) {
     super(message);
@@ -153,7 +165,10 @@ const readQueryParameter = (target: string, name: string): string => {
   return '';
 };
 
-/** Native PKCE account transport. Both the embedded page and browser use the validated authorizeUrl. */
+/**
+ * DeepSeek 原生 PKCE 账号授权状态机与网络传输控制器。
+ * 同时供内嵌授权页与系统浏览器回环监听模式复用，统一执行 `authorizeUrl` 域名强校验与 `state` 防 CSRF 比对。
+ */
 export class NativeDeepSeekAccountController {
   private locale: string = 'zh_CN';
   private verifier: string = '';
@@ -166,6 +181,9 @@ export class NativeDeepSeekAccountController {
   private activeRequest?: http.HttpRequest;
   private context?: common.UIAbilityContext;
 
+  /**
+   * 启动新一轮 PKCE 登录挑战：中止旧流程，生成 `verifier`/`state` 并调用平台 `auth_init` 获取授权 URL。
+   */
   async startLogin(context: common.UIAbilityContext, locale: string, browserCallback?: string): Promise<NativeDeepSeekAuthChallenge> {
     this.cancel();
     if (browserCallback !== undefined) {
@@ -209,7 +227,7 @@ export class NativeDeepSeekAccountController {
     }
   }
 
-  /** Match the callback route before treating it as an authorization response. */
+  /** 校验目标 URL 是否精确匹配当前登录挑战绑定的本地回环回调协议、主机、端口与路径。 */
   isRedirect(target: string): boolean {
     if (!target || !this.redirectUri) {
       return false;
@@ -224,6 +242,7 @@ export class NativeDeepSeekAccountController {
     }
   }
 
+  /** 校验目标回调 URL 的 `state` 参数是否匹配当前挑战，且互斥携带 `code` 或 `error`。 */
   canHandleRedirect(target: string): boolean {
     if (!this.isRedirect(target) || this.exchanging || this.completed || !this.state) return false;
     try {
@@ -234,12 +253,20 @@ export class NativeDeepSeekAccountController {
     }
   }
 
+  /** 判断授权回调 URL 是否携带用户拒绝或平台返回的 `error` 参数。 */
+  isDeclinedRedirect(target: string): boolean {
+    return !!readQueryParameter(target, 'error');
+  }
+
+  /**
+   * 消费已校验的回环重定向 URL，读取持久化设备 ID 并调用 `auth_exchange` 换取 DeepSeek 账号令牌。
+   */
   async handleRedirect(target: string): Promise<NativeDeepSeekAccount | null> {
     if (!this.isRedirect(target) || this.exchanging || this.completed) {
       return null;
     }
     if (!this.canHandleRedirect(target)) throw new Error('授权回调校验失败');
-    if (readQueryParameter(target, 'error')) throw new Error('DeepSeek 授权已取消');
+    if (this.isDeclinedRedirect(target)) throw new Error('DeepSeek 授权已取消');
     const code = readQueryParameter(target, 'code');
     this.exchanging = true;
     const attempt = this.generation;
@@ -278,6 +305,7 @@ export class NativeDeepSeekAccountController {
     }
   }
 
+  /** 取消当前未完成的登录流程，推进世代号使在途响应失效，并最佳努力通知服务端销毁 `authorize_id`。 */
   cancel(): void {
     this.generation++;
     const request = this.activeRequest;
@@ -299,6 +327,7 @@ export class NativeDeepSeekAccountController {
     }
   }
 
+  /** 调用平台远端登出接口吊销给定令牌（忽略网络异常，确保不阻塞本机凭据清理）。 */
   async logout(token: string, locale: string): Promise<void> {
     if (!token) {
       return;

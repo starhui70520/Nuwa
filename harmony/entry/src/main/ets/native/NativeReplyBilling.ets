@@ -1,18 +1,34 @@
-import { NativeConversationMessage, NativeMessageUsage } from './NativeConversation';
+/**
+ * 模块职责：基于北京时间（UTC+8）工作日/节假日高峰与空闲分时费率，计算单条助手回复的本轮预估 Token 成本（区分缓存命中、缓存未命中与输出），并提供矢量硬币图标与明细半模态面板组件。
+ * 调用链与依赖：
+ * - 上游由消息底部用量徽章（调用 `estimateNativeReplyBilling` 并渲染 `NativeCoinsOutlineIcon`）及点击弹出的 `NativeReplyBillingSheet` 调用，流式回复落库前通过 `resolveNativeBillingSource` 记录计费来源；
+ * - 下游依赖 `NativeConversation.ets`、`NativeRequestUsage.ets`、`NativeLocation.ets` 与 `NativeSettings.ets`。
+ * 核心约束：
+ * 1. 历史计费源固化：仅当消息自身持久化的 `billingSource` 明确属于 `rankai`、`rankai-free` 或 `deepseek` 且模型具备已知 DeepSeek 费率档位时才展示预估金额，绝不拿当前切换后的服务商去反推旧消息价格。
+ * 2. 分时计价对齐：北京时间周一至周五（扣除法定节假日，含调休补班日）09:00-12:00 与 14:00-18:00 为 `peak` 高峰费率，其余时段统一按 `off_peak` 半价空闲费率估算。
+ */
+import type { NativeConversationMessage } from './NativeConversation';
+import type { NativeMessageUsage } from './NativeRequestUsage';
 import { NativeLocale } from './NativeLocation';
-import { NativeSettings, RANKAI_MODEL } from './NativeSettings';
+import type { NativeSettings } from './NativeSettings';
 
+/** 北京时间分时计费时段类型：高峰时段（`peak`）或空闲优惠时段（`off_peak`）。 */
 export type NativeBillingPeriod = 'peak' | 'off_peak';
+/** DeepSeek 系列模型计费档位：`flash`（含 chat/reasoner/v4.1-flash）或 `pro`（v4-pro）。 */
 export type NativeBillingTier = 'flash' | 'pro';
+/** 中国法定节假日/调休工作日日历判定结果。 */
 export type NativeCalendarDayType = 'holiday' | 'workday' | null;
+/** 根据北京时间 `YYYY-MM-DD` 键查询是否为法定节假日或调休补班日的外部解析回调。 */
 export type NativeChinaCalendarResolver = (beijingDateKey: string) => NativeCalendarDayType;
 
+/** 每百万 Token 的人民币单价表（输入缓存命中、输入缓存未命中、输出）。 */
 export interface NativeTierPriceRates {
   cacheHit: number;
   cacheMiss: number;
   output: number;
 }
 
+/** 单条助手回复的分项 Token 用量、费率与预估人民币金额计算结果。 */
 export interface NativeBillingEstimate {
   tier: NativeBillingTier;
   period: NativeBillingPeriod;
@@ -30,6 +46,7 @@ export interface NativeBillingEstimate {
 }
 
 export const BILLING_SOURCE_RANKAI: string = 'rankai';
+const BILLING_SOURCE_RANKAI_FREE: string = 'rankai-free';
 export const BILLING_SOURCE_DEEPSEEK: string = 'deepseek';
 
 const CONTEXT_WINDOW_TOKENS: number = 1_000_000;
@@ -42,6 +59,7 @@ const OFF_PEAK_PRO_RATES: NativeTierPriceRates = { cacheHit: 0.15, cacheMiss: 4.
 
 let chinaCalendarResolver: NativeChinaCalendarResolver | null = null;
 
+/** 注入中国法定节假日与调休补班日历解析器（未注入时默认按常规周末判定空闲时段）。 */
 export function setNativeChinaCalendarResolver(resolver: NativeChinaCalendarResolver | null): void {
   chinaCalendarResolver = resolver;
 }
@@ -51,9 +69,7 @@ function pad2(n: number): string {
 }
 
 /**
- * Beijing time (UTC+8):
- * Mon-Fri (excluding China holidays) 09:00-12:00 and 14:00-18:00 -> 'peak';
- * all other times (nights, weekends, China holidays) -> 'off_peak'.
+ * 根据消息时间戳判定其对应的北京时间计费时段：法定工作日（排除节假日、包含调休补班周末）的 09:00-12:00 与 14:00-18:00 为 `'peak'`，其余时段为 `'off_peak'`。
  */
 export function getNativeBillingPeriod(timestampMs: number): NativeBillingPeriod {
   const bjt = new Date(timestampMs + BEIJING_OFFSET_MS);
@@ -78,40 +94,34 @@ export function getNativeBillingPeriod(timestampMs: number): NativeBillingPeriod
   return isPeakHour ? 'peak' : 'off_peak';
 }
 
+function hasKnownDeepSeekPrice(model: string | undefined): boolean {
+  return /^deepseek-(?:(?:v4(?:\.1)?-)?(?:flash|pro)|chat|reasoner)$/.test((model ?? '').trim().toLowerCase());
+}
+
+/** 根据模型标识解析对应的计费档位（`-pro` 模型为 `'pro'`，其余已知模型为 `'flash'`）。 */
 export function resolveNativeBillingTier(model: string | undefined): NativeBillingTier {
-  const normalized = (model ?? '').trim().toLowerCase();
-  return normalized.includes('pro') ? 'pro' : 'flash';
+  return hasKnownDeepSeekPrice(model) && (model ?? '').trim().toLowerCase().endsWith('-pro') ? 'pro' : 'flash';
 }
 
-export function isNativeBillingSupported(
-  settings: NativeSettings,
-  usingRankAIFree: boolean,
-  usingDeepSeekAccount: boolean
-): boolean {
-  if (usingDeepSeekAccount || usingRankAIFree) {
-    return true;
-  }
-  if (settings.protocol === 'gemini') {
-    return false;
-  }
-  const baseUrl = settings.baseUrl.trim().toLowerCase();
-  return baseUrl.length === 0 || baseUrl.includes('deepseek.com');
-}
-
+/** 在发起请求时解析应持久化到助手消息上的计费渠道标识（不支持精确估算的第三方或 Gemini 渠道返回 `undefined`）。 */
 export function resolveNativeBillingSource(
   settings: NativeSettings,
   usingRankAIFree: boolean,
-  usingDeepSeekAccount: boolean
+  usingDeepSeekAccount: boolean,
+  quotaMode?: string
 ): string | undefined {
   if (usingRankAIFree) {
-    return BILLING_SOURCE_RANKAI;
+    return quotaMode === 'unlimited' ? BILLING_SOURCE_RANKAI_FREE : BILLING_SOURCE_RANKAI;
   }
-  if (isNativeBillingSupported(settings, usingRankAIFree, usingDeepSeekAccount)) {
-    return BILLING_SOURCE_DEEPSEEK;
-  }
+  if (usingDeepSeekAccount) return BILLING_SOURCE_DEEPSEEK;
+  if (settings.protocol === 'gemini' || !hasKnownDeepSeekPrice(settings.model)) return undefined;
+  const base = settings.baseUrl.trim().toLowerCase();
+  if (/^https:\/\/api\.rankai\.rankchord\.com(?::443)?(?:\/|$)/.test(base)) return BILLING_SOURCE_RANKAI;
+  if (/^https:\/\/api\.deepseek\.com(?::443)?(?:\/|$)/.test(base)) return BILLING_SOURCE_DEEPSEEK;
   return undefined;
 }
 
+/** 将人民币预估金额格式化为最多 8 位小数并剥离末尾冗余零的字符串。 */
 export function formatBillingCny(amount: number): string {
   if (!Number.isFinite(amount) || amount <= 0) {
     return '0';
@@ -121,6 +131,7 @@ export function formatBillingCny(amount: number): string {
   return trimmed.length === 0 || trimmed === '-0' ? '0' : trimmed;
 }
 
+/** 将百万 Token 单价格式化为剥离尾零的可读字符串。 */
 export function formatBillingUnitPrice(price: number): string {
   if (!Number.isFinite(price) || price === 0) {
     return '0';
@@ -130,6 +141,7 @@ export function formatBillingUnitPrice(price: number): string {
   return trimmed.length === 0 || trimmed === '-0' ? '0' : trimmed;
 }
 
+/** 将非负整数 Token 数量格式化为带千分位逗号（如 `12,345`）的字符串。 */
 export function formatBillingTokenCount(tokens: number): string {
   const safe = Math.max(0, Math.round(tokens));
   const raw = `${safe}`;
@@ -145,6 +157,7 @@ export function formatBillingTokenCount(tokens: number): string {
   return out;
 }
 
+/** 按给定 Token 用量、模型名称、消息时间戳与免费标记计算详细的分项预估账单。 */
 export function calculateNativeReplyBilling(
   usage: NativeMessageUsage,
   model: string | undefined,
@@ -167,7 +180,8 @@ export function calculateNativeReplyBilling(
   const outputCost = (outputTokens / 1_000_000) * rates.output;
   const totalCost = cacheHitCost + cacheMissCost + outputCost;
 
-  const totalContextTokens = cacheHitTokens + cacheMissTokens + outputTokens;
+  const totalContextTokens = (usage.lastRequestInputTokens ?? totalInputTokens) +
+    (usage.lastRequestOutputTokens ?? outputTokens);
   const contextPercent = Math.max(0, Math.min(100, Math.round((totalContextTokens / CONTEXT_WINDOW_TOKENS) * 100)));
 
   return {
@@ -187,32 +201,19 @@ export function calculateNativeReplyBilling(
   };
 }
 
-export function estimateNativeReplyBilling(
-  message: NativeConversationMessage,
-  settings: NativeSettings,
-  usingRankAIFree: boolean,
-  usingDeepSeekAccount: boolean
-): NativeBillingEstimate | null {
-  const usage = message.usage;
-  if (!usage) {
-    return null;
-  }
-  const supported = message.billingSource === BILLING_SOURCE_RANKAI ||
-    message.billingSource === BILLING_SOURCE_DEEPSEEK ||
-    isNativeBillingSupported(settings, usingRankAIFree, usingDeepSeekAccount);
-  if (!supported) {
-    return null;
-  }
-  const isFree = message.billingSource === BILLING_SOURCE_RANKAI;
-  const fallbackModel = usingDeepSeekAccount
-    ? 'deepseek-flash'
-    : (usingRankAIFree ? RANKAI_MODEL : settings.model);
-  const resolvedModel = message.model && message.model.trim().length > 0 ? message.model : fallbackModel;
-  return calculateNativeReplyBilling(usage, resolvedModel, message.createdAt, isFree);
+/** 为历史助手消息生成本轮费用预估快照（仅对记录了受支持 `billingSource` 与 `usage` 的消息生效，否则返回 `null`）。 */
+// Never infer historical prices from the currently selected provider. Older RankAI
+// records did not distinguish an unlimited session from a metered one.
+export function estimateNativeReplyBilling(message: NativeConversationMessage): NativeBillingEstimate | null {
+  if (!message.usage || !hasKnownDeepSeekPrice(message.model)) return null;
+  const isFree = message.billingSource === BILLING_SOURCE_RANKAI_FREE;
+  if (!isFree && message.billingSource !== BILLING_SOURCE_RANKAI &&
+      message.billingSource !== BILLING_SOURCE_DEEPSEEK) return null;
+  return calculateNativeReplyBilling(message.usage, message.model, message.createdAt, isFree);
 }
 
 /**
- * Exact 1:1 vector rendition of `IconCoinsOutline16` (16x16 stacked 3-coin cylinder outline).
+ * 基于 `Canvas` 2D 矢量路径绘制的三枚叠放硬币线框图标组件（1:1 还原 `IconCoinsOutline16`）。
  */
 @Component
 export struct NativeCoinsOutlineIcon {
@@ -291,6 +292,9 @@ const DEFAULT_BILLING_ESTIMATE: NativeBillingEstimate = {
   contextPercent: 0,
 };
 
+/**
+ * 单轮回复预估额度与缓存命中/未命中/输出分项计费明细半模态面板组件。
+ */
 @Component
 export struct NativeReplyBillingSheet {
   @Prop @Watch('drawContextRing') estimate: NativeBillingEstimate = DEFAULT_BILLING_ESTIMATE;
@@ -414,7 +418,7 @@ export struct NativeReplyBillingSheet {
               iconColor: this.dark ? '#F9FAFB' : '#0F1115',
               iconSize: 16,
             })
-            Text(this.isEn() ? 'Reply Cost' : '本轮消耗额度')
+            Text(this.isEn() ? 'Estimated Cost' : '本轮预估额度')
               .fontSize(this.fs(15))
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.native_chat_primary'))
@@ -452,7 +456,7 @@ export struct NativeReplyBillingSheet {
         // 3-section breakdown card
         Column() {
           this.breakdownSection(
-            this.isEn() ? 'Input' : '输入',
+            this.isEn() ? 'Total input' : '累计输入',
             this.isEn() ? 'Cache hit' : '缓存命中',
             `${formatBillingUnitPrice(this.estimate.rates.cacheHit)} ${this.isEn() ? 'CNY / 1M tokens' : '元 / 百万 tokens'}`,
             `${formatBillingTokenCount(this.estimate.cacheHitTokens)} tokens`,
@@ -460,7 +464,7 @@ export struct NativeReplyBillingSheet {
           )
           Divider().color($r('app.color.native_chat_stroke')).strokeWidth(0.75)
           this.breakdownSection(
-            this.isEn() ? 'Input' : '输入',
+            this.isEn() ? 'Total input' : '累计输入',
             this.isEn() ? 'Cache miss' : '缓存未命中',
             `${formatBillingUnitPrice(this.estimate.rates.cacheMiss)} ${this.isEn() ? 'CNY / 1M tokens' : '元 / 百万 tokens'}`,
             `${formatBillingTokenCount(this.estimate.cacheMissTokens)} tokens`,
@@ -468,7 +472,7 @@ export struct NativeReplyBillingSheet {
           )
           Divider().color($r('app.color.native_chat_stroke')).strokeWidth(0.75)
           this.breakdownSection(
-            this.isEn() ? 'Output' : '输出',
+            this.isEn() ? 'Total output' : '累计输出',
             '',
             `${formatBillingUnitPrice(this.estimate.rates.output)} ${this.isEn() ? 'CNY / 1M tokens' : '元 / 百万 tokens'}`,
             `${formatBillingTokenCount(this.estimate.outputTokens)} tokens`,
@@ -492,8 +496,8 @@ export struct NativeReplyBillingSheet {
               this.drawContextRing();
             })
           Text(this.isEn()
-            ? `Context used up to this turn: ${this.estimate.contextPercent}%`
-            : `截止到本轮，上下文已占用 ${this.estimate.contextPercent}%`)
+            ? (this.estimate.totalContextTokens > 0 ? `Last reported main request · ${this.estimate.contextPercent}%` : 'Main request usage unavailable')
+            : (this.estimate.totalContextTokens > 0 ? `最近一次主请求输入及输出占用 ${this.estimate.contextPercent}%` : '主请求未报告用量'))
             .fontSize(this.fs(12))
             .fontColor($r('app.color.native_chat_action'))
         }

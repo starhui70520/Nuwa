@@ -2,14 +2,26 @@ package com.rankchord.nuwa.nativeapp.model
 
 import androidx.compose.runtime.Immutable
 
+/**
+ * 模块职责：助手回复块（[ReplyBlock]）到 UI 展示视图模型（[ReplyPresentation]）的纯函数投影器与行内角标转换器。
+ * 调用链与依赖：被 `TimelineProjection` 与聊天消息气泡组件调用，输入 [ChatMessage]，产出合并后的思考步骤、
+ * 搜索/网页阅读卡片序列、去重信源注册表、带 `[citation:N]` 徽章的 Markdown 文本及纯文本复制稿。
+ * 核心约束：
+ * 1. 纯函数无副作用，不修改底层持久化 [ChatMessage]；角标编号严格按工具调用出现顺序在 `SourceRegistry` 中稳定分配（1-based）。
+ * 2. 行内 `[N]` 角标转换必须跳过围栏代码块（``` / ~~~）、行内反引号代码、标识符下标及 Markdown 链接语法 `[N](...)` / `[N]:`。
+ */
+
+/** 工具调用步骤（联网搜索或网页抓取）的执行状态。 */
 enum class ToolStepStatus { ACTIVE, DONE, FAILED }
 
+/** 网页工具动作分类：打开网页、页内查找关键词或深度阅读链接。 */
 enum class PageAction(val key: String) {
     OPEN("open_page"),
     FIND("find_in_page"),
     READ("read_link");
 }
 
+/** 单个网页操作步骤条目视图模型。 */
 @Immutable
 data class PageStepItem(
     val id: String,
@@ -18,6 +30,9 @@ data class PageStepItem(
     val status: ToolStepStatus,
 )
 
+/**
+ * 思考与工具折叠面板中的有序披露步骤（思考段落、前置引导语、聚合搜索卡片、连续网页阅读列表）。
+ */
 @Immutable
 sealed class ReplyStep {
     abstract val id: String
@@ -54,6 +69,12 @@ sealed class ReplyStep {
     ) : ReplyStep()
 }
 
+/**
+ * 单条助手消息经信源对齐、工具合并与引用角标转义后的只读展示模型。
+ *
+ * @property answer 供 Markdown 渲染器消费的正文（含 `[citation:N]` 内联引用标签）。
+ * @property copyAnswer 供复制与 TTS 朗读消费的纯净正文（已剥离所有 `[citation:N]` 引用角标）。
+ */
 @Immutable
 data class ReplyPresentation(
     val answer: String,
@@ -68,6 +89,9 @@ data class ReplyPresentation(
     val sources: List<WebSearchResultItem> = results,
     val copyAnswer: String = answer,
 ) {
+    /**
+     * 消息内网页信源去重与 1-based 编号注册表；同一 URL 多次出现时自动合并补充缺失的标题、摘要与站点元数据。
+     */
     private class SourceRegistry {
         val list = mutableListOf<WebSearchResultItem>()
         private val indexByUrl = HashMap<String, Int>()
@@ -246,6 +270,10 @@ data class ReplyPresentation(
             return mdOut.toString() to txtOut.toString()
         }
 
+        /**
+         * 将单条 [ChatMessage] 的结构化 `blocks`（或旧版平面 `content`/`reasoning`）编译为 [ReplyPresentation]。
+         * 遇到 `stopReason == "refusal"` 时短路返回无信源与无思考折叠的拒答视图。
+         */
         fun build(message: ChatMessage): ReplyPresentation {
             val refused = message.stopReason == "refusal"
             if (refused) {
@@ -400,7 +428,9 @@ data class ReplyPresentation(
                             hasAnyThinkingSec = true
                         }
                         if (block.text.isNotEmpty()) {
-                            flushPreamble()
+                            // 续写会产出 [Thinking_1, Text_1, Thinking_2, Text_2]：Thinking_2 只是续写段的思考，
+                            // 不能把已落定的 Text_1 回退成思考前置步骤（否则 answer/复制/TTS 丢失前半篇正文）。
+                            // 只有真正位于工具调用之前的过渡文本才在 ServerToolUse 分支里由 flushPreamble() 收编。
                             val last = steps.lastOrNull()
                             if (last is ReplyStep.Thought) {
                                 steps[steps.lastIndex] = last.copy(text = "${last.text}\n${block.text}")

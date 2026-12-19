@@ -1,3 +1,12 @@
+/**
+ * 模块职责：管理应用内脱敏运行诊断日志的环形持久化（`Preferences` 上限 150 条）、设备环境采集及向反馈服务端上报问题报告。
+ * 调用链与依赖：
+ * - 上游由网络层、上传层、迁移层（调用 `recordNativeFeedbackLog` 记录脱敏错误）及 `NativeFeedbackReport.ets`（读取预览与提交报告）调用；
+ * - 下游依赖 `@kit.ArkData`（`preferences`）、`@kit.NetworkKit`（`http`）、`@kit.ArkUI`（`display`）、`@kit.LocalizationKit`（`i18n`）与 `@kit.BasicServicesKit`（`deviceInfo`）。
+ * 核心约束：
+ * 1. 读写双端强制脱敏：所有日志在写入与读取/上报前均经过 `sanitizeLog` 清洗，正则擦除 `sk-*`、`chd_*`、`Bearer`/`Basic` 令牌及各类密钥头，并对 `api.upload` 历史日志强制白名单过滤以彻底剔除文件名与响应原文。
+ * 2. 串行无异常写队列：`recordNativeFeedbackLog` 通过 `logWrites` Promise 链串行刷盘并吞掉底层存储异常，绝不影响主业务链路。
+ */
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { display } from '@kit.ArkUI';
@@ -12,8 +21,10 @@ const LOG_STORE = 'nuwa_native_feedback';
 const LOG_KEY = 'diagnostics_v1';
 const MAX_LOGS = 150;
 
+/** 反馈诊断日志严重级别。 */
 export type NativeFeedbackLogLevel = 'error' | 'warn' | 'info';
 
+/** 单条脱敏后的应用诊断日志记录。 */
 export interface NativeFeedbackLog {
   ts: string;
   level: NativeFeedbackLogLevel;
@@ -22,11 +33,13 @@ export interface NativeFeedbackLog {
   detail?: string;
 }
 
+/** 问题反馈表单的预置中英文分类选项。 */
 export interface NativeFeedbackIssue {
   zh: string;
   en: string;
 }
 
+/** 问题反馈面板展示的标准问题分类列表。 */
 export const NATIVE_FEEDBACK_ISSUES: NativeFeedbackIssue[] = [
   { zh: '页面白屏或闪退', en: 'Blank screen or crash' },
   { zh: '对话报错 / 无法回复', en: 'Chat error or missing reply' },
@@ -37,6 +50,7 @@ export const NATIVE_FEEDBACK_ISSUES: NativeFeedbackIssue[] = [
   { zh: '其他问题', en: 'Other issue' },
 ];
 
+/** UI 层传入的当前应用运行时环境参数。 */
 export interface NativeFeedbackEnvironment {
   appVersion: string;
   locale: NativeLocale;
@@ -46,6 +60,7 @@ export interface NativeFeedbackEnvironment {
   viewportHeight: number;
 }
 
+/** 随反馈报告一并提交的脱敏设备与视口环境快照。 */
 export interface NativeFeedbackDevice {
   appVersion: string;
   platform: string;
@@ -82,6 +97,16 @@ function redactLog(text: string, maxLength: number): string {
 }
 
 function sanitizeLog(log: NativeFeedbackLog): NativeFeedbackLog {
+  // Older builds stored filenames and provider response bodies in upload failures.
+  // Scrub those records at read time too, before any optional report is prepared.
+  if (log.source === 'api.upload') {
+    return {
+      ts: log.ts, level: log.level, source: log.source,
+      message: /^POST \/files -> HTTP [1-5]\d{2}$/.test(log.message) ? log.message : 'POST /files failed',
+      detail: /^(unsupported|rejected|quota|http|transport|format|size|vision|count|unreadable)$/.test(log.detail ?? '') ?
+        log.detail : undefined,
+    };
+  }
   return {
     ts: log.ts,
     level: log.level,
@@ -105,7 +130,9 @@ async function readLogs(store: preferences.Preferences): Promise<NativeFeedbackL
   }
 }
 
-/** Callers provide diagnostics for app operations without chat or account data. */
+/**
+ * 记录一条不含对话正文与账号秘密的应用运行诊断日志（自动脱敏并限制最多保留最近 150 条）。
+ */
 export function recordNativeFeedbackLog(context: common.UIAbilityContext, level: NativeFeedbackLogLevel,
   source: string, message: string, detail?: string): Promise<void> {
   const entry = sanitizeLog({ ts: new Date().toISOString(), level, source, message, detail });
@@ -119,6 +146,7 @@ export function recordNativeFeedbackLog(context: common.UIAbilityContext, level:
   return logWrites;
 }
 
+/** 等待挂起日志写入完成后，读取当前本地保存的全部脱敏诊断日志列表。 */
 export async function getNativeFeedbackLogs(context: common.UIAbilityContext): Promise<NativeFeedbackLog[]> {
   try {
     await logWrites;
@@ -128,6 +156,7 @@ export async function getNativeFeedbackLogs(context: common.UIAbilityContext): P
   }
 }
 
+/** 采集当前设备的操作系统版本、屏幕逻辑分辨率/像素密度、系统语言、时区及接口协议配置快照。 */
 export function collectNativeFeedbackDevice(env: NativeFeedbackEnvironment): NativeFeedbackDevice {
   let screen = 'unknown';
   let language: string = env.locale;
@@ -161,6 +190,9 @@ export function collectNativeFeedbackDevice(env: NativeFeedbackEnvironment): Nat
   };
 }
 
+/**
+ * 将用户填写的问题分类、描述、选填联系方式及可选的设备信息与脱敏日志通过 HTTPS POST 上报，成功后返回服务端分配的追踪记录码。
+ */
 export async function submitNativeFeedback(issueType: string, description: string, contact: string,
   device: NativeFeedbackDevice | undefined, logs: NativeFeedbackLog[], locale: NativeLocale): Promise<string> {
   const english = locale === 'en-US';

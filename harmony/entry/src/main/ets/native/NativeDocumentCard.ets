@@ -1,7 +1,15 @@
+/**
+ * 模块职责：渲染消息气泡与输入栏附件托盘中的固定尺寸文档/附件卡片组件（支持文件类型图标、人类可读体积、上传中转圈及失败重试交互）。
+ * 调用链与依赖：上游由输入栏草稿附件预览区与历史消息附件列表挂载；下游仅依赖 `NativeIconTint.ets` 进行图标着色。
+ * 核心约束：卡片固定尺寸 `240 x 64 vp`，当且仅当处于可重试失败态（`status === 'failed' && retryable`）或已就绪可打开态（`status === 'ready' && openable`）时外层包装为无障碍可点击 `Button`。
+ */
 import { nativeIconTint } from './NativeIconTint';
 
+/** 原生文档附件卡片的标准宽度（vp）。 */
 export const NATIVE_DOCUMENT_CARD_WIDTH = 240;
+/** 原生文档附件卡片的标准高度（vp）。 */
 export const NATIVE_DOCUMENT_CARD_HEIGHT = 64;
+/** 文档卡片生命周期状态：已就绪、上传中、上传失败。 */
 export type NativeDocumentCardStatus = 'ready' | 'uploading' | 'failed';
 
 const IMAGE_EXTENSIONS = ['JPG', 'JPEG', 'PNG', 'GIF', 'WEBP', 'BMP', 'SVG', 'HEIC', 'TIF', 'TIFF'];
@@ -32,6 +40,9 @@ function documentIcon(extension: string): Resource {
   return $r('app.media.native_attachment_other');
 }
 
+/**
+ * 原生文档附件展示卡片组件。
+ */
 @Component
 export struct NativeDocumentCard {
   @Prop name: string = '';

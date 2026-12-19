@@ -26,6 +26,12 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.Job
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,6 +64,19 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
+/**
+ * 模块职责：RankAI 个人账户钱包概览、订阅套餐与激活码兑换、账单流水、调用明细游标分页及模型实时阶梯价格表五大视图模块。
+ *
+ * 状态流与事件调用链：
+ * - 上游调用方：`SettingsSheet` 账户余额子页挂载 [RankAIBalanceSection]，侧边栏点击余额胶囊直达该页。
+ * - 下游依赖：通过 `ChatViewModel.managedAccess.resolve` 按需兑换个人托管 Key，调用 `RankAIBalanceService` 拉取五大 Tab 数据及下载 PDF 对账单。
+ *
+ * 会话隔离与并发核心约束：
+ * - 外层 [RankAIBalanceSection] 以 `(rcUser.id, rcSessionId)` 作为 `key(owner)` 锚点：一旦发生账号切换或重新登录，整棵子树的状态（钱包、流水、在途分页任务及 `RankRequest` 句柄）立即彻底销毁重建，绝不跨账号串数据。
+ * - `LaunchedEffect(activeTab, refresh)` 单飞管控当前标签页网络请求：用户快速切换 Tab 时自动取消上一 Tab 的慢请求并取消在途调用记录“加载更多”任务（`pageJob`）；
+ * - 调用记录分页（`BalanceTab.USAGE`）对返回条目按非空 `id` 去重，并在 `nextCursor == cursor` 时主动断路，防止服务端重复游标引发无限翻页死循环。
+ */
+
 private enum class BalanceTab(val label: String) {
     OVERVIEW("概览"),
     PLANS("套餐"),
@@ -66,8 +85,25 @@ private enum class BalanceTab(val label: String) {
     PRICING("价格"),
 }
 
+/** 绑定当前登录用户与会话 ID 的 RankAI 账户余额与账单管理入口组件。 */
 @Composable
 fun RankAIBalanceSection(
+    viewModel: ChatViewModel,
+    onOpenUrl: (String) -> Unit,
+    onSharePdf: (String, ByteArray) -> Unit,
+    onSavePdf: (String, ByteArray) -> Unit,
+) {
+    val owner by remember(viewModel) {
+        viewModel.uiState.map { it.settings.rcUser?.id to it.settings.rcSessionId }.distinctUntilChanged()
+    }.collectAsState(initial = null)
+    if (owner == null) return
+    key(owner) {
+        AccountBalanceContent(viewModel, onOpenUrl, onSharePdf, onSavePdf)
+    }
+}
+
+@Composable
+private fun AccountBalanceContent(
     viewModel: ChatViewModel,
     onOpenUrl: (String) -> Unit,
     onSharePdf: (String, ByteArray) -> Unit,
@@ -94,51 +130,54 @@ fun RankAIBalanceSection(
     var pdfRange by remember { mutableStateOf(StatementRange.DAYS_30) }
     var exportingPdf by remember { mutableStateOf(false) }
 
-    val keyProvider: suspend (Boolean) -> String = { force ->
-        if (force || viewModel.uiState.value.settings.rcRankaiApiKey.isBlank()) {
-            viewModel.exchangeRankAIManagedKey(force = true)
-        } else {
-            viewModel.uiState.value.settings.rcRankaiApiKey
-        }
-    }
+    val owner = remember(viewModel) { viewModel.accounts.beginRankRequest() }
+    val keyProvider: suspend (Boolean) -> String = { force -> viewModel.managedAccess.resolve(owner, force) }
+    var refresh by remember { mutableStateOf(0) }
+    var pageJob by remember { mutableStateOf<Job?>(null) }
+    var checkingIn by remember { mutableStateOf(false) }
+    var updatingOverage by remember { mutableStateOf(false) }
 
     fun loadTab(tab: BalanceTab) {
-        loading = true
-        errorMsg = null
-        scope.launch {
-            try {
-                when (tab) {
-                    BalanceTab.OVERVIEW -> {
-                        val w = viewModel.balanceService.fetchWallet(keyProvider)
-                        wallet = w
-                        viewModel.updateSettings { it.copy(rcDailyQuotaMode = w.billingMode) }
-                    }
-                    BalanceTab.PLANS -> {
-                        if (wallet == null) wallet = runCatching { viewModel.balanceService.fetchWallet(keyProvider) }.getOrNull()
-                        subscriptions = viewModel.balanceService.fetchSubscriptions(keyProvider)
-                    }
-                    BalanceTab.BILLING -> {
-                        journal = viewModel.balanceService.fetchJournal(keyProvider)
-                    }
-                    BalanceTab.USAGE -> {
-                        val page = viewModel.balanceService.fetchInvocations(null, keyProvider)
-                        invSummary = page.summary
-                        invocations = page.items
-                        invNextCursor = page.nextCursor
-                    }
-                    BalanceTab.PRICING -> {
-                        prices = viewModel.balanceService.fetchModelPrices(keyProvider)
-                    }
-                }
-            } catch (e: Exception) {
-                errorMsg = e.message ?: "加载失败"
-            } finally {
-                loading = false
-            }
-        }
+        if (activeTab == tab) refresh++
     }
 
-    LaunchedEffect(activeTab) { loadTab(activeTab) }
+    // The effect owns a single read. Switching tabs disposes the previous read even if its network call is late.
+    LaunchedEffect(activeTab, refresh) {
+        pageJob?.cancel()
+        pageJob = null
+        val tab = activeTab
+        loading = true
+        errorMsg = null
+        try {
+            when (tab) {
+                BalanceTab.OVERVIEW -> {
+                    val w = viewModel.balanceService.fetchWallet(keyProvider)
+                    if (owner.updateIfActive { it.copy(rcDailyQuotaMode = w.billingMode) }) wallet = w
+                }
+                BalanceTab.PLANS -> {
+                    val w = wallet ?: viewModel.balanceService.fetchWallet(keyProvider)
+                    val plans = viewModel.balanceService.fetchSubscriptions(keyProvider)
+                    owner.settings()
+                    wallet = w
+                    subscriptions = plans
+                }
+                BalanceTab.BILLING -> journal = viewModel.balanceService.fetchJournal(keyProvider)
+                BalanceTab.USAGE -> {
+                    val page = viewModel.balanceService.fetchInvocations(null, keyProvider)
+                    invSummary = page.summary
+                    invocations = page.items
+                    invNextCursor = page.nextCursor
+                }
+                BalanceTab.PRICING -> prices = viewModel.balanceService.fetchModelPrices(keyProvider)
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            errorMsg = e.message ?: "加载失败"
+        } finally {
+            loading = false
+        }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // Segmented 5-tab bar
@@ -264,11 +303,16 @@ fun RankAIBalanceSection(
                                 .heightIn(min = 40.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(Color.White)
-                                .clickable {
+                                .clickable(enabled = !checkingIn) {
+                                    checkingIn = true
                                     scope.launch {
-                                        val ok = viewModel.maybeRunDailyCheckin(forceToast = true)
-                                        if (!ok) viewModel.showToast("今日已领取过签到赠金")
-                                        loadTab(BalanceTab.OVERVIEW)
+                                        try {
+                                            owner.settings()
+                                            viewModel.maybeRunDailyCheckin(forceToast = true)
+                                            loadTab(BalanceTab.OVERVIEW)
+                                        } finally {
+                                            checkingIn = false
+                                        }
                                     }
                                 }
                                 .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -345,7 +389,10 @@ fun RankAIBalanceSection(
                                     scope.launch {
                                         try {
                                             val (name, bytes) = viewModel.balanceService.downloadUsageStatementPdf(pdfRange, keyProvider)
+                                            owner.settings()
                                             onSavePdf(name, bytes)
+                                        } catch (cancel: CancellationException) {
+                                            throw cancel
                                         } catch (e: Exception) {
                                             viewModel.showToast(e.message ?: "导出 PDF 失败")
                                         } finally {
@@ -369,7 +416,10 @@ fun RankAIBalanceSection(
                                     scope.launch {
                                         try {
                                             val (name, bytes) = viewModel.balanceService.downloadUsageStatementPdf(pdfRange, keyProvider)
+                                            owner.settings()
                                             onSharePdf(name, bytes)
+                                        } catch (cancel: CancellationException) {
+                                            throw cancel
                                         } catch (e: Exception) {
                                             viewModel.showToast(e.message ?: "导出 PDF 失败")
                                         } finally {
@@ -425,10 +475,13 @@ fun RankAIBalanceSection(
                                     scope.launch {
                                         try {
                                             val msg = viewModel.balanceService.redeemCode(redeemCode, keyProvider)
+                                owner.settings()
                                             redeemCode = ""
                                             viewModel.showToast(msg)
                                             viewModel.refreshBalance(force = true)
                                             loadTab(BalanceTab.PLANS)
+                                        } catch (cancel: CancellationException) {
+                                            throw cancel
                                         } catch (e: Exception) {
                                             viewModel.showToast(e.message ?: "兑换失败")
                                         } finally {
@@ -460,13 +513,20 @@ fun RankAIBalanceSection(
                     }
                     Switch(
                         checked = wallet?.planAllowOverage == true,
+                        enabled = !updatingOverage,
                         onCheckedChange = { next ->
+                            updatingOverage = true
                             scope.launch {
                                 try {
                                     val updated = viewModel.balanceService.setPlanAllowOverage(next, keyProvider)
+                                    owner.settings()
                                     wallet = wallet?.copy(planAllowOverage = updated)
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
                                 } catch (e: Exception) {
                                     viewModel.showToast(e.message ?: "设置更新失败")
+                                } finally {
+                                    updatingOverage = false
                                 }
                             }
                         },
@@ -624,18 +684,31 @@ fun RankAIBalanceSection(
                                     .fillMaxWidth()
                                     .nuwaPillSurface(palette)
                                     .clickable {
-                                        val c = invNextCursor ?: return@clickable
-                                        scope.launch {
-                                            runCatching { viewModel.balanceService.fetchInvocations(c, keyProvider) }.getOrNull()?.let { page ->
-                                                invocations = invocations + page.items
-                                                invNextCursor = page.nextCursor
+                                        val cursor = invNextCursor ?: return@clickable
+                                        if (pageJob?.isActive == true || loading) return@clickable
+                                        val revision = refresh
+                                        pageJob = scope.launch {
+                                            try {
+                                                val page = viewModel.balanceService.fetchInvocations(cursor, keyProvider)
+                                                owner.settings()
+                                                if (revision == refresh && activeTab == BalanceTab.USAGE && invNextCursor == cursor) {
+                                                    val ids = invocations.mapNotNullTo(hashSetOf()) { it.id.takeIf(String::isNotBlank) }
+                                                    invocations = invocations + page.items.filter { it.id.isBlank() || ids.add(it.id) }
+                                                    invNextCursor = page.nextCursor?.takeUnless { it == cursor }
+                                                }
+                                            } catch (cancel: CancellationException) {
+                                                throw cancel
+                                            } catch (_: Exception) {
+                                                viewModel.showToast("加载账单失败，请重试")
+                                            } finally {
+                                                if (pageJob === coroutineContext[Job]) pageJob = null
                                             }
                                         }
-                                    }
+                                        }
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text("加载更多", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
+                                Text(if (pageJob?.isActive == true) "加载中…" else "加载更多", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
                             }
                         }
                     }

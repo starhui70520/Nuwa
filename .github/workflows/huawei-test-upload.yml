@@ -1,3 +1,16 @@
+# ==============================================================================
+# 工作流职责：构建并签名 HarmonyOS `.app` 应用包，流式上传至华为 AppGallery Connect 测试区并可选自动创建邀请测试版本提审。
+# 触发条件：
+#   - `push`：`main` 分支（仅上传测试包并等待云端解析通过，跳过自动提审）及 `v*` 标签（上传并自动提交邀请测试审核）
+#   - `workflow_dispatch`：支持开关邀请测试提审 (`submit_invite_test`)、上架自检 (`onshelf_self_detect`)、指定测试组 (`test_group`)、测试说明 (`test_desc`)、覆盖 `version_code`，或传入 `submit_version_id` 跳过编译直接提审已有版本
+# 环境与输入 Secrets / Variables（绑定 `huawei-test` GitHub Environment）：
+#   - Variables: `HUAWEI_APP_ID`（必填纯数字）, `HUAWEI_CHINESE_MAINLAND_FLAG`（`0` 或 `1`）, `HUAWEI_TEST_GROUP`
+#   - Secrets: `HUAWEI_RELEASE_P12_BASE64`, `HUAWEI_RELEASE_CER_BASE64`, `HUAWEI_RELEASE_P7B_BASE64`, `HUAWEI_RELEASE_KEYSTORE_PASSWORD`, `HUAWEI_RELEASE_KEY_ALIAS`, `HUAWEI_RELEASE_KEY_PASSWORD`, `HUAWEI_SERVICE_ACCOUNT_JSON`
+# 阶段流程与核心约束：
+#   1. 前置校验全部密钥与环境变量非空合法，缺失时立即在构建前快速失败。
+#   2. 若未指定 `submit_version_id`：派生单调不降的 `versionCode` 与 `buildVersion`，执行 `chat-demo` 类型/Lint 检查与资源暂存，调用 `hvigorw assembleApp` 构建未签名 `.app`，在 `umask 077` 隔离目录中用 `hap-sign-tool.jar` 签名并验签。
+#   3. 调用 `upload-huawei-test-package.mjs` 流式上传 OBS、轮询包解析结果并按策略绑定测试组提审，退出时彻底擦除临时签名包。
+# ==============================================================================
 name: Upload HarmonyOS test package
 
 on:
@@ -8,6 +21,7 @@ on:
       - 'harmony/**'
       - '.github/workflows/huawei-test-upload.yml'
       - '.github/scripts/upload-huawei-test-package.mjs'
+      - '.github/scripts/resolve-release-version.mjs'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -126,8 +140,10 @@ jobs:
           node --input-type=module <<'NODE'
           import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 
+          import { parseJson5, parseVersion } from './.github/scripts/resolve-release-version.mjs'
+
           const appPath = 'harmony/AppScope/app.json5'
-          const appConfig = JSON.parse(readFileSync(appPath, 'utf8'))
+          const appConfig = parseJson5(readFileSync(appPath, 'utf8'))
           const repositoryVersionCode = appConfig.app.versionCode
           const isValidVersionCode = (code) => Number.isInteger(code) && code > 0 && code <= 2147483647
           if (!isValidVersionCode(repositoryVersionCode)) {
@@ -136,7 +152,7 @@ jobs:
 
           const requestedCode = (process.env.REQUESTED_VERSION_CODE ?? '').trim()
           const hasRequestedCode = requestedCode.length > 0
-          const versionCode = hasRequestedCode ? Number(requestedCode) : repositoryVersionCode
+          let versionCode = hasRequestedCode ? Number(requestedCode) : repositoryVersionCode
           if (hasRequestedCode && (!/^[1-9][0-9]{0,9}$/.test(requestedCode) || !isValidVersionCode(versionCode))) {
             throw new Error('version_code must be an integer from 1 to 2147483647.')
           }
@@ -147,6 +163,11 @@ jobs:
           const ref = process.env.GITHUB_REF ?? ''
           if (ref.startsWith('refs/tags/v')) {
             appConfig.app.versionName = ref.slice('refs/tags/v'.length)
+          }
+
+          const parsedTagVersion = parseVersion(appConfig.app.versionName)
+          if (!hasRequestedCode && ref.startsWith('refs/tags/v')) {
+            versionCode = Math.max(repositoryVersionCode, parsedTagVersion.code)
           }
 
           // Distinguish each test build cleanly using buildVersion unless an explicit higher versionCode was supplied.
@@ -165,7 +186,7 @@ jobs:
           appendFileSync(process.env.GITHUB_ENV, `RESOLVED_VERSION_NAME=${appConfig.app.versionName}\n`)
 
           const profilePath = 'harmony/build-profile.json5'
-          const profile = JSON.parse(readFileSync(profilePath, 'utf8'))
+          const profile = parseJson5(readFileSync(profilePath, 'utf8'))
           const product = profile.app.products.find(({ name }) => name === 'default')
           if (!product) throw new Error('Cannot find the default HarmonyOS product')
           delete product.signingConfig
@@ -299,9 +320,13 @@ jobs:
           trap 'rm -f -- "$signed_app"' EXIT
 
           SUBMIT_INVITE="false"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_SUBMIT_INVITE_TEST}" ]]; then
+            if [[ "${INPUT_SUBMIT_INVITE_TEST}" == "true" ]]; then
+              SUBMIT_INVITE="true"
+            fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             SUBMIT_INVITE="true"
-          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_SUBMIT_INVITE_TEST}" != "false" ]]; then
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             SUBMIT_INVITE="true"
           fi
 

@@ -1,488 +1,257 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import fsp from 'node:fs/promises';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import * as Minio from 'minio';
-import type {
-  ArticleItem,
-  IssueReportDetail,
-  IssueReportSummary,
-  PortalManifest,
-  StorageInfo
-} from './types.js';
+/**
+ * 模块职责：Portal 存储层顶层门面服务 `StorageService`，在 `ReleaseStorage` 基础上补齐用户问题与诊断日志（`reports/`）的崩溃安全持久化、脏标记对账恢复、两阶段墓碑删除与总量容量统计。
+ * 调用链与依赖：继承 `ReleaseStorage`，依赖 `storageBackend.ts`、`storageSchemas.ts` 与 `storageLocks.ts`；由 `index.ts` 实例化并注入 `releases.ts`、`articles.ts`、`media.ts`、`downloads.ts` 与 `reports.ts`。
+ * 核心约束：
+ *   1. 权威详情先行与脏状态跨实例传播：单条详情文件 `reports/<CODE>.json`（含 `{ _deleted: true, code }` 墓碑）是唯一提交真相源（Commit Point），`metadata/reports-index.json` 仅为最多 1,000 条的派生摘要视图；写入详情前必先在共享存储落盘 `metadata/reports-state.json`（`dirty: true`），确保任意后续读者或重启实例在 `withReportsLock` 中先完成对账修复再暴露视图。
+ *   2. 容量精确约束：`storedReportCount` 统计全部未物理清理的详情与墓碑总数（不受 1,000 条列表投影截断影响），满额时拒绝新写入（HTTP 503）而绝不静默淘汰用户的历史诊断记录。
+ *   3. 两阶段删除不复活与自动对账回收：`deleteReportDetail` 先将详情原子覆写为两键墓碑并移出索引（若超出 1,000 条窗口存在更早记录则自动回填索引），再尝试物理移除对象；即使物理删除因只读文件系统或瞬态故障抛出 `cleanup-pending`，后续每次获取 `withReportsLock` 时均自动幂等重试待清理墓碑直至 `removing` 清空，释放配额且永不复活。
+ */
+import { randomUUID } from 'node:crypto';
+import type { IssueReportDetail, IssueReportSummary, StorageInfo } from './types.js';
+import { assertMetadata, reportKey, StorageFailure } from './storageBackend.js';
+import { parseReport, parseReportIndex, projectReports, summarizeReport, type ReportRecord } from './storageSchemas.js';
+import { ReleaseStorage } from './releaseStorage.js';
+import { AsyncMutex, LEASE_MS } from './storageLocks.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = process.env.PORTAL_DATA_DIR
-  ? path.resolve(process.env.PORTAL_DATA_DIR)
-  : path.resolve(__dirname, '../data');
-const LOCAL_FILES_DIR = path.join(DATA_DIR, 'files');
-const LOCAL_MANIFEST_PATH = path.join(DATA_DIR, 'releases.json');
-const LOCAL_REPORTS_INDEX_PATH = path.join(DATA_DIR, 'reports-index.json');
-const LOCAL_REPORTS_DIR = path.join(DATA_DIR, 'reports');
-const MINIO_MANIFEST_KEY = 'metadata/releases.json';
-const MINIO_REPORTS_INDEX_KEY = 'metadata/reports-index.json';
-const MAX_REPORT_INDEX_SIZE = 1000;
+/** Portal 综合存储服务：统一承载连接生命周期、版本/文章清单事务及问题日志存储引擎 */
+export class StorageService extends ReleaseStorage {
+  private readonly state = {
+    reports: new AsyncMutex(),
+    reportRemovals: new Set<string>(),
+    reclaimed: new Set<string>(),
+    reportsDirty: false,
+    storedReports: 0
+  };
 
-class AsyncMutex {
-  private tail: Promise<void> = Promise.resolve();
-
-  async run<T>(task: () => Promise<T>): Promise<T> {
-    const previous = this.tail;
-    let release!: () => void;
-    this.tail = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await previous;
-    try {
-      return await task();
-    } finally {
-      release();
-    }
-  }
-}
-
-function loadSeedArticles(): ArticleItem[] {
-  try {
-    const seedPath = path.join(__dirname, 'seedArticles.json');
-    const raw = fs.readFileSync(seedPath, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as ArticleItem[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-const DEFAULT_ARTICLES: ArticleItem[] = loadSeedArticles();
-
-const DEFAULT_MANIFEST: PortalManifest = {
-  releases: [],
-  ios: {
-    status: 'coming_soon',
-    url: '',
-    note: 'iOS 版正在适配中，即将上架 App Store。',
-    updatedAt: new Date().toISOString()
-  },
-  harmony: {
-    status: 'coming_soon',
-    url: '',
-    note: '鸿蒙版正在上架审核中，即将登陆华为应用市场。',
-    updatedAt: new Date().toISOString()
-  },
-  articles: DEFAULT_ARTICLES
-};
-
-export class StorageService {
-  private client: Minio.Client | null = null;
-  private driver: 'minio' | 'local' = 'local';
-  private minioConfigured = false;
-  private minioConnected = false;
-  private initError: string | undefined;
-  private bucket = process.env.MINIO_BUCKET || 'nuwa-releases';
-  private endpoint = process.env.MINIO_ENDPOINT || '';
-  private port = Number(process.env.MINIO_PORT || 9000);
-  private useSSL = process.env.MINIO_USE_SSL === 'true';
-  private publicUrl = (process.env.MINIO_PUBLIC_URL || '').replace(/\/+$/, '');
-  private presignExpiry = Number(process.env.MINIO_PRESIGN_EXPIRY || 3600);
-  private readonly manifestMutex = new AsyncMutex();
-  private readonly reportsMutex = new AsyncMutex();
-
-  private async writeLocalFileAtomic(targetPath: string, payload: string): Promise<void> {
-    await fsp.mkdir(path.dirname(targetPath), { recursive: true });
-    const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fsp.writeFile(tmpPath, payload, 'utf-8');
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      try {
-        await fsp.rename(tmpPath, targetPath);
-        return;
-      } catch (err) {
-        lastError = err;
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
-      }
-    }
-    await fsp.unlink(tmpPath).catch(() => {});
-    throw lastError;
-  }
-
-  withManifestLock<T>(task: () => Promise<T>): Promise<T> {
-    return this.manifestMutex.run(task);
-  }
-
-  withReportsLock<T>(task: () => Promise<T>): Promise<T> {
-    return this.reportsMutex.run(task);
-  }
-
-  async mutateManifest<T>(
-    updater: (manifest: PortalManifest) => Promise<{ result: T; changed?: boolean }> | { result: T; changed?: boolean }
-  ): Promise<T> {
-    return this.manifestMutex.run(async () => {
-      const manifest = await this.readManifest();
-      const { result, changed } = await updater(manifest);
-      if (changed !== false) {
-        await this.writeManifest(manifest);
-      }
-      return result;
-    });
-  }
-
+  /** 初始化底层存储连接、校验或引导版本清单，并对问题日志索引执行一次完整的崩溃恢复对账 */
   async init(): Promise<void> {
-    await fsp.mkdir(LOCAL_FILES_DIR, { recursive: true });
-
-    const requestedDriver = (process.env.STORAGE_DRIVER || 'minio').toLowerCase();
-    const accessKey = process.env.MINIO_ACCESS_KEY || '';
-    const secretKey = process.env.MINIO_SECRET_KEY || '';
-
-    if (requestedDriver === 'minio' && this.endpoint && accessKey && secretKey) {
-      this.minioConfigured = true;
-      try {
-        const client = new Minio.Client({
-          endPoint: this.endpoint,
-          port: this.port,
-          useSSL: this.useSSL,
-          accessKey,
-          secretKey
-        });
-
-        const exists = await client.bucketExists(this.bucket);
-        if (!exists) {
-          await client.makeBucket(this.bucket, 'us-east-1');
-        }
-
-        this.client = client;
-        this.driver = 'minio';
-        this.minioConnected = true;
-        this.initError = undefined;
-        console.log(`[storage] MinIO connected (${this.endpoint}:${this.port}, bucket=${this.bucket})`);
-        await this.reconcileReportsIndex().catch((err) => {
-          console.warn('[storage] reports index reconciliation skipped:', err);
-        });
-        return;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        this.initError = message;
-        this.minioConnected = false;
-        this.driver = 'local';
-        console.warn(`[storage] MinIO unavailable (${message}), falling back to local storage at ${DATA_DIR}`);
-        await this.reconcileReportsIndex().catch(() => {});
-        return;
-      }
+    try {
+      await this.connect();
+      await this.initManifest();
+      await this.reconcileReportsIndex();
+      console.info('[storage] initialized', this.getInfo().driver);
+    } catch (error) {
+      this.initError = error instanceof StorageFailure ? error.reason : 'unavailable';
+      throw new StorageFailure(this.initError);
     }
-
-    this.driver = 'local';
-    console.log(`[storage] Using local storage at ${DATA_DIR}`);
-    await this.reconcileReportsIndex().catch(() => {});
   }
 
-  getInfo(): StorageInfo {
+  /** 汇总存储后端运行信息，并附带当前待物理清理的问题单墓碑计数 */
+  override getInfo(): StorageInfo {
     return {
-      driver: this.driver,
-      minioConfigured: this.minioConfigured,
-      minioConnected: this.minioConnected,
-      endpoint: this.endpoint ? `${this.useSSL ? 'https' : 'http'}://${this.endpoint}:${this.port}` : undefined,
-      bucket: this.minioConfigured ? this.bucket : undefined,
-      error: this.initError
+      ...super.getInfo(),
+      pendingReportCleanup: this.state.reportRemovals.size
     };
   }
 
-  async readManifest(): Promise<PortalManifest> {
-    if (this.driver === 'minio' && this.client) {
-      try {
-        const stream = await this.client.getObject(this.bucket, MINIO_MANIFEST_KEY);
-        const chunks: Buffer[] = [];
-        for await (const chunk of stream) {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        }
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as Partial<PortalManifest>;
-        return {
-          releases: Array.isArray(parsed.releases) ? parsed.releases : [],
-          ios: parsed.ios ?? DEFAULT_MANIFEST.ios,
-          harmony: parsed.harmony ?? DEFAULT_MANIFEST.harmony,
-          articles: Array.isArray(parsed.articles) ? parsed.articles : structuredClone(DEFAULT_ARTICLES)
-        };
-      } catch {
-        return structuredClone(DEFAULT_MANIFEST);
-      }
-    }
-
-    try {
-      const raw = await fsp.readFile(LOCAL_MANIFEST_PATH, 'utf-8');
-      const parsed = JSON.parse(raw) as Partial<PortalManifest>;
-      return {
-        releases: Array.isArray(parsed.releases) ? parsed.releases : [],
-        ios: parsed.ios ?? DEFAULT_MANIFEST.ios,
-        harmony: parsed.harmony ?? DEFAULT_MANIFEST.harmony,
-        articles: Array.isArray(parsed.articles) ? parsed.articles : structuredClone(DEFAULT_ARTICLES)
-      };
-    } catch {
-      return structuredClone(DEFAULT_MANIFEST);
-    }
+  /** 在修改详情与派生索引前先向共享存储写入 `dirty: true` 崩溃恢复标记，确保跨进程接管者能识别未完成事务 */
+  private async markReportsDirty() {
+    this.state.reportsDirty = true;
+    await this.writeJson('metadata/reports-state.json', { dirty: true, revision: randomUUID() });
   }
 
-  async writeManifest(manifest: PortalManifest): Promise<void> {
-    const payload = JSON.stringify(manifest, null, 2);
-    if (this.driver === 'minio' && this.client) {
-      const buf = Buffer.from(payload, 'utf-8');
-      await this.client.putObject(this.bucket, MINIO_MANIFEST_KEY, buf, buf.length, {
-        'Content-Type': 'application/json; charset=utf-8'
-      });
-      return;
-    }
-
-    await this.writeLocalFileAtomic(LOCAL_MANIFEST_PATH, payload);
-  }
-
-  async uploadPackage(objectKey: string, localTempPath: string, contentType: string): Promise<void> {
-    if (this.driver === 'minio' && this.client) {
-      await this.client.fPutObject(this.bucket, objectKey, localTempPath, {
-        'Content-Type': contentType
-      });
-      return;
-    }
-
-    const destPath = this.resolveLocalFilePath(objectKey);
-    await fsp.mkdir(path.dirname(destPath), { recursive: true });
-    await fsp.copyFile(localTempPath, destPath);
-  }
-
-  async deletePackage(objectKey: string): Promise<void> {
-    if (this.driver === 'minio' && this.client) {
-      await this.client.removeObject(this.bucket, objectKey);
-      return;
-    }
-
-    const destPath = this.resolveLocalFilePath(objectKey);
-    if (fs.existsSync(destPath)) {
-      await fsp.unlink(destPath);
-    }
-  }
-
-  shouldProxyDownload(): boolean {
-    if (this.driver !== 'minio' || !this.client) return false;
-    if (this.publicUrl) return false;
-    if (process.env.MINIO_PROXY_DOWNLOAD === 'true') return true;
-    return this.endpoint === '127.0.0.1' || this.endpoint === 'localhost' || this.endpoint === 'minio';
-  }
-
-  async getPackageStream(objectKey: string): Promise<NodeJS.ReadableStream> {
-    if (!this.client) {
-      throw new Error('MinIO client not initialized');
-    }
-    return await this.client.getObject(this.bucket, objectKey);
-  }
-
-  async getDownloadUrl(objectKey: string, fileName: string): Promise<string> {
-    if (this.driver === 'minio' && this.client) {
-      if (this.publicUrl) {
-        return `${this.publicUrl}/${this.bucket}/${objectKey}`;
-      }
-      return await this.client.presignedGetObject(this.bucket, objectKey, this.presignExpiry, {
-        'response-content-disposition': `attachment; filename="${encodeURIComponent(fileName)}"`
-      });
-    }
-
-    return `/api/local-files/${encodeURIComponent(objectKey)}?filename=${encodeURIComponent(fileName)}`;
-  }
-
-  async getMediaStream(objectKey: string): Promise<{ stream: NodeJS.ReadableStream; contentType?: string } | null> {
-    if (this.driver === 'minio' && this.client) {
-      try {
-        const stat = await this.client.statObject(this.bucket, objectKey);
-        const stream = await this.client.getObject(this.bucket, objectKey);
-        return {
-          stream,
-          contentType: stat.metaData?.['content-type'] || 'application/octet-stream'
-        };
-      } catch {
-        return null;
-      }
-    }
-
-    const destPath = this.resolveLocalFilePath(objectKey);
-    if (!fs.existsSync(destPath)) return null;
-    return { stream: fs.createReadStream(destPath) };
-  }
-
-  resolveLocalFilePath(objectKey: string): string {
-    const normalized = path.normalize(objectKey).replace(/^(\.\.(\/|\\|$))+/, '');
-    const full = path.resolve(LOCAL_FILES_DIR, normalized);
-    if (!full.startsWith(LOCAL_FILES_DIR)) {
-      throw new Error('Invalid object key');
-    }
-    return full;
-  }
-
-  private getReportObjectKey(code: string): string {
-    const safe = code.replace(/[^A-Z0-9-]/gi, '').toUpperCase();
-    return `reports/${safe}.json`;
-  }
-
-  private resolveLocalReportPath(code: string): string {
-    const safe = code.replace(/[^A-Z0-9-]/gi, '').toUpperCase();
-    const full = path.resolve(LOCAL_REPORTS_DIR, `${safe}.json`);
-    if (!full.startsWith(LOCAL_REPORTS_DIR)) {
-      throw new Error('Invalid report code');
-    }
-    return full;
-  }
-
-  async readReportsIndex(): Promise<IssueReportSummary[]> {
-    if (this.driver === 'minio' && this.client) {
-      try {
-        const stream = await this.client.getObject(this.bucket, MINIO_REPORTS_INDEX_KEY);
-        const chunks: Buffer[] = [];
-        for await (const chunk of stream) {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        }
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
-        return Array.isArray(parsed) ? (parsed as IssueReportSummary[]) : [];
-      } catch {
-        return [];
-      }
-    }
-
-    try {
-      const raw = await fsp.readFile(LOCAL_REPORTS_INDEX_PATH, 'utf-8');
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as IssueReportSummary[]) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  async writeReportsIndex(items: IssueReportSummary[]): Promise<void> {
-    const payload = JSON.stringify(items, null, 2);
-    if (this.driver === 'minio' && this.client) {
-      const buf = Buffer.from(payload, 'utf-8');
-      await this.client.putObject(this.bucket, MINIO_REPORTS_INDEX_KEY, buf, buf.length, {
-        'Content-Type': 'application/json; charset=utf-8'
-      });
-      return;
-    }
-
-    await this.writeLocalFileAtomic(LOCAL_REPORTS_INDEX_PATH, payload);
-  }
-
-  async writeReportDetail(report: IssueReportDetail): Promise<void> {
-    const payload = JSON.stringify(report, null, 2);
-    if (this.driver === 'minio' && this.client) {
-      const buf = Buffer.from(payload, 'utf-8');
-      await this.client.putObject(this.bucket, this.getReportObjectKey(report.code), buf, buf.length, {
-        'Content-Type': 'application/json; charset=utf-8'
-      });
-      return;
-    }
-
-    await this.writeLocalFileAtomic(this.resolveLocalReportPath(report.code), payload);
-  }
-
-  async readReportDetail(code: string): Promise<IssueReportDetail | null> {
-    if (this.driver === 'minio' && this.client) {
-      try {
-        const stream = await this.client.getObject(this.bucket, this.getReportObjectKey(code));
-        const chunks: Buffer[] = [];
-        for await (const chunk of stream) {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        }
-        return JSON.parse(Buffer.concat(chunks).toString('utf-8')) as IssueReportDetail;
-      } catch {
-        return null;
-      }
-    }
-
-    try {
-      const raw = await fsp.readFile(this.resolveLocalReportPath(code), 'utf-8');
-      return JSON.parse(raw) as IssueReportDetail;
-    } catch {
-      return null;
-    }
-  }
-
-  async deleteReportDetail(code: string): Promise<void> {
-    if (this.driver === 'minio' && this.client) {
-      await this.client.removeObject(this.bucket, this.getReportObjectKey(code)).catch(() => {});
-      return;
-    }
-
-    const filePath = this.resolveLocalReportPath(code);
-    if (fs.existsSync(filePath)) {
-      await fsp.unlink(filePath).catch(() => {});
-    }
-  }
-
-  private async listReportCodes(): Promise<string[]> {
-    const codes: string[] = [];
-    if (this.driver === 'minio' && this.client) {
-      const stream = this.client.listObjectsV2(this.bucket, 'reports/', true);
-      for await (const obj of stream) {
-        const name = typeof obj?.name === 'string' ? obj.name : '';
-        const match = /^reports\/([A-Z0-9-]+)\.json$/i.exec(name);
-        if (match) {
-          codes.push(match[1].toUpperCase());
-        }
-      }
-      return codes;
-    }
-
-    if (!fs.existsSync(LOCAL_REPORTS_DIR)) {
-      return [];
-    }
-    const entries = await fsp.readdir(LOCAL_REPORTS_DIR);
-    for (const name of entries) {
-      const match = /^([A-Z0-9-]+)\.json$/i.exec(name);
-      if (match) {
-        codes.push(match[1].toUpperCase());
-      }
-    }
-    return codes;
-  }
-
-  /** 启动时自动校验并修复 reports-index.json，补回历史上因并发覆盖漏列的详情记录 */
-  async reconcileReportsIndex(): Promise<number> {
-    return this.reportsMutex.run(async () => {
-      const index = await this.readReportsIndex();
-      const existing = new Set(index.map((item) => item.code.toUpperCase()));
-      const allCodes = await this.listReportCodes();
-      const missingCodes = allCodes.filter((code) => !existing.has(code));
-      if (missingCodes.length === 0) {
-        return 0;
-      }
-
-      const recovered: IssueReportSummary[] = [];
-      for (const code of missingCodes) {
-        const detail = await this.readReportDetail(code);
-        if (!detail || !detail.code) continue;
-        recovered.push({
-          code: detail.code,
-          issueType: detail.issueType,
-          description: detail.description,
-          contact: detail.contact,
-          status: detail.status === 'resolved' ? 'resolved' : 'open',
-          adminNote: detail.adminNote,
-          appVersion: detail.appVersion ?? detail.deviceInfo?.appVersion,
-          platform: detail.platform ?? detail.deviceInfo?.platform,
-          logCount: typeof detail.logCount === 'number' ? detail.logCount : Array.isArray(detail.logs) ? detail.logs.length : 0,
-          createdAt: detail.createdAt,
-          updatedAt: detail.updatedAt || detail.createdAt
-        });
-      }
-      if (recovered.length === 0) {
-        return 0;
-      }
-
-      const merged = [...index, ...recovered].sort(
-        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-      );
-      if (merged.length > MAX_REPORT_INDEX_SIZE) {
-        merged.length = MAX_REPORT_INDEX_SIZE;
-      }
-      await this.writeReportsIndex(merged);
-      console.log(`[storage] reconciled ${recovered.length} missing report(s) into reports index`);
-      return recovered.length;
+  /** 在详情与索引均一致落盘后写入 `dirty: false` 检查点，同步持久化当前精确报告总数与待清理墓碑集合 */
+  private async checkpointReports() {
+    if (this.state.reportsDirty) return;
+    await this.writeJson('metadata/reports-state.json', {
+      dirty: false,
+      revision: randomUUID(),
+      stored: this.state.storedReports,
+      removing: [...this.state.reportRemovals]
     });
+  }
+
+  /** 在持有 `reports` 锁后同步远端状态检查点；若发现 `dirty` 状态则全量对账，若存在遗留 `removing` 墓碑则自动幂等重试物理清理并落盘检查点 */
+  private async refreshReportState() {
+    const status = await this.readJson('metadata/reports-state.json') as {
+      stored?: number; removing?: string[]; dirty?: boolean;
+    } | undefined;
+    if (this.state.reportsDirty || status?.dirty !== false) {
+      await this.reconcileLocked();
+      await this.checkpointReports();
+      return;
+    }
+    assertMetadata(Number.isSafeInteger(status.stored) && status.stored! >= 0 && Array.isArray(status.removing));
+    this.state.storedReports = status.stored!;
+    this.state.reportRemovals.clear();
+    for (const code of status.removing) {
+      assertMetadata(typeof code === 'string' && /^[A-Z0-9-]{1,128}$/.test(code));
+      this.state.reportRemovals.add(code);
+    }
+    if (this.state.reportRemovals.size > 0) {
+      for (const code of [...this.state.reportRemovals]) {
+        await this.cleanupReport(code).then(() => {
+          this.state.reclaimed.add(code);
+        }).catch(() => {});
+      }
+      if (this.state.reclaimed.size > 0) {
+        await this.checkpointReports();
+      }
+    }
+  }
+
+  /** 在进程内互斥锁与跨进程/MinIO `reports` 租约锁保护下执行回调，所有读者与写者均先通过 `refreshReportState` 修复中断投影与重试墓碑回收后再访问数据 */
+  withReportsLock<T>(task: () => Promise<T>): Promise<T> {
+    return this.state.reports.run(() => this.guarded('reports', async () => {
+      await this.refreshReportState();
+      return await task();
+    }));
+  }
+
+  /** 返回当前尚未完成物理清理的问题单墓碑记录码列表（须在 `withReportsLock` 内读取） */
+  get pendingReportRemovals(): string[] {
+    return [...this.state.reportRemovals];
+  }
+
+  /** 返回当前占用存储配额的问题单对象总数（含有效详情与尚未完成物理删除的墓碑，须在 `withReportsLock` 内读取） */
+  get storedReportCount(): number {
+    return this.state.storedReports + this.state.reportRemovals.size;
+  }
+
+  /** 读取并校验 `metadata/reports-index.json` 摘要索引列表 */
+  async readReportsIndex(): Promise<IssueReportSummary[]> {
+    return parseReportIndex(await this.readJson('metadata/reports-index.json'));
+  }
+
+  /** 校验并写回问题单摘要索引文件，写成功后清除内存 `reportsDirty` 标记 */
+  async writeReportsIndex(items: IssueReportSummary[]): Promise<void> {
+    this.state.reportsDirty = true;
+    await this.writeJson('metadata/reports-index.json', parseReportIndex(items));
+    this.state.reportsDirty = false;
+  }
+
+  /** 读取并解析单条 `reports/<CODE>.json` 原始记录（正常详情、删除墓碑或 `null`） */
+  private async readRecord(code: string): Promise<ReportRecord | null> {
+    const raw = await this.readJson(reportKey(code));
+    return raw === undefined ? null : parseReport(raw, code);
+  }
+
+  /** 判断指定记录码在底层存储中是否已被占用（含旧于 1,000 条索引窗口的历史详情及待物理清理的墓碑） */
+  async hasReport(code: string): Promise<boolean> {
+    return (await this.readRecord(code)) !== null;
+  }
+
+  /** 读取指定记录码的完整诊断详情（若不存在或已标记为删除墓碑则返回 `null`） */
+  async readReportDetail(code: string): Promise<IssueReportDetail | null> {
+    const item = await this.readRecord(code);
+    return item && !('_deleted' in item) ? item : null;
+  }
+
+  /** 标记脏状态后原子落盘单条问题详情（不允许覆盖已处于 `_deleted` 墓碑状态的记录码），新建时递增 `storedReports` */
+  async writeReportDetail(report: IssueReportDetail): Promise<void> {
+    const detail = parseReport(report, report.code);
+    assertMetadata(!('_deleted' in detail));
+    const prior = await this.readRecord(report.code);
+    assertMetadata(!prior || !('_deleted' in prior));
+    await this.markReportsDirty();
+    await this.writeJson(reportKey(report.code), detail);
+    if (!prior) this.state.storedReports++;
+  }
+
+  /**
+   * 在 `withReportsLock` 保护下提交新建或更新的问题单：
+   * 原子详情写入（`writeReportDetail`）为事务提交点，随后更新派生摘要索引并落盘干净检查点。
+   */
+  async saveReport(report: IssueReportDetail, index: IssueReportSummary[]): Promise<void> {
+    const next = projectReports([summarizeReport(report), ...index.filter((item) => item.code !== report.code)]);
+    await this.writeReportDetail(report);
+    await this.writeReportsIndex(next);
+    await this.checkpointReports();
+  }
+
+  /** 二次核验目标文件确为删除墓碑后执行物理删除并验证已消失；失败时保留 `reportRemovals` 登记并抛 `cleanup-pending` */
+  private async cleanupReport(code: string) {
+    this.state.reportRemovals.add(code);
+    try {
+      const item = await this.readRecord(code);
+      if (item) {
+        assertMetadata('_deleted' in item);
+        await this.removeReportObject(code);
+        assertMetadata(await this.readRecord(code) === null);
+      }
+      this.state.reportRemovals.delete(code);
+    } catch {
+      throw new StorageFailure('cleanup-pending');
+    }
+  }
+
+  /**
+   * 两阶段安全删除指定问题单：
+   * 先将详情文件覆写为持久化 `{ _deleted: true, code }` 墓碑并更新索引（当存在早于 1,000 条窗口的历史记录时自动回填补齐），
+   * 最后尝试物理清理文件并写入检查点，确保崩溃重启后已删记录永不复活。
+   */
+  async deleteReportDetail(code: string): Promise<boolean> {
+    const current = await this.readRecord(code);
+    if (!current) {
+      // 对账已物理回收的墓碑按具体记录码消费一次幂等成功；无关 reports 请求与其它墓碑不得清空该登记。
+      return this.state.reclaimed.delete(code);
+    }
+    const index = await this.readReportsIndex();
+    await this.markReportsDirty();
+    if (!('_deleted' in current)) {
+      await this.writeJson(reportKey(code), { _deleted: true, code });
+      this.state.storedReports--;
+    }
+    this.state.reportRemovals.add(code);
+    const remaining = index.filter((item) => item.code !== code);
+    let nextIndex = remaining;
+    if (remaining.length < index.length && this.state.storedReports > remaining.length) {
+      const indexed = new Set(remaining.map((item) => item.code));
+      const candidates = [...remaining];
+      for (const other of await this.listReportCodes()) {
+        if (other === code || indexed.has(other) || this.state.reportRemovals.has(other)) continue;
+        const record = await this.readRecord(other);
+        if (record && !('_deleted' in record)) {
+          candidates.push(summarizeReport(record));
+        }
+      }
+      nextIndex = projectReports(candidates);
+    }
+    await this.writeReportsIndex(nextIndex);
+    try { await this.cleanupReport(code); } finally { await this.checkpointReports(); }
+    return true;
+  }
+
+  /**
+   * 在持有 `reports` 锁的前提下合并现有索引与 `reports/` 目录下全部详情对象，重算权威摘要索引与容量计数，并尽力回收残留墓碑文件。
+   */
+  private async reconcileLocked(): Promise<number> {
+    this.state.reportsDirty = true;
+    const raw = await this.readJson('metadata/reports-index.json');
+    const previous = raw === undefined ? [] : parseReportIndex(raw);
+    const codes = new Set([...previous.map((item) => item.code), ...await this.listReportCodes()]);
+    const removed: string[] = [];
+    const summaries: IssueReportSummary[] = [];
+    for (const code of codes) {
+      const record = await this.readRecord(code);
+      // Never erase a still-indexed report merely because a list or detail read was incomplete.
+      assertMetadata(record);
+      if ('_deleted' in record) removed.push(code);
+      else summaries.push(summarizeReport(record));
+    }
+    const next = projectReports(summaries);
+    if (raw === undefined || JSON.stringify(previous) !== JSON.stringify(next)) {
+      await this.writeReportsIndex(next);
+    }
+    this.state.reportsDirty = false;
+    this.state.storedReports = summaries.length;
+    this.state.reportRemovals.clear();
+    for (const code of removed) {
+      // A retained marker is safe and retriable, including when the filesystem is still read-only.
+      await this.cleanupReport(code).then(() => {
+        this.state.reclaimed.add(code);
+      }).catch(() => {});
+    }
+    const existing = new Set(previous.map((item) => item.code));
+    return next.filter((item) => !existing.has(item.code)).length;
+  }
+
+  /** 启动期或手动触发的全量问题日志索引对账入口（最长等待 `LEASE_MS + 5_000` 毫秒以接管崩溃前序写者即将过期的远端租约） */
+  async reconcileReportsIndex(): Promise<number> {
+    return this.state.reports.run(() => this.guarded('reports', async () => {
+      const recovered = await this.reconcileLocked();
+      await this.checkpointReports();
+      return recovered;
+    }, false, LEASE_MS + 5_000));
   }
 }

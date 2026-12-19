@@ -1,3 +1,13 @@
+# ==============================================================================
+# 工作流职责：HarmonyOS 单特性性能压力测试基准验证与严格 ArkTS Debug HAP 编译体积巡检。
+# 触发条件：
+#   - `push`：`main` 分支下 `harmony/**` 或本工作流变更（同引用并发自动取消旧运行）
+#   - `workflow_dispatch`：手动触发
+# 阶段流程与核心约束：
+#   1. 安装 OHOS CLI 工具链后显式配置 Node.js 24（确保 `node:zlib` 原生 `crc32` 可用），安装 `chat-demo` 依赖并暂存前端 Markdown 渲染与迁移运行时。
+#   2. 执行 `harmony/scripts/perf-stress-test.mjs` 压测套件，无论成败均上传 `harmony-perf-report.json`（保留 7 天）。
+#   3. 生成离线英文词库、安装 OHPM 依赖并执行严格 ArkTS 编译产出 `.hap`，统计字节/MB 体积写入 `GITHUB_STEP_SUMMARY`。
+# ==============================================================================
 name: HarmonyOS Performance Stress & ArkTS Verification
 
 on:
@@ -30,6 +40,23 @@ jobs:
         with:
           version: 12.6.0
 
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev jq
+
+      - name: Setup HarmonyOS CLI Tools
+        uses: ErBWs/setup-ohos@4dbb63025116eb6165ceac58a4bf47cbdc5ac721 # v2
+        with:
+          version: 26.0.0.821
+          cache: true
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -40,6 +67,7 @@ jobs:
       - name: Install dependencies & stage native Markdown runtimes
         working-directory: chat-demo
         run: |
+          node -e "if (typeof require('node:zlib').crc32 !== 'function') throw new Error('Node.js 22.2+ required')"
           pnpm install --frozen-lockfile
           node ../harmony/scripts/stage-mermaid.mjs
           node ../harmony/scripts/stage-katex.mjs
@@ -58,23 +86,6 @@ jobs:
           path: harmony/harmony-perf-report.json
           retention-days: 7
           if-no-files-found: ignore
-
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev jq
-
-      - name: Setup HarmonyOS CLI Tools
-        uses: ErBWs/setup-ohos@4dbb63025116eb6165ceac58a4bf47cbdc5ac721 # v2
-        with:
-          version: 26.0.0.821
-          cache: true
 
       - name: Verify Strict ArkTS Compilation & Measure HAP Size
         working-directory: harmony

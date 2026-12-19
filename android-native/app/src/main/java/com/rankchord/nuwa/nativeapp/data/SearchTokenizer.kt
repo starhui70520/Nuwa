@@ -3,7 +3,16 @@ package com.rankchord.nuwa.nativeapp.data
 import androidx.compose.runtime.Immutable
 
 /**
- * Search hit returned by [SearchIndexDatabase] for instant drawer display & O(1) jump-to-round.
+ * 模块职责：面向中日韩（CJK）与拉丁/符号混排文本的高性能全文检索分词器、FTS4 安全查询编译器、高亮摘要截取器及零全量反序列化的单消息 JSON 定向提取器。
+ * 调用链与依赖：被 [SearchIndexDatabase]、[KnowledgeDatabase]、[HistorySearch] 与 [HistoryCatalog] 共用。
+ * 核心约束：
+ * 1. 采用“CJK 二元语法（Bigram）+ 归一化小写 ASCII 词/字符对 + 私有区符号词（`\uE000`）+ 跨脚本边界词（`\uE001`）”联合编码，解决 SQLite `simple` 分词器不支持中日韩子串、标点检索与 `第1卷` vs `第1 卷` 跨脚本紧邻区分的问题。
+ * 2. 单文档词项数封顶 8,192（`MAX_TOKENS_PER_DOC`），超限文档自动追加 `OVERFLOW_TERM` 哨兵词，确保超长小说章节尾部文本在最终兜底轮次仍能被精确核验命中，绝不静默漏搜。
+ * 3. `extractMessageTextFromSessionJson` 直接在原始会话 JSON 字符串上按括号深度与转义规则定位目标 `messageId` 的正文与思考块，避免在搜索核验阶段解析整棵多兆字节 JSON DOM 树。
+ */
+
+/**
+ * [SearchIndexDatabase] 返回并经原文精确核验后的单条会话搜索命中模型（支持侧边栏高亮展示与 O(1) 定位目标轮次）。
  */
 @Immutable
 data class SearchHit(
@@ -18,12 +27,14 @@ data class SearchHit(
     val matchedTitle: Boolean,
 )
 
+/** 用户搜索词经全半角/大小写归一化后的子句列表与 FTS4 `MATCH` 布尔表达式。 */
 data class ParsedSearchQuery(
     val normalizedQuery: String,
     val clauses: List<String>,
     val ftsMatchExpr: String,
 )
 
+/** 围绕最早命中子句截取的单行摘要文本及其 `[highlightStart, highlightEnd)` 高亮区间。 */
 data class ExtractedSnippet(
     val text: String,
     val highlightStart: Int,
@@ -31,23 +42,69 @@ data class ExtractedSnippet(
 )
 
 /**
- * Deterministic, zero-regex CJK Bigram + ASCII word tokenizer shared across indexing and querying.
- *
- * Design guarantees for 1M sessions / 10M rounds:
- * - CJK runs emit overlapping 2-grams PLUS the trailing char of each run, so:
- *     - 1-char CJK queries (`林`, `婚`) hit the FTS4 B-tree prefix dictionary (`林*`, `婚*`) with 100% recall.
- *     - 2-char CJK queries (`林辰`, `退婚`) hit exact 1-term posting lists in O(log N).
- *     - 3+ char CJK queries (`林黛玉`) intersect exact 2-gram posting lists in O(log N), followed by
- *       exact substring post-verification on top-K hits (0% false positives).
- * - ASCII / Latin / digits emit normalized lowercase words; queries use prefix matching (`deep*`).
- * - Unique-token deduplication per message cuts FTS4 index storage by ~45-60% with zero recall loss.
+ * 双模式（工坊知识检索 `history=false` / 历史对话精确检索 `history=true`）分词、查询解析与零 DOM 消息文本提取引擎。
  */
 object SearchTokenizer {
-
     private const val MAX_TOKENS_PER_DOC = 8_192
     private const val MAX_BIGRAMS_PER_CLAUSE = 16
-    private const val MAX_CLAUSES = 8
+    private const val MAX_MATCH_TERMS = 32
+    private const val MAX_CLAUSES_FOR_INDEX = 8
+    private const val MAX_ASCII_WORD = 48
 
+    // SQLite FTS4's simple tokenizer treats non-ASCII code points as word material.
+    // Keep symbol terms outside the ASCII/CJK prefix space, so searching for a single
+    // letter does not also retrieve every message containing punctuation.
+    private const val SYMBOL_PREFIX = '\uE000'
+    private const val BOUNDARY_PREFIX = '\uE001'
+
+    // Existing bigrams stop at a change of script. Without these extra terms,
+    // "第1卷" also visits every "第1 卷", and "剧情。" every "剧情继续。".
+    // Raw text verification remains mandatory. Space-separated clauses never join.
+    private fun crossesBoundary(left: Char, right: Char): Boolean {
+        if (left.isWhitespace() || right.isWhitespace() || left.isSurrogate() || right.isSurrogate()) return false
+        if (isCjkChar(left) != isCjkChar(right)) return true
+        return (isAsciiWordChar(left) && left != '_') != (isAsciiWordChar(right) && right != '_')
+    }
+
+    private fun boundaryTerm(left: Char, right: Char) =
+        BOUNDARY_PREFIX + ((left.code.toLong() shl 16) or right.code.toLong()).toString(16)
+
+    /** A literal boundary already requires both endpoints. Expanding the same
+     * one-character prefix (e.g. every number starting in 1) can cost seconds. */
+    internal fun narrowHistoryExpression(expression: String): String {
+        if (BOUNDARY_PREFIX !in expression) return expression
+        val terms = expression.split(' ')
+        val endpoints = HashSet<Char>()
+        for (term in terms) {
+            if (!term.startsWith(BOUNDARY_PREFIX)) continue
+            val pair = term.substring(1).toLongOrNull(16) ?: continue
+            endpoints.add((pair ushr 16).toInt().toChar())
+            endpoints.add(pair.toInt().toChar())
+        }
+        return terms.filterNot { it.length == 2 && it[1] == '*' && it[0] in endpoints }.joinToString(" ")
+    }
+
+    private fun symbolTerm(ch: Char, input: String, position: Int): String? {
+        if (ch.isWhitespace()) return null
+        if (ch.isLowSurrogate() && position > 0 && input[position - 1].isHighSurrogate()) return null
+        val code = if (ch.isHighSurrogate()) Character.codePointAt(input, position) else ch.code
+        return SYMBOL_PREFIX + code.toString(16)
+    }
+
+    /** v1/v2 lacked symbol terms. v3 did not encode cross-script adjacency. */
+    internal fun withoutSymbolTerms(query: ParsedSearchQuery): ParsedSearchQuery? {
+        if (SYMBOL_PREFIX !in query.ftsMatchExpr && BOUNDARY_PREFIX !in query.ftsMatchExpr) return null
+        val words = query.ftsMatchExpr.split(' ').filterNot {
+            it.startsWith(SYMBOL_PREFIX) || it.startsWith(BOUNDARY_PREFIX)
+        }
+        return if (words.isEmpty()) null else query.copy(ftsMatchExpr = words.joinToString(" "))
+    }
+
+    // Longer than an ordinary ASCII token. Verify these documents in a final
+    // pass so a token cap does not silently lose matches in the document tail.
+    internal const val OVERFLOW_TERM = "nuwasearchoverflowtextlimitexceededbeyondthispoint"
+
+    /** 判断字符是否属于 CJK 统一表意文字、扩展 A 区、兼容汉字、日文假名或韩文音节区间。 */
     fun isCjkChar(c: Char): Boolean {
         val code = c.code
         return (code in 0x4E00..0x9FFF) ||
@@ -57,6 +114,7 @@ object SearchTokenizer {
             (code in 0xAC00..0xD7AF)
     }
 
+    /** 将全角 ASCII 符号/字母折算为半角、全角空格折算为普通空格，并将大写英文字母统一转为小写。 */
     fun normalizeChar(c: Char): Char {
         val code = c.code
         val folded = when {
@@ -71,83 +129,106 @@ object SearchTokenizer {
         return (c in 'a'..'z') || (c in '0'..'9') || c == '_'
     }
 
+    /** 对输入字符串执行零冗余分配的归一化折叠（若无待折算字符则直接返回原引用）。 */
     fun normalizeForMatch(input: String): String {
-        if (input.isEmpty()) return ""
-        val sb = StringBuilder(input.length)
-        for (i in 0 until input.length) {
-            sb.append(normalizeChar(input[i]))
+        val first = input.indexOfFirst { normalizeChar(it) != it }
+        if (first < 0) return input
+        return buildString(input.length) {
+            append(input, 0, first)
+            for (i in first until input.length) append(normalizeChar(input[i]))
         }
-        return sb.toString()
     }
 
+    /** 为 [KnowledgeDatabase] 世界书与角色记忆生成兼容既有排序词表的 FTS4 空格分隔词串。 */
+    fun tokenizeForIndex(text: String): String = tokenize(text, history = false)
+
+    /** 为 [SearchIndexDatabase] 历史会话生成含跨脚本边界、符号编码、ASCII 双字符对与超长溢出哨兵的增强 FTS4 词串。 */
+    internal fun tokenizeForHistory(text: String): String = tokenize(text, history = true)
+
     /**
-     * Produces space-separated unique tokens for SQLite FTS4 (`tokenize=simple`).
+     * History also indexes the adjacent pairs and last character of ASCII words.
+     * This adds at most 36^2 + 36 unique terms per document, even for long IDs.
+     * SQLite's simple tokenizer treats underscore as a separator.
      */
-    fun tokenizeForIndex(text: String): String {
+    private fun tokenize(text: String, history: Boolean): String {
         if (text.isBlank()) return ""
         val unique = LinkedHashSet<String>(minOf(256, text.length / 2 + 16))
-        val cjkRun = StringBuilder(32)
-        val asciiRun = StringBuilder(32)
+        val prefix = StringBuilder(MAX_ASCII_WORD)
+        var previousCjk: Char? = null
+        var previousAscii: Char? = null
+        var previous = ' '
+        var overflow = false
+
+        fun add(token: String) {
+            if (unique.size < MAX_TOKENS_PER_DOC) unique.add(token) else overflow = true
+        }
 
         fun flushCjk() {
-            val len = cjkRun.length
-            if (len == 0) return
-            if (len == 1) {
-                if (unique.size < MAX_TOKENS_PER_DOC) {
-                    unique.add(cjkRun.toString())
-                }
-            } else {
-                for (i in 0 until len - 1) {
-                    if (unique.size >= MAX_TOKENS_PER_DOC) break
-                    unique.add("${cjkRun[i]}${cjkRun[i + 1]}")
-                }
-                // Trailing single char ensures 1-char prefix queries (`c*`) have 100% recall even at run end.
-                if (unique.size < MAX_TOKENS_PER_DOC) {
-                    unique.add(cjkRun[len - 1].toString())
-                }
-            }
-            cjkRun.setLength(0)
+            previousCjk?.let { add(it.toString()) }
+            previousCjk = null
         }
 
         fun flushAscii() {
-            val len = asciiRun.length
-            if (len == 0) return
-            if (unique.size < MAX_TOKENS_PER_DOC) {
-                unique.add(if (len <= 48) asciiRun.toString() else asciiRun.substring(0, 48))
-            }
-            asciiRun.setLength(0)
+            if (prefix.isEmpty()) return
+            add(prefix.toString())
+            if (history && prefix.length > 1) previousAscii?.let { add(it.toString()) }
+            prefix.setLength(0)
+            previousAscii = null
         }
 
-        for (i in 0 until text.length) {
-            if (unique.size >= MAX_TOKENS_PER_DOC) break
-            val ch = normalizeChar(text[i])
+        for (position in text.indices) {
+            val raw = text[position]
+            if (unique.size >= MAX_TOKENS_PER_DOC) {
+                overflow = true
+                break
+            }
+            val ch = normalizeChar(raw)
+            if (history && crossesBoundary(previous, ch)) add(boundaryTerm(previous, ch))
+            previous = ch
             when {
                 isCjkChar(ch) -> {
                     flushAscii()
-                    cjkRun.append(ch)
+                    previousCjk?.let { add("$it$ch") }
+                    previousCjk = ch
                 }
-                isAsciiWordChar(ch) -> {
+                isAsciiWordChar(ch) && (!history || ch != '_') -> {
                     flushCjk()
-                    asciiRun.append(ch)
+                    if (history) previousAscii?.let { add("$it$ch") }
+                    previousAscii = ch
+                    if (prefix.length < MAX_ASCII_WORD) prefix.append(ch)
                 }
                 else -> {
                     flushCjk()
                     flushAscii()
+                    if (history) symbolTerm(ch, text, position)?.let(::add)
                 }
             }
         }
         flushCjk()
         flushAscii()
+        if (history && overflow) unique.add(OVERFLOW_TERM)
+        return unique.joinToString(" ")
+    }
 
-        if (unique.isEmpty()) return ""
-        val out = StringBuilder(unique.size * 4)
-        var first = true
-        for (tok in unique) {
-            if (!first) out.append(' ')
-            out.append(tok)
-            first = false
+    /** Reuse postings whose vocabulary is unchanged across tokenizer generations. */
+    internal fun historyHash(text: String): Long {
+        val hash = stableHash64(text)
+        val changed = hash xor 0x764E5541574F5244L
+        var hasPairs = text.length >= MAX_TOKENS_PER_DOC
+        var ascii = false
+        var symbol = false
+        var previous = ' '
+        for (raw in text) {
+            val ch = normalizeChar(raw)
+            if (crossesBoundary(previous, ch)) return hash xor 0x5041495256495834L
+            val current = isAsciiWordChar(ch) && ch != '_'
+            if (!current && !isCjkChar(ch) && !ch.isWhitespace()) symbol = true
+            if (current && ascii) hasPairs = true
+            ascii = current
+            previous = ch
         }
-        return out.toString()
+        if (symbol) return hash xor 0x53594D424F4C5633L
+        return if (hasPairs) changed else hash
     }
 
     /**
@@ -160,7 +241,6 @@ object SearchTokenizer {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-            .take(MAX_CLAUSES)
         if (clauses.isEmpty()) return null
 
         val ftsTerms = LinkedHashSet<String>()
@@ -193,21 +273,25 @@ object SearchTokenizer {
             asciiRun.setLength(0)
         }
 
-        for (clause in clauses) {
+        for (clause in clauses.take(MAX_CLAUSES_FOR_INDEX)) {
+            if (ftsTerms.size >= MAX_MATCH_TERMS) break
             for (i in 0 until clause.length) {
+                if (ftsTerms.size >= MAX_MATCH_TERMS) break
                 val ch = clause[i]
+                if (i > 0 && crossesBoundary(clause[i - 1], ch)) ftsTerms.add(boundaryTerm(clause[i - 1], ch))
                 when {
                     isCjkChar(ch) -> {
                         flushQueryAscii()
                         cjkRun.append(ch)
                     }
-                    isAsciiWordChar(ch) -> {
+                    isAsciiWordChar(ch) && ch != '_' -> {
                         flushQueryCjk()
                         asciiRun.append(ch)
                     }
                     else -> {
                         flushQueryCjk()
                         flushQueryAscii()
+                        symbolTerm(ch, clause, i)?.let(ftsTerms::add)
                     }
                 }
             }
@@ -215,12 +299,31 @@ object SearchTokenizer {
             flushQueryAscii()
         }
 
-        val expr = ftsTerms.joinToString(" ")
+        val expr = ftsTerms.take(MAX_MATCH_TERMS).joinToString(" ")
         return ParsedSearchQuery(
             normalizedQuery = norm,
             clauses = clauses,
             ftsMatchExpr = expr,
         )
+    }
+
+    /** Keep the fast word-prefix pass, then use character pairs for infix matches. */
+    internal fun infixExpression(parsed: ParsedSearchQuery): String? {
+        val terms = LinkedHashSet<String>()
+        var hasLongWord = false
+        for (term in parsed.ftsMatchExpr.split(' ')) {
+            if (terms.size >= MAX_MATCH_TERMS) break
+            if (term.length >= 4 && term.endsWith('*') && isAsciiWordChar(term.first())) {
+                hasLongWord = true
+                for (i in 0 until term.length - 2) {
+                    if (terms.size >= MAX_MATCH_TERMS) break
+                    terms.add(term.substring(i, i + 2))
+                }
+            } else {
+                terms.add(term)
+            }
+        }
+        return if (hasLongWord) terms.joinToString(" ") else null
     }
 
     /**
@@ -295,57 +398,160 @@ object SearchTokenizer {
     }
 
     /**
-     * Fast zero-JSONArray message text extractor for mega-novels (e.g., 5MB / 1,500-round payload JSON).
-     * Locates `"id":"<messageId>"` via native string intrinsic and parses only that single message's
-     * `"content"` and `"reasoning"` fields (< 0.3ms, zero full-session decode!).
+     * 在不反序列化整份会话 JSON 的前提下，扫描并定位指定 [messageId] 对应的消息对象，提取其可见回答与思考文本。
      */
     fun extractMessageTextFromSessionJson(rawJson: String, messageId: String): String? {
         if (rawJson.isEmpty() || messageId.isEmpty()) return null
         val needle = "\"id\":\"$messageId\""
         var searchFrom = 0
+        var legacy = false
         while (searchFrom < rawJson.length) {
-            var idPos = rawJson.indexOf(needle, startIndex = searchFrom)
+            val idPos = rawJson.indexOf(if (legacy) "\"id\"" else needle, startIndex = searchFrom)
             if (idPos < 0) {
-                if (searchFrom > 0) return null
-                // Fallback in case pretty-printed spacing exists around ':'
-                val alt = "\"$messageId\""
-                idPos = rawJson.indexOf(alt)
-                if (idPos < 0) return null
-                searchFrom = rawJson.length
-            } else {
-                searchFrom = idPos + needle.length
+                if (legacy || searchFrom != 0) return null
+                legacy = true
+                continue
             }
+            searchFrom = idPos + if (legacy) 4 else needle.length
             if (idPos == 0 || isEscapedQuote(rawJson, idPos)) continue
-            // Start backward scan strictly BEFORE the opening quote of `"id"` so `inString` begins false.
+            if (legacy) {
+                var value = idPos + 4
+                while (value < rawJson.length && rawJson[value].isWhitespace()) value++
+                if (rawJson.getOrNull(value++) != ':') continue
+                while (value < rawJson.length && rawJson[value].isWhitespace()) value++
+                if (rawJson.getOrNull(value) != '"') continue
+                val end = findJsonStringEnd(rawJson, value, rawJson.length) ?: return null
+                if (unescapeJsonString(rawJson, value + 1, end) != messageId) continue
+            }
             val objStart = findEnclosingObjectStart(rawJson, idPos - 1) ?: continue
             val objEnd = findEnclosingObjectEnd(rawJson, objStart) ?: continue
             val role = extractJsonStringField(rawJson, objStart, objEnd, "role")
             if (role != "user" && role != "assistant") continue
+            if (extractJsonStringField(rawJson, objStart, objEnd, "id") != messageId) continue
 
             val content = extractJsonStringField(rawJson, objStart, objEnd, "content")
             val reasoning = extractJsonStringField(rawJson, objStart, objEnd, "reasoning")
-            val blockTexts = extractMessageBlockTexts(rawJson, objStart, objEnd)
+            val (answers, thoughts) = extractMessageBlockTexts(rawJson, objStart, objEnd)
 
-            val sb = StringBuilder()
-            if (!content.isNullOrEmpty()) sb.append(content)
-            for (bt in blockTexts.first) {
-                if (bt.isNotEmpty()) {
-                    if (sb.isNotEmpty()) sb.append('\n')
-                    sb.append(bt)
+            // Adjacent answer blocks form a single displayed string. Thinking
+            // blocks are separated by newlines in ChatMessage.fullThinkingContent.
+            val answer = if (role == "assistant" && answers.isNotEmpty()) answers.joinToString("") else content.orEmpty()
+            val thinking = if (role == "assistant" && thoughts.isNotEmpty()) thoughts.joinToString("\n") else reasoning.orEmpty()
+            return when {
+                answer.isEmpty() -> thinking.takeIf { it.isNotEmpty() }
+                thinking.isEmpty() -> answer
+                else -> "$answer\n$thinking"
+            }
+        }
+        return null
+    }
+
+    /** 原始会话 JSON 消息树中的单节点链接信息（仅用于零 DOM 计算当前可见分支）。 */
+    private data class MessageTreeLink(
+        val id: String,
+        val parentId: String?,
+        val selectedChildId: String?,
+    )
+
+    /**
+     * 在不解码整棵多兆字节 JSON 树的前提下，仅扫描消息树指针并计算当前可见分支的消息 ID 集合
+     * （与 [com.rankchord.nuwa.nativeapp.model.ChatSession.visibleMessages] 同语义：`rootMessageId -> selectedChildId`，
+     * 缺失时回退到最后一个子节点；旧版线性无链接消息全部可见）。
+     *
+     * 供 `>1 MiB` 队列态命中核验丢弃已切换隐藏分支的 FTS 命中，避免返回点击无反应的幽灵结果（FL-09）。
+     * 返回 `null` 表示原始 JSON 中不存在可解析的非空 `messages` 数组。
+     */
+    fun visibleMessageIdsFromSessionJson(rawJson: String): Set<String>? {
+        if (rawJson.isEmpty()) return null
+        var rootStart = 0
+        while (rootStart < rawJson.length && rawJson[rootStart].isWhitespace()) rootStart += 1
+        if (rootStart >= rawJson.length || rawJson[rootStart] != '{') return null
+        val rootEnd = findEnclosingObjectEnd(rawJson, rootStart) ?: return null
+        val rootMessageId = extractJsonStringField(rawJson, rootStart, rootEnd, "rootMessageId")
+        val arrayStart = findTopLevelArrayStart(rawJson, rootStart, rootEnd, "messages") ?: return null
+        val records = ArrayList<MessageTreeLink>()
+        var pos = arrayStart + 1
+        while (pos < rootEnd) {
+            val c = rawJson[pos]
+            if (c == ']') break
+            if (c == '{') {
+                val objEnd = findEnclosingObjectEnd(rawJson, pos) ?: break
+                val id = extractJsonStringField(rawJson, pos, objEnd, "id")
+                if (!id.isNullOrBlank()) {
+                    records.add(
+                        MessageTreeLink(
+                            id = id,
+                            parentId = extractJsonStringField(rawJson, pos, objEnd, "parentId"),
+                            selectedChildId = extractJsonStringField(rawJson, pos, objEnd, "selectedChildId"),
+                        )
+                    )
                 }
+                pos = objEnd
+                continue
             }
-            if (!reasoning.isNullOrEmpty()) {
-                if (sb.isNotEmpty()) sb.append('\n')
-                sb.append(reasoning)
+            if (c == '"') {
+                val sEnd = findJsonStringEnd(rawJson, pos, rootEnd) ?: break
+                pos = sEnd + 1
+                continue
             }
-            for (tt in blockTexts.second) {
-                if (tt.isNotEmpty()) {
-                    if (sb.isNotEmpty()) sb.append('\n')
-                    sb.append(tt)
+            pos += 1
+        }
+        if (records.isEmpty()) return null
+        return visibleMessageIds(records, rootMessageId)
+    }
+
+    /** 按 `ChatMessage.normalizedTree()` / `ChatSession.visibleMessages()` 的规则从轻量树指针中解析可见分支 ID。 */
+    private fun visibleMessageIds(records: List<MessageTreeLink>, rootMessageId: String?): Set<String> {
+        val byId = LinkedHashMap<String, MessageTreeLink>(records.size * 2)
+        for (r in records) if (r.id !in byId) byId[r.id] = r
+        if (byId.isEmpty()) return emptySet()
+        val hasAnyLinks = records.any { it.parentId != null || it.selectedChildId != null }
+        if (rootMessageId == null && !hasAnyLinks) return byId.keys.toSet()
+        val repairedRoot = records.firstOrNull { it.parentId == null || it.parentId !in byId }?.id ?: records.first().id
+        val root = rootMessageId?.takeIf { it in byId } ?: repairedRoot
+        val lastChildByParent = HashMap<String, String>(byId.size * 2)
+        for ((id, msg) in byId) {
+            val parent = msg.parentId
+            if (parent != null) lastChildByParent[parent] = id
+        }
+        val out = LinkedHashSet<String>()
+        var cursor: String? = root
+        while (cursor != null) {
+            val msg = byId.remove(cursor) ?: break
+            out.add(msg.id)
+            val nextId = msg.selectedChildId
+            cursor = if (nextId != null && nextId in byId) nextId else lastChildByParent[msg.id]?.takeIf { it in byId }
+        }
+        return if (out.isEmpty()) records.map { it.id }.toCollection(LinkedHashSet()) else out
+    }
+
+    /** 仅定位顶层对象 [objStart, objEnd) 中指定字段对应的数组起始下标 `[`。 */
+    private fun findTopLevelArrayStart(json: String, objStart: Int, objEnd: Int, fieldName: String): Int? {
+        var i = objStart + 1
+        var depth = 0
+        while (i < objEnd) {
+            val c = json[i]
+            if (c == '"') {
+                val keyEnd = findJsonStringEnd(json, i, objEnd) ?: return null
+                if (depth == 0) {
+                    val keyMatches = (keyEnd - i - 1) == fieldName.length &&
+                        json.regionMatches(i + 1, fieldName, 0, fieldName.length)
+                    var j = keyEnd + 1
+                    while (j < objEnd && json[j].isWhitespace()) j += 1
+                    if (j < objEnd && json[j] == ':') {
+                        j += 1
+                        while (j < objEnd && json[j].isWhitespace()) j += 1
+                        if (keyMatches && j < objEnd && json[j] == '[') return j
+                    }
                 }
+                i = keyEnd + 1
+                continue
             }
-            if (sb.isEmpty()) return null
-            return sb.toString()
+            when (c) {
+                '{', '[' -> depth += 1
+                '}', ']' -> if (depth > 0) depth -= 1
+            }
+            i += 1
         }
         return null
     }

@@ -1,3 +1,16 @@
+/**
+ * @file Modal.tsx
+ * @description 通用模态对话框与全局弹窗返回栈协调器（模块职责：提供居中遮罩对话框渲染，并维护全局 LIFO 弹窗栈以统一协调键盘 Esc 与移动端物理返回键/侧滑返回事件）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`SettingsDialog`、`ExportActionModal`、`AppUpdateModal`、`MigrationPromptModal`、`ReplyBillingModal`、`ContextStatus` 详情弹窗，以及通过 `registerModalBackHandler` 接入的 `ImagePreviewModal`、通过 `handleTopModalBack` 消费栈顶的 Capacitor 返回键桥接层。
+ * - 下游依赖：`createPortal`、`IconButton`、`useTranslate` 及 `Modal.module.css`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 多层弹窗叠放时，`openModals` 栈确保 `Escape` 键与 `handleTopModalBack()` 仅消费最顶层（最后打开）的弹窗或自定义子页面返回回调 `onBack`。
+ * - 遮罩点击采用 `onMouseDown` 且严格校验 `event.target === event.currentTarget`，防止用户在表单内按下鼠标拖出卡片外松开时误关闭弹窗。
+ * - 通过 `useId()` 关联标题 `aria-labelledby`（隐藏头部时降级为字符串标题 `aria-label`），并声明 `role="dialog"` 与 `aria-modal="true"`。
+ */
 import clsx from 'clsx'
 import { useEffect, useId, useRef, type CSSProperties, type ReactNode, type Ref } from 'react'
 import { createPortal } from 'react-dom'

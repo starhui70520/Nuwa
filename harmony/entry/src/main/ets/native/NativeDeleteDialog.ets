@@ -1,7 +1,14 @@
+/**
+ * 模块职责：提供单条删除、批量删除与清空全部对话三种模式合一的二次确认自定义弹窗组件。
+ * 调用链与依赖：上游由侧边栏会话管理或数据设置页（触发删除所有对话）通过 `CustomDialogController` 挂载；下游仅依赖 `NativeLocation.ets` 的 `NativeLocale`。
+ * 核心约束：默认将键盘/无障碍初始焦点置于“取消”按钮（`defaultFocus(true)`）以防误触不可逆删除；当 `model.busy === true` 时禁用取消与确认按钮并展示“删除中...”反馈。
+ */
 import { NativeLocale } from './NativeLocation';
 
+/** 会话删除确认弹窗的作用范围模式：单条、多选批量或全库清空。 */
 export type NativeDeleteMode = 'single' | 'batch' | 'all';
 
+/** 删除确认弹窗的双向绑定视图模型（模式、选中数量、双语区域、字号缩放、紧凑布局与执行忙态）。 */
 export interface NativeDeleteDialogModel {
   mode: NativeDeleteMode;
   count: number;
@@ -13,6 +20,9 @@ export interface NativeDeleteDialogModel {
   busy: boolean;
 }
 
+/**
+ * 原生会话永久删除二次确认弹窗（`@CustomDialog`）。
+ */
 @CustomDialog
 export struct NativeDeleteDialog {
   controller?: CustomDialogController;

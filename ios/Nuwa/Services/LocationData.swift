@@ -1,17 +1,26 @@
 import Foundation
 
+/// 模块职责：管理用户地理位置模型、国家/省市静态目录以及注入对话上下文的 `latestReminder` 环境提示串生成与归一化。
+/// 调用链与依赖：上游由 `SettingsStore`、`SettingsView` 位置选择器及聊天请求构建器调用；依赖 `AppLocale` 与 `Foundation` 日期格式化器。
+/// 核心约束：
+/// 1. 静态共享的 `isoDateFormatter` 非线程安全，格式化调用必须通过 `reminderDateLock`（`NSLock`）互斥保护。
+/// 2. 注入模型的平台字段统一归一化为 `"App"`（`normalizeLatestReminder` 负责将历史遗留的 `"iOS"` 第 4 字段重写为 `"App"` 以对齐跨端缓存前缀）。
+
+/// 用户手动配置的位置信息（持久化于 `SettingsStore`）。
 struct UserLocation: Codable, Equatable {
     var region: String // ISO code e.g. "CN", "US", "JP", "GB"
     var province: String?
     var city: String?
 }
 
+/// 中国大陆省级行政区及其下属城市目录项。
 struct LocationProvince: Identifiable, Hashable {
     var id: String { name }
     let name: String
     let cities: [String]
 }
 
+/// 国家/地区目录、位置展示名称解析及系统环境提示串（`YYYY-MM-DD,星期,位置,App,语言`）构造器。
 enum LocationCatalog {
     private static let reminderPlatform = "App"
 
@@ -64,6 +73,7 @@ enum LocationCatalog {
         LocationProvince(name: "西藏自治区", cities: ["拉萨市"]),
     ]
 
+    /// 根据当前语言环境格式化用户位置展示文本（中文环境下中国大陆优先展示城市/省份，未配置时返回“未设置”/“Not set”）。
     static func displayName(for location: UserLocation?, locale: AppLocale) -> String {
         guard let location else { return locale == .zhCN ? "未设置" : "Not set" }
         if location.region == "CN" && locale == .zhCN {
@@ -89,6 +99,7 @@ enum LocationCatalog {
         return df
     }()
 
+    /// 生成五元组逗号分隔的环境提示串：`日期,星期,地区名,App,语言`。
     static func createLatestReminder(locale: AppLocale, location: UserLocation?, now: Date = Date()) -> String {
         reminderDateLock.lock()
         let dateStr = isoDateFormatter.string(from: now)
@@ -105,6 +116,7 @@ enum LocationCatalog {
         return [dateStr, weekday, locName, reminderPlatform, langName].joined(separator: ",")
     }
 
+    /// 将旧版五元组环境提示串中的 `"iOS"` 平台标识归一化为 `"App"`。
     static func normalizeLatestReminder(_ reminder: String) -> String {
         var fields = reminder.split(separator: ",", omittingEmptySubsequences: false)
         guard fields.count == 5, fields[3] == "iOS" else { return reminder }

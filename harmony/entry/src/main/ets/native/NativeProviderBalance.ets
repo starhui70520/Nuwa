@@ -1,3 +1,14 @@
+/**
+ * 模块职责：统一查询、解析并按凭据绑定缓存多模型服务商（DeepSeek 官方账号/API、RankAI、OpenRouter、SiliconFlow 及兼容 OpenAI Dashboard 账单接口网关）的账户余额与赠金批次。
+ * 调用链与依赖：
+ * - 上游由侧边栏/设置页余额展示与 `NativeRankAIBalance.ets` 调用；
+ * - 下游依赖 `@kit.NetworkKit`（`http` 零重定向 HTTPS 请求）、`@kit.ArkData`（`preferences` 绑定级余额缓存）及 `NativeCredentialBoundary.ets`。
+ * 核心约束：
+ * 1. 同源零重定向防泄密：所有 API Key 余额探测均通过 `normalizeOrigin` 限定在用户配置的同一安全 HTTPS Origin 内执行，且强制 `maxRedirects: 0`，杜绝重定向跨站泄露 `Authorization: Bearer` 密钥头。
+ * 2. 凭据绑定隔离缓存：`NativeBalanceStore` 仅在缓存记录的 `binding` UUID 与当前活跃凭据绑定完全一致时才返回上次缓存金额，切换账号或密钥后旧缓存立即失效。
+ * 3. 429 退避与 401 感知：自动解析 `Retry-After` 响应头阻止限流期间连续重试，并在 `x-dsh-auth-token` 收到 HTTP 401 时标记 `accountUnauthorized` 供上层引导重新登录。
+ */
+import { secureNativeKeyEndpoint } from './NativeCredentialBoundary';
 import { url } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
@@ -9,6 +20,7 @@ const BALANCE_PREFERENCES: string = 'nuwa_balance_cache';
 const BALANCE_CACHE_KEY: string = 'latest_v1';
 let balanceCacheWrites: Promise<void> = Promise.resolve();
 
+/** 单笔具有有效期与适用渠道范围的赠送额度批次信息（如 RankAI 赠金包）。 */
 export interface NativeGrantedCreditLot {
   id: string;
   remainingBalance: string;
@@ -16,6 +28,7 @@ export interface NativeGrantedCreditLot {
   channelScope: string;
 }
 
+/** 归一化后的模型服务商账户余额视图模型（含币种、总余额、格式化展示串、可用标记及赠金/充值明细）。 */
 export interface NativeDeepSeekBalance {
   currency: string;
   totalBalance: string;
@@ -142,8 +155,11 @@ function queueBalanceCacheWrite(write: () => Promise<void>): Promise<void> {
   return balanceCacheWrites;
 }
 
-/** Cache the last successful result per locale for the current credential binding. */
+/**
+ * 按当前凭据绑定（`binding`）与界面语言（`zh-CN` / `en-US`）持久化最近一次成功查询到的余额快照。
+ */
 export class NativeBalanceStore {
+  /** 读取与当前 `binding` 匹配的缓存余额（若绑定已变更或无有效记录则返回 `null`）。 */
   async load(context: common.UIAbilityContext, binding: string, locale: string): Promise<NativeDeepSeekBalance | null> {
     if (!isBalanceBinding(binding)) return null;
     try {
@@ -157,6 +173,7 @@ export class NativeBalanceStore {
     }
   }
 
+  /** 将最新查询到的合法余额写入对应语言槽位并串行刷盘。 */
   save(context: common.UIAbilityContext, binding: string, locale: string, balance: NativeDeepSeekBalance): Promise<void> {
     const entry = cachedBalance(balance);
     if (!isBalanceBinding(binding) || !entry) return Promise.resolve();
@@ -170,6 +187,7 @@ export class NativeBalanceStore {
     });
   }
 
+  /** 清除本地持久化的余额缓存（传入 `binding` 时仅当缓存仍属于该绑定才执行清理）。 */
   clear(context: common.UIAbilityContext, binding: string = ''): Promise<void> {
     return queueBalanceCacheWrite(async (): Promise<void> => {
       const store = await preferences.getPreferences(context, BALANCE_PREFERENCES);
@@ -182,9 +200,9 @@ export class NativeBalanceStore {
 
 function normalizeOrigin(baseUrl: string): NormalizedProviderBase | null {
   const trimmed = baseUrl.trim();
-  const target = trimmed.length > 0 ? trimmed : DEFAULT_API_ORIGIN;
+  if (!secureNativeKeyEndpoint(trimmed)) return null;
   try {
-    const parsed = url.URL.parseURL(target);
+    const parsed = url.URL.parseURL(trimmed);
     if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
       return null;
     }
@@ -219,11 +237,16 @@ function retryAfterMs(headers: Object): number {
   return DEFAULT_RETRY_AFTER_MS;
 }
 
+/**
+ * 单次可取消的服务商余额 HTTP 查询请求控制器。
+ */
 export class NativeBalanceRequest {
   private request?: http.HttpRequest;
   private cancelled: boolean = false;
   retryAfterMs: number = 0;
+  accountUnauthorized: boolean = false;
 
+  /** 根据传入的 DeepSeek 账号令牌或自配 API Key 自动路由查询并解析账户余额。 */
   async fetch(baseUrl: string, apiKey: string, accountToken: string, locale: string): Promise<NativeDeepSeekBalance | null> {
     const token = accountToken.trim();
     if (token) {
@@ -235,6 +258,7 @@ export class NativeBalanceRequest {
     return fetchNativeProviderBalance(this, baseUrl, apiKey, locale);
   }
 
+  /** 立即取消正在进行的余额 HTTP 请求并释放底层连接句柄。 */
   cancel(): void {
     this.cancelled = true;
     const request = this.request;
@@ -257,6 +281,7 @@ export class NativeBalanceRequest {
         expectDataType: http.HttpDataType.STRING,
         maxRedirects: 0,
       });
+      if (response.responseCode === 401 && header['x-dsh-auth-token']) this.accountUnauthorized = true;
       if (response.responseCode === 429) this.retryAfterMs = retryAfterMs(response.header);
       if (response.responseCode < 200 || response.responseCode >= 300) return null;
       const raw = typeof response.result === 'string' ? response.result : JSON.stringify(response.result);
@@ -410,16 +435,6 @@ async function fetchNativeProviderBalance(
     return null;
   }
 
-  const deepSeek = await request.getJson(base, '/user/balance', header);
-  const directBalance = parseDeepSeekBalance(deepSeek, locale);
-  if (directBalance) {
-    return directBalance;
-  }
-  const v1Balance = parseDeepSeekBalance(await request.getJson(base, '/v1/user/balance', header), locale);
-  if (v1Balance) {
-    return v1Balance;
-  }
-
   if (normalized.hostname.includes('openrouter.ai')) {
     const creditsPath = normalized.pathname.endsWith('/api') ? '/v1/credits' : '/api/v1/credits';
     const payload = asRecord(await request.getJson(base, creditsPath, header));
@@ -447,6 +462,16 @@ async function fetchNativeProviderBalance(
       return null;
     }
     return buildBalance('CNY', data.totalBalance as string | number, amount > 0);
+  }
+
+  const deepSeek = await request.getJson(base, '/user/balance', header);
+  const directBalance = parseDeepSeekBalance(deepSeek, locale);
+  if (directBalance) {
+    return directBalance;
+  }
+  const v1Balance = parseDeepSeekBalance(await request.getJson(base, '/v1/user/balance', header), locale);
+  if (v1Balance) {
+    return v1Balance;
   }
 
   const subscription = asRecord(await request.getJson(base, '/v1/dashboard/billing/subscription', header));

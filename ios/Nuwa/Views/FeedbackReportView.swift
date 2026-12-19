@@ -1,7 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// 1:1 port of chat-demo/src/components/settings/FeedbackReportPage.tsx
+/// 模块职责：实现设置页内的“问题反馈与日志上报”子页面（与 Web 端 `FeedbackReportPage.tsx` 1:1 对齐），支持问题分类选择、复现描述、可选附带脱敏运行日志预览上传、记录码生成复制以及一键唤起手机 QQ 加群交流（未装 QQ 自动回退复制群号）。
+/// 调用链与依赖：上游由 `SettingsView` 导航挂载；下游依赖 `AppLogStore.shared`（日志缓存与远程上报）、`SettingsStore` 与 `UIApplication.shared.open`。
+/// 核心约束：日志开关默认开启但允许用户随时预览最近 15 条即将上传的脱敏日志或手动关闭附带日志；提交期间或描述为空时禁用提交按钮防止重复上报。
 struct FeedbackReportView: View {
     @ObservedObject var settings: SettingsStore
     @ObservedObject private var logStore = AppLogStore.shared

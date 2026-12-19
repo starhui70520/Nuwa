@@ -1,7 +1,16 @@
+/**
+ * 模块职责：渲染《Nuwa 隐私政策》中英双语合规声明页面（响应 `/nuwa/privacy` 与 `/privacy` 路由），供各端应用内隐私协议入口及 Apple App Store / 华为应用市场审核外链直接访问。
+ * 调用链与依赖：由 `App.tsx` 挂载渲染，通过 `onNavigate('/nuwa')` 提供返回客户端下载页导航。
+ * 核心约束：
+ *   1. 合规披露完整性：必须如实披露本地优先（BYOK 直连无中转）、DeepSeek 开放平台授权、Share Extension App Group（`group.com.rankchord.nuwa`）临时容器即读即删、设备权限最小化原则及运营主体联系方式，与 iOS/Android/HarmonyOS 客户端实际行为严格一致。
+ */
+
+/** Nuwa 隐私政策页面组件属性 */
 interface NuwaPrivacyPageProps {
   onNavigate: (path: string) => void;
 }
 
+/** Nuwa 客户端中英文隐私政策静态合规展示页 */
 export function NuwaPrivacyPage({ onNavigate }: NuwaPrivacyPageProps) {
   return (
     <div className="bg-white">

@@ -1,3 +1,15 @@
+/**
+ * @file RankChordAuthForm.tsx
+ * @description RankChord 统一账号认证表单组件（模块职责：封装「邮箱验证码免密登录/自动注册」、「账号密码登录」以及触发二次校验时的「TOTP 动态口令 / 邮箱验证码 MFA 二步验证」完整鉴权状态机）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`OnboardingScreen.tsx`（首次引导页 `rankchord-account` 子视图）与 `SettingsDialog.tsx`（账号管理页登录弹窗）。
+ * - 下游依赖：`rankchordAccount.js`（发送验证码、校验 OTP、密码登录、MFA 校验 API）、`handleExternalAnchorClick`（用户协议/隐私政策外链打开）与 `showToast`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 验证码倒计时与输入清洗：主邮箱验证码与 MFA 邮箱验证码各自维护独立的秒级递减冷却定时器，组件卸载时自动销毁；6 位数字验证码输入实时剥离非数字字符并配合 `inputMode="numeric"` 与 `autoComplete="one-time-code"` 支持移动端短信/邮件验证码键盘自动填充。
+ * - 智能回填与过期回退：密码登录遇到 `password_not_set` 且输入为邮箱时自动预填至邮箱验证码页；MFA 遇到 `invalid_mfa_token` 或 `mfa_expired` 时自动退回一级登录页重新发起挑战。
+ */
 import clsx from 'clsx'
 import { useEffect, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
@@ -17,14 +29,17 @@ import styles from './RankChordAuthForm.module.css'
 const TERMS_URL = `${RANKCHORD_ACCOUNT_ORIGIN}/terms`
 const PRIVACY_URL = `${RANKCHORD_ACCOUNT_ORIGIN}/privacy`
 
+/** 一级登录方式标签枚举：邮箱验证码免密登录 `email`、用户名/邮箱+密码登录 `password` */
 type LoginTab = 'email' | 'password'
 
+/** 密码登录触发二步验证时服务端下发的 MFA 挑战上下文 */
 type MfaChallenge = {
   mfaToken: string
   methods: Array<'totp' | 'email'>
   maskedEmail: string
 }
 
+/** RankChord 账号登录/注册与 MFA 二次验证表单组件 */
 export const RankChordAuthForm = ({
   activate = true,
   onSuccess,

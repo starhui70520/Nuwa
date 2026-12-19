@@ -1,3 +1,10 @@
+/**
+ * 模块职责：将 `chat-demo` 的 Markdown AST 解析器（`src/services/markdown/parse.ts`）通过 Rspack 打包为无 DOM 依赖的独立 ES2017 模块（`MarkdownAstBundle.js`），并自动收集所有被打包 npm 依赖的开源许可证文本。
+ * 调用链与依赖：HarmonyOS 构建前由 Node 执行；输入来自 `chat-demo/src/services/markdown/parse.ts`，输出写入 `entry/src/main/ets/native/markdown/MarkdownAstBundle.js` 与 `entry/src/main/resources/rawfile/markdown/MARKDOWN-LICENSES.txt`，供 ArkTS 原生 Markdown 渲染器直接调用。
+ * 核心约束：
+ * 1. HarmonyOS 纯 JS 运行时无浏览器 DOM（如 `document.createElement`），解析条件必须显式清空 `aliasFields: []` 并锁定 `conditionNames: ['import', 'default']`，强制选用实体解码器的非 DOM 纯算法实现。
+ * 2. 遍历 Rspack `compilation.modules` 溯源每一个打入产物的 `node_modules` 包并提取其许可证（含继承主仓库 MIT 许可证的 `micromark` 子包），任何依赖缺失许可证文本均立即抛错阻断构建。
+ */
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join, sep } from 'node:path'
@@ -12,6 +19,7 @@ const require = createRequire(new URL('package.json', android))
 const { rspack } = require('@rspack/core')
 const bundle = 'MarkdownAstBundle.js'
 
+/** 使用 Rspack 将 Web 端 Markdown 解析器编译为无外部 chunk 的现代 ESM 模块。 */
 function compile(outputPath) {
   return new Promise((resolve, reject) => {
     rspack({
@@ -52,6 +60,7 @@ function compile(outputPath) {
   })
 }
 
+/** 从模块文件路径向上回溯 `node_modules` 层级，定位其所属 npm 包根目录与包含 `name`/`version` 的 `package.json`。 */
 async function packageDirectory(resource) {
   const nodeModules = sep + 'node_modules' + sep
   for (let directory = dirname(resource); directory.includes(nodeModules); directory = dirname(directory)) {
@@ -64,6 +73,7 @@ async function packageDirectory(resource) {
   throw new Error('Cannot identify the packaged Markdown dependency for ' + resource)
 }
 
+/** 汇总本次 Rspack 编译实际打包进来的全部第三方依赖包及其完整开源许可证声明文本。 */
 async function bundledNotices(compilation) {
   const packages = new Map()
   const resources = new Set([...compilation.modules]

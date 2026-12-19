@@ -1,12 +1,18 @@
+/// 模块职责：应用端侧诊断日志存储与问题反馈上报服务（`AppLogStore`），负责按敏感词脱敏规则记录最近 150 条错误/警告/信息日志、防抖持久化至 `UserDefaults` 以及打包设备上下文向官方诊断接口提交工单。
+/// 调用链与依赖：全局单例 `AppLogStore.shared` 由网络层、迁移器、历史持久化、语音与 UI 模块在 `@MainActor` 记录异常，依赖 `SettingsStore` 与 `AppUpdateService` 采集运行时版本与协议环境。
+/// 核心约束与不变量：日志写入前必须经 `sanitize(_:maxLen:)` 先截断超长原始串再执行正则脱敏（屏蔽 `sk-*`、`chd_*`、`Bearer`、`apiKey`、`dshToken` 等凭据），既防止凭据泄露也避免超大 HTML/堆栈在主线程引发正则回溯卡顿。
+
 import Foundation
 import UIKit
 
+/// 客户端诊断日志严重级别。
 enum AppLogLevel: String, Codable {
     case error
     case warn
     case info
 }
 
+/// 单条脱敏后的结构化应用诊断日志记录。
 struct AppLogEntry: Identifiable, Codable, Equatable {
     let uid: UUID
     var id: UUID { uid }
@@ -40,6 +46,7 @@ struct AppLogEntry: Identifiable, Codable, Equatable {
     }
 }
 
+/// 随用户问题反馈工单附带的非敏感设备与协议环境快照。
 struct AppDeviceInfo: Codable {
     let appVersion: String
     let platform: String
@@ -53,11 +60,13 @@ struct AppDeviceInfo: Codable {
     let authMode: String
 }
 
+/// 问题反馈接口提交成功后的服务端回执（含工单追踪码 `code`）。
 struct IssueReportResult: Decodable {
     let code: String
     let createdAt: String?
 }
 
+/// 主线程隔离的应用诊断日志环形存储与工单上报管理器。
 @MainActor
 final class AppLogStore: ObservableObject {
     static let shared = AppLogStore()
@@ -92,6 +101,7 @@ final class AppLogStore: ObservableObject {
         load()
     }
 
+    /// 追加一条经长度裁剪与凭据脱敏的诊断日志，超出 150 条容量时淘汰最旧记录并触发异步防抖落盘。
     func record(_ level: AppLogLevel, source: String, message: String, detail: String? = nil) {
         let entry = AppLogEntry(
             ts: Self.isoFormatter.string(from: Date()),
@@ -107,11 +117,15 @@ final class AppLogStore: ObservableObject {
         save()
     }
 
+    /// 清空内存中的诊断日志列表并移除 `UserDefaults` 中的持久化缓存。
     func clear() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
         logs = []
         UserDefaults.standard.removeObject(forKey: storageKey)
     }
 
+    /// 采集当前活跃窗口屏幕分辨率、系统版本、语言时区及当前 API 协议模式（不含任何密钥或 URL）。
     func collectDeviceInfo(settings: SettingsStore) -> AppDeviceInfo {
         let activeScreen: UIScreen? = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
@@ -136,6 +150,7 @@ final class AppLogStore: ObservableObject {
         )
     }
 
+    /// 向 `dl.rankchord.com/api/reports` 提交用户问题反馈（仅在 `includeLogs == true` 时附带设备信息与本地脱敏日志）。
     func submitReport(
         issueType: String,
         description: String,
@@ -181,6 +196,7 @@ final class AppLogStore: ObservableObject {
         return decoded
     }
 
+    /// 对原始日志字符串执行双重长度上限保护并按 `sanitizeRules` 掩码替换所有 API Key 与认证令牌。
     static func sanitize(_ input: String, maxLen: Int) -> String {
         // Pre-cap input before running regexes so giant stack traces / HTML bodies never freeze `@MainActor`.
         let preCap = max(maxLen + 256, maxLen * 2)
@@ -195,6 +211,7 @@ final class AppLogStore: ObservableObject {
         return result
     }
 
+    /// 启动时从 `UserDefaults` 恢复最近 `maxLogs` 条历史诊断日志。
     private func load() {
         guard let data = UserDefaults.standard.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode([AppLogEntry].self, from: data)
@@ -202,6 +219,7 @@ final class AppLogStore: ObservableObject {
         logs = Array(decoded.suffix(maxLogs))
     }
 
+    /// 取消前序未落盘任务，在后台延迟 400ms 将当前日志快照批量编码写入 `UserDefaults`。
     private func save() {
         pendingSaveTask?.cancel()
         let snapshot = Array(logs.suffix(maxLogs))

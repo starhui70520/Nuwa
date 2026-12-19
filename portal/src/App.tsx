@@ -1,46 +1,31 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+/**
+ * 模块职责：Portal 前端根路由外壳组件，承载 RankChord 官网顶栏/移动端抽屉导航/页脚，并基于 HTML5 History API（`pushState` + `popstate`）在官网首页、研究文章列表/详情、关于我们、Nuwa 客户端下载页、Nuwa 隐私政策及统一管理控制台之间做无刷新客户端路由分发。
+ * 调用链与依赖：由 `main.tsx` 挂载；调用 `usePublicData` 并行加载公开版本与文章数据，按路径分发渲染 `HomePage`、`ResearchListPage`、`ResearchDetailPage`、`AboutPage`、`PublicPortal`、`NuwaPrivacyPage` 与 `AdminPanel`。
+ * 核心约束：
+ *   1. 动态标题与站点图标联动：当路由处于 `/nuwa`、`/download` 或 `/nuwa/privacy`（含 `/privacy`）时自动将页面 `<link rel="icon">` 切换为 Nuwa 客户端图标 `/logo.png`，其余页面保持 RankChord 官方 SVG 图标。
+ *   2. 移动端抽屉定位约束：移动端全屏导航抽屉必须渲染在 `<header>` 外部，避免顶栏 `backdrop-blur-sm` 创建新的包含块（Containing Block）导致 `fixed` 定位被截断在顶栏高度内。
+ *   3. 管理端与公开端缓存联动：`AdminPanel` 传入 `onDataChanged={refresh}`，管理员发布新包或编辑文章后无需整页刷新即可同步更新公开页内存状态。
+ */
+import { readResearchSlug } from './utils';
+import { useEffect, useRef, useState } from 'react';
 import { AboutPage } from './components/AboutPage';
 import { AdminPanel } from './components/AdminPanel';
 import { HomePage } from './components/HomePage';
 import { NuwaPrivacyPage } from './components/NuwaPrivacyPage';
 import { PublicPortal } from './components/PublicPortal';
 import { ResearchDetailPage, ResearchListPage } from './components/ResearchPage';
-import type { ArticleItem, PublicReleasesResponse } from './types';
+import { usePublicData } from './components/usePublicData';
 
+/** Portal 单页应用顶层导航与客户端路由容器组件 */
 export function App() {
   const [pathname, setPathname] = useState<string>(() => window.location.pathname || '/');
-  const [releasesData, setReleasesData] = useState<PublicReleasesResponse | null>(null);
-  const [articles, setArticles] = useState<ArticleItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { builds, research, refresh } = usePublicData();
+  const articles = research.data || [];
+  const articleStatus = { loading: research.loading, error: research.error, retry: research.refresh };
 
   const [openMenu, setOpenMenu] = useState<'models' | 'results' | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const navRef = useRef<HTMLDivElement>(null);
-
-  const loadAllPublicData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [relRes, artRes] = await Promise.all([fetch('/api/releases'), fetch('/api/articles')]);
-      if (!relRes.ok) throw new Error(`HTTP ${relRes.status}`);
-      const relJson = (await relRes.json()) as PublicReleasesResponse;
-      setReleasesData(relJson);
-
-      if (artRes.ok) {
-        const artJson = (await artRes.json()) as { articles: ArticleItem[] };
-        setArticles(artJson.articles || []);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadAllPublicData();
-  }, [loadAllPublicData]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -62,6 +47,7 @@ export function App() {
     return () => document.removeEventListener('mousedown', onClickOutside);
   }, []);
 
+  /** 客户端无刷新路由跳转：支持 `#anchor` 锚点平滑滚动与常规路径切换回到页顶，并自动收起展开菜单 */
   const navigate = (nextPath: string) => {
     const [pathOnly, hash] = nextPath.split('#');
     const cleanPath = pathOnly || '/';
@@ -87,12 +73,9 @@ export function App() {
   const isNuwa =
     !isNuwaPrivacy && (pathname.startsWith('/nuwa') || pathname.startsWith('/download'));
   const isAbout = pathname.startsWith('/about');
-  const isResearchDetail =
-    pathname.startsWith('/research/') && pathname.length > '/research/'.length;
-  const isResearchList = pathname === '/research';
-  const researchSlug = isResearchDetail
-    ? decodeURIComponent(pathname.slice('/research/'.length))
-    : '';
+  const researchSlug = readResearchSlug(pathname);
+  const isResearchDetail = researchSlug.length > 0;
+  const isResearchList = !isResearchDetail && (pathname === '/research' || pathname.startsWith('/research/'));
 
   useEffect(() => {
     if (isAdmin) {
@@ -104,7 +87,7 @@ export function App() {
     } else if (isAbout) {
       document.title = '关于我们 | RankChord';
     } else if (isResearchDetail) {
-      const matched = articles.find((a) => a.slug === researchSlug);
+      const matched = articles.find((a) => a.slug === researchSlug || a.id === researchSlug);
       document.title = matched ? `${matched.title} | RankChord` : '研究 | RankChord';
     } else if (isResearchList) {
       document.title = '研究 | RankChord';
@@ -419,25 +402,25 @@ export function App() {
       {/* Main Content */}
       <main id="main-content" className="flex-1">
         {isAdmin ? (
-          <AdminPanel onDataChanged={loadAllPublicData} />
+          <AdminPanel onDataChanged={refresh} />
         ) : isNuwaPrivacy ? (
           <NuwaPrivacyPage onNavigate={navigate} />
         ) : isNuwa ? (
           <PublicPortal
-            data={releasesData}
-            loading={loading}
-            error={error}
-            onRefresh={loadAllPublicData}
+            data={builds.data}
+            loading={builds.loading}
+            error={builds.error}
+            onRefresh={builds.refresh}
             onOpenAdmin={() => navigate('/admin')}
           />
         ) : isAbout ? (
           <AboutPage onNavigate={navigate} />
         ) : isResearchList ? (
-          <ResearchListPage articles={articles} loading={loading} onNavigate={navigate} />
+          <ResearchListPage articles={articles} {...articleStatus} onNavigate={navigate} />
         ) : isResearchDetail ? (
-          <ResearchDetailPage slug={researchSlug} articles={articles} onNavigate={navigate} />
+          <ResearchDetailPage slug={researchSlug} articles={articles} {...articleStatus} onNavigate={navigate} />
         ) : (
-          <HomePage articles={articles} onNavigate={navigate} />
+          <HomePage articles={articles} {...articleStatus} onNavigate={navigate} />
         )}
       </main>
 

@@ -1,15 +1,29 @@
+/**
+ * 模块职责：多渠道账户余额查询、跨币种格式化、按凭据指纹隔离的本地缓存及回复后延迟结算补刷状态管理。
+ * 调用链与依赖：上游被侧边栏余额徽标、设置页及回复完成流程（`refreshBalanceAfterReply`）调用；下游依赖 `settings.ts`、`providerSession.ts`、`credentialTag.ts`、`anthropic.ts` 与 `client.ts`。
+ * 核心约束：
+ * - 支持 RankAI 托管 Key（`/v1/user/balance`）、DeepSeek 账号（`x-dsh-auth-token` 请求 `/user/balance`）、DeepSeek API Key、OpenRouter（`/api/v1/credits`）、SiliconFlow（`/v1/user/info`）与 OpenAI Dashboard Billing 兼容网关；Google Gemini 与官方 Anthropic 直连无通用余额接口直接返回 `null`；
+ * - 本地 `localStorage` 缓存与在途请求均绑定 `getCredentialTag` 哈希标签，切换账号/协议/BaseURL 时立即中止在途请求并清空旧渠道余额，严防跨账号串显或把旧响应的 `dailyQuotaMode` 写回新会话；
+ * - 非强制刷新受 15 秒冷却期保护；回复结束后立即刷新并在 2.5s、12s 二次补刷以覆盖服务端异步计费入账延迟。
+ */
+import { sameActiveProvider } from './providerSession.js'
+import { isOfficialAnthropic } from './anthropic.js'
+import { shortHash } from './credentialTag.js'
 import { create } from 'zustand'
 import {
   hasActiveCredential,
   hasPersonalRankAIKey,
   isUsingDeepSeekAccount,
   isUsingRankAIFree,
+  isCurrentProvider,
+  isCurrentRankChordSession,
   RANKAI_BASE_URL,
   setRankChordDailyQuotaMode,
   useSettings,
 } from '../settings.js'
-import { API_ORIGIN } from './client.js'
+import { API_ORIGIN, appendUrlPath, getBaseOrigin } from './client.js'
 
+/** 单笔有效赠金批次（含剩余额度、过期时间与渠道适用范围）。 */
 export type GrantedCreditLot = {
   id: string
   remainingBalance: string
@@ -17,6 +31,7 @@ export type GrantedCreditLot = {
   channelScope: string
 }
 
+/** 归一化后的账户余额视图模型，供 UI 徽标与余额详情页直接渲染。 */
 export type AccountBalance = {
   currency: string
   totalBalance: string
@@ -46,14 +61,9 @@ const POST_REPLY_SETTLE_REFRESH_DELAY_MS = 12_000
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null
 
-const normalizeOrigin = (rawBaseUrl: string): string => {
-  const trimmed = rawBaseUrl.trim().replace(/\/+$/, '')
-  if (!trimmed) {
-    return API_ORIGIN
-  }
-  return trimmed.replace(/\/(v1|anthropic(?:\/v1)?)$/i, '')
-}
+const normalizeOrigin = (rawBaseUrl: string): string => getBaseOrigin(rawBaseUrl)
 
+/** 生成当前生效凭据的脱敏隔离标签（不含明文密钥），用于本地余额缓存与并发响应归属校验。 */
 const getCredentialTag = (state: SettingsState = useSettings.getState()): string | null => {
   if (!hasActiveCredential(state)) {
     return null
@@ -63,14 +73,14 @@ const getCredentialTag = (state: SettingsState = useSettings.getState()): string
       return null
     }
     const key = state.rcRankaiApiKey?.trim() ?? ''
-    return `rc:${state.rcUser?.id ?? ''}:${key.slice(0, 6)}:${String(key.length)}`
+    return `rc:${state.rcUser?.id ?? ''}:${shortHash(key)}`
   }
   if (isUsingDeepSeekAccount(state)) {
     const token = state.dshToken ?? ''
-    return `dsh:${token.slice(0, 6)}:${String(token.length)}`
+    return `dsh:${shortHash(token)}`
   }
   const key = state.apiKey ?? ''
-  return `key:${normalizeOrigin(state.apiBaseUrl)}:${key.slice(0, 6)}:${String(key.length)}`
+  return `key:${shortHash(normalizeOrigin(state.apiBaseUrl))}:${state.apiProtocol}:${shortHash(key)}`
 }
 
 const formatNumericAmount = (raw: string | number): string | null => {
@@ -124,6 +134,7 @@ const buildAccountBalance = (
   }
 }
 
+/** 解析 DeepSeek / RankAI 兼容的 `balance_infos` + `granted_lots` 响应体，按当前语言优先选取 CNY 或 USD。 */
 const parseDeepSeekBalance = (payload: unknown, locale: string): AccountBalance | null => {
   if (!isRecord(payload) || !Array.isArray(payload.balance_infos)) {
     return null
@@ -224,7 +235,7 @@ const fetchJson = async (
   headers: Record<string, string>,
   signal: AbortSignal
 ): Promise<unknown> => {
-  if (signal.aborted) {
+  if (signal.aborted || !isCurrentProvider()) {
     return null
   }
   const controller = new AbortController()
@@ -234,6 +245,7 @@ const fetchJson = async (
   try {
     const response = await fetch(url, {
       method: 'GET',
+      redirect: 'error',
       headers,
       signal: controller.signal,
     })
@@ -257,6 +269,7 @@ const toYmd = (timestamp: number): string => {
   return `${year}-${month}-${day}`
 }
 
+/** 按当前全局设置自动路由并拉取对应渠道的账户余额。 */
 const fetchBalanceForCurrentSettings = async (
   signal: AbortSignal
 ): Promise<AccountBalance | null> => {
@@ -276,13 +289,9 @@ const fetchBalanceForCurrentSettings = async (
     const rankaiOrigin = normalizeOrigin(RANKAI_BASE_URL)
     const authHeaders = { Authorization: `Bearer ${rankaiKey}` }
     const payload =
-      (await fetchJson(`${rankaiOrigin}/v1/user/balance`, authHeaders, signal)) ??
-      (await fetchJson(`${rankaiOrigin}/user/balance`, authHeaders, signal))
-    const parsed = parseDeepSeekBalance(payload, state.locale)
-    if (parsed?.dailyQuotaMode) {
-      setRankChordDailyQuotaMode(parsed.dailyQuotaMode)
-    }
-    return parsed
+      (await fetchJson(appendUrlPath(rankaiOrigin, '/v1/user/balance'), authHeaders, signal)) ??
+      (await fetchJson(appendUrlPath(rankaiOrigin, '/user/balance'), authHeaders, signal))
+    return parseDeepSeekBalance(payload, state.locale)
   }
 
   if (isUsingDeepSeekAccount(state)) {
@@ -296,7 +305,10 @@ const fetchBalanceForCurrentSettings = async (
     return parseDeepSeekBalance(payload, state.locale)
   }
 
-  if (state.apiProtocol === 'gemini') {
+  if (
+    state.apiProtocol === 'gemini' ||
+    (state.apiProtocol === 'anthropic' && isOfficialAnthropic(state.apiBaseUrl))
+  ) {
     return null
   }
 
@@ -304,8 +316,8 @@ const fetchBalanceForCurrentSettings = async (
   const authHeaders = { Authorization: `Bearer ${state.apiKey ?? ''}` }
 
   const deepseekPayload =
-    (await fetchJson(`${origin}/user/balance`, authHeaders, signal)) ??
-    (await fetchJson(`${origin}/v1/user/balance`, authHeaders, signal))
+    (await fetchJson(appendUrlPath(origin, '/user/balance'), authHeaders, signal)) ??
+    (await fetchJson(appendUrlPath(origin, '/v1/user/balance'), authHeaders, signal))
   const direct = parseDeepSeekBalance(deepseekPayload, state.locale)
   if (direct) {
     return direct
@@ -313,7 +325,7 @@ const fetchBalanceForCurrentSettings = async (
 
   const lowerOrigin = origin.toLowerCase()
   if (lowerOrigin.includes('openrouter.ai')) {
-    const payload = await fetchJson(`${origin}/api/v1/credits`, authHeaders, signal)
+    const payload = await fetchJson(appendUrlPath(origin, '/api/v1/credits'), authHeaders, signal)
     const dataNode = isRecord(payload) && isRecord(payload.data) ? payload.data : payload
     if (
       isRecord(dataNode) &&
@@ -327,7 +339,7 @@ const fetchBalanceForCurrentSettings = async (
   }
 
   if (lowerOrigin.includes('siliconflow')) {
-    const payload = await fetchJson(`${origin}/v1/user/info`, authHeaders, signal)
+    const payload = await fetchJson(appendUrlPath(origin, '/v1/user/info'), authHeaders, signal)
     const dataNode = isRecord(payload) && isRecord(payload.data) ? payload.data : payload
     if (
       isRecord(dataNode) &&
@@ -340,7 +352,7 @@ const fetchBalanceForCurrentSettings = async (
   }
 
   const subscription = await fetchJson(
-    `${origin}/v1/dashboard/billing/subscription`,
+    appendUrlPath(origin, '/v1/dashboard/billing/subscription'),
     authHeaders,
     signal
   )
@@ -358,11 +370,18 @@ const fetchBalanceForCurrentSettings = async (
   const startDate = toYmd(now - 99 * 86_400_000)
   const endDate = toYmd(now + 86_400_000)
   const usage = await fetchJson(
-    `${origin}/v1/dashboard/billing/usage?start_date=${startDate}&end_date=${endDate}`,
+    appendUrlPath(origin, '/v1/dashboard/billing/usage', {
+      start_date: startDate,
+      end_date: endDate,
+    }),
     authHeaders,
     signal
   )
-  if (!isRecord(usage) || typeof usage.total_usage !== 'number' || !Number.isFinite(usage.total_usage)) {
+  if (
+    !isRecord(usage) ||
+    typeof usage.total_usage !== 'number' ||
+    !Number.isFinite(usage.total_usage)
+  ) {
     return null
   }
   const remaining = subscription.hard_limit_usd - usage.total_usage / 100
@@ -431,6 +450,7 @@ const writeCachedBalance = (entry: CachedBalance | null) => {
 
 const initialTag = getCredentialTag()
 
+/** 全局账户余额 Zustand Store（首屏同步水合匹配当前凭据标签的本地缓存）。 */
 export const useBalance = create<{ balance: AccountBalance | null; loading: boolean }>(() => ({
   balance: readCachedBalance(initialTag),
   loading: false,
@@ -444,7 +464,8 @@ let postReplySettleTimer = 0
 
 /** 刷新当前生效凭据的账户余额；冷却期内非强制调用会跳过重复请求 */
 export const refreshBalance = async (options?: { force?: boolean }): Promise<void> => {
-  const tag = getCredentialTag()
+  const state = useSettings.getState()
+  const tag = getCredentialTag(state)
   if (!tag) {
     activeRequest?.controller.abort()
     activeRequest = null
@@ -458,7 +479,10 @@ export const refreshBalance = async (options?: { force?: boolean }): Promise<voi
     if (activeRequest && activeRequest.tag === tag) {
       return
     }
-    if (Date.now() - lastFetchedAt < REFRESH_COOLDOWN_MS && useBalance.getState().balance !== null) {
+    if (
+      Date.now() - lastFetchedAt < REFRESH_COOLDOWN_MS &&
+      useBalance.getState().balance !== null
+    ) {
       return
     }
   }
@@ -474,10 +498,23 @@ export const refreshBalance = async (options?: { force?: boolean }): Promise<voi
 
   try {
     const next = await fetchBalanceForCurrentSettings(controller.signal)
-    if (controller.signal.aborted || getCredentialTag() !== tag) {
+    if (controller.signal.aborted || getCredentialTag() !== tag || !isCurrentProvider()) {
       return
     }
     if (next) {
+      if (isUsingRankAIFree(state)) {
+        if (!isCurrentRankChordSession(state.rcGeneration)) {
+          return
+        }
+        if (next.dailyQuotaMode) {
+          try {
+            setRankChordDailyQuotaMode(next.dailyQuotaMode)
+          } catch {
+            // 额度与持久化的账号状态必须一致。
+            return
+          }
+        }
+      }
       lastFetchedAt = Date.now()
       writeCachedBalance({ tag, balance: next })
       useBalance.setState({ balance: next, loading: false })
@@ -507,15 +544,15 @@ export const refreshBalanceAfterReply = (): void => {
   }, POST_REPLY_SETTLE_REFRESH_DELAY_MS)
 }
 
-useSettings.subscribe((state) => {
+useSettings.subscribe((state, previous) => {
   const nextTag = getCredentialTag(state)
-  if (nextTag === lastTag) {
+  if (nextTag === lastTag && sameActiveProvider(state, previous)) {
     return
   }
   lastTag = nextTag
   lastFetchedAt = 0
-  window.clearTimeout(postReplyTimer)
-  window.clearTimeout(postReplySettleTimer)
+  clearTimeout(postReplyTimer)
+  clearTimeout(postReplySettleTimer)
   activeRequest?.controller.abort()
   activeRequest = null
   if (!nextTag) {
@@ -524,5 +561,7 @@ useSettings.subscribe((state) => {
     return
   }
   useBalance.setState({ balance: null, loading: false })
-  void refreshBalance({ force: true })
+  if (typeof window !== 'undefined') {
+    void refreshBalance({ force: true })
+  }
 })

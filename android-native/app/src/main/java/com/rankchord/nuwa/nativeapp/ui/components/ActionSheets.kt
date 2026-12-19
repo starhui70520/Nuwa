@@ -64,6 +64,20 @@ import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 
+/**
+ * 模块职责：通用导出菜单、外部传入文件分流菜单、自选对话轮次导出弹窗及应用内版本更新对话框集合。
+ *
+ * 状态流与事件调用链：
+ * - 上游调用方：`ChatScreen` 与 `SettingsSheet` 根据导出意图、`ChatUiState.pendingIncomingFile` 或 `ChatUiState.pendingUpdate` 弹出对应组件。
+ * - 下游回调：将用户操作回传至 `ChatViewModel`（如 `exportSessionsToTempZip`、`acceptPendingIncomingAsImport`、`installPendingUpdate`）。
+ *
+ * UI线程、手势阻尼与重组性能约束：
+ * - 所有 `ModalBottomSheet` 与 `AlertDialog` 子树均包裹 [NuwaProvideFontScale]，确保独立窗口字号严格遵循应用内字号设置。
+ * - [SelectiveRoundsExportSheet] 的轮次列表挂载 [nuwaSheetTopDetent] 二段吸顶阻尼，避免多轮长列表滚回顶部时误触下拉关闭。
+ * - 导出打包或 APK 下载进行中（`busyMode != null` 或 `downloading == true`）时锁定遮罩点击关闭按钮，防止中途销毁状态。
+ */
+
+/** 对话或历史归档导出方式选择半屏弹窗（支持系统分享、保存到本机 SAF 以及可选的含原件与压缩摘要私有完整备份）。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExportActionSheet(
@@ -74,6 +88,7 @@ fun ExportActionSheet(
     onShare: () -> Unit,
     onSave: () -> Unit,
     onDismiss: () -> Unit,
+    onLocalBackup: (() -> Unit)? = null,
 ) {
     val palette = LocalNuwaPalette.current
     ModalBottomSheet(
@@ -109,6 +124,18 @@ fun ExportActionSheet(
                 enabled = busyMode == null,
                 onClick = onSave,
             )
+            if (onLocalBackup != null) {
+                val english = locale == AppLocale.EN_US
+                ActionOptionCard(
+                    icon = Icons.Rounded.CreateNewFolder,
+                    title = if (english) "Save with documents and summaries" else "另存为含文档和记忆的备份",
+                    description = if (english) "Includes available local originals and summaries. Keep this ZIP private."
+                        else "包含本地可用的文档原件和压缩摘要，请妥善保管。常规分享不含这些内容。",
+                    busy = busyMode == "backup",
+                    enabled = busyMode == null,
+                    onClick = onLocalBackup,
+                )
+            }
 
             Box(
                 modifier = Modifier
@@ -126,16 +153,19 @@ fun ExportActionSheet(
     }
 }
 
+/** 外部应用分享或打开传入文件时的意图分流半屏弹窗（自动识别归档候选包并高亮推荐“导入历史对话”或“添加到当前对话”）。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun IncomingFileActionSheet(
     request: IncomingFileRequest,
+    locale: AppLocale,
     onAttachToChat: () -> Unit,
     onImportHistory: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
-    val likelyImport = request.detectedBackupSessions != null
+    val english = locale == AppLocale.EN_US
+    val likelyImport = request.archiveCandidate
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -167,26 +197,25 @@ fun IncomingFileActionSheet(
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(request.fileName, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val detail = when {
-                        request.detectedBackupSessions != null -> "检测到 Nuwa / DeepSeek 对话备份（${request.detectedBackupSessions} 个会话）"
-                        request.detectedZipEntryCount != null -> "压缩包（含 ${request.detectedZipEntryCount} 个文件）"
-                        else -> AttachmentStore.formatFileSize(request.fileSize)
-                    }
-                    Text("${AttachmentStore.formatFileSize(request.fileSize)} · $detail", fontSize = 12.5.sp, color = palette.labelSecondary)
+                    val size = if (request.fileSize < 0) {
+                        if (english) "Unknown size" else "大小未知"
+                    } else AttachmentStore.formatFileSize(request.fileSize)
+                    Text(size, fontSize = 12.5.sp, color = palette.labelSecondary)
                 }
             }
 
-            ActionOptionCard(
+            if (likelyImport) ActionOptionCard(
                 icon = Icons.Rounded.History,
-                title = "导入历史对话",
-                description = "增量合并到 Nuwa 历史记录，不覆盖现有本地对话",
+                title = if (english) "Import chat history" else "导入历史对话",
+                description = if (english) "Read the file and merge local history" else "读取文件并增量合并到本机历史记录",
                 emphasized = likelyImport,
                 onClick = onImportHistory,
             )
             ActionOptionCard(
                 icon = Icons.AutoMirrored.Rounded.Chat,
-                title = "添加到当前对话",
-                description = "作为附件（或自动解包文档）发送到当前对话输入框",
+                title = if (english) "Add to current chat" else "添加到当前对话",
+                description = if (english) "Add to draft. Files may be unpacked and uploaded to your selected provider immediately."
+                else "添加到草稿，压缩包可能自动解包。附件可能立即上传至当前模型渠道。",
                 emphasized = !likelyImport,
                 onClick = onAttachToChat,
             )
@@ -200,13 +229,14 @@ fun IncomingFileActionSheet(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("取消", fontSize = 15.sp, color = palette.labelSecondary, maxLines = 1)
+                Text(if (english) "Cancel" else "取消", fontSize = 15.sp, color = palette.labelSecondary, maxLines = 1)
             }
         }
         }
     }
 }
 
+/** 自选对话轮次导出半屏弹窗：支持全选/清空、逐轮勾选并切换导出为 Markdown 文本（`.md`）或 Nuwa 备份包（`.zip`）。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SelectiveRoundsExportSheet(
@@ -324,6 +354,7 @@ fun SelectiveRoundsExportSheet(
     }
 }
 
+/** 应用版本更新提示与 APK 下载进度模态对话框（下载期间禁用外部点击与取消关闭）。 */
 @Composable
 fun AppUpdateDialog(
     info: AppUpdateInfo,

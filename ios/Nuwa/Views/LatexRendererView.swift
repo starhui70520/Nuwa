@@ -1,8 +1,16 @@
 import SwiftUI
 import UIKit
 
+/// 模块职责：纯原生 SwiftUI 实现的零 `WKWebView` 开销 120Hz LaTeX / KaTeX 数学公式与角色扮演状态卡片（`\colorbox` / `\fcolorbox` / `\begin{array}` 等）递归下降解析与排版引擎。
+/// 调用链与依赖：上游由 `MarkdownMessageView` 的块级数学公式节点（`LatexRendererView`）与行内公式片段（`LatexParser.inlineAttributed`）调用；依赖 `ChatMemoryBudget` 控制 AST 与行内富文本 `NSCache` 水位。
+/// 核心约束：
+/// 1. 恶意或病态嵌套防护：递归下降解析器硬限制最大递归深度 `maxDepth = 24` 与单公式最大节点数 `maxNodes = 1200`，视图渲染层硬限制 `maxRenderDepth = 12`，超限自动扁平化为纯文本输出，绝不发生栈溢出或布局卡死。
+/// 2. 暗色模式可读性自适应：`LatexColor.resolved` 对无显式背景色盒包裹的低亮度深色文本（如 `#111111` / `black`，亮度 `<0.28`）在暗黑模式下自动提亮至浅灰白，保证深色聊天背景下的清晰度。
+/// 3. 紧凑哈希缓存键：采用双 64-bit FNV-1a 摘要加字节长度作为 `NSCache` 键，避免缓存长期持有大体积原始公式字符串副本；流式未闭合态（`isStreaming == true`）不写入缓存防止污染。
+
 // MARK: - Native SwiftUI LaTeX / KaTeX Roleplay Card & Math Renderer (120Hz, Zero WKWebView Lag)
 
+/// LaTeX 节点渲染继承样式上下文。
 private struct LatexStyle {
     var scale: CGFloat = 1.0
     var color: LatexColor? = nil
@@ -14,6 +22,7 @@ private struct LatexStyle {
     var hasExplicitBackground: Bool = false
 }
 
+/// 支持深色聊天背景对比度自动提亮的 RGBA 颜色值模型。
 private struct LatexColor: Equatable {
     let r: Double
     let g: Double
@@ -70,6 +79,7 @@ private enum LatexMatrixBracket {
     case none, paren, bracket, brace, pipe, doublePipe, leftBraceOnly
 }
 
+/// LaTeX 语法树节点枚举：涵盖文本、间距、局部样式、彩底边框盒、标尺线、分式、根式、上下标、矩阵/对齐表环境与显式换行。
 private indirect enum LatexNode {
     case text(String)
     case space(CGFloat)
@@ -110,6 +120,7 @@ private final class CachedLatexInline: NSObject {
 
 // MARK: - Recursive-Descent LaTeX / KaTeX Parser
 
+/// LaTeX / KaTeX 递归下降解析器与双级 `NSCache`（块级 AST + 行内 `AttributedString`）管理器。
 enum LatexParser {
     private static let cache: NSCache<NSString, CachedLatexAST> = {
         let c = NSCache<NSString, CachedLatexAST>()
@@ -125,6 +136,7 @@ enum LatexParser {
         return c
     }()
 
+    /// 清空块级公式语法树缓存与行内公式富文本缓存。
     static func purgeCache() {
         cache.removeAllObjects()
         inlineCache.removeAllObjects()
@@ -299,6 +311,7 @@ enum LatexParser {
     }
 }
 
+/// 有界深度与有界节点数的 LaTeX 字符流递归下降解析状态机。
 private struct ParserState {
     let chars: [Character]
     var index: Int = 0
@@ -680,14 +693,14 @@ private struct ParserState {
         case "left", "right", "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr":
             skipHorizontalSpaces()
             guard index < chars.count else { return nil }
-            let delim = chars[index]
-            index += 1
-            if delim == "." { return nil }
-            if delim == "\\" {
-                let dCmd = readCommandName()
-                return .text(Self.symbolMap[dCmd] ?? dCmd)
+            if chars[index] == "\\" {
+                let command = readCommandName()
+                guard !command.isEmpty else { return nil }
+                return .text(Self.symbolMap[command] ?? command)
             }
-            return .text(String(delim))
+            let delimiter = chars[index]
+            index += 1
+            return delimiter == "." ? nil : .text(String(delimiter))
 
         // Style directives that don't produce visible glyphs
         case "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle", "limits", "nolimits", "notag", "nonumber":
@@ -1077,6 +1090,7 @@ private struct ParserState {
             "checkmark": "✓", "heartsuit": "♡", "spadesuit": "♠", "clubsuit": "♣", "diamondsuit": "♢",
             "ell": "ℓ", "hbar": "ℏ", "Re": "ℜ", "Im": "ℑ", "aleph": "ℵ",
             "mid": "∣", "vert": "|", "Vert": "‖", "langle": "⟨", "rangle": "⟩",
+            "lbrace": "{", "rbrace": "}", "lvert": "|", "rvert": "|", "lVert": "‖", "rVert": "‖",
             "lfloor": "⌊", "rfloor": "⌋", "lceil": "⌈", "rceil": "⌉",
             "sin": "sin", "cos": "cos", "tan": "tan", "cot": "cot", "sec": "sec", "csc": "csc",
             "log": "log", "ln": "ln", "exp": "exp", "lim": "lim", "max": "max", "min": "min",
@@ -1087,6 +1101,7 @@ private struct ParserState {
 
 // MARK: - SwiftUI Renderer View
 
+/// 块级 LaTeX / KaTeX 公式与角色扮演排版卡片的顶层 SwiftUI 渲染组件（实现 `Equatable` 以跳过未变化公式重绘）。
 struct LatexRendererView: View, Equatable {
     let formula: String
     let baseFontSize: Double
@@ -1121,6 +1136,7 @@ struct LatexRendererView: View, Equatable {
     }
 }
 
+/// 按顶层 `\lineBreak` 将节点序列切分为多行纵向堆叠排版的列表视图。
 private struct LatexNodeListView: View {
     let nodes: [LatexNode]
     let style: LatexStyle
@@ -1473,6 +1489,7 @@ private struct LatexInlineRowView: View {
     }
 }
 
+/// 渲染 LaTeX 矩阵、方程组（`cases` / `aligned`）及角色扮演单列自适应卡片（`\begin{array}{c}`）的网格组件，兼容 iOS 16+ `Grid` 与 iOS 15 `NuwaLegacyGrid`。
 private struct LatexArrayView: View {
     let columns: [LatexColumnAlign]
     let rows: [LatexArrayRow]

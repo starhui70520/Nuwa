@@ -1,3 +1,10 @@
+/**
+ * 模块职责：管理一键迁移下载到沙箱的 ZIP 导出包的两阶段崩溃安全暂存生命周期（`.part` 下载中 -> ZIP 头尾魔数与 `fsync` 校验 -> `.zip` 待导入标记 -> 导入成功物理清理）。
+ * 调用链与依赖：上游由迁移下载器（写入 `nativeMigrationDownloadPath` 并调用 `completeNativeMigrationDownload`）及主界面恢复/重试导入逻辑（`consumePendingNativeMigration` / `discardPendingNativeMigration`）调用；下游依赖 `@kit.CoreFileKit` `fileIo` 与 `NativeBackupZip.ets`。
+ * 核心约束：
+ * 1. 完整性双端魔数校验：`completeNativeMigrationDownload` 必须同时验证字节数精确匹配、体积未超 ZIP32 上限、首部 4 字节本地文件头签名（`0x04034b50`）以及尾部 64 KiB 窗口内的中央目录结束记录签名（EOCD `0x06054b50`），`fsync` 后才原子重命名为正式待导入文件。
+ * 2. 互斥消费锁：通过 `activeImports` 集合防止同一待导入包被重复并发合并，且在导入期间禁止调用 `discardPendingNativeMigration` 删除正在读取的源文件。
+ */
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
@@ -6,16 +13,19 @@ import { MAX_FILE_BACKUP_BYTES } from './NativeBackupZip';
 const COMPLETED_MIGRATION_ZIP = 'nuwa-native-migration.zip';
 const FILE_NOT_FOUND = 13900002;
 const activeImports = new Set<string>();
+/** 迁移下载包超出 ZIP32 容量上限时的统一中文错误文案。 */
 export const NATIVE_MIGRATION_SIZE_ERROR = '导出包超出 ZIP32 格式容量，无法导入';
 
 function completedPath(context: common.UIAbilityContext): string {
   return `${context.filesDir}/${COMPLETED_MIGRATION_ZIP}`;
 }
 
+/** 获取迁移导出包下载过程中的临时 `.part` 文件路径（未完成校验前对导入器不可见）。 */
 export function nativeMigrationDownloadPath(context: common.UIAbilityContext): string {
   return `${completedPath(context)}.part`;
 }
 
+/** 检查本地沙箱是否存在已下载校验完成但尚未合并入库的待处理迁移 ZIP 包。 */
 export function hasPendingNativeMigration(context: common.UIAbilityContext): boolean {
   try {
     return fileIo.statSync(completedPath(context)).isFile();
@@ -34,10 +44,12 @@ function unlinkIfPresent(path: string): void {
   }
 }
 
+/** 清理中断或失败遗留的 `.part` 未完成迁移下载文件。 */
 export function discardIncompleteNativeMigration(context: common.UIAbilityContext): void {
   unlinkIfPresent(nativeMigrationDownloadPath(context));
 }
 
+/** 放弃并物理删除已就绪但用户选择不再重试的待导入迁移 ZIP 包（若正在导入中则抛错拒绝）。 */
 export function discardPendingNativeMigration(context: common.UIAbilityContext): void {
   const path = completedPath(context);
   if (activeImports.has(path)) {
@@ -46,6 +58,9 @@ export function discardPendingNativeMigration(context: common.UIAbilityContext):
   unlinkIfPresent(path);
 }
 
+/**
+ * 校验 `.part` 下载文件的字节大小、ZIP 首部魔数与尾部 EOCD 索引，刷盘后原子发布为正式待导入包。
+ */
 export async function completeNativeMigrationDownload(context: common.UIAbilityContext,
   receivedBytes: number): Promise<void> {
   if (hasPendingNativeMigration(context)) {
@@ -89,6 +104,9 @@ export async function completeNativeMigrationDownload(context: common.UIAbilityC
   await fileIo.rename(part, completedPath(context));
 }
 
+/**
+ * 互斥消费待导入的迁移归档文件：调用注入的 `merge` 合并落库，仅在 `merge` 成功返回后才删除源 ZIP（失败则保留文件供下次启动或手动重试）。
+ */
 export async function consumePendingNativeMigration(context: common.UIAbilityContext,
   merge: (path: string) => Promise<number>): Promise<number | null> {
   const path = completedPath(context);

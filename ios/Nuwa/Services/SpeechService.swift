@@ -2,6 +2,14 @@ import AVFoundation
 import Foundation
 import Speech
 
+/// 模块职责：统一驱动 iOS 客户端的“按住说话（Hold-to-Talk）”双引擎语音输入（本地 `SFSpeechRecognizer` + 云端 `/v1/tools/asr` 及 OpenAI Whisper `/v1/audio/transcriptions` 自动回退）与消息朗读（本地 `AVSpeechSynthesizer` + 云端 24kHz PCM `/v1/tools/tts`）。
+/// 调用链与依赖：上游由 `ChatView`、`ChatComposerView`、`HoldToTalkAuroraView`、`ChatTimeline` 及 `SettingsView` 调用；下游依赖系统 `AVFoundation` / `Speech` 框架、`SettingsStore`、`SpeechRoute`、`CloudAudioCaptureState`、`SpeechTranscription` 与 `AIClient`。
+/// 核心约束：
+/// 1. 高频渲染隔离：15Hz 麦克风音量电平与 1Hz 录音秒数独立发布在子对象 `SpeechMeterStore`（`meter`）上，避免高频变化触发顶栏、输入栏或消息列表整树重绘。
+/// 2. 硬件总线与中断防护：调用 `inputNode.installTap` 前必须校验 `sampleRate > 0 && channelCount > 0`，防止电话/Siri/蓝牙切换期间 `0 Hz / 0 ch` 触发不可捕获的 Objective-C `NSException` 崩溃；监听音频中断与 `mediaServicesWereReset` 自动停机重建引擎。
+/// 3. 首次授权防卡死：若本次按住触发了系统麦克风或语音识别权限弹窗，长按触摸序列已被系统打断，授权通过后必须终止本次录音并提示用户重新按住说话，绝不进入无法松手的粘滞录音态。
+
+/// 自动管理音频通知观察者生命周期的线程安全容器。
 private final class AudioNotificationObserverBag: @unchecked Sendable {
     private let lock = NSLock()
     private var tokens: [NSObjectProtocol] = []
@@ -23,55 +31,14 @@ private final class AudioNotificationObserverBag: @unchecked Sendable {
     }
 }
 
+/// 独立的高频录音计时与实时音量电平可观察状态源，仅由极光录音浮层订阅以隔离主聊天界面重绘。
 @MainActor
 final class SpeechMeterStore: ObservableObject {
     @Published var recordingSeconds: Int = 0
     @Published var audioLevel: Float = 0.0
 }
 
-private final class CloudAudioCaptureState: @unchecked Sendable {
-    private let lock = NSLock()
-    private var samples: [Int16] = []
-    private var lastMeterUptime: TimeInterval = 0
-
-    func append(_ chunk: [Int16], now: TimeInterval) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        samples.append(contentsOf: chunk)
-        if now - lastMeterUptime >= 0.065 {
-            lastMeterUptime = now
-            return true
-        }
-        return false
-    }
-
-    func shouldPublishMeter(now: TimeInterval) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if now - lastMeterUptime >= 0.065 {
-            lastMeterUptime = now
-            return true
-        }
-        return false
-    }
-
-    func drainSamples() -> [Int16] {
-        lock.lock()
-        defer { lock.unlock() }
-        let out = samples
-        samples.removeAll(keepingCapacity: false)
-        lastMeterUptime = 0
-        return out
-    }
-
-    func reset() {
-        lock.lock()
-        samples.removeAll(keepingCapacity: false)
-        lastMeterUptime = 0
-        lock.unlock()
-    }
-}
-
+/// 语音朗读（TTS）与按住说话（ASR）双引擎主线程服务。
 @MainActor
 final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var isRecording = false
@@ -103,15 +70,15 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     private let audioObserverBag = AudioNotificationObserverBag()
 
     // For cloud ASR fallback (records mono PCM WAV off main thread)
-    private let cloudCapture = CloudAudioCaptureState()
+    private var cloudCapture = CloudAudioCaptureState()
     private var usingCloudAsr = false
     private var onCloudTranscript: (@MainActor (String) -> Void)?
-    private var cloudSecret: String = ""
-    private var cloudBaseUrl: String = ""
+    private let transcription = SpeechTranscription()
+    private var recordingGeneration: UUID { transcription.generation }
+    private var cloudRoute: SpeechRoute?
+    private var startTask: Task<Void, Never>?
     private var latestNativeHoldPartial: String = ""
     private var holdFingerDown = false
-    private var holdReleasedEarly = false
-    private var holdCancelEarly = false
     private var holdFinalizeWorkItem: DispatchWorkItem?
 
     override init() {
@@ -131,8 +98,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if rawType == AVAudioSession.InterruptionType.began.rawValue {
-                    if self.isRecording {
-                        self.finishRecording()
+                    if self.isRecording || self.isStartingRecording {
+                        self.cancelRecording()
                     }
                     if self.isSpeaking {
                         self.stopSpeaking()
@@ -162,6 +129,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     // MARK: - Read Aloud (Native + Cloud DeepSeek TTS /v1/tools/tts)
 
+    /// 切换指定消息的朗读状态：正在朗读同一条消息时立即停止，否则优先尝试云端 TTS 路由（失败自动无感回退本地系统朗读）。
     func toggleSpeak(messageId: UUID, text: String, settings: SettingsStore) {
         if isSpeaking && speakingMessageId == messageId {
             stopSpeaking()
@@ -171,11 +139,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
 
-        let preferCloud = settings.speechEngine == .cloud
-            || (settings.speechEngine == .auto && !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && settings.isDeepSeekOfficial)
-
-        if preferCloud && !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            speakCloud(messageId: messageId, text: cleaned, settings: settings)
+        if let route = settings.speechRoute {
+            speakCloud(messageId: messageId, text: cleaned, settings: settings, route: route)
         } else {
             speakNative(messageId: messageId, text: cleaned, voiceOption: settings.ttsVoice)
         }
@@ -269,6 +234,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         (try? NSRegularExpression(pattern: pattern)).map { ($0, replacement) }
     }
 
+    /// 剥离 Markdown 代码块、引用角标、链接与标题排版符号，生成适合自然朗读的纯文本。
     static func stripMarkdownForTts(_ raw: String) -> String {
         var s = raw
         for (regex, replacement) in ttsCleanupRules {
@@ -278,16 +244,22 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func speakCloud(messageId: UUID, text: String, settings: SettingsStore) {
+    private func speakCloud(messageId: UUID, text: String, settings: SettingsStore, route: SpeechRoute) {
         speechGeneration &+= 1
         let gen = speechGeneration
         speakingMessageId = messageId
         isSpeaking = true
-        let key = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let origin = AIClient.normalizeOrigin(settings.isUsingRankAIFree ? settings.apiBaseUrl : settings.effectiveBaseUrl)
+        let key = route.secret
+        let origin = AIClient.normalizeOrigin(route.baseURL)
         let voiceId = settings.ttsVoice.rawValue
 
         ttsTask = Task {
+            guard !Task.isCancelled, settings.speechRoute == route else {
+                guard speechGeneration == gen else { return }
+                isSpeaking = false
+                if speakingMessageId == messageId { speakingMessageId = nil }
+                return
+            }
             guard let url = URL(string: "\(origin)/v1/tools/tts") else {
                 guard self.speechGeneration == gen else { return }
                 speakNative(messageId: messageId, text: text, voiceOption: settings.ttsVoice)
@@ -373,6 +345,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
     }
 
+    /// 立即停止所有云端/本地朗读任务、释放 PCM 播放引擎并在录音亦空闲时归还系统 `AVAudioSession`。
     func stopSpeaking() {
         speechGeneration &+= 1
         activeUtterance = nil
@@ -412,39 +385,44 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     // MARK: - Voice Recording (Hold-to-Talk: Native SFSpeechRecognizer + Cloud ASR + Live Metering)
 
+    /// 按下“按住说话”时启动异步权限检查与音频采集流程，绑定当前录音代数与服务商凭据代数。
     func startHoldRecording(settings: SettingsStore, onFinalTranscript: @escaping @MainActor (String) -> Void) {
         guard !isRecording && !isStartingRecording && !isTranscribing else { return }
-        holdFinalizeWorkItem?.cancel()
-        holdFinalizeWorkItem = nil
-        latestNativeHoldPartial = ""
+        cancelRecording()
         holdFingerDown = true
-        holdReleasedEarly = false
-        holdCancelEarly = false
         isHoldToTalk = true
-        isHoldCanceling = false
-        Task {
-            await startRecording(settings: settings, onTranscript: onFinalTranscript)
+        isStartingRecording = true
+        let generation = recordingGeneration
+        let provider = settings.providerGeneration
+        startTask = Task { [weak self] in
+            guard let self, self.recordingGeneration == generation else { return }
+            defer {
+                if self.recordingGeneration == generation {
+                    self.isStartingRecording = false
+                    self.startTask = nil
+                }
+            }
+            guard self.holdFingerDown, provider == settings.providerGeneration else {
+                self.cancelRecording()
+                return
+            }
+            await self.startRecording(settings: settings, onTranscript: onFinalTranscript)
         }
     }
 
+    /// 更新手指上滑取消手势状态（用于在极光浮层实时反馈“松开取消”视觉提示）。
     func setHoldCanceling(_ canceling: Bool) {
         guard isHoldToTalk else { return }
-        if isStartingRecording {
-            holdCancelEarly = canceling
-        }
         if isHoldCanceling != canceling {
             isHoldCanceling = canceling
         }
     }
 
+    /// 手指松开“按住说话”时的结算入口：处于启动中或上滑取消态则直接放弃录音，已进入录音态则提交收尾转写。
     func releaseHoldRecording() {
         guard isHoldToTalk else { return }
         holdFingerDown = false
-        if isStartingRecording {
-            holdReleasedEarly = true
-            return
-        }
-        if isHoldCanceling {
+        if isStartingRecording || isHoldCanceling {
             cancelRecording()
             return
         }
@@ -460,13 +438,10 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         settings: SettingsStore,
         onTranscript: @escaping @MainActor (String) -> Void
     ) async {
-        guard !isStartingRecording && !isRecording else { return }
-        isStartingRecording = true
-        defer { isStartingRecording = false }
         errorMessage = nil
-        let hasDeepSeekKey = !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && settings.isDeepSeekOfficial
-        let canCloud = settings.speechEngine == .cloud && !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || (settings.speechEngine == .auto && hasDeepSeekKey)
+        let requested = recordingGeneration
+        let route = settings.speechRoute
+        let canCloud = route != nil
 
         let speechWasAuthorized = canCloud || SFSpeechRecognizer.authorizationStatus() == .authorized
         let micWasAuthorized: Bool = {
@@ -484,10 +459,9 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                     continuation.resume(returning: status)
                 }
             }
+            guard requested == recordingGeneration, holdFingerDown else { return }
             guard authStatus == .authorized else {
                 holdFingerDown = false
-                holdReleasedEarly = false
-                holdCancelEarly = false
                 isHoldToTalk = false
                 isHoldCanceling = false
                 errorMessage = settings.locale == .enUS
@@ -507,10 +481,13 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 }
             }
         }
+        guard requested == recordingGeneration, holdFingerDown else { return }
+        guard settings.speechRoute == route else {
+            cancelRecording()
+            return
+        }
         guard micGranted else {
             holdFingerDown = false
-            holdReleasedEarly = false
-            holdCancelEarly = false
             isHoldToTalk = false
             isHoldCanceling = false
             errorMessage = settings.locale == .enUS
@@ -523,8 +500,6 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         // never auto-start a stuck recording after permission is granted; ask user to hold again.
         if neededPermissionPrompt {
             holdFingerDown = false
-            holdReleasedEarly = false
-            holdCancelEarly = false
             isHoldToTalk = false
             isHoldCanceling = false
             errorMessage = settings.locale == .enUS
@@ -533,21 +508,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             return
         }
 
-        if holdReleasedEarly {
-            holdFingerDown = false
-            holdReleasedEarly = false
-            holdCancelEarly = false
-            isHoldToTalk = false
-            isHoldCanceling = false
-            return
-        }
-
         stopSpeaking()
-        let savedHoldCancel = holdCancelEarly
-        cancelRecording()
-        isHoldToTalk = true
-        isHoldCanceling = savedHoldCancel
-        holdFingerDown = true
+        let generation = recordingGeneration
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -555,17 +517,14 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
             usingCloudAsr = canCloud
-            cloudCapture.reset()
+            cloudCapture = CloudAudioCaptureState()
             onCloudTranscript = onTranscript
-            cloudSecret = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            cloudBaseUrl = settings.isUsingRankAIFree ? settings.apiBaseUrl : settings.effectiveBaseUrl
+            cloudRoute = route
 
             let inputNode = audioEngine.inputNode
             if tapInstalled {
                 inputNode.removeTap(onBus: 0)
                 tapInstalled = false
-            } else {
-                inputNode.removeTap(onBus: 0)
             }
             let recordingFormat = inputNode.outputFormat(forBus: 0)
             // Validate hardware bus format before `installTap` — `0 Hz / 0 ch` during call/Siri/Bluetooth
@@ -589,7 +548,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                     guard capture.append(samples, now: now) else { return }
                     let level = Self.computeRMS(buffer)
                     Task { @MainActor [weak self] in
-                        guard let self, abs(self.meter.audioLevel - level) >= 0.02 else { return }
+                        guard let self, self.recordingGeneration == generation, self.isRecording,
+                              abs(self.meter.audioLevel - level) >= 0.02 else { return }
                         self.meter.audioLevel = level
                     }
                 }
@@ -605,7 +565,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                     guard capture.shouldPublishMeter(now: now) else { return }
                     let level = Self.computeRMS(buffer)
                     Task { @MainActor [weak self] in
-                        guard let self, abs(self.meter.audioLevel - level) >= 0.02 else { return }
+                        guard let self, self.recordingGeneration == generation, self.isRecording,
+                              abs(self.meter.audioLevel - level) >= 0.02 else { return }
                         self.meter.audioLevel = level
                     }
                 }
@@ -618,7 +579,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                         let transcript = result.bestTranscription.formattedString
                         let isFinal = result.isFinal
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
+                            guard let self, self.recordingGeneration == generation else { return }
                             self.latestNativeHoldPartial = transcript
                             if isFinal && !self.holdFingerDown && self.isTranscribing {
                                 self.completeNativeHoldTranscription(callback: onTranscript)
@@ -627,7 +588,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                     }
                     if error != nil || (result?.isFinal ?? false) {
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
+                            guard let self, self.recordingGeneration == generation else { return }
                             if !self.holdFingerDown && self.isTranscribing {
                                 self.completeNativeHoldTranscription(callback: onTranscript)
                             } else if !self.holdFingerDown {
@@ -642,21 +603,12 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
             audioEngine.prepare()
             try audioEngine.start()
-            isRecording = true
-            if holdReleasedEarly {
-                holdReleasedEarly = false
-                if holdCancelEarly {
-                    cancelRecording()
-                } else {
-                    finishRecording()
-                }
-                return
-            }
             meter.recordingSeconds = 0
-            recordTimer?.invalidate()
+            isRecording = true
             recordTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
+                    guard self.recordingGeneration == generation else { return }
                     self.meter.recordingSeconds += 1
                     if self.meter.recordingSeconds >= 120 {
                         self.finishRecording()
@@ -669,8 +621,12 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
     }
 
+    /// 结束当前录音并提交识别：本地模式等待最多 0.65s 冲刷尾词，云端模式将采集的 PCM 封装为 16-bit WAV 上传转写。
     func finishRecording() {
+        guard isRecording else { return }
+        guard !isHoldCanceling else { cancelRecording(); return }
         holdFingerDown = false
+        let generation = recordingGeneration
         let wasCloud = usingCloudAsr
         let wasHold = isHoldToTalk
         let samples = cloudCapture.drainSamples()
@@ -695,7 +651,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
             let work = DispatchWorkItem { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isTranscribing else { return }
+                    guard let self, self.recordingGeneration == generation, self.isTranscribing else { return }
                     self.completeNativeHoldTranscription(callback: callback)
                 }
             }
@@ -707,26 +663,30 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
         cleanupAudioEngine()
 
-        if wasCloud && !samples.isEmpty {
+        if wasCloud, let route = cloudRoute, !samples.isEmpty {
+            cloudRoute = nil
             let wav = Self.encodeWav(samples: samples, sampleRate: max(sampleRate, 8000))
             isTranscribing = true
-            Task {
-                defer {
-                    isTranscribing = false
-                    isHoldToTalk = false
-                    isHoldCanceling = false
-                }
-                do {
-                    let text = try await uploadCloudASR(wavData: wav)
+            transcription.start(perform: { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.uploadCloudASR(wavData: wav, route: route)
+            }, deliver: { [weak self] result in
+                guard let self else { return }
+                self.isTranscribing = false
+                self.isHoldToTalk = false
+                self.isHoldCanceling = false
+                self.onCloudTranscript = nil
+                switch result {
+                case .success(let text):
                     if !text.isEmpty {
                         callback?(text)
                     } else if wasHold {
-                        errorMessage = "未检测到清晰语音"
+                        self.errorMessage = "未检测到清晰语音"
                     }
-                } catch {
-                    errorMessage = "语音识别失败：\(error.localizedDescription)"
+                case .failure(let error):
+                    self.errorMessage = "语音识别失败：\(error.localizedDescription)"
                 }
-            }
+            })
         } else if wasHold {
             isHoldToTalk = false
             isHoldCanceling = false
@@ -750,12 +710,17 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
     }
 
+    /// 取消在途启动、录音或云端转写任务，清理音频 Tap 与缓冲区并复位全部按住说话 UI 状态。
     func cancelRecording() {
+        transcription.cancel()
+        startTask?.cancel()
+        startTask = nil
+        isStartingRecording = false
+        cloudRoute = nil
+        onCloudTranscript = nil
         holdFinalizeWorkItem?.cancel()
         holdFinalizeWorkItem = nil
         holdFingerDown = false
-        holdReleasedEarly = false
-        holdCancelEarly = false
         latestNativeHoldPartial = ""
         recognitionTask?.cancel()
         cleanupAudioEngine()
@@ -784,12 +749,12 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         deactivateAudioSessionIfIdle()
     }
 
-    private func uploadCloudASR(wavData: Data) async throws -> String {
-        let origin = AIClient.normalizeOrigin(cloudBaseUrl)
+    private func uploadCloudASR(wavData: Data, route: SpeechRoute) async throws -> String {
+        let origin = AIClient.normalizeOrigin(route.baseURL)
         guard let primaryURL = URL(string: "\(origin)/v1/tools/asr") else {
             throw AIClientError.invalidURL
         }
-        let (data, statusCode) = try await postMultipartASR(url: primaryURL, wavData: wavData, model: nil)
+        let (data, statusCode) = try await postMultipartASR(url: primaryURL, wavData: wavData, model: nil, secret: route.secret)
         if (200...299).contains(statusCode) {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let text = obj["text"] as? String {
@@ -799,13 +764,13 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
         // Fallback to standard OpenAI Whisper `/v1/audio/transcriptions` when gateway returns 404/405 (1:1 Android parity)
         if statusCode == 404 || statusCode == 405 {
-            let trimmedBase = cloudBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedBase = route.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let whisperPath = trimmedBase.lowercased().hasSuffix("/v1")
                 ? "\(trimmedBase)/audio/transcriptions"
                 : "\(origin)/v1/audio/transcriptions"
             if let whisperURL = URL(string: whisperPath) {
-                let (wData, wStatus) = try await postMultipartASR(url: whisperURL, wavData: wavData, model: "whisper-1")
+                let (wData, wStatus) = try await postMultipartASR(url: whisperURL, wavData: wavData, model: "whisper-1", secret: route.secret)
                 guard (200...299).contains(wStatus) else {
                     throw AIClientError.httpError(wStatus, "云端识别不可用")
                 }
@@ -819,7 +784,8 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         throw AIClientError.httpError(statusCode, "云端识别不可用")
     }
 
-    private func postMultipartASR(url: URL, wavData: Data, model: String?) async throws -> (Data, Int) {
+    private func postMultipartASR(url: URL, wavData: Data, model: String?, secret: String) async throws -> (Data, Int) {
+        try Task.checkCancellation()
         let boundary = "Boundary-\(UUID().uuidString)"
         var body = Data()
         if let model {
@@ -836,7 +802,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 30
-        request.setValue("Bearer \(cloudSecret)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
 

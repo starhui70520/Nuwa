@@ -2,13 +2,27 @@ package com.rankchord.nuwa.nativeapp.ui.components
 
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.SessionSummary
+import com.rankchord.nuwa.nativeapp.viewmodel.DrawerRow
+import com.rankchord.nuwa.nativeapp.viewmodel.buildDrawerRowsSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Calendar
 
+/**
+ * 侧边栏历史会话时间分组与万级会话快照性能测试套件（`DrawerGroupingPerfTest`）。
+ *
+ * - 模块职责：验证 `buildDrawerRowsSnapshot` 按置顶、今天、昨天、7 天内、30 天内及 `YYYY-MM` 月份归档生成扁平化列表行（`DrawerRow`）的中英文分组准确性与超大规模吞吐性能。
+ * - 调用链与依赖：被 `ChatViewModel` 在后台构建侧边栏快照（`_drawerState`）并交由 `SessionDrawer` `LazyColumn` 直接渲染。
+ * - 核心约束：
+ *   1. 置顶会话无论更新时间多早一律归入顶部分组并按置顶时间排前，仅首个分组 Header 的 `isFirstGroup = true`。
+ *   2. 30 天之前的历史会话按自然年月（`YYYY-MM`）合并同类分组；2,071 条与 10,000 条历史会话的全量扁平快照构建必须分别控制在 25ms 与 80ms 以内。
+ */
 class DrawerGroupingPerfTest {
 
+    /**
+     * 验证置顶、今日、昨日、7 天内、30 天内及跨年历史月份在中英文双语环境下生成精确的分组标题序列与首组标记。
+     */
     @Test
     fun groupsPinnedRecencyAndMonthsAccurately() {
         val cal = Calendar.getInstance().apply {
@@ -47,6 +61,9 @@ class DrawerGroupingPerfTest {
         )
     }
 
+    /**
+     * 压测 2,071 条与 10,000 条跨年历史会话在 `buildDrawerRowsSnapshot` 中的单次分组扁平化耗时，确保无卡顿。
+     */
     @Test
     fun groups2071And10000HistoricalSessionsInSubMillisecondRange() {
         val nowMs = 1_796_918_400_000L

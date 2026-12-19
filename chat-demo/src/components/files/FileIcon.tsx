@@ -1,7 +1,22 @@
+/**
+ * @file FileIcon.tsx
+ * @description 文档类型彩色折角图标组件（模块职责：根据大写文件扩展名匹配渲染图片、PDF、表格、演示文稿或通用文档五类彩色折角 SVG 图标）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`FileCard.tsx`（文档附件左侧类型图标）。
+ * - 下游依赖：React JSX 运行时（纯静态内联 SVG 图形，零外部资源请求）。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 输入约束：`ext` 须由上游（如 `getExtension(name)`）规范化为不含前导点的大写扩展名字符串（例如 `'PDF'`、`'XLSX'`）。
+ * - 所有类型共享统一的 28x28 `FileIconFrame` 圆角折角文档底板，仅切换主题底色与白色前景符号路径。
+ */
 import type { ReactNode } from 'react'
 
+/** 归类为图片图标的大写文件扩展名集合 */
 const IMAGE_EXTS = ['JPG', 'JPEG', 'PNG', 'GIF', 'WEBP', 'BMP', 'SVG', 'HEIC', 'TIF', 'TIFF']
+/** 归类为电子表格图标的大写文件扩展名集合 */
 const TABLE_EXTS = ['XLS', 'XLSX', 'CSV']
+/** 归类为演示文稿图标的大写文件扩展名集合 */
 const PPT_EXTS = ['PPT', 'PPTX']
 
 /** ext 为大写扩展名 */
@@ -21,6 +36,7 @@ export function FileIcon({ ext }: { ext: string }) {
   return <OtherFileIcon />
 }
 
+/** 28x28 圆角折角文档通用底板容器组件 */
 function FileIconFrame({ color, children }: { color: string; children: ReactNode }) {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28" fill="none">
@@ -38,6 +54,7 @@ function FileIconFrame({ color, children }: { color: string; children: ReactNode
   )
 }
 
+/** 默认通用文本/其他文件类型蓝色图标 */
 function OtherFileIcon() {
   return (
     <FileIconFrame color="#418CFF">
@@ -48,6 +65,7 @@ function OtherFileIcon() {
   )
 }
 
+/** PDF 文档红色图标 */
 function PdfIcon() {
   return (
     <FileIconFrame color="#EE5138">
@@ -60,6 +78,7 @@ function PdfIcon() {
   )
 }
 
+/** Excel / CSV 表格文档绿色图标 */
 function TableFileIcon() {
   return (
     <FileIconFrame color="#3FB67F">
@@ -73,6 +92,7 @@ function TableFileIcon() {
   )
 }
 
+/** 图像文件紫色山峰太阳图标 */
 function ImageIcon() {
   return (
     <FileIconFrame color="#8B76F6">
@@ -85,6 +105,7 @@ function ImageIcon() {
   )
 }
 
+/** PowerPoint 演示文稿橙色饼图图标 */
 function PptFileIcon() {
   return (
     <FileIconFrame color="#FB8E34">

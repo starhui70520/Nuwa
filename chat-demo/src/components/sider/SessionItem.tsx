@@ -1,3 +1,15 @@
+/**
+ * @file SessionItem.tsx
+ * @description 侧边栏单条历史会话列表项组件（模块职责：承载会话切换、置顶角标展示、批量多选勾选、原地重命名编辑，以及包含置顶/创建分支副本/多选/重命名/单会话导出/删除的上下文菜单）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`Sider.tsx`（按时间与置顶分组遍历渲染会话摘要列表）。
+ * - 下游依赖：`selectSession` / `renameSession` / `togglePinSession` / `branchSession`（`services/chat/store.js`）、`exportAndSaveSession`（`backup.js`）、`Menu`、`ExportActionModal` 与 `closeMobileSider`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 多端菜单呼出：桌面端支持点击右侧三点按钮或鼠标右键 `onContextMenu`；移动端支持 450ms 单指长按（移动超过 10px 自动取消，触发时伴随 12ms 触觉震动并通过 `longPressTriggeredRef` 吃掉紧随其后的合成 `click` 事件）。
+ * - 重入防抖：派生分支副本（`branchingRef`）与单会话导出（`exportingRef`）均由同步 Ref 互斥锁保护，防止异步落盘期间连点重复创建或重复导出。
+ */
 import clsx from 'clsx'
 import { memo, useEffect, useRef, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
@@ -29,6 +41,7 @@ import { showToast } from '../base/toastState.js'
 import { closeMobileSider } from './mobileSiderState.js'
 import styles from './SessionItem.module.css'
 
+/** 侧边栏单条历史会话条目组件 */
 export const SessionItem = memo(function SessionItem({
   session,
   active,
@@ -138,6 +151,19 @@ export const SessionItem = memo(function SessionItem({
     )
   }
 
+  const handleActivate = () => {
+    if (longPressTriggeredRef.current) {
+      longPressTriggeredRef.current = false
+      return
+    }
+    if (selectMode) {
+      onToggleSelect?.()
+      return
+    }
+    selectSession(session.id)
+    closeMobileSider()
+  }
+
   return (
     <div
       className={clsx(
@@ -184,30 +210,37 @@ export const SessionItem = memo(function SessionItem({
         clearLongPress()
         setMenuOpen(true)
       }}
-      onClick={() => {
-        if (longPressTriggeredRef.current) {
-          longPressTriggeredRef.current = false
-          return
-        }
-        if (selectMode) {
-          onToggleSelect?.()
-          return
-        }
-        selectSession(session.id)
-        closeMobileSider()
-      }}
+      onClick={handleActivate}
     >
-      {selectMode ? (
-        <span className={clsx(styles.checkbox, selected && styles.checkboxChecked)} aria-hidden="true">
-          {selected ? <IconCheckMark12 /> : null}
-        </span>
-      ) : null}
-      {session.pinnedAt ? (
-        <span className={styles.pinBadge} aria-hidden="true">
-          <IconPinOutline16 />
-        </span>
-      ) : null}
-      <div className={styles.title}>{displayTitle}</div>
+      <div
+        className={styles.itemMain}
+        role={selectMode ? 'checkbox' : 'button'}
+        aria-checked={selectMode ? selected : undefined}
+        aria-current={!selectMode && active ? 'page' : undefined}
+        tabIndex={0}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            event.stopPropagation()
+            handleActivate()
+          }
+        }}
+      >
+        {selectMode ? (
+          <span
+            className={clsx(styles.checkbox, selected && styles.checkboxChecked)}
+            aria-hidden="true"
+          >
+            {selected ? <IconCheckMark12 /> : null}
+          </span>
+        ) : null}
+        {session.pinnedAt ? (
+          <span className={styles.pinBadge} aria-hidden="true">
+            <IconPinOutline16 />
+          </span>
+        ) : null}
+        <div className={styles.title}>{displayTitle}</div>
+      </div>
       {!selectMode ? (
         <div
           className={styles.action}

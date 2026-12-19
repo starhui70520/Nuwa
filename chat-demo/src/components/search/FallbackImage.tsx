@@ -1,3 +1,15 @@
+/**
+ * @file FallbackImage.tsx
+ * @description 无样式三态加载兜底图片基础组件（模块职责：封装图片 `loading` 骨架屏、`loaded` 正常呈现与 `error` 失败占位图标的状态切换逻辑，视觉样式完全交由调用方 CSS 类名控制）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`SiteLogo.tsx`（渲染搜索来源站点 Favicon 图标，并以 `url` 作为 `key` 重置三态）。
+ * - 下游依赖：React `memo` 与 `useState`（纯受控样式类名注入）。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 加载期间保持 `<img>` 挂载但设为 `display: none`，以便浏览器发起图片请求并在完成后触发 `onLoad` / `onError` 切换至真实图片或 `fallback` 节点；装饰性站点图标默认 `alt=""`。
+ * - 状态初始化依赖首次挂载时的 `src`，当上游动态变更 `src` 时需配合 `key={src}` 重置内部 `loadResult` 状态。
+ */
 import { CSSProperties, ReactNode, memo, useState } from 'react'
 
 /**

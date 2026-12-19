@@ -3,9 +3,17 @@ import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
+/// 模块职责：实现聊天底部主输入栏（`ChatComposerView`），集成多行自适应输入框、待发附件缩略图状态条、深度思考/联网搜索胶囊开关、附件抽屉（含近期相册横向速选条）、内嵌实时相机托盘及双入口“按住说话”手势状态机。
+/// 调用链与依赖：上游由 `ChatView` 底部安全区/悬浮层挂载；下游依赖 `RecentPhotosStore`、`InlineCameraTrayView` / `InlineCameraSessionController`、`CameraPickerView`、`AttachmentThumbnail`、`CameraSendIntent` 及自定义非拦截手势探针 `ComposerPressRecognizer`。
+/// 核心约束：
+/// 1. 编辑器触控零干扰：玻璃卡片按压缩放仅作用于 `allowsHitTesting(false)` 背景层，文本输入区通过 `ComposerTouchProbeOverlay` 在宿主根视图挂载 `cancelsTouchesInView = false` 的旁路手势识别器，保证原生光标拖拽与文本选区几何位置完全静止；仅在未聚焦且输入为空时长按满 0.21s 才接管为按住说话。
+/// 2. 互斥抽屉与内存回收：键盘聚焦、附件面板（`isAttachmentPanelOpen`）与内嵌相机（`isInlineCameraOpen`）三者严格互斥。未点「使用照片」或发送就收起加号/相机托盘时丢弃未确认拍照，并取消在途 iCloud 原图请求；附件槽位已满时不启动原图下载。
+/// 3. 拍照自动发送安全绑定：仅显式使用照片或点击发送才提交预览。直接发送时构造绑定 `(photo, sessionID, providerID, draftSnapshot)` 的 `CameraSendIntent`，会话或渠道中途切换立即调用 `cancelCameraSend()` 阻断跨会话误发。
 struct ChatComposerView: View {
     @Binding var text: String
     let attachments: [DraftAttachment]
+    let sessionID: UUID?
+    let providerID: UUID
     @Binding var thinkingEnabled: Bool
     @Binding var searchEnabled: Bool
     @Binding var isAttachmentPanelOpen: Bool
@@ -19,13 +27,13 @@ struct ChatComposerView: View {
     let isHoldToTalk: Bool
     let hapticFeedbackEnabled: Bool
     let allowPressEffect: Bool
+    let isBusyNow: () -> Bool
     let onSend: () -> Void
     let onStop: () -> Void
     let onStartHoldVoice: () -> Void
     let onHoldCancelChange: (Bool) -> Void
     let onReleaseHoldVoice: () -> Void
-    let onPickPhotos: ([NuwaLegacyPickedImage]) -> Void
-    let onPickRecentPhoto: (Data, String, String) -> Void
+    let beginPhotoSelection: @MainActor () -> PhotoSelection
     let onPickFiles: () -> Void
     let onRetryAttachment: (String) -> Void
     let onRemoveAttachment: (String) -> Void
@@ -43,7 +51,7 @@ struct ChatComposerView: View {
     @StateObject private var recentPhotos = RecentPhotosStore()
     @StateObject private var inlineCameraController = InlineCameraSessionController()
     @State private var pendingCapturedPhoto: InlineCapturedPhoto?
-    @State private var autoSendExpectedCount: Int?
+    @State private var autoSend: CameraSendIntent?
     @State private var pickingPhotoIds: Set<String> = []
     @State private var voiceBtnHoldWorkItem: DispatchWorkItem?
     @State private var voiceBtnHolding = false
@@ -118,6 +126,7 @@ struct ChatComposerView: View {
                                 isEnabled: allowPressEffect,
                                 enableHoldToTalk: canHoldInput,
                                 hapticEnabled: hapticFeedbackEnabled,
+                                canStartHoldTalk: { !isBusyNow() },
                                 onPressChange: { pressing = $0 },
                                 onTapFocus: {
                                     if !isFocused { isFocused = true }
@@ -147,6 +156,7 @@ struct ChatComposerView: View {
                             isEnabled: allowPressEffect,
                             enableHoldToTalk: canHoldLegacy,
                             hapticEnabled: hapticFeedbackEnabled,
+                            canStartHoldTalk: { !isBusyNow() },
                             onPressChange: { pressing = $0 },
                             onTapFocus: {
                                 if !legacyFocused { legacyFocused = true }
@@ -266,8 +276,7 @@ struct ChatComposerView: View {
                         commitCapturedPhoto(captured, autoSendAfterReady: false)
                     },
                     onClose: {
-                        pendingCapturedPhoto = nil
-                        isInlineCameraOpen = false
+                        discardUnconfirmedCapture()
                     },
                     onOpenSystemCamera: {
                         pendingCapturedPhoto = nil
@@ -313,6 +322,7 @@ struct ChatComposerView: View {
                 recentPhotos.loadRecentPhotos(limit: 16)
             } else {
                 pickingPhotoIds.removeAll()
+                recentPhotos.cancelAllFullImages()
                 recentPhotos.purgeThumbnails()
             }
         }
@@ -325,28 +335,33 @@ struct ChatComposerView: View {
                 }
             } else {
                 pendingCapturedPhoto = nil
+                recentPhotos.cancelAllFullImages()
                 inlineCameraController.stopSession()
             }
         }
         .nuwaOnChange(of: canSend) { _ in
             checkAutoSendAfterPhotoReady()
         }
-        .nuwaOnChange(of: attachments.count) { _ in
-            checkAutoSendAfterPhotoReady()
-        }
-        .nuwaOnChange(of: attachments.contains(where: { isFailed($0.status) })) { _ in
-            checkAutoSendAfterPhotoReady()
-        }
-        .nuwaOnChange(of: isGenerating) { _ in
+        .nuwaOnChange(of: attachments) { _ in checkAutoSendAfterPhotoReady() }
+        .nuwaOnChange(of: text) { _ in checkAutoSendAfterPhotoReady() }
+        .nuwaOnChange(of: sessionID) { _ in cancelCameraSend() }
+        .nuwaOnChange(of: providerID) { _ in cancelCameraSend() }
+        .onDisappear { cancelCameraSend() }
+        .nuwaOnChange(of: isGenerating) { generating in
+            if generating {
+                voiceBtnHoldWorkItem?.cancel()
+                voiceBtnHoldWorkItem = nil
+                voiceBtnHolding = false
+            }
             checkAutoSendAfterPhotoReady()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             recentPhotos.purgeThumbnails()
         }
-        .modifier(ComposerPhotoPickerModifier(isPresented: $showPhotoPicker, onPicked: onPickPhotos))
+        .modifier(ComposerPhotoPickerModifier(isPresented: $showPhotoPicker, beginSelection: beginPhotoSelection))
         .fullScreenCover(isPresented: $showCameraPicker) {
             CameraPickerView { captured in
-                onPickPhotos([captured])
+                acceptCameraPhoto(captured)
             }
             .ignoresSafeArea()
         }
@@ -482,7 +497,7 @@ struct ChatComposerView: View {
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
-                        guard !isGenerating && !isTranscribing else { return }
+                        guard !isGenerating && !isRecording && !isTranscribing && !isBusyNow() else { return }
                         if !holdBarPressing {
                             holdBarPressing = true
                             holdBarLastCancel = false
@@ -515,11 +530,7 @@ struct ChatComposerView: View {
             }
             if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
             if isInlineCameraOpen {
-                if let captured = pendingCapturedPhoto {
-                    commitCapturedPhoto(captured, autoSendAfterReady: false)
-                } else {
-                    isInlineCameraOpen = false
-                }
+                discardUnconfirmedCapture()
                 dismissEditorKeyboard()
                 isAttachmentPanelOpen = true
                 return
@@ -623,7 +634,11 @@ struct ChatComposerView: View {
         let picking = pickingPhotoIds.contains(photo.id)
 
         Button {
-            guard !picking else { return }
+            if picking {
+                recentPhotos.cancelFullImage(assetId: photo.id)
+                pickingPhotoIds.remove(photo.id)
+                return
+            }
             if let existing = matchedAttachment {
                 if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
                 onRemoveAttachment(existing.id)
@@ -634,12 +649,30 @@ struct ChatComposerView: View {
                 onRequireCredential()
                 return
             }
+            guard RecentPhotosStore.canStartOriginalLoad(
+                existingAttachments: attachments.count,
+                inFlight: pickingPhotoIds.count
+            ) else {
+                onToast(locale == .enUS
+                    ? "Up to \(AttachmentStore.maxCount) files"
+                    : "上传文件最多支持 \(AttachmentStore.maxCount) 个")
+                return
+            }
             if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
-            pickingPhotoIds.insert(photo.id)
-            Task {
-                defer { pickingPhotoIds.remove(photo.id) }
-                if let loaded = await recentPhotos.loadFullImageData(assetId: photo.id) {
-                    onPickRecentPhoto(loaded.data, loaded.fileName, photo.id)
+            let assetId = photo.id
+            pickingPhotoIds.insert(assetId)
+            let batch = beginPhotoSelection()
+            Task { @MainActor in
+                let loaded = await recentPhotos.loadFullImageData(assetId: assetId)
+                defer { batch.finish(); pickingPhotoIds.remove(assetId) }
+                guard pickingPhotoIds.contains(assetId) else { return }
+                switch loaded {
+                case .ready(let data, let fileName):
+                    await batch.receive(data, fileName, assetId)
+                case .failed:
+                    batch.failed("最近照片")
+                case .cancelled:
+                    break
                 }
             }
         } label: {
@@ -682,7 +715,6 @@ struct ChatComposerView: View {
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.95))
-        .disabled(picking)
         .accessibilityLabel(photo.fileName)
     }
 
@@ -719,46 +751,63 @@ struct ChatComposerView: View {
             isAttachmentPanelOpen = false
         }
         if isInlineCameraOpen {
-            if let captured = pendingCapturedPhoto {
-                commitCapturedPhoto(captured, autoSendAfterReady: false)
-            } else {
-                isInlineCameraOpen = false
-            }
+            discardUnconfirmedCapture()
+        }
+    }
+
+    /// 收起加号或相机托盘时丢掉未确认预览，并取消尚未写入草稿的 iCloud 原图任务。
+    private func discardUnconfirmedCapture() {
+        pendingCapturedPhoto = nil
+        pickingPhotoIds.removeAll()
+        recentPhotos.cancelAllFullImages()
+        if isInlineCameraOpen {
+            isInlineCameraOpen = false
         }
     }
 
     private func commitCapturedPhoto(_ captured: InlineCapturedPhoto, autoSendAfterReady: Bool) {
         pendingCapturedPhoto = nil
         isInlineCameraOpen = false
-        if autoSendAfterReady {
-            autoSendExpectedCount = attachments.count + 1
-        } else {
-            autoSendExpectedCount = nil
+        let identifier = "camera_\(captured.id.uuidString)"
+        autoSend = autoSendAfterReady ? CameraSendIntent(
+            photo: identifier, session: sessionID, provider: providerID,
+            draft: DraftEntry(text: text, attachments: attachments)
+        ) : nil
+        acceptCameraPhoto(NuwaLegacyPickedImage(data: captured.jpegData, fileName: captured.fileName), source: identifier)
+    }
+
+    private func cancelCameraSend() {
+        autoSend = nil
+        pendingCapturedPhoto = nil
+        isInlineCameraOpen = false
+        inlineCameraController.stopSession()
+    }
+
+    private func acceptCameraPhoto(_ image: NuwaLegacyPickedImage, source: String? = nil) {
+        let batch = beginPhotoSelection()
+        Task { @MainActor in
+            defer { batch.finish() }
+            await batch.receive(image.data, image.fileName, source)
         }
-        onPickPhotos([NuwaLegacyPickedImage(data: captured.jpegData, fileName: captured.fileName)])
     }
 
     private func checkAutoSendAfterPhotoReady() {
-        guard let expected = autoSendExpectedCount else { return }
-        if isGenerating || attachments.contains(where: { isFailed($0.status) }) {
-            autoSendExpectedCount = nil
-            return
-        }
-        if attachments.count >= expected && canSend {
-            autoSendExpectedCount = nil
-            onSend()
-        }
+        guard let intent = autoSend else { return }
+        let action = intent.check(
+            session: sessionID, provider: providerID, current: DraftEntry(text: text, attachments: attachments),
+            canSend: canSend, busy: isGenerating
+        )
+        guard action != .wait else { return }
+        autoSend = nil
+        if action == .send { onSend() }
     }
 
     private func beginHoldVoiceFromComposer() {
+        guard !isBusyNow() else { return }
         dismissEditorKeyboard()
         isAttachmentPanelOpen = false
         if isInlineCameraOpen {
-            if let captured = pendingCapturedPhoto {
-                commitCapturedPhoto(captured, autoSendAfterReady: false)
-            } else {
-                isInlineCameraOpen = false
-            }
+            discardUnconfirmedCapture()
         }
         onStartHoldVoice()
     }
@@ -805,9 +854,14 @@ struct ChatComposerView: View {
                             voiceBtnTouchActive = true
                             voiceBtnHolding = false
                             voiceBtnLastCancel = false
-                            if !isGenerating && !isRecording && !isTranscribing {
+                            if !isGenerating && !isRecording && !isTranscribing && !isBusyNow() {
+                                let busyCheck = isBusyNow
                                 let work = DispatchWorkItem {
-                                    guard voiceBtnTouchActive else { return }
+                                    guard voiceBtnTouchActive, !busyCheck() else {
+                                        voiceBtnHolding = false
+                                        voiceBtnHoldWorkItem = nil
+                                        return
+                                    }
                                     voiceBtnHolding = true
                                     if hapticFeedbackEnabled { Self.mediumImpact.impactOccurred() }
                                     beginHoldVoiceFromComposer()
@@ -844,11 +898,7 @@ struct ChatComposerView: View {
                             dismissEditorKeyboard()
                             isAttachmentPanelOpen = false
                             if isInlineCameraOpen {
-                                if let captured = pendingCapturedPhoto {
-                                    commitCapturedPhoto(captured, autoSendAfterReady: false)
-                                } else {
-                                    isInlineCameraOpen = false
-                                }
+                                discardUnconfirmedCapture()
                             }
                             isHoldBarMode = true
                         }
@@ -899,6 +949,7 @@ struct ChatComposerView: View {
     }
 }
 
+/// 使用 `Canvas` 矢量绘制输入栏右侧圆形线框功能图标（加号附件、声波语音、点阵键盘）。
 private struct NuwaCircledComposerGlyph: View {
     enum Kind {
         case plus
@@ -983,11 +1034,12 @@ private struct NuwaCircledComposerGlyph: View {
     }
 }
 
-/// Observes the text area without intercepting the editor's native touch gestures.
+/// 在不拦截 `TextField`/`UITextView` 原生点击与选词手势的前提下，旁路监听按压回弹与空框长按说话的桥接层。
 private struct ComposerTouchProbeOverlay: UIViewRepresentable {
     let isEnabled: Bool
     var enableHoldToTalk: Bool = false
     var hapticEnabled: Bool = true
+    var canStartHoldTalk: (() -> Bool)? = nil
     let onPressChange: (Bool) -> Void
     let onTapFocus: () -> Void
     var onStartHoldTalk: (() -> Void)?
@@ -1002,6 +1054,7 @@ private struct ComposerTouchProbeOverlay: UIViewRepresentable {
             isEnabled: isEnabled,
             enableHoldToTalk: enableHoldToTalk,
             hapticEnabled: hapticEnabled,
+            canStartHoldTalk: canStartHoldTalk,
             onPressChange: onPressChange,
             onTapFocus: onTapFocus,
             onStartHoldTalk: onStartHoldTalk,
@@ -1016,6 +1069,7 @@ private struct ComposerTouchProbeOverlay: UIViewRepresentable {
             isEnabled: isEnabled,
             enableHoldToTalk: enableHoldToTalk,
             hapticEnabled: hapticEnabled,
+            canStartHoldTalk: canStartHoldTalk,
             onPressChange: onPressChange,
             onTapFocus: onTapFocus,
             onStartHoldTalk: onStartHoldTalk,
@@ -1029,6 +1083,7 @@ private struct ComposerTouchProbeOverlay: UIViewRepresentable {
     }
 }
 
+/// 负责向上查找所属宿主根视图并挂载/卸载 `ComposerPressRecognizer` 的零交互探测视图。
 private final class ComposerTouchProbeView: UIView {
     private let recognizer = ComposerPressRecognizer()
 
@@ -1045,6 +1100,7 @@ private final class ComposerTouchProbeView: UIView {
         isEnabled: Bool,
         enableHoldToTalk: Bool,
         hapticEnabled: Bool,
+        canStartHoldTalk: (() -> Bool)?,
         onPressChange: @escaping (Bool) -> Void,
         onTapFocus: @escaping () -> Void,
         onStartHoldTalk: (() -> Void)?,
@@ -1054,6 +1110,10 @@ private final class ComposerTouchProbeView: UIView {
         recognizer.isProbeEnabled = isEnabled
         recognizer.enableHoldToTalk = enableHoldToTalk
         recognizer.hapticEnabled = hapticEnabled
+        recognizer.canStartHoldTalk = canStartHoldTalk
+        if !enableHoldToTalk {
+            recognizer.cancelPendingHoldTimer()
+        }
         recognizer.onPressChange = onPressChange
         recognizer.onTapFocus = onTapFocus
         recognizer.onStartHoldTalk = onStartHoldTalk
@@ -1103,11 +1163,13 @@ private final class ComposerTouchProbeView: UIView {
     }
 }
 
+/// 自定义非阻塞触摸识别器：短按保障至少 85ms 弹簧按压视觉反馈并辅助聚焦，空框长按超过 210ms 切换为独占的按住说话与上滑 62pt 取消手势。
 private final class ComposerPressRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
     weak var targetView: UIView?
     var isProbeEnabled = true
     var enableHoldToTalk = false
     var hapticEnabled = true
+    var canStartHoldTalk: (() -> Bool)?
     var onPressChange: ((Bool) -> Void)?
     var onTapFocus: (() -> Void)?
     var onStartHoldTalk: (() -> Void)?
@@ -1132,11 +1194,15 @@ private final class ComposerPressRecognizer: UIGestureRecognizer, UIGestureRecog
         delegate = self
     }
 
+    func cancelPendingHoldTimer() {
+        holdTimerWorkItem?.cancel()
+        holdTimerWorkItem = nil
+    }
+
     func cancelPendingRelease() {
         releaseWorkItem?.cancel()
         releaseWorkItem = nil
-        holdTimerWorkItem?.cancel()
-        holdTimerWorkItem = nil
+        cancelPendingHoldTimer()
     }
 
     override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -1178,9 +1244,17 @@ private final class ComposerPressRecognizer: UIGestureRecognizer, UIGestureRecog
         pressStartTime = CACurrentMediaTime()
         onPressChange?(true)
 
-        if enableHoldToTalk {
+        if enableHoldToTalk && (canStartHoldTalk?() ?? true) {
             let work = DispatchWorkItem { [weak self] in
-                guard let self, self.activeTouch != nil else { return }
+                guard let self else { return }
+                guard self.activeTouch != nil,
+                      self.isProbeEnabled,
+                      self.enableHoldToTalk,
+                      self.canStartHoldTalk?() ?? true else {
+                    self.isHoldingTalk = false
+                    self.holdTimerWorkItem = nil
+                    return
+                }
                 self.isHoldingTalk = true
                 self.cancelsTouchesInView = true
                 self.state = .began
@@ -1278,25 +1352,27 @@ private final class ComposerPressRecognizer: UIGestureRecognizer, UIGestureRecog
     }
 }
 
+/// 兼容 iOS 15（`NuwaLegacyPhotoPicker`）与 iOS 16+（原生 `PhotosPicker`）的多图选择视图修饰器（单次上限 9 张）。
 private struct ComposerPhotoPickerModifier: ViewModifier {
     @Binding var isPresented: Bool
-    let onPicked: ([NuwaLegacyPickedImage]) -> Void
+    let beginSelection: @MainActor () -> PhotoSelection
 
     func body(content: Content) -> some View {
         if #available(iOS 16.0, *) {
-            content.modifier(ModernPhotoPickerModifier(isPresented: $isPresented, onPicked: onPicked))
+            content.modifier(ModernPhotoPickerModifier(isPresented: $isPresented, beginSelection: beginSelection))
         } else {
             content.sheet(isPresented: $isPresented) {
-                NuwaLegacyPhotoPicker(selectionLimit: 9, onPicked: onPicked)
+                NuwaLegacyPhotoPicker(selectionLimit: 9, beginSelection: beginSelection)
             }
         }
     }
 }
 
+/// 基于 iOS 16+ `PhotosPicker` 的异步 `Transferable` 图片数据批量读取与 `PhotoSelection` 投递修饰器。
 @available(iOS 16.0, *)
 private struct ModernPhotoPickerModifier: ViewModifier {
     @Binding var isPresented: Bool
-    let onPicked: ([NuwaLegacyPickedImage]) -> Void
+    let beginSelection: @MainActor () -> PhotoSelection
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
 
     func body(content: Content) -> some View {
@@ -1310,15 +1386,17 @@ private struct ModernPhotoPickerModifier: ViewModifier {
             .nuwaOnChange(of: selectedPhotoItems) { items in
                 guard !items.isEmpty else { return }
                 let batch = items
+                let selection = beginSelection()
                 selectedPhotoItems = []
-                Task(priority: .userInitiated) {
+                Task(priority: .userInitiated) { @MainActor in
+                    defer { selection.finish() }
                     for (idx, item) in batch.enumerated() {
-                        if let data = try? await item.loadTransferable(type: Data.self) {
-                            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-                            let name = "photo_\(Int(Date().timeIntervalSince1970))_\(idx).\(ext)"
-                            let single = NuwaLegacyPickedImage(data: data, fileName: name)
-                            await MainActor.run { onPicked([single]) }
-                            await Task.yield()
+                        let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                        let name = "photo_\(Int(Date().timeIntervalSince1970))_\(idx).\(ext)"
+                        if let data = try? await item.loadTransferable(type: Data.self), !data.isEmpty {
+                            await selection.receive(data, name, nil)
+                        } else {
+                            selection.failed(name)
                         }
                     }
                 }

@@ -1,3 +1,11 @@
+/**
+ * 模块职责：客户端版本读取、语义化版本号比较、远端发布源（`dl.rankchord.com`）新版本与历史更新日志查询、后台定时轮询与 Android 原生 APK 下载安装状态管理。
+ * 调用链与依赖：在 `App.tsx` 挂载时通过 `startAppUpdateWatcher()` 启动后台守护；UI 层由 `AppUpdateModal.tsx` 与设置页「关于/检查更新」通过 `useAppUpdateStore`、`fetchReleaseHistory` 消费；Android 原生端调用 `DeepSeekMigration.getAppVersion` 与 `downloadAndInstallApk`。
+ * 核心约束：
+ * - `startAppUpdateWatcher` 自动后台探查仅在 Android 原生宿主（`isNativeAndroid()`）激活：冷启动即刻检查、切回前台按 10 分钟节流检查、前台运行每 30 分钟静默缓存不弹窗打断对话；
+ * - 用户点击「暂不更新」关闭弹窗后对当前 `latestVersion` 记录 6 小时静默期（`DISMISS_SNOOZE_MS`），手动点击检查更新（`silent: false`）可穿透静默期；
+ * - `compareVersions` 支持 `v` 前缀、不等长段号、预发布标签（正式版 > 预发布版）并忽略 `+build` 元数据，数值段去除前导零按十进制位数与字典序精确比较，不依赖易溢出的 `parseInt`。
+ */
 import { create } from 'zustand'
 import { showToast } from '../components/base/toastState.js'
 import { DeepSeekMigration, isNativeAndroid } from './nativeBridge.js'
@@ -14,6 +22,7 @@ const RESUME_THROTTLE_MS = 10 * 60 * 1000
 /** 用户点击“稍后再说”后，同一版本的静默期：6 小时 */
 const DISMISS_SNOOZE_MS = 6 * 60 * 60 * 1000
 
+/** 最新版本检查结果模型（含当前版本、远端最新版本、更新说明及 APK 直链）。 */
 export type AppUpdateInfo = {
   currentVersion: string
   latestVersion: string
@@ -23,6 +32,7 @@ export type AppUpdateInfo = {
   apkUrl: string | null
 }
 
+/** 历史版本发布记录单条模型。 */
 export type ReleaseHistoryItem = {
   id: string
   version: string
@@ -73,28 +83,46 @@ export const getCurrentAppVersion = async (): Promise<string> => {
 
 const normalizeVersion = (raw: string): string => raw.trim().replace(/^v/i, '')
 
-/** 比较两个语义化版本号：a > b 返回 1，a < b 返回 -1，相等返回 0 */
+const versionParts = (version: string) => {
+  const raw = normalizeVersion(version).split('+')[0]
+  const [, number = '0', label] = /^(\d+(?:\.\d+)*)(?:-?(.+))?$/.exec(raw) ?? []
+  return { core: number.split('.'), pre: label?.split('.') ?? [] }
+}
+
+const comparePart = (a: string, b: string): number => {
+  const numericA = /^\d+$/.test(a)
+  const numericB = /^\d+$/.test(b)
+  if (numericA !== numericB) {
+    return numericA ? -1 : 1
+  }
+  const x = numericA ? a.replace(/^0+(?=\d)/, '') : a
+  const y = numericB ? b.replace(/^0+(?=\d)/, '') : b
+  if (numericA && x.length !== y.length) {
+    return x.length > y.length ? 1 : -1
+  }
+  return x === y ? 0 : x > y ? 1 : -1
+}
+
+/** 兼容 v 前缀和短版本号。正式版高于预发布版，构建元数据不参与排序。 */
 export const compareVersions = (a: string, b: string): number => {
-  const pa = normalizeVersion(a)
-    .split(/[^0-9]+/)
-    .filter(Boolean)
-    .map((n) => Number.parseInt(n, 10) || 0)
-  const pb = normalizeVersion(b)
-    .split(/[^0-9]+/)
-    .filter(Boolean)
-    .map((n) => Number.parseInt(n, 10) || 0)
-  const len = Math.max(pa.length, pb.length)
-  for (let i = 0; i < len; i++) {
-    const va = pa[i] ?? 0
-    const vb = pb[i] ?? 0
-    if (va > vb) {
-      return 1
-    }
-    if (va < vb) {
-      return -1
+  const left = versionParts(a)
+  const right = versionParts(b)
+  for (let i = 0; i < Math.max(left.core.length, right.core.length); i++) {
+    const order = comparePart(left.core[i] ?? '0', right.core[i] ?? '0')
+    if (order) {
+      return order
     }
   }
-  return 0
+  if (!left.pre.length || !right.pre.length) {
+    return left.pre.length === right.pre.length ? 0 : left.pre.length ? -1 : 1
+  }
+  for (let i = 0; i < Math.min(left.pre.length, right.pre.length); i++) {
+    const order = comparePart(left.pre[i], right.pre[i])
+    if (order) {
+      return order
+    }
+  }
+  return Math.sign(left.pre.length - right.pre.length)
 }
 
 const fetchPortalReleases = async (): Promise<PortalReleasesResponse> => {
@@ -238,6 +266,7 @@ const markVersionDismissed = (version: string): void => {
   }
 }
 
+/** 应用更新弹窗、后台检查与 Android APK 下载进度全局 Zustand Store。 */
 export const useAppUpdateStore = create<AppUpdateState>((set, get) => ({
   modalUpdate: null,
   checking: false,

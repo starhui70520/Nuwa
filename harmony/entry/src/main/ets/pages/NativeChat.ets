@@ -1,3 +1,13 @@
+/**
+ * 模块职责：HarmonyOS 端主聊天页面（`NativeChat`），承载多协议流式问答、多渠道鉴权切换（自定义 API Key / DeepSeek 开放平台 OAuth / RankChord 托管免费额度）、多模态附件（系统选择器、剪贴板粘贴、跨窗口拖拽、内嵌相机及协同设备传图）、长上下文自动与手动阶段压缩、角色工坊 1v1 多气泡单聊与三阶段导演多角色创作演绎、四级降级语音输入与流式 TTS 朗读、侧边栏全文搜索索引渐进回填、无损 ZIP 备份导入导出/旧版 WebView 历史迁移/鸿蒙跨端接续流转/隔空与系统分享，以及手机抽屉与平板/桌面双栏响应式沉浸布局。
+ * 调用链与依赖：作为 `main_pages.json` 的根页面由 `EntryAbility.onWindowStageCreate` 加载；通过 `AppStorage` 订阅 `EntryAbility` 注入的窗口尺寸、字体缩放、接续序号（`NUWA_CONTINUATION_SEQ_KEY`）与外部分享序号（`NUWA_INCOMING_SHARE_SEQ_KEY`），并向 `NativeChatStorage` 注册退出前持久化刷盘回调；一键历史迁移时路由跳转至 `pages/HistoryMigration`；下游协调 `native/` 与 `speech/` 各核心子模块。
+ * 核心约束：
+ * 1. 帧率与渲染节流：流式输出通过 `paintLiveReplies` 按设备性能档位（32ms/48ms/64ms）合并刷新，配合 1500ms `scheduleStreamCheckpoint` 增量落盘，严禁逐 token 触发根组件全量重绘或全库写盘。
+ * 2. 渠道与附件边界隔离：每次切换账号、API Key 或退出登录均必须旋转 `settings.attachmentBinding` UUID 并调用 `stopChannelRequests` 中止在途流式请求、附件上传与语音会话，严禁跨渠道混用服务端 `file_id` 或 `read_link` 引用。
+ * 3. 存储事务与冷热缓存安全：大容量历史库采用 `NativeConversationCache` 按 LRU 卸载冷会话消息体（`unloaded: true`）；删除、导入或停用压缩记忆若遇目录同步未确认（`NativeHistoryPublishedError`），必须保留已发布的内存视图并启动退避重试提示，严禁回滚覆盖已落盘索引。
+ * 4. 后台短时保活：页面隐藏或退出且存在在途流式回复或待刷盘草稿/会话时，通过 `backgroundTaskManager.requestSuspendDelay` 申请短时任务窗口以保障 `flushPendingPersistence` 完整落盘。
+ */
+import { NativeFileOrigin, nativeFileOrigin, omitRejectedNativeHistoryImages } from '../native/NativeWireImages';
 import { nativeIconTint } from '../native/NativeIconTint';
 import { NativeMessageCopyButton } from '../native/NativeMessageCopyButton';
 import { NativeReadAloudIndicator } from '../native/NativeReadAloudIndicator';
@@ -30,34 +40,45 @@ import {
 } from '../native/NativeImmersiveUI';
 import {
   exportMarkdownDocument, NativeIncomingSharePayload, NativeProximityShareCoordinator, NUWA_INCOMING_SHARE_SEQ_KEY,
-  publishIncomingSharePayload, saveCollaborationBufferToUri, shareSessionsWithSystemPanel, shareSessionWithSystemPanel,
-  takePendingIncomingSharePayloads,
+  NativeCollaborationFile, nextIncomingShare, saveCollaborationBufferToUri,
+  shareSessionsWithSystemPanel, shareSessionWithSystemPanel,
 } from '../native/NativeHarmonyShare';
+import { incomingFileUri, pruneShareInboxes, releaseShareInbox } from '../native/NativeShareInbox';
 import {
   NUWA_CONTINUATION_SEQ_KEY, takePendingNativeContinuation, updateNativeContinuationSnapshot,
 } from '../native/NativeContinuity';
 import {
   clearNativeOpenAIFileCapability, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL,
-  getNativeOpenAIFileCapability, getNativeOpenAISearchMode,
-  isDeepSeekOfficialNativeHost, limitNativeRequestImages, markNativeOpenAIThinkingUnsupported,
-  MAX_NATIVE_REQUEST_IMAGES, NativeChatClient, NativeChatConfig, NativeChatFileRef,
-  NativeChatMessage, NativeModelError, NativeOpenAIFileBlockStyle, NativeOpenAISearchMode,
-  NativeReplyOutcome, nextNativeOpenAISearchFallback, setNativeOpenAIFileCapability,
-  setNativeOpenAISearchMode, shouldIncludeNativeOpenAIThinking, usesExtendedNativeRequest,
+  getNativeOpenAIFileCapability, canSendNativeFileRef, isDeepSeekOfficialNativeHost, isStandardNativeAnthropicProxy,
+  limitNativeRequestImages, MAX_NATIVE_REQUEST_IMAGES, NativeChatClient, NativeChatConfig, NativeChatFileRef,
+  NativeChatMessage, NativeModelError, NativeReplyOutcome, setNativeOpenAIFileCapability, usesExtendedNativeRequest,
 } from '../native/NativeChatClient';
-import { loadNativeAccount, saveNativeAccount } from '../native/NativeAccountStore';
+import {
+  buildDirectorCharacterResponseBlock, NativeDirectorTurn, nativeDirectorActorMessages, nativeDirectorModel,
+  planNativeDirectorCalls,
+} from '../native/NativeDirectorTurn';
+import { NativeRequestCompatibility } from '../native/NativeRequestCompatibility';
+import { saveNativeAccount } from '../native/NativeAccountStore';
+import { restoreNativeChannelAccess } from '../native/NativeChannelAccess';
+import { sameNativeEndpoint } from '../native/NativeCredentialBoundary';
+import { onNativeRankChordSignOut } from '../native/NativeRankChordSessionStore';
 import { allowsKeylessNativeApi, NativeApiCredential, verifyNativeApiCredential } from '../native/NativeApiCredential';
 import { NativeDataSettings, NativeMigrationChoiceModel, NativeMigrationChoices } from '../native/NativeDataSettings';
 import { NativeSpeechSettings } from '../native/NativeSpeechSettings';
 import { NativeFeedbackReport } from '../native/NativeFeedbackReport';
 import { recordNativeFeedbackLog } from '../native/NativeFeedbackService';
+import { NativeHistoryPublishedError } from '../native/NativeFileSystem';
 import { NativeDeepSeekAccount, NativeDeepSeekAccountController,
   NativeDeepSeekExchangeError } from '../native/NativeDeepSeekAccount';
-import { NativeOAuthLoopbackServer } from '../native/NativeOAuthLoopbackServer';
+import { clearDeepSeekWebSession } from '../native/NativeDeepSeekWebSession';
+import { NativeOAuthCallbackResult, NativeOAuthLoopbackServer } from '../native/NativeOAuthLoopbackServer';
 import { nativeCredentialError, NativeOnboarding, NativeOnboardingView } from '../native/NativeOnboarding';
 import {
-  attachmentMime, canInlineNativeGeminiBinaryFile, canInlineNativeTextFile, NativeAttachment, NativeAttachmentQuota,
-  NativeAttachmentUploadError, NativeAttachmentValidationError, NativeChatAttachments,
+  attachmentMime, canInlineNativeGeminiBinaryFile, canInlineNativeStandardAnthropicFile, canInlineNativeTextFile,
+  isNativeAnthropicPdfAttachment, MAX_NATIVE_ANTHROPIC_INLINE_BYTES, MAX_NATIVE_ANTHROPIC_INLINE_TEXT_BYTES,
+  nativeDataUrlByteLength, NativeAttachment, NativeAttachmentQuota, NativeAttachmentUploadError,
+  NativeAttachmentValidationError, NativeChatAttachments, NativeDocumentTextReadResult, usesRankAIFileLimit,
+  validateNativeAttachmentBytes,
 } from '../native/NativeChatAttachments';
 import {
   hasNativeClipboardAttachments, NativeClipboardAttachments, readNativeAttachmentClipboard, releaseNativeAttachmentClipboard,
@@ -67,13 +88,15 @@ import {
   nativeBackupDropUri, readNativeAttachmentDrop,
 } from '../native/NativeAttachmentDrop';
 import {
-  commitChatBackup, hydrateImportedAttachment, importedAttachmentOriginalPath, importedAttachmentOriginalUri,
-  importedAttachmentPreview, mergeChatBackup,
+  backupMergeByteLimit, backupMergeSessionLimit, NativeBackupFeed, NATIVE_BACKUP_EXPORT_CHANGED,
+  NATIVE_BACKUP_MERGE_TOO_LARGE, commitChatBackup, readImportedCompactionDocumentResult, hydrateImportedAttachment, importedAttachmentLiveVersion, importedAttachmentOriginalPath, importedAttachmentOriginalUri,
+  importedAttachmentPreview, mergeChatBackup, NativeBackupMergeResult,
   NativeChatBackup, nativeArchivedReplyTemplate, NATIVE_BACKUP_UNREADABLE_CONVERSATION, resolveImportedAttachmentPreview,
 } from '../native/NativeChatBackup';
 import { NativeAvifImage } from '../native/NativeAvifImage';
 import { NATIVE_AVIF_PREVIEW_SUFFIX } from '../native/NativeAvifPreview';
 import { isBackupSpaceError } from '../native/NativeBackupFiles';
+import { loadVerifiedMergeBodies } from '../native/NativeMigrationHistory';
 import {
   NativeChatCitation, NativeChatSource, NativeChatSources, nativeSearchResults, safeNativeSourceUrl,
 } from '../native/NativeChatSources';
@@ -87,31 +110,39 @@ import {
 import { NativeToolTimeline, NativeToolTimelineStep, NativeToolTimelineView } from '../native/NativeToolTimeline';
 import { NativeStandaloneThinkingPanel, NativeToolTimelinePanel } from '../native/NativeToolTimelinePanel';
 import { NativeActivityShimmerText, NativeThinkingSparkles } from '../native/NativeThinkingSparkles';
+import { prepareHistoryExport } from '../native/NativeHistoryExport';
+import { collectDeletionReferences } from '../native/NativeHistoryDeletion';
 import { flushNativeChatStorage, NativeChatStorage, registerNativePersistenceFlusher } from '../native/NativeChatStorage';
 import { clearNativeCodeHighlightCache } from '../native/NativeCodeHighlightQueue';
 import { NativeConversationCache } from '../native/NativeConversationCache';
 import {
   getEffectiveHarmonyVisualTier, isHarmonyLowPerfDevice, NativeVisualEffectMode, onHarmonyLowMemory,
-  resolveHarmonyVisualTier, setHarmonyVisualEffectMode,
+  resolveHarmonyVisualTier, setHarmonyVisualEffectMode, yieldNativeTurn,
 } from '../native/NativeDevicePerf';
 import {
-  appendBranch, branchConversation, createConversation, createConversationMessage, deleteConversations, groupConversations,
+  appendBranch, branchConversation, copyCompactionSpan, createConversation, createConversationMessage, deleteConversations, groupConversations,
   messageVersions, NativeCompactionSpan, NativeConversation, NativeConversationGroup, NativeConversationMessage,
   NativeConversationState, renameConversation, replaceConversationAttachment, selectConversation, selectMessageVersion,
   setConversationAutoCompact, setConversationsPinned, toggleConversationPin,
-  unloadedConversation, updateConversationCompactions, updateConversationMessage, upsertConversation, visibleMessages,
+  restoreConversationMessage, unloadedConversation, unreadableConversation, usableNativeReplyText, updateConversationCompactions,
+  updateConversationMessage, upsertConversation, visibleMessages,
 } from '../native/NativeConversation';
+import { mergeNativeRequestUsage, NativeMessageUsage } from '../native/NativeRequestUsage';
 import {
-  buildFilteredConversationForRounds, buildNativeSessionHandoffText, clearNativeTokenEstimateCache,
+  buildFilteredConversationForRounds, buildNativeSessionHandoffText, clearNativeCompactionDocTextCache, clearNativeTokenEstimateCache,
   disableAllNativeCompactionSpans,
   disableNativeCompactionSpan, emptyNativeContextStats, enableDisabledNativeCompactionSpans,
   estimateNativeTextTokens, exportSelectedNativeRoundsMarkdown, extractNativeContextRounds, inspectNativeContextStats,
-  NativeCompactionOutcome, NativeCompactionProgress, NativeCompactionRunner, NativeCompactionTarget,
-  NativeContextStats, nativeContextStatusColor, PROACTIVE_1M_TOKEN_THRESHOLD, projectNativeContextItems,
+  invalidateNativeCompactionDocTextCache,
+  NativeCompactionBlockResult, NativeCompactionCommitGuard, NativeCompactionFailure, NativeCompactionOutcome,
+  NativeCompactionProgress, NativeCompactionRunner, NativeCompactionTarget, nativeContextDiagnostics, nativeRequestDiagnostics,
+  MAX_COMPACTION_DOC_SOURCE_CHARS, NativeContextStats, nativeContextStatusColor, primeNativeCompactionRuleDocCache,
+  PROACTIVE_1M_TOKEN_THRESHOLD, projectNativeContextItems,
+  NATIVE_OPENING_GREETING_PREFIX, NATIVE_OPENING_GREETING_SUFFIX,
   recallNativeRelevantHistory, resolveActiveNativeCompactions, resolveNativeRecentPreviousSummaries,
   selectAutoNativeCompactionTargets, selectBatchNativeCompactionTargets, shouldReleaseNative1MMode,
-  toNativeCompactionMessagePair,
-  updateNativeCompactionSummary, upsertNativeCompactionSpan,
+  nativeUncoveredRoundRanges, toNativeCompactionMessagePair, usableNativeContextReply,
+  updateNativeCompactionSummary,
 } from '../native/NativeContextCompaction';
 import {
   NativeCompactionTimelineCard, NativeContextMemorySheet, NativeRecalledMemoryPill,
@@ -139,26 +170,39 @@ import {
   nativeProvinceOptions, nativeRegionOptions, NativeUserLocation, usesChineseLocationPicker,
 } from '../native/NativeLocation';
 import {
-  NATIVE_CHAT_FONT_SIZES, NATIVE_PROVIDER_PRESETS, NativeApiCredentialDraft, NativeApiProtocol, NativeProviderPreset,
-  NativeSettings, NativeSettingsController, RANKAI_API_KEY, RANKAI_BASE_URL, RANKAI_MODEL,
+  NATIVE_CHAT_FONT_SIZES, NATIVE_PROVIDER_PRESETS, NativeApiCredentialDraft, NativeApiProtocol, NativeAuthMode, NativeProviderPreset,
+  NativeSettings, NativeSettingsController, personalNativeKey, RANKAI_API_KEY, RANKAI_BASE_URL, RANKAI_MODEL,
 } from '../native/NativeSettings';
 import {
   NativeBillingEstimate, NativeCoinsOutlineIcon, NativeReplyBillingSheet, estimateNativeReplyBilling,
   resolveNativeBillingSource,
 } from '../native/NativeReplyBilling';
 import {
-  createSidebarRows, createSidebarSections, filterSidebarGroups, matchesSidebarBody, NativeSidebarRow, NativeSidebarSearch,
-  NativeSidebarSection, NativeSidebarSession, normalizeSidebarQuery, SIDEBAR_HISTORY_PAGE_SIZE, visibleSidebarRowIndex,
+  createSidebarRows, createSidebarSections, filterLargeSidebar, filterSidebarGroups, firstSidebarTitles,
+  NativeSidebarPrefix, NativeSidebarRow, NativeSidebarSearch, NativeSidebarSection, NativeSidebarSession,
+  normalizeSidebarQuery, SIDEBAR_FIRST_SCREEN, SIDEBAR_HISTORY_PAGE_SIZE, visibleSidebarRowIndex,
 } from '../native/NativeSidebarHistory';
 import {
-  findInMemorySearchHit, NativeSearchHit, NativeSearchIndexStore, parseSearchQuery,
-} from '../native/NativeSearchIndex';
+  groupLargeSidebar, matchSidebarProjects, NativeSidebarDirectory, NativeSidebarProjectMatches,
+  partitionSidebarSessions, sidebarProjectPage, sidebarSearchGroups, SIDEBAR_CHAPTER_PAGE,
+  SIDEBAR_PROJECT_PAGE, SIDEBAR_SYNC_LIMIT,
+} from '../native/NativeSidebarDirectory';
+import type { NativeSearchHit } from '../native/NativeSearchText';
+import { NativeSearchIndexStore } from '../native/NativeSearchIndex';
+import { backfillSearchIndex, hydrateSearchPage, NativeSearchPreview, searchHistory } from '../native/NativeHistorySearch';
 
 import { NativeBalanceRequest, NativeBalanceStore, NativeDeepSeekBalance, NativeGrantedCreditLot } from '../native/NativeProviderBalance';
 import {
-  formatRankChordLotExpiry, isRankAIDailyGrantMode, loadNativeRankChordSession, NativeRankChordController,
-  NativeRankChordSession, RANKCHORD_ACCOUNT_ORIGIN, rankChordDisplayName, saveNativeRankChordSession,
+  formatRankChordLotExpiry, isRankAIDailyGrantMode, NativeRankChordController,
+  NativeRankChordSession, RANKCHORD_ACCOUNT_ORIGIN, rankChordDisplayName,
+  currentRankChordSession, setRankChordQuotaMode,
 } from '../native/NativeRankChordAccount';
+import {
+  activeNativeModelRoute, canRequestNativeModel, nativeAutomaticCompactionEnabled, nativeAutomaticMemoryEnabled,
+  nativeLocationReminderEnabled,
+  nativeAuxiliaryRoute, nativeCompactionNeedsConsent, requiresNativeAuxiliaryConsent, savedNativeApiAvailable,
+} from '../native/NativeModelRoute';
+import { readNativeRankChordAvatar } from '../native/NativeRankChordAvatar';
 import { NativeRankAIBalanceView } from '../native/NativeRankAIBalance';
 import { NativeRankChordLoginForm } from '../native/NativeRankChordLogin';
 import {
@@ -176,25 +220,30 @@ import {
 } from '../speech/HarmonySpeechOptions';
 import {
   buildCharacterSystemPrompt, buildCreationDirectorSystemPrompt, buildDirectorTurnKnowledgePrefix,
-  buildDynamicCharacterKnowledgePrefix, buildMemoryExtractionPrompts, buildVisionExtractionPrompts,
+  buildDynamicCharacterKnowledgePrefix, characterChatLore, buildMemoryExtractionPrompts,
   CharacterCard, CharacterInvocationRecord, CharacterMemoryEntry, CharacterStudioSnapshot,
   combinedCharacterPersona, createEmptyStudioSnapshot, CreationGroup, deleteCharacterInSnapshot,
   deleteGroupInSnapshot, deleteMemoryInSnapshot, deleteWorldbookInSnapshot, exportAllStudioDataJson,
-  exportProjectPackageJson, extractCharacterCalls, generateStudioId, ImportedCharacterDraft,
+  exportProjectPackageJson, generateStudioId, ImportedCharacterDraft,
   importProjectOrWorldbookJson, importStudioPayloadIntoSnapshot, isPngBytes, isZipBytes,
-  matchCharacterInCast, parseAiVisionCardJson, parseCharacterCardJson, parseCharxBytes,
+  parseCharacterCardJson, parseCharxBytes,
   parseMemoryMutationsJson, parsePngCardBytes, retrieveLocalKnowledge, retrievalMatchedLoreTitles,
-  SessionCreationBinding, shouldCutoverToCharacterExecution, splitCharacterChatBubbles,
+  resolveStudioBindings, SessionCreationBinding, splitCharacterChatBubbles, StudioPackagePayload,
   splitStreamingCharacterBubbles, StreamingCharacterBubbles, upsertCharacterInSnapshot,
   upsertGroupInSnapshot, upsertMemoryInSnapshot, upsertWorldbookInSnapshot,
-  visibleDirectorStreamPrefix, WorldbookEntry,
+  WorldbookEntry,
 } from '../native/NativeCharacterStudio';
-import { NativeCharacterStudioStorage } from '../native/NativeCharacterStudioStorage';
+import { reconcileStudioProject } from '../native/NativeStudioProjectImport';
+import { extractNativeVisionCard, nativeVisionImageMime, sameNativeVisionRoute } from '../native/NativeCharacterVision';
+import { MAX_STUDIO_BACKUP_BYTES, NativeCharacterStudioStorage } from '../native/NativeCharacterStudioStorage';
 import {
   NativeCharacterAvatar, NativeCharacterInvocationCards, NativeCharacterStudioSheet,
   NativeCharacterTypingBubble, NativeCreationProjectSheet,
 } from '../native/NativeCharacterStudioSheets';
 
+/**
+ * 单条正在执行的助手流式回复上下文，跟踪网络客户端、附件上传、自动压缩、用量快照及重试唤醒句柄。
+ */
 interface NativeReply {
   sessionId: string;
   message: NativeConversationMessage;
@@ -205,15 +254,44 @@ interface NativeReply {
   transientRecallBlock?: string;
   uploadQuotaShown?: boolean;
   stopPreparing?: () => void;
+  autoCompaction?: NativeCompactionRunner;
+  outboundDraft?: NativeDraft;
+  usageBeforeRequest?: NativeMessageUsage;
+  requestRevision?: number;
+  compactionBatch?: string;
+  reportedInput?: number;
   resumeRetry?: () => void;
+  /** 原位重试前独立保存的有效旧回复；仅在重试失败、拒答、中止或空回复时恢复，不覆盖新错误。 */
+  retrySnapshot?: NativeConversationMessage;
+  /** 原位重试开始前会话的原 `updatedAt`，确保落盘保护快照保持重试前的精确时间戳。 */
+  retryUpdatedAt?: number;
+  /** FL-42：原位重试前快照的旧 `CharacterInvocationRecord`；重试失败回滚正文时一并恢复，成功后由新记录替代。 */
+  invocationRetrySnapshot?: CharacterInvocationRecord[];
   completion?: Promise<void>;
 }
 
+/**
+ * 角色单聊结束后在后台运行的自动记忆提炼任务句柄，按角色 ID 互斥取消旧任务。
+ */
+interface NativeMemoryExtraction {
+  sessionId: string;
+  client: NativeChatClient;
+}
+
+/**
+ * 发送前单个附件的准备结果，包含水合后的本地新附件 ID、协议层文件引用或结构化失败原因。
+ */
 interface NativePreparedReplyFile {
+  // Hydrating a ZIP image assigns a fresh local UUID. Map its outbound reference
+  // to that ID rather than the immutable file ID in the source archive.
+  attachmentId?: string;
   file?: NativeChatFileRef;
   failure?: NativeFailedUpload;
 }
 
+/**
+ * 输入框草稿中的单个附件条目及其上传状态（上传中、就绪或失败可重试）。
+ */
 interface NativeDraftAttachment {
   item: NativeAttachment;
   state: 'uploading' | 'ready' | 'failed';
@@ -221,23 +299,24 @@ interface NativeDraftAttachment {
   retryable?: boolean;
 }
 
+/**
+ * 会话维度的草稿快照，包含输入文本与待发送附件列表。
+ */
 interface NativeDraft {
   text: string;
   files: NativeDraftAttachment[];
 }
 
+/** 输入框底部能力开关类型（深度思考或联网智能搜索）。 */
 type ComposerToggle = 'thinking' | 'search';
 
+/** 全屏大图预览弹窗的展示 URI 与本地原件路径。 */
 interface NativeImagePreview {
   uri: string;
   originalPath: string;
 }
 
-interface NativeBadImageResolution {
-  ids: string[];
-  isCurrentTurn: boolean;
-}
-
+/** 侧边栏抽屉收起前记录的搜索词与滚动锚点位置，用于再次展开时恢复视口。 */
 interface NativeSidebarScrollPosition {
   query: string;
   offset: number;
@@ -263,6 +342,9 @@ const SIDEBAR_DESKTOP_WIDTH = 261;
 const SIDEBAR_ROW_END_PADDING = 6;
 const SIDEBAR_END_PADDING = 10;
 
+/**
+ * ArkUI 帧渲染空闲回调包装器，用于在下一帧布局完成后执行列表滚动定位、光标恢复或搜索游标让出。
+ */
 class AfterRenderCallback extends FrameCallback {
   private readonly restore: () => void;
 
@@ -276,6 +358,9 @@ class AfterRenderCallback extends FrameCallback {
   }
 }
 
+/**
+ * 助手消息列表行包装组件，通过 `@ObjectLink` 绑定 `NativeMessageRow` 实现单行细粒度按需更新。
+ */
 @Component
 struct NativeAssistantMessageRow {
   @ObjectLink row: NativeMessageRow;
@@ -286,6 +371,9 @@ struct NativeAssistantMessageRow {
   }
 }
 
+/**
+ * HarmonyOS 端主聊天入口组件，统筹会话历史、多渠道鉴权、流式生成、上下文记忆、角色工坊、语音交互与沉浸式 UI。
+ */
 @Entry
 @Component
 struct NativeChat {
@@ -301,6 +389,7 @@ struct NativeChat {
     signedOut: false,
     theme: 'system', visualEffectMode: 'auto', chatFontSize: 16, followSystemFontSize: false, attachmentBinding: '',
     thinking: false, search: false, autoCompactEnabled: false, ttsMuted: true,
+    automaticCompactionBinding: '', automaticMemoryBinding: '', locationReminderBinding: '',
     speechEngine: 'auto', speechVoice: 'stella', hapticFeedback: true, alwaysExpandThinking: false, pullUpNewChat: true,
     migrationPromptHandled: false,
     desktopSidebarCollapsed: false,
@@ -337,8 +426,12 @@ struct NativeChat {
   @State private billingSheetVisible: boolean = false;
   @State private billingSheetEstimate: NativeBillingEstimate | null = null;
   @State private activeCompactSessionId: string = '';
+  private liveBubbleCacheKey: string = '';
+  private liveBubbleCache: StreamingCharacterBubbles = { committedBubbles: [], showTypingIndicator: false };
   @State private activeCompactProgress: NativeCompactionProgress | null = null;
   private readonly compactionRunners: Map<string, NativeCompactionRunner> = new Map<string, NativeCompactionRunner>();
+  private readonly compactionProgress = new Map<string, NativeCompactionProgress>();
+  private readonly nextCompactionBatch = new Map<string, string>();
   @State private rcSession: NativeRankChordSession | null = null;
   @State private rcLoginVisible: boolean = false;
   @State private rcProfileVisible: boolean = false;
@@ -352,6 +445,8 @@ struct NativeChat {
   private settingsDragStartedAt: number = 0;
   private settingsInnerScrolled: boolean = false;
   private unsubscribeLowMemory?: () => void;
+  private unsubscribeRankChord?: () => void;
+  @State private switchingChannel: boolean = false;
   @State private migrationPromptVisible: boolean = false;
   @State private migrationChoice: NativeMigrationChoiceModel | null = null;
   private readonly migrationChoiceController = new CustomDialogController({
@@ -412,6 +507,7 @@ struct NativeChat {
   @State private shareImportStage: string = '';
   @State private shareImportError: string = '';
   private committingHistoryImport: boolean = false;
+  private clearedMemoryCatalog: number = 0;
   private deletingSessions: boolean = false;
   private deletingSessionIds = new Set<string>();
   private deleteSessionIds: string[] = [];
@@ -512,7 +608,10 @@ struct NativeChat {
   private historySaveRetryTimer: number = -1;
   private readonly draftStorage = new NativeDraftStorage();
   private readonly draftHistoryWrites = new Map<string, string>();
+  private readonly draftUploadAttempts = new Map<string, string>();
   private readonly removedDraftFiles = new Map<string, NativeAttachment>();
+  private readonly unreferencedByHistory = new Map<string, number>();
+  private readonly newDraftFiles = new Set<string>();
   private draftStorageReady: boolean = false;
   private draftSaving: boolean = false;
   private draftDirty: boolean = false;
@@ -562,6 +661,7 @@ struct NativeChat {
   @StorageProp(NUWA_INCOMING_SHARE_SEQ_KEY) @Watch('handleIncomingShareSeq') private incomingShareSeq: number = 0;
   @StorageProp(NUWA_CONTINUATION_SEQ_KEY) @Watch('handleContinuationSeq') private continuationSeq: number = 0;
   @State private incomingChoice: NativeIncomingSharePayload | null = null;
+  private handlingIncomingChoice: boolean = false;
   @State private composerHeight: number = 112;
   private readonly navPathStack: NavPathStack = new NavPathStack();
   private readonly drawerNavStack: NavPathStack = new NavPathStack();
@@ -580,12 +680,16 @@ struct NativeChat {
   private readonly scroller = new Scroller();
   private readonly sidebarScroller = new ListScroller();
   private readonly sidebarSearch = new NativeSidebarSearch();
-  private readonly searchIndex = new NativeSearchIndexStore();
+  private lastSearchFrame: number = 0;
+  private pendingSearchFrame?: Promise<void>;
+  private readonly searchIndex = new NativeSearchIndexStore((): Promise<void> => this.yieldSearchCursor());
   private sidebarSearchHits: Map<string, NativeSearchHit> = new Map<string, NativeSearchHit>();
   private searchQueryGen: number = 0;
+  private sidebarSearchSuspended: boolean = false;
   private searchBackfillTimer: number = -1;
   private searchBackfillRunning: boolean = false;
   private pendingJumpMessageId: string = '';
+  private pendingJumpLayoutTimer: number = -1;
   @State private blinkingJumpMessageId: string = '';
   @State private blinkingJumpPhaseOn: boolean = false;
   private jumpBlinkTimer: number = -1;
@@ -597,8 +701,20 @@ struct NativeChat {
   private sidebarSessions?: NativeConversation[];
   private sidebarGroups: NativeConversationGroup[] = [];
   private filteredSidebarGroups: NativeConversationGroup[] = [];
-  private sidebarMatches: Set<string> = new Set<string>();
-  private sidebarQuery: string = '';
+  private sidebarTitleGroup?: NativeConversationGroup;
+  private sidebarHistorySource?: NativeConversation[];
+  private sidebarDirectory?: NativeSidebarDirectory;
+  private sidebarProjects: Map<string, NativeConversation[]> = new Map<string, NativeConversation[]>();
+  private sidebarProjectChats: NativeConversation[] = [];
+  private sidebarGroupGen: number = 0;
+  private sidebarFilterGen: number = 0;
+  @State private sidebarPreparing: boolean = false;
+  @State private sidebarSearching: boolean = false;
+  @State private sidebarSearchIncomplete: boolean = false;
+  @State private sidebarQuery: string = '';
+  @State private sidebarProjectMatches: NativeSidebarProjectMatches | null = null;
+  @State private projectResultsCollapsed: boolean = false;
+  @State private projectPages: Map<string, number> = new Map<string, number>();
   private sidebarLimit: number = SIDEBAR_HISTORY_PAGE_SIZE;
   private sidebarResultCount: number = 0;
   private sidebarDateTimer: number = -1;
@@ -606,14 +722,18 @@ struct NativeChat {
   private readonly branchScrollAnchor = new NativeBranchScrollAnchor();
   private messagePath: NativeConversationMessage[] = [];
   private visibleSession?: NativeConversation;
+  private lastSessionIndex: number = -1;
   @State private expandedImageMessageIds: string[] = [];
   private cachedContextSession?: NativeConversation;
   private cachedContextPath?: NativeConversationMessage[];
   private cachedContextCompactions?: NativeCompactionSpan[];
   private cachedContextAutoCompact?: boolean;
   private cachedContextStats?: NativeContextStats;
+  @State private contextAnchorRevision: number = 0;
+  private anchorPrimeToken: number = 0;
   private cachedCompactionEndSession?: NativeConversation;
   private cachedCompactionEndSpans?: NativeCompactionSpan[];
+  private cachedCompactionEndPath?: NativeConversationMessage[];
   private cachedCompactionEndMap: Map<string, NativeCompactionSpan> = new Map();
   private messageRange: NativeMessageRange = { start: 0, end: 0 };
   private messageLimit: number = CHAT_PAGE_SIZE;
@@ -624,6 +744,9 @@ struct NativeChat {
   private anchorTimer: number = -1;
   private readonly drafts: Map<string, NativeDraft> = new Map();
   private readonly studioStorage = new NativeCharacterStudioStorage();
+  private studioWrites: Promise<void> = Promise.resolve();
+  private openingStudioSession: boolean = false;
+  @State private studioReadError: boolean = false;
   @State private studioSnapshot: CharacterStudioSnapshot = createEmptyStudioSnapshot();
   @State private characterStudioSheetVisible: boolean = false;
   @State private characterStudioInitialId: string = '';
@@ -632,14 +755,13 @@ struct NativeChat {
   @State private projectStudioGroupId: string = '';
   @State private expandedProjectIds: string[] = [];
   private studioActiveTurnPrefix: Map<string, string> = new Map();
+  private readonly memoryExtractions = new Map<string, NativeMemoryExtraction>();
+  private cardVision?: NativeChatClient;
+  @State private liveInvocations: CharacterInvocationRecord[] = [];
   @State private visible: boolean = false;
   private latestScrollGeneration: number = 0;
   private latestScrollQueued: boolean = false;
   private streamCheckpointTimer: number = -1;
-  private rejectedImageBinding: string = '';
-  private rejectedHistoryImageOrder: string[] = [];
-  private rejectedHistoryImages: Set<string> = new Set();
-  private rejectedImagesLoadedBinding: string = '';
   private streamFrame: number = -1;
   private drawerTouchDownAt: number = 0;
   private drawerPanStartedAt: number | undefined;
@@ -699,18 +821,27 @@ struct NativeChat {
     }
   });
 
+  /**
+   * 组件挂载生命周期：清理过期分享暂存目录、配置键盘避让、订阅 RankChord 登出与系统低内存回收事件、启动冷启动加载与版本更新轮询。
+   */
   aboutToAppear(): void {
+    void pruneShareInboxes(this.host()).catch(() => {});
     this.balanceRefreshEnabled = true;
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+    this.unsubscribeRankChord = onNativeRankChordSignOut((generation: number): void => {
+      if (!this.signingOut) this.rankChordAccessExpired(generation);
+    });
     this.unsubscribeLowMemory = onHarmonyLowMemory((): void => {
       clearNativeMarkdownBlockCache();
       clearNativeCodeHighlightCache();
       clearNativeTokenEstimateCache();
+      clearNativeCompactionDocTextCache();
       this.cachedContextSession = undefined;
       this.cachedContextPath = undefined;
       this.cachedContextStats = undefined;
       this.cachedCompactionEndSession = undefined;
       this.cachedCompactionEndSpans = undefined;
+      this.cachedCompactionEndPath = undefined;
       this.cachedCompactionEndMap.clear();
       this.trimConversationCache(0);
       if (this.messageLimit > CHAT_PAGE_SIZE && this.followLatest && this.laterCount === 0) {
@@ -724,6 +855,9 @@ struct NativeChat {
     void this.startUpdateChecks();
   }
 
+  /**
+   * 页面切回前台生命周期：释放后台短时挂起锁、注册隔空分享监听、恢复跨端接续与外部分享队列、刷新余额与托管授权，或在一键迁移返回后重载新历史库。
+   */
   onPageShow(): void {
     this.visible = true;
     this.releaseReplySuspendDelay();
@@ -733,6 +867,7 @@ struct NativeChat {
     this.scheduleSidebarDateRefresh();
     if (this.replies.length) this.replies = Array.from(this.replies);
     if (this.loaded) {
+      if (this.history.sessions.length > SIDEBAR_SYNC_LIMIT) this.scheduleSearchIndexBackfill();
       this.syncContinuationState();
       void this.consumeContinuation();
       void this.consumeIncomingShares();
@@ -750,12 +885,29 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 从 `HistoryMigration` 页面返回后按摘要懒加载方式重新读取本地会话库，仅水合当前选中会话正文并同步角色工坊绑定。
+   */
   private async reloadMigratedHistory(): Promise<void> {
     if (this.reloadingMigratedHistory) return;
     this.reloadingMigratedHistory = true;
     let reloaded = false;
     try {
-      const history = await this.storage.loadConversations(this.host());
+      const context = this.host();
+      const history = await this.storage.loadConversations(context, true);
+      // Returning to the app after migration must not materialize the entire new library.
+      if (history.activeId !== null) {
+        const active = history.sessions.findIndex((row: NativeConversation): boolean => row.id === history.activeId);
+        if (active < 0) throw new Error('Migrated selection missing from history');
+        if (history.sessions[active].unloaded) {
+          try {
+            history.sessions[active] = await this.storage.loadConversation(context, history.activeId, true, true);
+          } catch {
+            history.sessions[active] = unreadableConversation(history.sessions[active]);
+            this.toast(this.label('无法打开当前对话，请重试。', 'Could not open the selected chat. Retry to load it.'));
+          }
+        }
+      }
       if (history.activeId !== this.history.activeId) {
         this.rememberCurrentDraft();
         this.stopVoice();
@@ -766,6 +918,7 @@ struct NativeChat {
         this.history = history;
       }
       this.conversationCache.confirm(this.history.sessions);
+      await this.reconcileStudioLinks();
       reloaded = true;
     } catch {
       this.cancelHistorySaveRetry();
@@ -785,7 +938,12 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 页面退至后台或被遮挡生命周期：取消识图/搜索/动画/语音录制，并在存在在途回复或未落盘草稿时申请短时任务保活并立即刷盘。
+   */
   onPageHide(): void {
+    this.cardVision?.cancel();
+    this.cardVision = undefined;
     this.proximityShare.unregister();
     if (this.migrationNavigationStarted && !this.migrationPageWasHidden) {
       this.migrationPageWasHidden = true;
@@ -797,6 +955,18 @@ struct NativeChat {
     this.clearUploadQuota();
     this.sidebarSearch.cancel();
     this.searchQueryGen++;
+    this.sidebarFilterGen++;
+    this.sidebarGroupGen++;
+    this.sidebarPreparing = false;
+    this.sidebarSearching = false;
+    if (this.history.sessions.length > SIDEBAR_SYNC_LIMIT && this.sidebarQuery) {
+      // onPageShow rebuilds the directory and restarts the same query. Release
+      // offscreen matches while the keyboard or another app is in the foreground.
+      this.sidebarSearchHits = new Map<string, NativeSearchHit>();
+      this.filteredSidebarGroups = [];
+      this.sidebarTitleGroup = undefined;
+      this.sidebarProjectMatches = null;
+    }
     if (this.searchBackfillTimer >= 0) {
       clearTimeout(this.searchBackfillTimer);
       this.searchBackfillTimer = -1;
@@ -845,7 +1015,12 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 组件销毁生命周期：解绑全局监听、关闭内嵌相机与弹窗、中止全部在途请求与语音朗读，并执行最终持久化刷盘。
+   */
   aboutToDisappear(): void {
+    this.unsubscribeRankChord?.();
+    this.unsubscribeRankChord = undefined;
     this.unsubscribeLowMemory?.();
     this.unsubscribeLowMemory = undefined;
     this.closeInlineCamera(true);
@@ -877,6 +1052,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 系统返回键拦截链：按模态层级由外向内依次关闭内嵌网页、确认弹窗、大图预览、OAuth 授权页、半模态面板、侧边栏抽屉、内嵌相机及消息编辑器。
+   */
   onBackPress(): boolean {
     if (this.signingOut) return true;
     if (this.chatLinkUrl) {
@@ -900,7 +1078,7 @@ struct NativeChat {
     } else if (this.shareImportVisible) {
       this.closeShareImport();
     } else if (this.incomingChoice) {
-      this.incomingChoice = null;
+      void this.finishIncomingShare('cancel');
     } else if (this.migrationChoice) {
       this.closeMigrationChoice();
     } else if (this.migrationPromptVisible) {
@@ -958,38 +1136,41 @@ struct NativeChat {
     if (this.uploadQuotaText) this.uploadQuotaText = '';
   }
 
+  /**
+   * 从偏好与凭据存储恢复当前生效的模型渠道、DeepSeek 账号与 RankChord 会话；若渠道绑定发生变化则中止旧渠道在途请求。
+   */
+  private async restoreChannelAccess(context: common.UIAbilityContext): Promise<boolean> {
+    const binding = this.settings.attachmentBinding;
+    const access = await restoreNativeChannelAccess(context, this.settingsStore);
+    if (this.loaded && (this.signingOut || this.settings.attachmentBinding !== binding)) return false;
+    if (this.loaded && (binding !== access.settings.attachmentBinding ||
+      this.settings.authMode !== access.settings.authMode || this.settings.signedOut !== access.settings.signedOut)) {
+      this.stopChannelRequests();
+    }
+    this.settings = access.settings;
+    this.account = access.account;
+    this.rcSession = currentRankChordSession(access.session);
+    this.settingsLoadedCleanly = true;
+    if (this.settings.signedOut) void this.balanceStore.clear(context);
+    if (this.updateNotice) this.presentUpdate(this.updateNotice.update);
+    return access.promptUpgrade;
+  }
+
+  /**
+   * 冷启动主加载流程：加载会话目录摘要、角色工坊快照、渠道鉴权状态与草稿箱，清理陈旧临时附件，应用主题/触感设置并检查待执行的跨端接续、外部分享及旧版迁移。
+   */
   private async load(): Promise<void> {
     this.status = '';
     try {
       const context = this.host();
       // Start a fresh chat on cold launch. Drafts are restored by session when opened.
       this.history = selectConversation(await this.storage.loadConversations(context, true), null);
-      this.studioSnapshot = await this.studioStorage.load(context);
-      this.refreshSidebarHistory();
+      await this.loadStudio(context);
+      if (this.sidebarHistorySource !== this.history.sessions) this.refreshSidebarHistory();
       this.conversationCache.confirm(this.history.sessions);
       let legacyFreeUpgrade = false;
       try {
-        this.settings = await this.settingsStore.load(context);
-        this.settingsLoadedCleanly = true;
-        if (this.updateNotice) this.presentUpdate(this.updateNotice.update);
-        if (this.settings.signedOut) {
-          this.account = null;
-          this.rcSession = null;
-          void this.balanceStore.clear(context);
-          await saveNativeAccount(null).catch(() => {});
-          await saveNativeRankChordSession(context, null).catch(() => {});
-        } else {
-          this.account = await loadNativeAccount();
-          this.rcSession = await loadNativeRankChordSession(context);
-        }
-        if (!this.settings.signedOut && this.settings.authMode === 'rankai-free' && !this.isRankChordSignedIn()) {
-          legacyFreeUpgrade = true;
-          this.settings.authMode = this.account ? 'deepseek-account' : 'api-key';
-        }
-        if (this.account && !this.settings.apiKey && !this.isUsingRankAIFree() &&
-          !allowsKeylessNativeApi(this.settings.baseUrl, this.settings.protocol)) {
-          this.settings.authMode = 'deepseek-account';
-        }
+        legacyFreeUpgrade = await this.restoreChannelAccess(context);
         void this.refreshBalance();
         void this.syncRankChordOnActive();
       } catch {
@@ -1007,7 +1188,6 @@ struct NativeChat {
       this.applyTheme();
       this.refreshVisualModifiers();
       setNativeHapticEnabled(this.settings.hapticFeedback);
-      await this.loadRejectedHistoryImages(context, this.settings.attachmentBinding);
       this.scrollToLatest();
       this.syncContinuationState();
       void this.consumeContinuation();
@@ -1028,6 +1208,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 将当前会话状态（含流式回复部分进度）持久化至本地存储；`checkpoint` 为 true 时仅增量写入活跃回复所属会话，全量保存成功后触发增量全文索引与已发送草稿确认。
+   */
   private async save(context: common.UIAbilityContext = this.host(), checkpoint: boolean = false): Promise<void> {
     if (!this.loaded || this.deletingSessions || this.committingHistoryImport || this.migrationNavigationStarted) return;
     const sequence = ++this.historySaveSequence;
@@ -1057,7 +1240,7 @@ struct NativeChat {
         const activeReplyIds = new Set<string>(this.replies.map((r: NativeReply): string => r.sessionId));
         for (const s of snapshot.sessions) {
           if (!s.unloaded && !s.unreadable && !activeReplyIds.has(s.id)) {
-            void this.searchIndex.indexSessionIncremental(context, s);
+            void this.searchIndex.indexSessionIncremental(context, s, this.storage.committedDigest(s));
           }
         }
         if (!this.hasPendingHistorySave()) {
@@ -1076,6 +1259,23 @@ struct NativeChat {
       this.historyWritesPending--;
       this.trimConversationCache();
     }
+  }
+
+  /**
+   * 采纳已合并的备份导入结果并重新对账角色工坊绑定；若底层目录同步待确认则标记保存异常并调度退避重试。
+   */
+  private async adoptHistoryImport(merged: NativeBackupMergeResult): Promise<void> {
+    clearNativeCompactionDocTextCache();
+    this.history = merged.history;
+    await this.reconcileStudioLinks();
+    if (merged.pendingSync) {
+      this.historyFailedSaveSequence = ++this.historySaveSequence;
+      this.historySaveError = true;
+      this.scheduleHistorySaveRetry();
+      throw new NativeHistoryPublishedError(this.label('对话已导入，写盘待确认。请保留备份并重试。',
+        'Chats imported. Keep the backup and retry to confirm the save.'));
+    }
+    this.conversationCache.confirm(this.history.sessions);
   }
 
   private hasPendingHistorySave(): boolean {
@@ -1122,6 +1322,9 @@ struct NativeChat {
     void this.save();
   }
 
+  /**
+   * 流式输出帧合并调度器：按设备视觉性能档位（32ms/48ms/64ms）节流克隆 `replies` 数组以驱动增量渲染与贴底跟随。
+   */
   private paintLiveReplies(): void {
     if (!this.visible || this.streamFrame >= 0) return;
     // NativeMarkdown & NativeLiveThoughtParagraphs run their own smooth DisplaySync character pacers;
@@ -1134,6 +1337,9 @@ struct NativeChat {
     }, interval);
   }
 
+  /**
+   * 汇总刷写所有待落盘的会话快照、草稿箱、角色工坊写队列与底层 SQLite/文件事务，供退后台与 Ability 销毁钩子调用。
+   */
   private async flushPendingPersistence(): Promise<void> {
     if (!this.loaded) return;
     const context = this.host();
@@ -1149,11 +1355,14 @@ struct NativeChat {
     if (this.draftDirty && this.draftStorageReady) {
       tasks.push(this.persistDrafts());
     }
-    tasks.push(this.studioStorage.flush());
+    tasks.push(this.studioWrites.then((): Promise<void> => this.studioStorage.flush()));
     tasks.push(flushNativeChatStorage());
     await Promise.allSettled(tasks);
   }
 
+  /**
+   * 流式生成期间按 1500ms 周期调度增量检查点落盘，避免长回复中途意外退后台或崩溃丢失已收到的正文与思考链。
+   */
   private scheduleStreamCheckpoint(context: common.UIAbilityContext): void {
     if (this.deletingSessions || this.streamCheckpointTimer >= 0) return;
     if (this.streamCheckpointInFlight) {
@@ -1197,10 +1406,14 @@ struct NativeChat {
     return {
       baseUrl: this.settings.baseUrl, apiKey: this.settings.apiKey, model: this.settings.model,
       protocol: this.settings.protocol, credentialDraft: this.settings.credentialDraft,
+      apiBindingMismatch: this.settings.apiBindingMismatch,
       thinking: this.settings.thinking, search: this.settings.search,
       autoCompactEnabled: this.settings.autoCompactEnabled,
+      automaticCompactionBinding: this.settings.automaticCompactionBinding,
+      automaticMemoryBinding: this.settings.automaticMemoryBinding,
+      locationReminderBinding: this.settings.locationReminderBinding,
       ttsMuted: this.settings.ttsMuted, authMode: this.settings.authMode,
-      signedOut: this.settings.signedOut,
+      signedOut: this.settings.signedOut, deepSeekSignedOut: this.settings.deepSeekSignedOut,
       speechEngine: this.settings.speechEngine, speechVoice: this.settings.speechVoice,
       hapticFeedback: this.settings.hapticFeedback,
       alwaysExpandThinking: this.settings.alwaysExpandThinking,
@@ -1233,9 +1446,10 @@ struct NativeChat {
   }
 
   private async promptLegacyRankAIFreeUpgrade(): Promise<void> {
-    if (this.isRankChordSignedIn()) {
-      return;
-    }
+    const binding = this.settings.attachmentBinding;
+    const applicable = (): boolean => !this.signingOut && !this.settings.signedOut && !this.isRankChordSignedIn() &&
+      this.settings.authMode === 'rankai-free' && this.settings.attachmentBinding === binding;
+    if (!applicable()) return;
     const selected = await this.getUIContext().getPromptAction().showDialog({
       title: this.label('免费通道已升级', 'Free Access Upgraded'),
       message: this.label(
@@ -1247,16 +1461,7 @@ struct NativeChat {
         { text: this.label('登录 RankChord 账号', 'Sign in to RankChord Account'), color: '#2563EB' },
       ],
     }).catch(() => undefined);
-    if (!this.isRankChordSignedIn() && this.settings.authMode !== 'rankai-free') {
-      void this.saveSettings();
-    }
-    if (selected?.index === 1) {
-      if (this.authenticated()) {
-        this.rcLoginVisible = true;
-      } else {
-        this.onboardingView = 'rankchord-account';
-      }
-    }
+    if (selected?.index === 1 && applicable()) this.onboardingView = 'rankchord-account';
   }
 
   private async saveSettings(manualPreference?: 'locale' | 'location'): Promise<void> {
@@ -1310,16 +1515,17 @@ struct NativeChat {
   }
 
   private accountToken(): string {
-    return !this.settings.signedOut && this.settings.authMode === 'deepseek-account' ? this.account?.token ?? '' : '';
+    return !this.settings.signedOut && !this.settings.deepSeekSignedOut && this.settings.authMode === 'deepseek-account' ?
+      this.account?.token.trim() ?? '' : '';
   }
 
   private isRankChordSignedIn(): boolean {
-    return this.rcSession !== null && !!this.rcSession.user.id &&
-      (!!this.rcSession.refreshToken || !!this.rcSession.accessToken);
+    const active = currentRankChordSession(this.rcSession);
+    return !!active?.user.id && (!!active.refreshToken || !!active.accessToken);
   }
 
   private hasPersonalRankAIKey(): boolean {
-    return this.isRankChordSignedIn() && !!(this.rcSession?.rankaiApiKey.trim());
+    return this.isRankChordSignedIn() && !!this.activeRankAISecret();
   }
 
   /** 赠金/余额数字展示严格由服务端 app_daily_quota_mode 控制；限时免费期（unlimited）对外隐藏 */
@@ -1330,8 +1536,7 @@ struct NativeChat {
   }
 
   private activeRankAISecret(): string {
-    const personal = this.rcSession?.rankaiApiKey.trim() ?? '';
-    return personal || RANKAI_API_KEY;
+    return currentRankChordSession(this.rcSession)?.rankaiApiKey.trim() ?? '';
   }
 
   private isUsingRankAIFree(): boolean {
@@ -1375,8 +1580,10 @@ struct NativeChat {
   }
 
   private authenticated(): boolean {
-    return !this.settings.signedOut && (!!this.settings.apiKey || !!this.accountToken() || this.isUsingRankAIFree() ||
-      (!!this.settings.model.trim() && allowsKeylessNativeApi(this.settings.baseUrl, this.settings.protocol)));
+    if (this.settings.signedOut) return false;
+    if (this.settings.authMode === 'rankai-free') return this.isUsingRankAIFree();
+    if (this.settings.authMode === 'deepseek-account') return !!this.accountToken();
+    return this.settings.authMode === 'api-key' && savedNativeApiAvailable(this.settings);
   }
 
   private resetBalance(clearCached: boolean = false): void {
@@ -1395,21 +1602,21 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 拉取并缓存当前生效渠道的账户余额（支持 DeepSeek 官方与 RankAI 额度）；自动处理 15 秒节流、429 退避、401 令牌失效下线及每日赠金模式同步。
+   */
   private async refreshBalance(force: boolean = false): Promise<void> {
     if (!this.balanceRefreshEnabled || this.signingOut) return;
-    const usingRankAI = this.isUsingRankAIFree();
-    if (usingRankAI && !this.hasPersonalRankAIKey()) {
+    const mode = this.settings.authMode;
+    const route = this.requestConfig();
+    const token = route.accountToken?.trim() ?? '';
+    const key = route.apiKey.trim();
+    const baseUrl = route.baseUrl;
+    const owner = mode === 'rankai-free' ? currentRankChordSession(this.rcSession) : null;
+    if ((!token && !key) || route.protocol === 'gemini' || (mode === 'rankai-free' && !owner)) {
       this.resetBalance();
       return;
     }
-    const token = usingRankAI ? '' : this.accountToken();
-    if (!usingRankAI && !token && this.settings.protocol === 'gemini') {
-      this.resetBalance();
-      return;
-    }
-    const key = usingRankAI ? (this.rcSession?.rankaiApiKey.trim() ?? '') :
-      (this.settings.signedOut ? '' : this.settings.apiKey.trim());
-    const baseUrl = usingRankAI ? RANKAI_BASE_URL : this.settings.baseUrl;
     const binding = this.settings.attachmentBinding;
     const locale = this.settings.locale;
     if (binding !== this.balanceBinding) {
@@ -1425,7 +1632,6 @@ struct NativeChat {
       this.balanceFetchedAt = 0;
       this.balanceLocale = locale;
     }
-    if (!token && !key) return;
     const now = Date.now();
     if (this.balance && now < this.balanceRateLimitedUntil) return;
     if (!force && (this.balanceRequest || (this.balance && now - this.balanceFetchedAt < 15000))) return;
@@ -1433,8 +1639,13 @@ struct NativeChat {
     const request = new NativeBalanceRequest();
     this.balanceRequest = request;
     const context = this.host();
-    const isCurrent = (): boolean => this.balanceRequest === request && this.settings.attachmentBinding === binding &&
-      this.settings.locale === locale && !this.settings.signedOut && !this.signingOut;
+    const isCurrent = (): boolean => {
+      if (this.balanceRequest !== request || this.settings.attachmentBinding !== binding ||
+        this.settings.locale !== locale || this.settings.authMode !== mode || this.settings.signedOut || this.signingOut ||
+        (owner && this.rcSession?.generation !== owner.generation)) return false;
+      const active = this.requestConfig();
+      return active.apiKey.trim() === key && (active.accountToken?.trim() ?? '') === token && active.baseUrl === baseUrl;
+    };
     try {
       if (!this.balance) {
         const cached = await this.balanceStore.load(context, binding, locale);
@@ -1444,25 +1655,18 @@ struct NativeChat {
       if (Date.now() < this.balanceRateLimitedUntil) return;
       const balance = await request.fetch(baseUrl, key, token, locale);
       if (!isCurrent()) return;
+      if (token && request.accountUnauthorized) {
+        void this.disconnectDeepSeek(token, binding, false);
+        return;
+      }
       if (request.retryAfterMs) this.balanceRateLimitedUntil = Date.now() + request.retryAfterMs;
       if (balance) {
         this.balance = balance;
         this.balanceFetchedAt = Date.now();
         void this.balanceStore.save(context, binding, locale, balance);
-        if (usingRankAI && balance.dailyQuotaMode && this.rcSession &&
-          this.rcSession.dailyQuotaMode !== balance.dailyQuotaMode) {
-          const updated: NativeRankChordSession = {
-            accessToken: this.rcSession.accessToken,
-            refreshToken: this.rcSession.refreshToken,
-            accessExpiresAt: this.rcSession.accessExpiresAt,
-            sessionId: this.rcSession.sessionId,
-            user: this.rcSession.user,
-            rankaiApiKey: this.rcSession.rankaiApiKey,
-            rankaiKeyId: this.rcSession.rankaiKeyId,
-            dailyQuotaMode: balance.dailyQuotaMode,
-          };
-          this.rcSession = updated;
-          void saveNativeRankChordSession(context, updated).catch(() => {});
+        if (owner && balance.dailyQuotaMode && owner.dailyQuotaMode !== balance.dailyQuotaMode) {
+          const updated = await setRankChordQuotaMode(context, owner, balance.dailyQuotaMode).catch(() => null);
+          if (updated && isCurrent()) this.rcSession = currentRankChordSession(updated);
         }
       }
     } finally {
@@ -1470,6 +1674,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 在单轮对话结算后排队执行立即、2.5 秒与 12 秒三次延迟余额补刷，消除服务端异步扣费入账延迟导致的余额显示滞后。
+   */
   private queueBalanceRefresh(binding: string): void {
     if (!this.balanceRefreshEnabled || this.signingOut || this.settings.signedOut ||
       this.settings.attachmentBinding !== binding) return;
@@ -1487,10 +1694,16 @@ struct NativeChat {
     }, 12000);
   }
 
+  /**
+   * 保存并激活通过连通性校验的自定义 API Key 凭据，旋转 `attachmentBinding` 以隔离旧渠道附件状态并触发首次迁移引导与余额刷新。
+   */
   private async connectKey(credential: NativeApiCredential): Promise<void> {
-    if (this.signingOut) throw new Error(this.label('正在退出登录，请稍候', 'Signing out. Please wait.'));
+    if (this.signingOut || this.switchingChannel || this.backupBusy) {
+      throw new Error(this.label('服务配置正在更新，请稍后再试', 'Provider settings are changing. Please try again.'));
+    }
     const settings = this.settingsSnapshot();
     settings.apiKey = credential.apiKey;
+    settings.apiBindingMismatch = false;
     settings.baseUrl = credential.baseUrl;
     settings.model = credential.model;
     settings.protocol = credential.protocol;
@@ -1500,6 +1713,8 @@ struct NativeChat {
     await this.settingsStore.save(this.host(), settings, undefined, true);
     settings.credentialDraft = null;
     this.settings = settings;
+    this.stopChannelRequests();
+    this.refreshDraftRetriesForChannelChange?.();
     this.onboardingView = 'home';
     if (settings.apiKey) {
       this.offerMigrationPrompt();
@@ -1518,7 +1733,19 @@ struct NativeChat {
   }
 
   private settingsEndpointMatches(): boolean {
-    return this.settingsBase.trim() === this.settings.baseUrl.trim() && this.settingsProtocol === this.settings.protocol;
+    return sameNativeEndpoint(this.settingsBase, this.settingsProtocol, this.settings.baseUrl, this.settings.protocol);
+  }
+
+  private editSettingsEndpoint(value: string, protocol: NativeApiProtocol): void {
+    if (this.settingsVerifying) return;
+    if (!sameNativeEndpoint(this.settingsBase, this.settingsProtocol, value, protocol)) {
+      this.settingsKey = '';
+      this.showSettingsKeyPlain = false;
+      this.settingsKeyEditing = false;
+    }
+    this.settingsBase = value;
+    this.settingsProtocol = protocol;
+    this.settingsError = '';
   }
 
   private commitSettingsModel(): void {
@@ -1573,6 +1800,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 校验设置页编辑中的 API Base URL、协议、模型与密钥可用性，校验通过且期间配置未被篡改时切换至该凭据。
+   */
   private async verifySettingsKey(): Promise<void> {
     if (this.settingsVerifying || !this.canVerifySettings()) {
       return;
@@ -1581,11 +1811,15 @@ struct NativeChat {
       apiKey: this.settingsKey.trim(), baseUrl: this.settingsBase.trim(),
       model: this.settingsModel.trim(), protocol: this.settingsProtocol,
     };
+    const binding = this.settings.attachmentBinding;
     this.commitCredentialFields();
     this.settingsVerifying = true;
     this.settingsError = '';
     try {
-      await verifyNativeApiCredential(credential);
+      await verifyNativeApiCredential(credential, personalNativeKey);
+      if (binding !== this.settings.attachmentBinding || this.signingOut ||
+        !sameNativeEndpoint(credential.baseUrl, credential.protocol, this.settingsBase, this.settingsProtocol) ||
+        this.settingsKey.trim() !== credential.apiKey || this.settingsModel.trim() !== credential.model) return;
       await this.connectKey(credential);
       this.prepareCredentialSettings();
     } catch (error) {
@@ -1600,6 +1834,9 @@ struct NativeChat {
       (!!this.settingsKey.trim() || allowsKeylessNativeApi(this.settingsBase, this.settingsProtocol));
   }
 
+  /**
+   * 启动 DeepSeek 开放平台 OAuth 授权流程；支持应用内无痕 WebView 模式或系统浏览器 + 本地 Loopback 回调模式。
+   */
   private async startAuthorization(inBrowser: boolean = false): Promise<void> {
     if (this.authorizing || this.signingOut || this.backupBusy || this.settingsVerifying) {
       return;
@@ -1610,6 +1847,9 @@ struct NativeChat {
     await this.loadAuthorization(inBrowser);
   }
 
+  /**
+   * 初始化 OAuth 授权挑战（必要时拉起本地回环回调服务），并在应用内 WebView 或外部系统浏览器中打开授权地址。
+   */
   private async loadAuthorization(inBrowser: boolean, refreshing: boolean = false): Promise<void> {
     this.authorizationUrl = '';
     this.authorizationInBrowser = inBrowser;
@@ -1620,7 +1860,7 @@ struct NativeChat {
     const attempt = ++this.authAttempt;
     try {
       const callback = inBrowser ? await this.authorizationLoopback.start(
-        (target: string): boolean => this.handleAuthorizationCallback(target, attempt),
+        (target: string): NativeOAuthCallbackResult => this.handleAuthorizationCallback(target, attempt),
         (reason: 'timeout' | 'unavailable'): void => {
           if (attempt !== this.authAttempt) return;
           this.offerAuthorizationRetry(reason === 'timeout' ? this.label('授权已超时，请重试', 'Authorization timed out. Please try again.') :
@@ -1692,6 +1932,9 @@ struct NativeChat {
     this.authorizationRetry = true;
   }
 
+  /**
+   * 拦截应用内 OAuth WebView 的导航请求：捕获授权回调 URI，并严格限制仅放行 `https://platform.deepseek.com` 标准 443 端口页面。
+   */
   private interceptAuthorization(target: string, mainFrame: boolean): boolean {
     if (this.accountController.isRedirect(target)) {
       if (!this.authorizationInBrowser) this.handleAuthorizationCallback(target, this.authAttempt);
@@ -1711,12 +1954,16 @@ struct NativeChat {
     }
   }
 
-  private handleAuthorizationCallback(target: string, attempt: number): boolean {
-    if (!this.authorizing || attempt !== this.authAttempt || !this.accountController.canHandleRedirect(target)) return false;
+  private handleAuthorizationCallback(target: string, attempt: number): NativeOAuthCallbackResult {
+    if (!this.authorizing || attempt !== this.authAttempt || !this.accountController.canHandleRedirect(target)) return 'invalid';
+    const declined = this.accountController.isDeclinedRedirect(target);
     void this.consumeAuthorization(target, attempt);
-    return true;
+    return declined ? 'declined' : 'received';
   }
 
+  /**
+   * 消费 OAuth 回调地址换取 DeepSeek 账号令牌，原子保存账号与渠道设置（写设置失败时回滚账号），并切换至 `deepseek-account` 模式。
+   */
   private async consumeAuthorization(target: string, attempt: number): Promise<void> {
     this.authorizationStatus = this.label('正在确认授权…', "Completing authorization…");
     try {
@@ -1727,6 +1974,7 @@ struct NativeChat {
       const settings = this.settingsSnapshot();
       settings.authMode = 'deepseek-account';
       settings.signedOut = false;
+      settings.deepSeekSignedOut = false;
       settings.attachmentBinding = util.generateRandomUUID(true);
       const context = this.host();
       this.storingAccount = true;
@@ -1742,8 +1990,12 @@ struct NativeChat {
         this.storingAccount = false;
       }
       if (attempt !== this.authAttempt) return;
+      // FL-20：先把新渠道设置（含旋转后的 attachmentBinding）落到内存，再中止旧渠道在途请求与上传，
+      // 使被取消的上传按“渠道已切换”静默转为可重试，而不是被误判为普通上传失败并弹出错误 Toast。
       this.account = account;
       this.settings = settings;
+      this.stopChannelRequests();
+      this.refreshDraftRetriesForChannelChange?.();
       this.onboardingView = 'home';
       this.closeAuthorization();
       if (!this.offerMigrationPrompt()) this.restoreAuthorizationSettings();
@@ -1765,34 +2017,98 @@ struct NativeChat {
     }
   }
 
-  private async enableAccount(): Promise<void> {
-    if (!this.account) {
-      return;
-    }
+  private stopChannelRequests(): void {
+    this.stopVoice();
+    this.cancelAllReplies();
+    this.draftUploadAttempts.forEach((_attempt: string, id: string): void => this.attachments.cancelUpload(id));
+    this.resetBalance(true);
+  }
+
+  private disconnectActiveChannel(): void {
+    this.settings.attachmentBinding = util.generateRandomUUID(true);
+    this.stopChannelRequests();
+    this.refreshDraftRetriesForChannelChange?.();
+    this.settingsVisible = false;
+    this.settingsKey = '';
+    this.onboardingView = 'home';
+    this.contextSheetVisible = false;
+    this.migrationPromptVisible = false;
+    this.setDrawer(false);
+  }
+
+  private rankChordAccessExpired(generation: number): void {
+    if (this.rcSession?.generation !== generation || currentRankChordSession(this.rcSession)) return;
+    this.rcSession = null;
+    this.rcProfileVisible = false;
+    if (this.settings.authMode !== 'rankai-free') return;
+    this.disconnectActiveChannel();
+    void this.saveSettings();
+    this.toast(this.label('RankChord 登录已过期，请重新登录', 'Your RankChord session expired. Sign in again.'));
+  }
+
+  /**
+   * 在已保存的鉴权渠道（自定义 API Key、DeepSeek 账号、RankAI 免费额度）之间安全切换，旋转 `attachmentBinding` 并清理跨渠道在途任务。
+   */
+  private async activateSavedChannel(mode: NativeAuthMode): Promise<void> {
+    if (this.switchingChannel || this.signingOut || this.settings.signedOut || this.authorizing ||
+      this.settingsVerifying || this.backupBusy || mode === 'unselected') return;
+    if (mode === 'api-key' && !savedNativeApiAvailable(this.settings)) return;
+    if (mode === 'deepseek-account' && (!this.account?.token.trim() || this.settings.deepSeekSignedOut)) return;
+    const owner = currentRankChordSession(this.rcSession);
+    if (mode === 'rankai-free' && !owner) return;
+    const previous = this.settings.attachmentBinding;
     const settings = this.settingsSnapshot();
-    settings.authMode = 'deepseek-account';
+    settings.authMode = mode;
     settings.attachmentBinding = util.generateRandomUUID(true);
+    this.switchingChannel = true;
     try {
       await this.settingsStore.save(this.host(), settings);
+      if (this.signingOut || this.settings.attachmentBinding !== previous) return;
+      if (mode === 'rankai-free' && !currentRankChordSession(owner)) {
+        this.settings = settings;
+        this.disconnectActiveChannel();
+        await this.saveSettings();
+        return;
+      }
       this.settings = settings;
-      void this.refreshBalance();
+      this.stopChannelRequests();
+      this.refreshDraftRetriesForChannelChange?.();
+      this.onboardingView = 'home';
+      void this.refreshBalance(true);
+      if (mode === 'rankai-free') {
+        void this.syncRankChordOnActive();
+        this.toast(this.label('已切换为 RankAI 免费额度', 'Switched to RankAI Free Quota'));
+      }
     } catch {
-      this.toast(this.label('无法保存设置', "Unable to save settings"));
+      this.toast(this.label('无法保存设置', 'Unable to save settings'));
+    } finally {
+      this.switchingChannel = false;
     }
   }
 
+  private enableAccount(): Promise<void> {
+    return this.activateSavedChannel('deepseek-account');
+  }
+
+  /**
+   * 完成 RankChord 账号注册或登录后的渠道接管，切换至 `rankai-free` 模式并立即同步托管 RankAI 密钥与每日签到赠金。
+   */
   private async completeRankChordLogin(session: NativeRankChordSession, isNewUser: boolean): Promise<void> {
+    if (this.signingOut || !currentRankChordSession(session)) return;
     this.rcSession = session;
     this.rcLoginVisible = false;
     const settings = this.settingsSnapshot();
     settings.authMode = 'rankai-free';
     settings.signedOut = false;
     settings.attachmentBinding = util.generateRandomUUID(true);
+    // FL-20：先切换到新渠道绑定再取消旧渠道在途任务，避免上传取消瞬间仍命中旧 binding 而误报失败。
+    this.settings = settings;
+    this.stopChannelRequests();
+    this.refreshDraftRetriesForChannelChange?.();
     try {
       await this.settingsStore.save(this.host(), settings);
-      this.settings = settings;
+      if (this.signingOut || !currentRankChordSession(session)) return;
       this.onboardingView = 'home';
-      this.resetBalance(true);
       this.toast(isNewUser ?
         this.label('已注册并登录 RankChord 账号', 'RankChord Account created & signed in') :
         this.label('已登录 RankChord 账号', 'Signed in to RankChord Account'));
@@ -1805,79 +2121,76 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 前台活跃时校验并刷新 RankChord 会话：按需换取托管 RankAI API Key、执行每日签到领赠金、同步额度模式及最新用户资料。
+   */
   private async syncRankChordOnActive(forceExchange: boolean = false): Promise<void> {
-    if (!this.isRankChordSignedIn() || !this.rcSession || this.signingOut) return;
+    if (!this.rcSession || this.signingOut || this.settings.signedOut) return;
+    if (!this.isRankChordSignedIn()) {
+      this.rankChordAccessExpired(this.rcSession.generation);
+      return;
+    }
     const context = this.host();
-    let current: NativeRankChordSession | null = this.rcSession;
-    if (!current.rankaiApiKey) {
-      current = await this.rcController.exchangeManagedRankAIKey(context, current, forceExchange);
-      if (!current) {
-        this.rcSession = null;
-        if (this.settings.authMode === 'rankai-free') {
-          this.settings.authMode = this.account ? 'deepseek-account' : 'api-key';
-        }
-        return;
+    const owner = this.rcSession;
+    const stillVisible = (): boolean => !this.signingOut && this.rcSession?.generation === owner.generation;
+    const accept = (session: NativeRankChordSession | null): boolean => {
+      if (!stillVisible()) return false;
+      const latest = currentRankChordSession(session);
+      if (latest) {
+        this.rcSession = latest;
+        return true;
       }
-      this.rcSession = current;
+      this.rankChordAccessExpired(owner.generation);
+      return false;
+    };
+    let current = currentRankChordSession(owner);
+    if (!current?.rankaiApiKey) {
+      current = await this.rcController.exchangeManagedRankAIKey(context, owner, forceExchange);
+      if (!accept(current) || !current) return;
+      if (!current.rankaiApiKey && this.isUsingRankAIFree()) {
+        this.toast(this.label('暂时无法获取托管授权，请检查网络后重试',
+          'Managed access is unavailable. Check the network and retry.'));
+      }
     }
     if (current.rankaiApiKey) {
-      const outcome = await this.rcController.runDailyCheckin(context, current, false);
-      if (outcome && this.rcSession) {
-        if (this.rcSession.dailyQuotaMode !== outcome.mode) {
-          const updated: NativeRankChordSession = {
-            accessToken: this.rcSession.accessToken,
-            refreshToken: this.rcSession.refreshToken,
-            accessExpiresAt: this.rcSession.accessExpiresAt,
-            sessionId: this.rcSession.sessionId,
-            user: this.rcSession.user,
-            rankaiApiKey: this.rcSession.rankaiApiKey,
-            rankaiKeyId: this.rcSession.rankaiKeyId,
-            dailyQuotaMode: outcome.mode,
-          };
-          this.rcSession = updated;
-          void saveNativeRankChordSession(context, updated).catch(() => {});
-        }
+      const outcome = await this.rcController.runDailyCheckin(context, current, false).catch(() => null);
+      if (!accept(owner)) return;
+      if (outcome) {
+        const updated = await setRankChordQuotaMode(context, owner, outcome.mode).catch(() => null);
+        if (!accept(updated)) return;
         if (isRankAIDailyGrantMode(outcome.mode) && outcome.granted && outcome.grantedCreditsDisplay) {
-          void this.refreshBalance(true);
+          if (this.isUsingRankAIFree()) void this.refreshBalance(true);
           this.toast(this.label(
-            `今日首次登录已获赠 ¥${outcome.grantedCreditsDisplay}，当日 24:00 前有效`,
-            `Daily gift received: ¥${outcome.grantedCreditsDisplay} (valid until 24:00 CST)`
+            '今日首次登录已获赠 ¥' + outcome.grantedCreditsDisplay + '，当日 24:00 前有效',
+            'Daily gift received: ¥' + outcome.grantedCreditsDisplay + ' (valid until 24:00 CST)'
           ));
         }
       }
-      void this.refreshBalance();
+      if (this.isUsingRankAIFree()) void this.refreshBalance();
     }
-    const refreshed = await this.rcController.fetchMe(context, current, false);
-    if (refreshed) {
-      this.rcSession = refreshed;
-    } else if (this.rcSession) {
-      this.rcSession = null;
-      if (this.settings.authMode === 'rankai-free') {
-        this.settings.authMode = this.account ? 'deepseek-account' : 'api-key';
-      }
-    }
+    if (stillVisible()) accept(await this.rcController.fetchMe(context, current, false));
   }
 
   private async logoutRankChord(): Promise<void> {
+    if (this.signingOut || this.settingsVerifying || this.authorizing || this.backupBusy || this.switchingChannel) return;
+    this.signingOut = true;
     const prev = this.rcSession;
+    const selected = this.settings.authMode === 'rankai-free';
     this.rcSession = null;
-    this.resetBalance(true);
-    if (this.settings.authMode === 'rankai-free') {
-      const settings = this.settingsSnapshot();
-      settings.authMode = this.account ? 'deepseek-account' : 'api-key';
-      settings.attachmentBinding = util.generateRandomUUID(true);
-      try {
-        await this.settingsStore.save(this.host(), settings);
-        this.settings = settings;
-      } catch {
-        // Continue clearing session even if settings save fails.
+    this.rcProfileVisible = false;
+    if (selected) this.disconnectActiveChannel();
+    try {
+      const tasks: Promise<void>[] = [this.rcController.logout(this.host(), prev, false)];
+      if (selected) tasks.push(this.settingsStore.save(this.host(), this.settingsSnapshot()));
+      const results = await Promise.allSettled(tasks);
+      if (results.some((result: PromiseSettledResult<void>): boolean => result.status === 'rejected')) {
+        throw new Error('未能确认退出登录');
       }
-    }
-    void this.rcController.logout(this.host(), prev, false);
-    void this.refreshBalance(true);
-    this.toast(this.label('已退出 RankChord 账号', 'Signed out of RankChord Account'));
-    if (!this.authenticated()) {
-      this.settingsVisible = false;
+      this.toast(this.label('已退出 RankChord 账号', 'Signed out of RankChord Account'));
+    } catch {
+      this.toast(this.label('退出登录后未能确认本地清理，请重试', 'Could not confirm local sign-out. Please retry.'));
+    } finally {
+      this.signingOut = false;
     }
   }
 
@@ -1886,78 +2199,48 @@ struct NativeChat {
       this.rcLoginVisible = true;
       return;
     }
-    const settings = this.settingsSnapshot();
-    settings.authMode = 'rankai-free';
-    settings.signedOut = false;
-    settings.attachmentBinding = util.generateRandomUUID(true);
-    try {
-      await this.settingsStore.save(this.host(), settings);
-      this.settings = settings;
-      this.resetBalance(true);
-      void this.refreshBalance(true);
-      this.toast(this.label('已切换为 RankAI 免费额度', 'Switched to RankAI Free Quota'));
-    } catch {
-      this.toast(this.label('无法保存设置', "Unable to save settings"));
-    }
+    await this.activateSavedChannel('rankai-free');
   }
 
-  private async disableRankAIFree(): Promise<void> {
-    const settings = this.settingsSnapshot();
-    settings.authMode = this.account ? 'deepseek-account' : 'api-key';
-    settings.attachmentBinding = util.generateRandomUUID(true);
-    try {
-      await this.settingsStore.save(this.host(), settings);
-      this.settings = settings;
-      void this.refreshBalance(true);
-      this.toast(this.label('已切回原有账号配置', 'Switched back to previous account'));
-      if (!this.authenticated()) {
-        this.settingsVisible = false;
-      }
-    } catch {
-      this.toast(this.label('无法保存设置', "Unable to save settings"));
-    }
-  }
-
-  private async enableApiKeyMode(): Promise<void> {
-    if (!this.settings.apiKey.trim()) {
-      return;
-    }
-    const settings = this.settingsSnapshot();
-    settings.authMode = 'api-key';
-    settings.attachmentBinding = util.generateRandomUUID(true);
-    try {
-      await this.settingsStore.save(this.host(), settings);
-      this.settings = settings;
-      void this.refreshBalance(true);
-    } catch {
-      this.toast(this.label('无法保存设置', "Unable to save settings"));
-    }
+  private enableApiKeyMode(): Promise<void> {
+    return this.activateSavedChannel('api-key');
   }
 
   private async logoutAccount(): Promise<void> {
-    const account = this.account;
+    if (this.settingsVerifying || this.authorizing || this.backupBusy || this.switchingChannel) return;
+    await this.disconnectDeepSeek(this.account?.token ?? '', this.settings.attachmentBinding, true);
+  }
+
+  /**
+   * 断开 DeepSeek OAuth 账号（支持用户主动退出或 401 令牌过期被动下线），清理本地令牌、WebView 登录会话及活跃渠道绑定。
+   */
+  private async disconnectDeepSeek(token: string, binding: string, explicit: boolean): Promise<void> {
+    if (this.signingOut || !token || this.account?.token !== token || this.settings.attachmentBinding !== binding ||
+      (!explicit && this.settings.authMode !== 'deepseek-account')) return;
+    this.signingOut = true;
+    this.account = null;
+    this.settings.deepSeekSignedOut = true;
+    const selected = this.settings.authMode === 'deepseek-account';
+    if (selected) this.disconnectActiveChannel();
     try {
-      await saveNativeAccount(null);
-      this.account = null;
-      this.resetBalance(true);
-      if (this.settings.authMode === 'deepseek-account') {
-        this.settings.authMode = (!this.settings.apiKey.trim() && this.isRankChordSignedIn())
-          ? 'rankai-free' : 'api-key';
+      const rotated = selected ? this.settings.attachmentBinding : '';
+      const results = await Promise.allSettled([this.settingsStore.markDeepSeekSignedOut(this.host(), rotated),
+        saveNativeAccount(null)]);
+      if (explicit) void this.accountController.logout(token, 'zh_CN');
+      if (!await clearDeepSeekWebSession()) this.toast(this.label(
+        '已退出账号，网页登录数据清理未完成。登录时请确认账号。', 'Signed out. Web data cleanup was incomplete. Check your next sign-in.'));
+      if (results.some((result: PromiseSettledResult<void>): boolean => result.status === 'rejected')) {
+        this.toast(this.label('未能确认本机账号已清理，请重试', 'Could not confirm local sign-out. Please retry.'));
+      } else if (!explicit) {
+        this.toast(this.label('DeepSeek 授权已过期，请重新登录', 'Your DeepSeek authorization expired. Sign in again.'));
       }
-      this.settings.attachmentBinding = util.generateRandomUUID(true);
-      await this.saveSettings();
-      void this.refreshBalance();
-      if (!this.authenticated()) {
-        this.settingsVisible = false;
-      }
-      void this.accountController.logout(account?.token ?? '', 'zh_CN');
-    } catch {
-      this.toast(this.label('退出登录失败，请重试', "Couldn't sign out. Please try again."));
+    } finally {
+      this.signingOut = false;
     }
   }
 
   private confirmSignOutAll(): void {
-    if (this.signingOut || this.settingsVerifying || this.authorizing || this.backupBusy) return;
+    if (this.signingOut || this.settingsVerifying || this.authorizing || this.backupBusy || this.switchingChannel) return;
     void this.getUIContext().getPromptAction().showDialog({
       title: this.label('确认退出登录？', 'Sign Out?'),
       message: this.label(
@@ -1991,7 +2274,8 @@ struct NativeChat {
     this.rcProfileSaving = true;
     try {
       const updated = await this.rcController.updateProfile(this.host(), this.rcSession, trimmed);
-      this.rcSession = updated;
+      if (this.signingOut || this.rcSession?.generation !== updated.generation || !currentRankChordSession(updated)) return;
+      this.rcSession = currentRankChordSession(updated);
       this.rcProfileVisible = false;
       this.toast(this.label('已更新个人资料', 'Profile updated'));
     } catch (err) {
@@ -2002,7 +2286,11 @@ struct NativeChat {
   }
 
   private async pickAndUploadRankChordAvatar(): Promise<void> {
-    if (!this.rcSession || this.rcProfileSaving) return;
+    const owner = currentRankChordSession(this.rcSession);
+    if (!owner || this.rcProfileSaving || this.signingOut) return;
+    const current = (): boolean => !this.signingOut && this.rcSession?.generation === owner.generation &&
+      currentRankChordSession(owner) !== null;
+    this.rcProfileSaving = true;
     try {
       const context = this.host();
       let uri = '';
@@ -2011,88 +2299,39 @@ struct NativeChat {
         photoOpts.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
         photoOpts.maxSelectNumber = 1;
         const photoRes = await new photoAccessHelper.PhotoViewPicker().select(photoOpts);
-        uri = photoRes.photoUris[0] ?? '';
+        uri = photoRes?.photoUris?.[0] ?? '';
       } catch {
+        if (!current()) return;
         const docOpts = new picker.DocumentSelectOptions();
         docOpts.maxSelectNumber = 1;
         docOpts.fileSuffixFilters = ['图片|.jpg,.jpeg,.png,.webp'];
         const selected = await new picker.DocumentViewPicker(context).select(docOpts);
-        uri = selected[0] ?? '';
+        uri = selected?.[0] ?? '';
       }
-      if (!uri) return;
-      this.rcProfileSaving = true;
-      const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
-      let bytes: ArrayBuffer;
-      let mime = 'image/jpeg';
-      try {
-        const imgSource = image.createImageSource(file.fd);
-        try {
-          const info = await imgSource.getImageInfo();
-          const w = info.size.width;
-          const h = info.size.height;
-          if (w > 0 && h > 0) {
-            const side = Math.min(w, h);
-            const target = Math.min(512, side);
-            const pixelMap = await imgSource.createPixelMap({
-              desiredRegion: {
-                size: { width: side, height: side },
-                x: Math.floor((w - side) / 2),
-                y: Math.floor((h - side) / 2),
-              },
-              desiredSize: { width: target, height: target },
-            });
-            const packer = image.createImagePacker();
-            try {
-              bytes = await packer.packToData(pixelMap, { format: 'image/jpeg', quality: 85 });
-              mime = 'image/jpeg';
-            } finally {
-              await packer.release().catch(() => {});
-              await pixelMap.release().catch(() => {});
-            }
-          } else {
-            throw new Error('Invalid image dimensions');
-          }
-        } catch {
-          // Fallback to raw read when image decoder cannot decode the selected file.
-          const stat = await fileIo.stat(file.fd);
-          if (stat.size <= 0 || stat.size > 2 * 1024 * 1024) {
-            this.toast(this.label('头像图片不能超过 2 MB', 'Avatar image must be 2 MB or smaller'));
-            return;
-          }
-          bytes = new ArrayBuffer(stat.size);
-          let readTotal = 0;
-          const targetView = new Uint8Array(bytes);
-          while (readTotal < stat.size) {
-            const chunk = new ArrayBuffer(Math.min(256 * 1024, stat.size - readTotal));
-            const n = await fileIo.read(file.fd, chunk);
-            if (n <= 0) break;
-            targetView.set(new Uint8Array(chunk, 0, n), readTotal);
-            readTotal += n;
-          }
-          const lower = uri.toLowerCase();
-          mime = lower.endsWith('.png') ? 'image/png' : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
-        } finally {
-          await imgSource.release().catch(() => {});
-        }
-      } finally {
-        await fileIo.close(file);
-      }
-      if (bytes.byteLength <= 0 || bytes.byteLength > 2 * 1024 * 1024) {
+      if (!uri || !current()) return;
+      const photo = await readNativeRankChordAvatar(uri);
+      if (!current()) return;
+      if (!photo) {
         this.toast(this.label('头像图片不能超过 2 MB', 'Avatar image must be 2 MB or smaller'));
         return;
       }
-      const updated = await this.rcController.uploadAvatar(context, this.rcSession, bytes, mime);
-      this.rcSession = updated;
+      const updated = await this.rcController.uploadAvatar(context, owner, photo.bytes, photo.mime);
+      if (!current()) return;
+      this.rcSession = currentRankChordSession(updated);
       this.toast(this.label('已更新头像', 'Avatar updated'));
     } catch (err) {
+      if (!current()) return;
       this.toast((err as Error).message || this.label('上传头像失败', 'Unable to upload avatar'));
     } finally {
       this.rcProfileSaving = false;
     }
   }
 
+  /**
+   * 一键退出并清除本机保存的所有凭据（API Key、DeepSeek OAuth 账号、RankChord 会话及 WebView Cookie），仅保留本地聊天历史。
+   */
   private async signOutAll(): Promise<void> {
-    if (this.signingOut || this.settingsVerifying || this.authorizing || this.backupBusy) return;
+    if (this.signingOut || this.settingsVerifying || this.authorizing || this.backupBusy || this.switchingChannel) return;
     this.signingOut = true;
     const context = this.host();
     const account = this.account;
@@ -2102,17 +2341,17 @@ struct NativeChat {
     settings.credentialDraft = null;
     settings.authMode = 'api-key';
     settings.signedOut = true;
+    settings.deepSeekSignedOut = true;
     settings.attachmentBinding = util.generateRandomUUID(true);
     try {
+      this.settings = settings;
+      this.stopChannelRequests();
+      this.refreshDraftRetriesForChannelChange?.();
       await this.settingsStore.markSignedOut(context);
       const locale = settings.locale === 'en-US' ? 'en_US' : 'zh_CN';
-      this.settings = settings;
       this.account = null;
       this.rcSession = null;
-      this.resetBalance(true);
-      this.stopVoice();
       this.closeMessageEditor();
-      this.cancelAllReplies();
       this.onboardingView = 'home';
       this.settingsKey = '';
       this.settingsVisible = false;
@@ -2120,8 +2359,10 @@ struct NativeChat {
       this.migrationPromptVisible = false;
       this.setDrawer(false);
       void this.accountController.logout(account?.token ?? '', locale);
-      void this.rcController.logout(context, rcSession, false);
-      const results = await Promise.allSettled([saveNativeAccount(null), this.settingsStore.save(context, settings)]);
+      if (!await clearDeepSeekWebSession()) this.toast(this.label(
+        '已退出账号，网页登录数据清理未完成。登录时请确认账号。', 'Signed out. Web data cleanup was incomplete. Check your next sign-in.'));
+      const results = await Promise.allSettled([this.rcController.logout(context, rcSession, false),
+        saveNativeAccount(null), this.settingsStore.save(context, settings)]);
       if (results.some((result: PromiseSettledResult<void>): boolean => result.status === 'rejected')) {
         this.toast(this.label('已退出登录，本地凭据清理将在下次启动时重试',
           'Signed out. Local credential cleanup will retry at next launch.'));
@@ -2141,10 +2382,25 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 按会话 ID 快速查找当前内存历史中的会话对象；利用 `lastSessionIndex` 索引缓存并校验 ID 一致性以加速高频渲染读取。
+   */
   private session(id: string | null = this.history.activeId): NativeConversation | undefined {
-    return this.history.sessions.find((item: NativeConversation): boolean => item.id === id);
+    // The composer renders repeatedly with no active chat. For an existing chat remember only
+    // the position and verify its ID against the current array, never a stale session object.
+    if (id === null) return undefined;
+    const sessions = this.history.sessions;
+    const previous = this.lastSessionIndex;
+    if (previous >= 0 && sessions[previous]?.id === id) return sessions[previous];
+    const index = sessions.findIndex((item: NativeConversation): boolean => item.id === id);
+    if (index < 0) return undefined;
+    this.lastSessionIndex = index;
+    return sessions[index];
   }
 
+  /**
+   * 按 LRU 策略卸载非活跃且无在途回复/重命名/重试保护的冷会话消息体与图片缓存，将内存占用稳定在安全上限内。
+   */
   private trimConversationCache(limitOverride?: number): void {
     if (!this.loaded || !this.visible || this.backupBusy || this.migrationInProgress || this.reloadingMigratedHistory ||
       this.deletingSessions || this.signingOut || this.draftSaving || this.selecting || this.sidebarMetadataLoads > 0 ||
@@ -2167,30 +2423,32 @@ struct NativeChat {
     };
   }
 
+  /**
+   * 按需从磁盘加载处于 `unloaded`（冷卸载）或 `unreadable`（读取失败待重试）状态的会话完整消息树，并触发待定位消息跳转。
+   */
   private async retryConversation(id: string): Promise<void> {
     const previous = this.session(id);
     if (!(previous?.unloaded || previous?.unreadable) || !this.canModifyHistory() || this.deletingSessions ||
       this.retryingConversationIds.includes(id)) return;
     this.retryingConversationIds = [...this.retryingConversationIds, id];
     try {
-      const recovered = await this.storage.loadConversation(this.host(), id);
+      const recovered = previous.unreadable ?
+        await this.storage.loadConversation(this.host(), id, false, true) :
+        await this.storage.loadSelectedConversation(this.host(), id);
       if (this.deletingSessionIds.has(id) || this.session(id) !== previous) return;
       this.history = upsertConversation(this.history, recovered);
       this.conversationCache.confirm(this.history.sessions, new Set<string>([id]));
       if (this.history.activeId !== id) this.conversationCache.touch(id);
       if (this.history.activeId === id) {
-        if (!this.applyPendingJumpIfReady()) {
-          this.scrollToLatest();
-        }
+        // FL-10：冷会话正文恢复后 List 将重新挂载，等首次布局完成再消费待跳转目标。
+        this.listViewportHeight = 0;
+        if (this.pendingJumpMessageId) this.schedulePendingJumpAfterLayout(id);
+        else this.scrollToLatest();
       }
       if (this.removedDraftFiles.size > 0) this.scheduleDraftSave(true);
     } catch {
       if (previous.unloaded && !this.deletingSessionIds.has(id) && this.session(id) === previous) {
-        const unreadable: NativeConversation = {
-          id: previous.id, title: previous.title, createdAt: previous.createdAt, updatedAt: previous.updatedAt,
-          pinnedAt: previous.pinnedAt, rootMessageId: null, messages: [], unreadable: true,
-        };
-        this.history = upsertConversation(this.history, unreadable);
+        this.history = upsertConversation(this.history, unreadableConversation(previous));
       }
     } finally {
       this.retryingConversationIds = this.retryingConversationIds.filter((pending: string): boolean => pending !== id);
@@ -2198,11 +2456,12 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 在非空库执行备份增量合并前，批量水合所有处于 `unloaded` 状态的本地会话正文，确保分支语义合并完整无损。
+   */
   private async loadHistoryBodies(): Promise<void> {
     if (!this.history.sessions.some((session: NativeConversation): boolean => session.unloaded === true)) return;
-    const stored = await this.storage.loadConversations(this.host());
-    const byId = new Map<string, NativeConversation>();
-    for (const session of stored.sessions) byId.set(session.id, session);
+    const byId = await loadVerifiedMergeBodies(this.host(), this.storage, this.history.sessions);
     const restored = new Set<string>();
     const sessions = this.history.sessions.map<NativeConversation>((session: NativeConversation): NativeConversation => {
       const body = session.unloaded ? byId.get(session.id) : undefined;
@@ -2226,12 +2485,18 @@ struct NativeChat {
     return session === this.visibleSession ? this.messagePath : session ? visibleMessages(session) : [];
   }
 
+  /**
+   * `@Watch('syncHistoryViews')` 响应式观察器：当 `this.history` 引用更新时同步可见消息列表窗口、侧边栏目录及跨端接续快照。
+   */
   private syncHistoryViews(): void {
     this.syncMessageList();
-    if (this.sidebarSessions !== this.history.sessions) this.refreshSidebarHistory();
+    if (this.sidebarHistorySource !== this.history.sessions) this.refreshSidebarHistory();
     this.syncContinuationState();
   }
 
+  /**
+   * 同步当前激活会话的可见分支路径与分页窗口，切换超大会话（>=400 条消息）时主动释放 Markdown、代码高亮及 Token 估算缓存。
+   */
   private syncMessageList(): void {
     const session = this.session();
     if (session === this.visibleSession) return;
@@ -2265,8 +2530,11 @@ struct NativeChat {
         clearNativeMarkdownBlockCache();
         clearNativeCodeHighlightCache();
         clearNativeTokenEstimateCache();
+        clearNativeCompactionDocTextCache();
       }
       this.trimConversationCache();
+      // FL-29：冷启动/切换会话后异步预热活跃规则原文锚定缓存，完成后使上下文统计按锚定 Token 重算并刷新界面。
+      void this.primeActiveContextRuleDocs();
     }
   }
 
@@ -2286,11 +2554,26 @@ struct NativeChat {
     this.messageList.update(this.messagePath, range, keepReplyView);
   }
 
+  /**
+   * FL-10：搜索跳转必须先等新建 List 完成首次布局（onAreaChange 已回报视口高度）再消费 `pendingJumpMessageId`；
+   * 在此期间禁止 `scrollToLatest()` 与 `initialIndex` 末尾定位抢走焦点，否则切入已缓存会话会停在底部而非目标消息。
+   */
+  private schedulePendingJumpAfterLayout(id: string): void {
+    if (!this.pendingJumpMessageId || this.pendingJumpLayoutTimer >= 0) return;
+    this.pendingJumpLayoutTimer = setTimeout((): void => {
+      this.pendingJumpLayoutTimer = -1;
+      if (this.history.activeId !== id || !this.visible || !this.pendingJumpMessageId) return;
+      if (this.listViewportHeight <= 0) return;
+      if (!this.applyPendingJumpIfReady()) this.scrollToLatest();
+    }, 0);
+  }
+
   private applyPendingJumpIfReady(): boolean {
     const targetId = this.pendingJumpMessageId;
     if (!targetId) return false;
     const session = this.session();
     if (!session || session.unloaded || session.unreadable || this.messagePath.length === 0) return false;
+    if (this.listViewportHeight <= 0) return false;
     const targetIdx = this.messagePath.findIndex((m: NativeConversationMessage): boolean => m.id === targetId);
     this.pendingJumpMessageId = '';
     if (targetIdx < 0) return false;
@@ -2390,6 +2673,9 @@ struct NativeChat {
     }, 0);
   }
 
+  /**
+   * 向上或向下扩展当前会话的消息分页渲染窗口（每次步进 `CHAT_PAGE_SIZE`），并在窗口更新后恢复原首屏可见锚点的像素偏移以消除跳动。
+   */
   private loadMoreMessages(earlier: boolean): void {
     if ((earlier ? this.earlierCount : this.laterCount) <= 0) return;
     const header = Number(this.earlierCount > 0);
@@ -2465,6 +2751,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 启动基于 `displaySync`（30~120fps 自适应，受限环境回退 16ms 定时器）的平滑回顶或回底滚动动画。
+   */
   private startSmoothScroll(mode: 'top' | 'bottom'): void {
     this.cancelSmoothScroll();
     this.cancelLatestScroll();
@@ -2507,6 +2796,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 平滑滚动逐帧步进器：结合指数阻尼减速与远距离跨屏蛙跳（`leapfrog`）算法，在保证高帧率流畅视觉的同时避免遍历成百上千条历史消息。
+   */
   private stepSmoothScroll(): void {
     if (!this.visible || this.smoothScrollMode === 'none') {
       this.cancelSmoothScroll();
@@ -2603,6 +2895,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 在下一帧布局完成后将消息列表贴底跟随；流式生成期间采用渐进式阻尼微步滚动以避免大段输出时视口剧烈跳变。
+   */
   private scrollToLatest(): void {
     const session = this.session();
     if (!session || session.unloaded || session.unreadable || !this.visible || !this.followLatest ||
@@ -2713,6 +3008,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 处理对话列表底部的“上滑开启新对话”手势：包含严格触底判定、橡皮筋阻尼位移、168vp 距离与 180ms 蓄力双阈值判定及触觉反馈。
+   */
   private handleTranscriptPullTouch(event: TouchEvent): void {
     if (!event.touches || event.touches.length === 0) return;
     const touch = event.touches[0];
@@ -2848,6 +3146,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 执行 440ms 三次贝塞尔上推过渡动效并在动画结束时切换至全新空白对话（非悬浮沉浸模式下直接切至空白会话）。
+   */
   private triggerPushUpNewChat(startVisualPullVp: number = 0): void {
     this.composerFocused = false;
     this.getUIContext().getFocusController().clearFocus();
@@ -2895,7 +3196,10 @@ struct NativeChat {
     this.pushUpTimer = setInterval(step, 16);
   }
 
-  private activate(id: string | null, targetMessageId: string = ''): void {
+  /**
+   * 切换当前激活会话（`id === null` 表示空白新对话）：保存旧会话草稿、恢复目标会话草稿、按需异步加载冷会话正文并定位至搜索命中的目标消息。
+   */
+  private activate(id: string | null, targetMessageId: string = '', newSession?: NativeConversation): void {
     if (!this.canModifyHistory()) {
       return;
     }
@@ -2906,29 +3210,36 @@ struct NativeChat {
     this.pullUpRawVp = 0;
     this.pullUpActive = false;
     this.pullUpReady = false;
+    if (this.pendingJumpLayoutTimer >= 0) {
+      clearTimeout(this.pendingJumpLayoutTimer);
+      this.pendingJumpLayoutTimer = -1;
+    }
     this.pendingJumpMessageId = targetMessageId;
-    if (this.history.activeId !== id) {
+    const switched = this.history.activeId !== id;
+    if (switched) {
       this.closeInlineCamera(true);
       this.rememberCurrentDraft();
       this.stopVoice();
-      this.history = selectConversation(this.history, id);
+      this.history = newSession ? upsertConversation(this.history, newSession, true) : selectConversation(this.history, id);
+      this.syncActiveCompactionProgress();
       this.restoreDraft(id ?? '');
+      if (this.draftDirty) this.scheduleDraftSave(true);
       this.closeMessageEditor();
       this.titleTap = 0;
       this.status = '';
       if (!targetMessageId) {
         this.scrollToLatest();
       }
-      // Switching chats only changes the index. Ongoing replies still need checkpoints.
-      void this.save(this.host(), true);
     }
-    this.setDrawer(false);
     const selected = this.session(id);
-    if (id && (selected?.unloaded || selected?.unreadable)) {
-      void this.retryConversation(id);
-    } else if (targetMessageId) {
-      this.applyPendingJumpIfReady();
-    }
+    const needsBody = selected?.unloaded || selected?.unreadable;
+    // Read the selected body before scheduling its checkpoint. A small body can
+    // overlap a prior selection-only save, never an edit or snapshot cleanup.
+    if (id && needsBody) void this.retryConversation(id);
+    if (switched) void this.save(this.host(), !newSession);
+    this.setDrawer(false);
+    // FL-10：缓存会话的跳转不在此处抢先消费；待新 List 首次布局完成（onAreaChange/onAppear 调度）后再定位目标消息。
+    if (targetMessageId && !needsBody) this.schedulePendingJumpAfterLayout(this.history.activeId ?? '');
     this.syncContinuationState();
   }
 
@@ -2936,7 +3247,7 @@ struct NativeChat {
     if (open) {
       this.closeInlineCamera(true);
       this.getUIContext().getFocusController().clearFocus();
-      this.refreshSidebarHistory();
+      if (this.sidebarHistorySource !== this.history.sessions) this.refreshSidebarHistory();
       void this.refreshBalance();
     } else if (!this.wide()) {
       this.rememberSidebarDrawerPosition();
@@ -2948,6 +3259,23 @@ struct NativeChat {
       this.drawerOpen = open;
       this.drawerDrag = 0;
     });
+    this.updateSidebarSearchVisibility(open || this.wide());
+  }
+
+  private updateSidebarSearchVisibility(shown: boolean): void {
+    if (shown) {
+      if (this.sidebarSearchSuspended && !this.sidebarPreparing) this.scheduleSidebarSearch();
+      return;
+    }
+    const size = (this.sidebarSessions?.length ?? 0) + (this.sidebarProjectChats?.length ?? 0);
+    if (!this.sidebarSearching || size <= SIDEBAR_SYNC_LIMIT) return;
+    // A user can open a result while the FTS cursor is still live. Preserve the query
+    // and position, but release the cursor instead of continuing behind the conversation.
+    this.sidebarSearch.cancel();
+    this.searchQueryGen++;
+    this.sidebarFilterGen++;
+    this.sidebarSearchSuspended = true;
+    this.sidebarSearching = false;
   }
 
   private rememberSidebarDrawerPosition(): void {
@@ -2995,16 +3323,52 @@ struct NativeChat {
   }
 
   private refreshSidebarHistory(): void {
-    const boundIds = new Set<string>();
-    for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
-      boundIds.add(this.studioSnapshot.bindings[i].sessionId);
+    const sessions = this.history.sessions;
+    const directory = partitionSidebarSessions(sessions, this.studioSnapshot.bindings, this.sidebarDirectory);
+    // A metadata-only studio edit may keep the same binding and session arrays.
+    if (directory !== this.sidebarDirectory ||
+      (this.sidebarProjectMatches && this.sidebarProjectMatches.source !== this.studioSnapshot.creationGroups)) {
+      this.sidebarProjectMatches = null;
     }
-    const plainSessions = this.history.sessions.filter((s: NativeConversation): boolean => !boundIds.has(s.id));
-    this.sidebarSessions = plainSessions;
+    this.sidebarDirectory = directory;
+    this.sidebarHistorySource = sessions;
+    this.sidebarSessions = directory.plain;
+    this.sidebarProjects = directory.projects;
+    this.sidebarProjectChats = directory.searchableProjects;
     if (!this.sidebarSessions.length) this.sidebarDrawerPosition = undefined;
-    this.sidebarGroups = groupConversations(plainSessions);
-    this.refreshSidebarResults();
-    this.scheduleSidebarSearch();
+    this.refreshSidebarGroups();
+  }
+
+  private refreshSidebarGroups(): void {
+    const sessions = this.sidebarSessions ?? [];
+    const gen = ++this.sidebarGroupGen;
+    this.sidebarFilterGen++;
+    this.sidebarTitleGroup = undefined;
+    const publish = (groups: NativeConversationGroup[]): void => {
+      if (gen !== this.sidebarGroupGen) return;
+      this.sidebarPreparing = false;
+      this.sidebarGroups = groups;
+      if (!this.sidebarQuery || sessions.length <= SIDEBAR_SYNC_LIMIT) void this.refreshSidebarResults();
+      this.scheduleSidebarSearch();
+    };
+    if (sessions.length <= SIDEBAR_SYNC_LIMIT) {
+      publish(groupConversations(sessions));
+      return;
+    }
+    this.searchQueryGen++;
+    this.sidebarSearch.cancel();
+    this.sidebarPreparing = true;
+    this.sidebarGroups = [];
+    this.publishSidebarResults([]);
+    const cancelled = (): boolean => gen !== this.sidebarGroupGen;
+    void groupLargeSidebar(sessions, cancelled).then((groups: NativeConversationGroup[] | undefined): void => {
+      if (groups) publish(groups);
+    }).catch((): void => {
+      if (cancelled()) return;
+      this.sidebarPreparing = false;
+      this.sidebarHistorySource = undefined;
+      this.toast(this.label('无法加载会话目录', 'Unable to load chat list'));
+    });
   }
 
   private scheduleSidebarDateRefresh(): void {
@@ -3014,8 +3378,7 @@ struct NativeChat {
     this.sidebarDateTimer = setTimeout(() => {
       this.sidebarDateTimer = -1;
       if (!this.visible) return;
-      this.sidebarGroups = groupConversations(this.sidebarSessions ?? []);
-      this.refreshSidebarResults();
+      this.refreshSidebarGroups();
       this.scheduleSidebarDateRefresh();
     }, midnight - now);
   }
@@ -3025,14 +3388,55 @@ struct NativeChat {
     const query = normalizeSidebarQuery(value);
     if (query === this.sidebarQuery) return;
     this.sidebarQuery = query;
+    this.sidebarProjectMatches = null;
+    this.projectResultsCollapsed = false;
+    if (this.projectPages?.size) this.projectPages = new Map<string, number>();
     this.sidebarDrawerPosition = undefined;
     this.sidebarDrawerFirst = undefined;
-    this.sidebarMatches = new Set<string>();
     this.sidebarSearchHits = new Map<string, NativeSearchHit>();
     this.sidebarLimit = SIDEBAR_HISTORY_PAGE_SIZE;
-    this.refreshSidebarResults();
+    this.sidebarTitleGroup = undefined;
+    if (query && (this.sidebarSessions?.length ?? 0) > SIDEBAR_SYNC_LIMIT) {
+      this.sidebarFilterGen++;
+      this.publishSidebarResults([]);
+    } else {
+      void this.refreshSidebarResults();
+    }
     this.sidebarScroller.scrollEdge(Edge.Top);
     this.scheduleSidebarSearch();
+  }
+
+  /**
+   * 侧边栏搜索、标题扫描与索引回填共享的帧同步让出屏障，防止多个异步游标在同一 libuv 定时器周期内互相饿死 UI 渲染或写事务。
+   */
+  private yieldSearchCursor(): Promise<void> {
+    // A cursor, title scan and ranking loop can each keep the other's timer due
+    // inside one long uv_timer_task. Share one frame barrier across all of them.
+    if (this.pendingSearchFrame) return this.pendingSearchFrame;
+    const now = Date.now();
+    if (!this.visible || (now >= this.lastSearchFrame && now - this.lastSearchFrame < 48)) {
+      return yieldNativeTurn();
+    }
+    this.lastSearchFrame = now;
+    this.pendingSearchFrame = new Promise<void>((resolve: () => void): void => {
+      let timer = -1;
+      const resume = (): void => {
+        if (timer < 0) return;
+        clearTimeout(timer);
+        timer = -1;
+        this.lastSearchFrame = Date.now();
+        resolve();
+      };
+      // If the page becomes hidden or stops rendering, the cursor still has to
+      // leave its read transaction so writes and subsequent searches can run.
+      timer = setTimeout(resume, 96);
+      try {
+        this.getUIContext().postFrameCallback(new AfterRenderCallback(resume));
+      } catch {
+        void yieldNativeTurn().then(resume);
+      }
+    }).finally((): void => { this.pendingSearchFrame = undefined; });
+    return this.pendingSearchFrame;
   }
 
   private scheduleSearchIndexBackfill(): void {
@@ -3043,115 +3447,185 @@ struct NativeChat {
     }, 1200);
   }
 
+  /**
+   * 在后台渐进回填 SQLite 全文搜索索引；当流式回复进行中自动暂停，大库切后台时中断并在切回前台后断点续建。
+   */
   private async runSearchIndexBackfill(): Promise<void> {
     if (this.searchBackfillRunning || !this.loaded) return;
+    const large = this.history.sessions.length > SIDEBAR_SYNC_LIMIT;
+    if (large && !this.visible) return;
     this.searchBackfillRunning = true;
+    let interrupted = false;
     try {
       const context = this.host();
-      const indexed = await this.searchIndex.getIndexedTimestamps(context);
-      const snapshot = this.history.sessions.slice();
-      for (let i = 0; i < snapshot.length; i++) {
-        if (!this.loaded || this.deletingSessions) return;
-        const s = snapshot[i];
-        const indexedAt = indexed.get(s.id);
-        if (indexedAt !== undefined && indexedAt >= s.updatedAt) continue;
-        // Pause backfill while any AI response is actively streaming so rendering stays lock-free.
-        while (this.replies.length > 0) {
-          await new Promise<void>((resolve): void => { setTimeout(resolve, 600); });
-          if (!this.loaded || this.deletingSessions) return;
-        }
-        try {
-          const fullSession = (s.unloaded || s.unreadable)
-            ? await this.storage.loadConversation(context, s.id, true)
-            : s;
-          if (fullSession && !fullSession.unloaded && !fullSession.unreadable) {
-            await this.searchIndex.indexSessionIncremental(context, fullSession);
-          }
-        } catch {
-          // Skip corrupt individual session without interrupting backfill.
-        }
-        await new Promise<void>((resolve): void => { setTimeout(resolve, 30); });
-      }
+      await backfillSearchIndex(context, this.storage, this.searchIndex, this.history.sessions.slice(), {
+        cancelled: (): boolean => {
+          if (large && !this.visible) interrupted = true;
+          return interrupted || !this.loaded || this.deletingSessions;
+        },
+        paused: (): boolean => this.replies.length > 0,
+        delayMs: (): number => this.sidebarQuery ? 30 : 1,
+        yieldTurn: (): Promise<void> => this.yieldSearchCursor(),
+      });
     } finally {
       this.searchBackfillRunning = false;
+      // A rapid hide/show can race a pending cursor close. The show callback
+      // does not enqueue another repair until this operation has released it.
+      if (interrupted && this.visible && this.loaded) this.scheduleSearchIndexBackfill();
     }
   }
 
+  /**
+   * 调度侧边栏异步全文检索：大会话库优先输出首屏标题匹配预览，再增量合并普通会话与创作项目章节的正文命中结果。
+   */
   private scheduleSidebarSearch(): void {
     const query = this.sidebarQuery;
     const gen = ++this.searchQueryGen;
     this.sidebarSearch.cancel();
-    if (!query) {
-      this.sidebarMatches = new Set<string>();
+    this.sidebarSearchIncomplete = false;
+    const projectSize = this.sidebarProjectChats?.length ?? 0;
+    const large = (this.sidebarSessions?.length ?? 0) + projectSize > SIDEBAR_SYNC_LIMIT;
+    this.sidebarSearchSuspended = !!query && large && !this.drawerOpen && !this.wide();
+    this.sidebarSearching = !!query && !this.sidebarPreparing && !this.sidebarSearchSuspended;
+    if (!this.sidebarSearching) {
       this.sidebarSearchHits = new Map<string, NativeSearchHit>();
       return;
     }
-    const parsed = parseSearchQuery(query);
-    if (!parsed) return;
     const context = this.host();
-    const sessionsSnapshot = this.history.sessions.slice();
-    const titleById = new Map<string, string>();
-    for (let i = 0; i < sessionsSnapshot.length; i++) {
-      titleById.set(sessionsSnapshot[i].id, sessionsSnapshot[i].title);
-    }
-
-    void (async (): Promise<void> => {
-      // 1. O(log N) inverted SQLite RDB FTS4 search (`order=desc` early termination)
-      const ftsHits = await this.searchIndex.search(
-        context,
-        query,
-        titleById,
-        (sessionId: string): Promise<NativeConversation | undefined> =>
-          this.storage.loadConversation(context, sessionId, true).catch((): undefined => undefined),
-        (): boolean => gen !== this.searchQueryGen,
-      );
-      if (gen !== this.searchQueryGen) return;
-
-      // 2. Supplement with in-memory loaded sessions + titles for un-backfilled sessions
-      const combinedHits = new Map<string, NativeSearchHit>(ftsHits);
-      for (let i = 0; i < sessionsSnapshot.length; i++) {
-        if (gen !== this.searchQueryGen) return;
-        const s = sessionsSnapshot[i];
-        const memHit = findInMemorySearchHit(s, parsed);
-        if (memHit) {
-          if (!memHit.isTitleHit || !combinedHits.has(s.id)) {
-            combinedHits.set(s.id, memHit);
-          }
-        }
+    const groups = sidebarSearchGroups(this.sidebarGroups, this.sidebarProjectChats);
+    const cancelled = (): boolean => gen !== this.searchQueryGen;
+    const untitled = this.label('新对话', 'New chat');
+    let titles: Promise<void> | undefined;
+    let projectTitles: Promise<void> | undefined;
+    let projectPass = 0;
+    let publishedProjectHits = false;
+    const arrangeProjects = async (hits?: Map<string, NativeSearchHit>): Promise<void> => {
+      const pass = ++projectPass;
+      const stale = (): boolean => cancelled() || pass !== projectPass;
+      const result = await matchSidebarProjects(this.studioSnapshot.creationGroups, this.sidebarProjects,
+        query.trim().toLowerCase(), hits, stale, (): Promise<void> => this.yieldSearchCursor());
+      if (result && !stale()) this.sidebarProjectMatches = result;
+    };
+    let prefix: NativeSidebarPrefix | undefined;
+    const publish = async (hits: Map<string, NativeSearchHit>): Promise<void> => {
+      if (titles) await titles;
+      if (projectTitles) await projectTitles;
+      if (cancelled()) return;
+      this.sidebarSearchHits = hits;
+      if (projectTitles && (hits.size || publishedProjectHits)) {
+        publishedProjectHits = hits.size > 0;
+        await arrangeProjects(hits);
       }
-      if (gen !== this.searchQueryGen) return;
-
-      const matchedSet = new Set<string>();
-      combinedHits.forEach((_hit: NativeSearchHit, sid: string): void => { matchedSet.add(sid); });
-      this.sidebarSearchHits = combinedHits;
-      this.sidebarMatches = matchedSet;
-      this.refreshSidebarResults();
-
-      // 3. If background backfill hasn't finished yet, also run incremental fallback scan on remaining unloaded sessions
-      if (this.searchBackfillRunning) {
-        const skipIds = new Set<string>(matchedSet);
-        this.sidebarSearch.schedule(sessionsSnapshot, query, (extraMatches: Set<string>): void => {
-          if (gen !== this.searchQueryGen) return;
-          if (extraMatches.size > 0) {
-            const merged = new Set<string>(this.sidebarMatches);
-            extraMatches.forEach((id: string): void => { merged.add(id); });
-            this.sidebarMatches = merged;
-            this.refreshSidebarResults();
-          }
-        }, (session: NativeConversation): Promise<NativeConversation> =>
-          this.storage.loadConversation(context, session.id, true), skipIds,
-          (ids: string[], targetQuery: string): Promise<string[]> =>
-            this.storage.searchConversationMatches(context, ids, targetQuery,
-              (loaded: NativeConversation): boolean => matchesSidebarBody(loaded, targetQuery)));
+      if (cancelled() || this.sidebarSearchHits !== hits) return;
+      // The final search result is visible only after the async directory filter publishes.
+      return this.refreshSidebarResults();
+    };
+    const firstPage = (page: NativeConversationGroup[], hits: Map<string, NativeSearchHit>): void => {
+      if (cancelled()) return;
+      this.sidebarFilterGen++;
+      this.sidebarSearchHits = hits;
+      // The synthetic project group participates in search only. Its hits
+      // belong under their project headings, never in the plain-chat section.
+      this.publishSidebarResults(projectSize ? page.filter((g: NativeConversationGroup): boolean =>
+        g.key !== 'projects') : page);
+    };
+    const yieldTurn = (): Promise<void> => this.yieldSearchCursor();
+    const preview: NativeSearchPreview | undefined = large ? {
+      rows: SIDEBAR_FIRST_SCREEN, yieldTurn,
+      empty: (): Promise<void> => {
+        titles = firstSidebarTitles(this.sidebarGroups, query, untitled, this.label('标题匹配', 'Matching titles'),
+          cancelled, yieldTurn).then((group: NativeConversationGroup | undefined): void => {
+          if (cancelled() || !group) return;
+          this.sidebarTitleGroup = group;
+          this.publishSidebarResults([group]);
+        });
+        return titles;
+      },
+      through: async (hits: Map<string, NativeSearchHit>, nextPending: string): Promise<void> => {
+        if (titles) await titles;
+        if (cancelled()) return;
+        if (!prefix) prefix = new NativeSidebarPrefix(this.sidebarTitleGroup);
+        const page = await prefix.advance(this.sidebarGroups, nextPending, hits, query, untitled, cancelled, yieldTurn);
+        if (page && !cancelled()) firstPage(page, hits);
+      },
+    } : undefined;
+    this.sidebarSearch.schedule((): void => {
+      if (projectSize > 0 && !cancelled()) {
+        projectTitles = arrangeProjects().catch((): void => {
+          if (!cancelled()) this.sidebarSearchIncomplete = true;
+        });
       }
-    })();
+      void searchHistory(context, this.storage, this.searchIndex, groups, query, this.sidebarLimit,
+        cancelled, large ? undefined : (hits: Map<string, NativeSearchHit>): void => {
+          void publish(hits).catch((): void => {
+            if (!cancelled()) this.sidebarSearchIncomplete = true;
+          });
+        },
+        large ? firstPage : undefined,
+        (): void => { if (!cancelled() && !this.sidebarSearchIncomplete) this.sidebarSearchIncomplete = true; }, preview)
+        .then(publish).catch((): void => {
+          if (!cancelled()) {
+            this.sidebarSearchIncomplete = true;
+            this.toast(this.label('无法检索本地会话', 'Unable to search local chats'));
+          }
+        }).finally((): void => {
+          if (!cancelled()) this.sidebarSearching = false;
+        });
+    });
   }
 
-  private refreshSidebarResults(): void {
-    this.filteredSidebarGroups = filterSidebarGroups(this.sidebarGroups, this.sidebarQuery,
-      this.label('新对话', 'New chat'), this.sidebarMatches);
+  private loadSidebarPreviews(from: number): void {
+    if (!this.sidebarQuery) return;
+    const hits = this.sidebarSearchHits;
+    const ids: string[] = [];
+    for (let i = from; i < this.sidebarRows.length; i++) {
+      const row = this.sidebarRows[i].session;
+      if (row && hits.get(row.id)?.deferred) ids.push(row.id);
+    }
+    if (!ids.length) return;
+    const gen = this.searchQueryGen;
+    const cancelled = (): boolean => gen !== this.searchQueryGen || hits !== this.sidebarSearchHits;
+    const incomplete = (): void => {
+      if (!cancelled() && !this.sidebarSearchIncomplete) this.sidebarSearchIncomplete = true;
+    };
+    void hydrateSearchPage(this.host(), this.storage, this.sidebarQuery, hits, ids, cancelled, incomplete).then((): void => {
+      if (cancelled()) return;
+      // When only snippets changed, keep the ordering and refresh just the visible window.
+      if (ids.every((id: string): boolean => hits.has(id))) this.updateSidebarRows();
+      else void this.refreshSidebarResults();
+    });
+  }
+
+  private refreshSidebarResults(): Promise<void> {
+    const gen = ++this.sidebarFilterGen;
+    const untitled = this.label('新对话', 'New chat');
+    if (this.sidebarQuery && (this.sidebarSessions?.length ?? 0) > SIDEBAR_SYNC_LIMIT) {
+      const cancelled = (): boolean => gen !== this.sidebarFilterGen;
+      return filterLargeSidebar(this.sidebarGroups, this.sidebarQuery, untitled, this.sidebarSearchHits, cancelled,
+        this.sidebarTitleGroup, (): Promise<void> => this.yieldSearchCursor())
+        .then((groups: NativeConversationGroup[] | undefined): void => {
+          if (groups && !cancelled()) this.publishSidebarResults(groups);
+        }).catch((): void => {
+          if (!cancelled()) {
+            this.sidebarSearchIncomplete = true;
+            this.toast(this.label('无法检索本地会话', 'Unable to search local chats'));
+          }
+        });
+    }
+    this.publishSidebarResults(filterSidebarGroups(this.sidebarGroups, this.sidebarQuery, untitled,
+      this.sidebarSearchHits));
+    return Promise.resolve();
+  }
+
+  private publishSidebarResults(groups: NativeConversationGroup[]): void {
+    this.filteredSidebarGroups = groups;
     this.sidebarResultCount = 0;
     for (const group of this.filteredSidebarGroups) this.sidebarResultCount += group.sessions.length;
+    // Late project matches must not insert hundreds of rows above a clickable
+    // plain-chat preview. Keep them reachable from the existing project banner.
+    if (!this.sidebarResultCount) this.projectResultsCollapsed = false;
+    else if (this.sidebarQuery && this.sidebarSearching && this.sidebarProjectChats?.length &&
+      !this.filteredSidebarProjects().length) this.projectResultsCollapsed = true;
     this.updateSidebarRows();
   }
 
@@ -3183,8 +3657,10 @@ struct NativeChat {
     // A 44 vp item plus list spacing makes seven rows about 320 vp from the end.
     if ((this.wide() || this.drawerOpen) && lastIndex >= this.sidebarRows.length - 8 &&
       this.sidebarLimit < this.sidebarResultCount) {
+      const previous = this.sidebarRows.length;
       this.sidebarLimit += SIDEBAR_HISTORY_PAGE_SIZE;
       this.updateSidebarRows();
+      this.loadSidebarPreviews(previous);
     }
   }
 
@@ -3225,24 +3701,16 @@ struct NativeChat {
     this.backupBusy = true;
     this.refreshDeleteNotice(notice.mode, notice.count, true);
     let failed = false;
+    let published = false;
     try {
-      await this.loadHistoryBodies();
-      if (notice.mode === 'batch') {
-        for (const id of ids) {
-          try {
-            await this.removeConversations([id], false);
-          } catch {
-            failed = true;
-          }
-        }
-      } else {
-        await this.removeConversations(ids, deleteAll);
-      }
-    } catch {
+      // The user's complete selection is one commit, including batch delete.
+      await this.removeConversations(ids, deleteAll);
+    } catch (error) {
       failed = true;
+      published = error instanceof NativeHistoryPublishedError;
     } finally {
       this.backupBusy = false;
-      if (notice.mode === 'batch' || !failed) {
+      if (published || !failed) {
         this.resetSelection();
         this.closeDeleteNotice();
       } else if (this.deleteNotice) {
@@ -3250,7 +3718,10 @@ struct NativeChat {
       }
       this.trimConversationCache();
     }
-    if (failed) {
+    if (published) {
+      this.toast(this.label('对话已移除，尚未确认写盘或关联文件清理。请重新打开后核对。',
+        'Chats were removed. Reopen to verify the save and file cleanup.'));
+    } else if (failed) {
       this.toast(deleteAll ? this.label('删除失败，请重试', 'Failed to delete chats. Please try again.') :
         this.label('删除对话失败，请重试', 'Unable to delete this chat. Please try again.'));
     } else if (deleteAll) {
@@ -3258,12 +3729,17 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 原子移除选中的单个、批量或全部会话：先中止并等待目标会话在途回复落定，再收集引用关系以安全释放无主本地图片与附件原件，并同步清理草稿、搜索索引及角色工坊绑定。
+   */
   private async removeConversations(ids: string[], deleteAll: boolean): Promise<void> {
     if (!this.loaded) return;
     const context = this.host();
     const deleted = new Set<string>(ids);
     this.deletingSessions = true;
     this.deletingSessionIds = deleted;
+    let published = false;
+    let pendingSync: NativeHistoryPublishedError | undefined;
     try {
       if (deleted.size === 0) {
         if (deleteAll) await this.clearAllDrafts(context);
@@ -3275,74 +3751,77 @@ struct NativeChat {
 
       const previous = this.history;
       const active = previous.activeId;
-      const candidates = new Map<string, NativeAttachment>();
-      const retained = new Set<string>();
-      for (const session of previous.sessions) {
-        for (const message of session.messages) {
-          for (const file of message.files ?? []) {
-            if (deleted.has(session.id)) {
-              candidates.set(file.id, file);
-            } else {
-              retained.add(file.id);
-            }
-          }
-        }
-      }
+      const draftRefs = new Map<string, NativeAttachment[]>();
       const draftIds = new Set<string>(Array.from(this.drafts.keys()));
       draftIds.add(active ?? '');
       for (const id of draftIds) {
-        for (const file of this.draftItems(id)) {
-          if (deleted.has(id)) {
-            candidates.set(file.item.id, file.item);
-          } else {
-            retained.add(file.item.id);
-          }
-        }
+        draftRefs.set(id, this.draftItems(id).map<NativeAttachment>((file: NativeDraftAttachment): NativeAttachment => file.item));
       }
+      const catalog = this.storage.searchCatalog(context);
+      const refs = await collectDeletionReferences(context, previous.sessions, deleted, draftRefs,
+        (id: string): Promise<NativeConversation> => this.storage.loadConversation(context, id, true),
+        (): boolean => previous === this.history &&
+          (catalog ? catalog.current() : !this.storage.searchCatalog(context)));
       const next = deleteConversations(this.historyWithPartialReplies(), ids);
-      await this.storage.saveConversations(context, next);
+      try {
+        await this.storage.saveConversations(context, next, undefined, {
+          checkCurrent: refs.checkCurrent, releasedImages: refs.releasedImages,
+        });
+      } catch (error) {
+        if (!(error instanceof NativeHistoryPublishedError)) throw error as Error;
+        pendingSync = error;
+      }
+      // The rename is already observable after a failed directory sync. Never
+      // let the final save resurrect the old selection over the published index.
       this.history = deleteConversations(this.history, ids);
+      published = true;
       this.draftHistoryWrites.forEach((sessionId: string, replyId: string): void => {
         if (deleted.has(sessionId)) this.draftHistoryWrites.delete(replyId);
       });
       for (const id of deleted) {
         this.drafts.delete(id);
         this.conversationCache.forget(id);
+        invalidateNativeCompactionDocTextCache(id);
       }
       if (active !== next.activeId) {
         this.stopVoice();
         this.restoreDraft(next.activeId ?? '');
       }
-      for (const file of candidates.values()) {
-        if (file.local && !retained.has(file.id)) {
-          this.removedDraftFiles.set(file.id, file);
+      if (!pendingSync) {
+        const generation = this.storage.searchCatalog(context)?.generation ?? 0;
+        for (const file of refs.candidates.values()) {
+          if (file.local && !refs.retained.has(file.id)) {
+            this.unreferencedByHistory.set(file.id, generation);
+            this.removedDraftFiles.set(file.id, file);
+          }
         }
       }
       this.draftDirty = true;
       if (deleteAll) {
         void this.searchIndex.clearAll(context);
-        await this.clearAllDrafts(context);
+        if (!pendingSync) await this.clearAllDrafts(context);
       } else {
         void this.searchIndex.markSessionsDeleted(context, ids);
       }
       if (this.studioSnapshot.bindings.some((b: SessionCreationBinding): boolean => deleted.has(b.sessionId)) ||
         this.studioSnapshot.invocations.some((inv: CharacterInvocationRecord): boolean => deleted.has(inv.sessionId))) {
-        const cleanedSnapshot: CharacterStudioSnapshot = {
-          version: this.studioSnapshot.version,
-          characters: this.studioSnapshot.characters,
-          creationGroups: this.studioSnapshot.creationGroups,
-          worldbookEntries: this.studioSnapshot.worldbookEntries,
-          bindings: this.studioSnapshot.bindings.filter((b: SessionCreationBinding): boolean => !deleted.has(b.sessionId)),
-          invocations: this.studioSnapshot.invocations.filter((inv: CharacterInvocationRecord): boolean => !deleted.has(inv.sessionId)),
-        };
-        this.saveStudioSnapshot(cleanedSnapshot);
+        await this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot => ({
+          version: current.version, characters: current.characters, creationGroups: current.creationGroups,
+          worldbookEntries: current.worldbookEntries,
+          bindings: current.bindings.filter((b: SessionCreationBinding): boolean => !deleted.has(b.sessionId)),
+          invocations: current.invocations.filter((inv: CharacterInvocationRecord): boolean => !deleted.has(inv.sessionId)),
+        }));
       }
+      if (pendingSync) throw pendingSync;
+    } catch (error) {
+      if (published && !(error instanceof NativeHistoryPublishedError)) throw new NativeHistoryPublishedError();
+      throw error as Error;
     } finally {
       this.deletingSessions = false;
       this.deletingSessionIds.clear();
       // Persist stopped replies after a failed delete, or concurrent changes in retained chats.
       if (ids.length > 0) await this.save(context);
-      if (!deleteAll) await this.persistDrafts();
+      if (!deleteAll && !pendingSync) await this.persistDrafts();
     }
   }
 
@@ -3357,6 +3836,7 @@ struct NativeChat {
     await this.draftStorage.save(context, []);
     this.draftStorageReady = true;
     this.draftHistoryWrites.clear();
+    this.draftUploadAttempts.clear();
     this.drafts.clear();
     this.stopVoice();
     this.restoreDraft('');
@@ -3372,6 +3852,9 @@ struct NativeChat {
     return this.selectedIds.length > 0 && this.selectedIds.every((id: string): boolean => !!this.session(id)?.pinnedAt);
   }
 
+  /**
+   * 用户主动点击停止按钮时中止当前激活会话的流式生成（保留在途共享附件上传句柄供后续重试或新请求复用）。
+   */
   private stopReply(): void {
     const reply = this.reply();
     if (!reply || reply.stopped) return;
@@ -3379,6 +3862,7 @@ struct NativeChat {
     // Keep shared attachment uploads available to later requests.
     if (reply.uploadingIds.length > 0) this.stoppedUploadReplies.set(reply.client, reply);
     reply.stopPreparing?.();
+    reply.autoCompaction?.abort();
     reply.client.cancel();
     reply.resumeRetry?.();
   }
@@ -3388,7 +3872,18 @@ struct NativeChat {
     reply.uploadingIds.forEach((fileId: string) => { this.attachments.cancelUpload(fileId); });
   }
 
+  /**
+   * 彻底取消指定会话的流式回复、上下文压缩、角色记忆提炼及关联附件上传任务（用于删除会话、切渠道或退出页面）。
+   */
   private cancelReply(id: string): void {
+    this.compactionRunners.get(id)?.abort();
+    this.nextCompactionBatch.delete(id);
+    this.memoryExtractions.forEach((job: NativeMemoryExtraction, characterId: string): void => {
+      if (job.sessionId === id) {
+        this.memoryExtractions.delete(characterId);
+        job.client.cancel();
+      }
+    });
     const reply = this.reply(id);
     if (reply) {
       reply.stopped = true;
@@ -3403,6 +3898,12 @@ struct NativeChat {
   }
 
   private cancelAllReplies(): void {
+    this.cardVision?.cancel();
+    this.cardVision = undefined;
+    this.memoryExtractions.forEach((job: NativeMemoryExtraction): void => job.client.cancel());
+    this.memoryExtractions.clear();
+    this.nextCompactionBatch.clear();
+    this.compactionRunners.forEach((runner: NativeCompactionRunner): void => runner.abort());
     this.replies.forEach((reply: NativeReply) => { this.cancelReply(reply.sessionId); });
     this.stoppedUploadReplies.forEach((reply: NativeReply) => { this.cancelReplyUploads(reply); });
   }
@@ -3424,14 +3925,58 @@ struct NativeChat {
     }
   }
 
+  /**
+   * FL-20：渠道切换后，旧渠道遗留的“不可重试”失败草稿若本地原件仍在，恢复为可重试，避免切到可用渠道后永久锁死发送。
+   */
+  private refreshDraftRetriesForChannelChange(): void {
+    const revive = (files: NativeDraftAttachment[]): NativeDraftAttachment[] | undefined => {
+      let changed = false;
+      const next = files.map((file: NativeDraftAttachment): NativeDraftAttachment => {
+        if (file.state !== 'failed' || file.retryable !== false || !file.item.local) return file;
+        changed = true;
+        return { item: file.item, state: 'failed', error: file.error, retryable: true };
+      });
+      return changed ? next : undefined;
+    };
+    this.drafts.forEach((draft: NativeDraft): void => {
+      const next = revive(draft.files);
+      if (next) draft.files = next;
+    });
+    const nextActive = revive(this.draftFiles);
+    if (nextActive) {
+      this.draftFiles = nextActive;
+      this.scheduleDraftSave(true);
+    }
+  }
+
+  /**
+   * 从磁盘加载所有会话的持久化草稿箱，并校验草稿附件的 `serverBinding` 是否与当前激活渠道一致，不一致时标记为需重新上传。
+   * FL-21：冷启动恢复时复用当前渠道内联就绪判定（Gemini / 标准 Anthropic 代理 / OpenAI 不支持 Files 时的内联降级），
+   * 不再把天然没有 `serverId` 的纯内联草稿附件误标为失败而禁用发送。
+   */
   private async loadDrafts(context: common.UIAbilityContext): Promise<void> {
     if (this.draftStorageReady) return;
     try {
       const items = await this.draftStorage.load(context);
+      const config: NativeChatConfig | undefined = this.requestConfig?.();
+      const binding = this.settings.attachmentBinding;
       for (const item of items) {
         if (item.sessionId !== null && !this.session(item.sessionId)) continue;
         const files = item.files.map<NativeDraftAttachment>((file: NativeAttachment): NativeDraftAttachment => {
-          const ready = !!file.serverId && file.serverBinding === this.settings.attachmentBinding;
+          const uploaded = !!file.serverId && file.serverBinding === binding;
+          // 纯内联就绪附件（Gemini / 标准 Anthropic 代理 / OpenAI 内联降级）没有 serverId；本次起以同渠道
+          // serverBinding 作为“已内联就绪”的持久标记，同时兼容旧草稿按当前渠道能力重新判定。
+          const markedInline = !file.serverId && file.local && !!file.serverBinding && file.serverBinding === binding;
+          let inlineReady = false;
+          if (config && file.local) {
+            const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
+            inlineReady = (!config.accountToken && config.protocol === 'gemini') ||
+              (isStandardNativeAnthropicProxy(config) &&
+                canInlineNativeStandardAnthropicFile(file.name, file.isImage, file.mimeType, file.size)) ||
+              (openAIMode && getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported' &&
+                (file.isImage || canInlineNativeTextFile(file.name, file.size)));
+          }
+          const ready = uploaded || markedInline || inlineReady;
           return { item: file, state: ready ? 'ready' : 'failed',
             error: ready ? '' : this.label('请重试上传', 'Retry this upload'), retryable: !ready && file.local };
         });
@@ -3492,6 +4037,9 @@ struct NativeChat {
     }, 250);
   }
 
+  /**
+   * 将内存中的所有非空会话草稿持久化写入磁盘，并在无未确认历史写入时触发孤立草稿附件原件回收。
+   */
   private async persistDrafts(): Promise<void> {
     if (!this.loaded || this.deletingSessions || !this.draftStorageReady || this.draftSaving || !this.draftDirty ||
       this.draftHistoryWrites.size > 0) return;
@@ -3522,10 +4070,13 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 安全清理已从草稿或删除会话中移除的本地附件原件：仅当确认所有已加载/未加载历史会话与活跃草稿均不再引用该附件 ID 时才执行物理删除。
+   */
   private async removeDraftOriginals(context: common.UIAbilityContext, files: NativeAttachment[]): Promise<void> {
     if (!files.length) return;
-    // Avoid OOM-loading hundreds of unloaded sessions just to delete a removed draft attachment;
-    // skip unlinking only if unloaded/unreadable sessions could hold a shared reference.
+    // An unopened snapshot can share a local original even if it was created a few
+    // seconds ago. Age alone never establishes ownership.
     if (this.history.sessions.some((chat: NativeConversation): boolean => chat.unreadable === true)) return;
     const hasUnloaded = this.history.sessions.some((chat: NativeConversation): boolean => chat.unloaded === true);
     const retained = new Set<string>();
@@ -3541,10 +4092,11 @@ struct NativeChat {
     for (const file of this.draftFiles) retained.add(file.item.id);
     for (const item of files) {
       this.removedDraftFiles.delete(item.id);
+      const checkedAt = this.unreferencedByHistory.get(item.id);
+      this.unreferencedByHistory.delete(item.id);
+      const fresh = this.newDraftFiles.delete(item.id);
       if (retained.has(item.id)) continue;
-      // Newly created draft attachments have fresh UUIDs never referenced by unloaded historic sessions;
-      // only skip if an older session is still unloaded and the attachment predates this launch.
-      if (hasUnloaded && item.createdAt < Date.now() - 5 * 60 * 1000) continue;
+      if (hasUnloaded && !fresh && (!checkedAt || checkedAt !== this.storage.searchCatalog(context)?.generation)) continue;
       await this.attachments.remove(context, item).catch(() => {});
     }
   }
@@ -3562,20 +4114,118 @@ struct NativeChat {
     this.scheduleDraftSave(true);
   }
 
-  private saveStudioSnapshot(next: CharacterStudioSnapshot): void {
-    this.studioSnapshot = next;
-    this.refreshSidebarHistory();
-    if (this.loaded) {
-      void this.studioStorage.save(this.host(), next);
+  /**
+   * 加载角色工坊与创作项目持久化快照，并与当前会话列表对账清理悬空绑定；若文件损坏或超限则进入写保护模式避免覆盖原文件。
+   */
+  private async loadStudio(context: common.UIAbilityContext): Promise<void> {
+    try {
+      await this.studioWrites;
+      const stored = await this.studioStorage.load(context);
+      this.studioSnapshot = resolveStudioBindings(stored, this.history.sessions);
+      this.studioReadError = false;
+      this.refreshSidebarHistory();
+    } catch {
+      this.studioReadError = true;
+      this.toast(this.label('工作室读取失败，已保护原文件。请从侧栏重试。',
+        'Studio could not be read. The original is protected. Retry from the sidebar.'));
     }
+  }
+
+  private async reconcileStudioLinks(): Promise<void> {
+    if (this.studioReadError || !this.studioSnapshot.bindings.length) return;
+    await this.saveStudioSnapshot((snapshot: CharacterStudioSnapshot): CharacterStudioSnapshot =>
+      resolveStudioBindings(snapshot, this.history.sessions));
+  }
+
+  /**
+   * 通过串行 Promise 写队列（`studioWrites`）原子演进并持久化角色工坊快照，防止并发编辑基于同一旧快照互相覆盖。
+   */
+  // Queue the mutation itself so simultaneous edits cannot commit two snapshots based on the same old state.
+  private saveStudioSnapshot(change: (snapshot: CharacterStudioSnapshot) => CharacterStudioSnapshot | undefined): Promise<boolean> {
+    const commit = async (): Promise<boolean> => {
+      if (!this.loaded || this.studioReadError) {
+        this.toast(this.label('工作室读取失败，已暂停写入。请从侧栏重试。',
+          'Studio writes are paused. Retry loading from the sidebar.'));
+        return false;
+      }
+      try {
+        const previous = this.studioSnapshot;
+        const next = change(previous);
+        if (!next) return false;
+        if (next === previous) return true;
+        await this.studioStorage.save(this.host(), next);
+        this.studioSnapshot = next;
+      } catch (error) {
+        this.toast((error as Error).message === 'STUDIO_SIZE_LIMIT' ?
+          this.label('工作室数据超过 32 MiB，原文件已保留。请先导出备份。', 'Studio exceeds 32 MiB. Back up before retrying.') :
+          this.label('工作室保存失败，原文件已保留。请检查存储空间后重试。', 'Studio save failed. Check storage and retry.'));
+        return false;
+      }
+      // A UI refresh failure cannot turn a published state into a rollback.
+      try {
+        if (this.studioStorage.pendingSync) this.toast(this.label(
+          '工作室已更新，目录同步待确认。请保留原始备份。', 'Studio updated. Keep the backup until storage sync completes.'));
+        this.refreshSidebarHistory();
+      } catch {
+        this.sidebarSessions = undefined;
+        this.sidebarHistorySource = undefined;
+      }
+      return true;
+    };
+    const saved = this.studioWrites.then(commit, commit);
+    this.studioWrites = saved.then<void, void>(() => {}, () => {});
+    return saved;
+  }
+
+  /**
+   * 恢复导入的工作室数据包（角色、头像、创作项目及世界书）：先暂存头像文件再提交快照事务，异常时自动回滚清理孤立头像。
+   */
+  private async restoreStudioPayload(payload: StudioPackagePayload, groupId?: string): Promise<boolean> {
+    const staged: string[] = [];
+    let saved = false;
+    try {
+      await this.studioStorage.restoreAvatars(this.host(), payload, staged);
+      saved = await this.saveStudioSnapshot((snapshot: CharacterStudioSnapshot): CharacterStudioSnapshot =>
+        importStudioPayloadIntoSnapshot(snapshot, payload, groupId, this.history.sessions));
+      return saved;
+    } finally {
+      for (const path of staged) await this.studioStorage.discardAvatar(this.host(), path).catch(() => {});
+    }
+  }
+
+  private saveCharacterWithLore(card: CharacterCard, groupName: string, entries: WorldbookEntry[],
+    description: string = ''): Promise<boolean> {
+    return this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot => {
+      const existing = current.characters.find((c: CharacterCard): boolean => c.id === card.id);
+      if (existing) card.memories = existing.memories;
+      let next = upsertCharacterInSnapshot(current, card);
+      if (!entries.length) return next;
+      const now = Date.now();
+      const gid = generateStudioId();
+      next = upsertGroupInSnapshot(next, {
+        id: gid, name: groupName, description, characterIds: [card.id], createdAt: now, updatedAt: now,
+      });
+      for (const entry of entries) {
+        next = upsertWorldbookInSnapshot(next, {
+          id: entry.id, groupId: gid, title: entry.title, category: entry.category, content: entry.content,
+          keywords: entry.keywords, activationMode: entry.activationMode, visibilityScope: entry.visibilityScope,
+          allowedCharacterIds: entry.allowedCharacterIds, priority: entry.priority, enabled: entry.enabled,
+          createdAt: entry.createdAt, updatedAt: entry.updatedAt,
+        });
+      }
+      return next;
+    });
   }
 
   private bindingForSession(sessionId: string | null): SessionCreationBinding | undefined {
     if (!sessionId) return undefined;
-    for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
-      if (this.studioSnapshot.bindings[i].sessionId === sessionId) {
-        return this.studioSnapshot.bindings[i];
-      }
+    const bindings = this.studioSnapshot.bindings;
+    if (this.sidebarDirectory?.bindingSource === bindings && this.sidebarDirectory.bindingCount === bindings.length) {
+      return this.sidebarDirectory.bySession.get(sessionId);
+    }
+    // The new snapshot can be observed before its directory has been rebuilt.
+    for (let i = 0; i < bindings.length; i++) {
+      if (bindings[i].sessionId === sessionId) return bindings[i];
     }
     return undefined;
   }
@@ -3622,14 +4272,7 @@ struct NativeChat {
   }
 
   private projectSessions(groupId: string): NativeConversation[] {
-    const ids = new Set<string>();
-    for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
-      const b = this.studioSnapshot.bindings[i];
-      if (b.mode === 'creation_session' && b.groupId === groupId) {
-        ids.add(b.sessionId);
-      }
-    }
-    return this.history.sessions.filter((s: NativeConversation): boolean => ids.has(s.id));
+    return this.sidebarProjects.get(groupId) ?? [];
   }
 
   private filteredSidebarCharacters(): CharacterCard[] {
@@ -3647,14 +4290,49 @@ struct NativeChat {
   private filteredSidebarProjects(): CreationGroup[] {
     const q = this.sidebarQuery.trim().toLowerCase();
     if (!q) return this.studioSnapshot.creationGroups;
-    return this.studioSnapshot.creationGroups.filter((g: CreationGroup): boolean => {
-      if (g.name.toLowerCase().indexOf(q) >= 0 || g.description.toLowerCase().indexOf(q) >= 0) return true;
-      const sessions = this.projectSessions(g.id);
-      for (let i = 0; i < sessions.length; i++) {
-        if (sessions[i].title.toLowerCase().indexOf(q) >= 0 || this.sidebarMatches.has(sessions[i].id)) return true;
-      }
-      return false;
-    });
+    if (this.sidebarProjectMatches) return this.sidebarProjectMatches.groups;
+    // Until debounced chapter matching completes, metadata is already available.
+    return this.studioSnapshot.creationGroups.filter((g: CreationGroup): boolean =>
+      g.name.toLowerCase().includes(q) || g.description.toLowerCase().includes(q));
+  }
+
+  private projectWindowPage(id: string, count: number, size: number): number {
+    return sidebarProjectPage(this.projectPages.get(id) ?? 0, count, size);
+  }
+
+  private shiftProjectWindow(id: string, count: number, size: number, step: number): void {
+    const next = new Map<string, number>(this.projectPages);
+    next.set(id, sidebarProjectPage(this.projectWindowPage(id, count, size) + step, count, size));
+    this.projectPages = next;
+  }
+
+  private visibleSidebarProjects(): CreationGroup[] {
+    const groups = this.filteredSidebarProjects();
+    if (groups.length <= SIDEBAR_PROJECT_PAGE) return groups;
+    const start = this.projectWindowPage('', groups.length, SIDEBAR_PROJECT_PAGE) * SIDEBAR_PROJECT_PAGE;
+    return groups.slice(start, start + SIDEBAR_PROJECT_PAGE);
+  }
+
+  private projectChapters(groupId: string): NativeConversation[] {
+    if (this.sidebarQuery && this.sidebarProjectMatches) return this.sidebarProjectMatches.chapters.get(groupId) ?? [];
+    return this.projectSessions(groupId);
+  }
+
+  private chapterPageSize(): number {
+    return this.sidebarQuery ? SIDEBAR_CHAPTER_PAGE : SIDEBAR_HISTORY_PAGE_SIZE;
+  }
+
+  private visibleProjectChapters(groupId: string): NativeConversation[] {
+    const rows = this.projectChapters(groupId);
+    const size = this.chapterPageSize();
+    if (rows.length <= size) return rows;
+    const start = this.projectWindowPage(groupId, rows.length, size) * size;
+    return rows.slice(start, start + size);
+  }
+
+  private openProjectChapter(id: string): void {
+    const hit = this.sidebarQuery ? this.sidebarSearchHits.get(id) : undefined;
+    this.activate(id, hit && !hit.isTitleHit ? hit.messageId ?? '' : '');
   }
 
   private isProjectExpanded(groupId: string): boolean {
@@ -3671,7 +4349,7 @@ struct NativeChat {
   }
 
   private invocationsForMessage(messageId: string): CharacterInvocationRecord[] {
-    const out: CharacterInvocationRecord[] = [];
+    const out = this.liveInvocations.filter((item: CharacterInvocationRecord): boolean => item.assistantMessageId === messageId);
     for (let i = 0; i < this.studioSnapshot.invocations.length; i++) {
       if (this.studioSnapshot.invocations[i].assistantMessageId === messageId) {
         out.push(this.studioSnapshot.invocations[i]);
@@ -3681,28 +4359,14 @@ struct NativeChat {
     return out;
   }
 
-  private upsertInvocationRecord(rec: CharacterInvocationRecord): void {
-    const nextList: CharacterInvocationRecord[] = [];
-    let replaced = false;
-    for (let i = 0; i < this.studioSnapshot.invocations.length; i++) {
-      const existing = this.studioSnapshot.invocations[i];
-      if (existing.id === rec.id) {
-        nextList.push(rec);
-        replaced = true;
-      } else {
-        nextList.push(existing);
-      }
-    }
-    if (!replaced) nextList.push(rec);
-    const nextSnap: CharacterStudioSnapshot = {
-      version: this.studioSnapshot.version,
-      characters: this.studioSnapshot.characters,
-      creationGroups: this.studioSnapshot.creationGroups,
-      worldbookEntries: this.studioSnapshot.worldbookEntries,
-      bindings: this.studioSnapshot.bindings,
-      invocations: nextList,
-    };
-    this.saveStudioSnapshot(nextSnap);
+  private upsertInvocationRecord(rec: CharacterInvocationRecord, reply: NativeReply): Promise<boolean> {
+    return this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot | undefined => {
+      if (reply.stopped || this.deletingSessionIds.has(reply.sessionId) || !this.session(reply.sessionId)) return undefined;
+      const records = current.invocations.filter((item: CharacterInvocationRecord): boolean => item.id !== rec.id);
+      records.push(rec);
+      return { version: current.version, characters: current.characters, creationGroups: current.creationGroups,
+        worldbookEntries: current.worldbookEntries, bindings: current.bindings, invocations: records };
+    });
   }
 
   private openCharacterStudio(characterId: string = '', openNew: boolean = false): void {
@@ -3718,7 +4382,44 @@ struct NativeChat {
     this.projectStudioSheetVisible = true;
   }
 
-  private openCharacterSession(card: CharacterCard): void {
+  private async openBoundSession(session: NativeConversation, binding: SessionCreationBinding): Promise<boolean> {
+    if (this.openingStudioSession || !this.canModifyHistory() || this.deletingSessions) return false;
+    const from = this.history.activeId;
+    this.openingStudioSession = true;
+    try {
+      const saved = await this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot | undefined => {
+        if (binding.characterId && !this.characterById(binding.characterId)) return undefined;
+        if (binding.groupId && !this.projectById(binding.groupId)) return undefined;
+        return { version: current.version, characters: current.characters, creationGroups: current.creationGroups,
+          worldbookEntries: current.worldbookEntries, bindings: [...current.bindings, binding], invocations: current.invocations };
+      });
+      if (!saved) return false;
+      if (!this.canModifyHistory() || this.deletingSessions) {
+        // A migration or deletion started while Studio was saving. Leave its history snapshot alone.
+        await this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot => ({
+          version: current.version, characters: current.characters, creationGroups: current.creationGroups,
+          worldbookEntries: current.worldbookEntries, invocations: current.invocations,
+          bindings: current.bindings.filter((link: SessionCreationBinding): boolean => link.sessionId !== session.id),
+        }));
+        return false;
+      }
+      if (this.history.activeId !== from) {
+        this.history = upsertConversation(this.history, session, false);
+        await this.save();
+        return true;
+      }
+      this.activate(session.id, '', session);
+      this.jumpToNewestMessages();
+      return true;
+    } finally {
+      this.openingStudioSession = false;
+    }
+  }
+
+  /**
+   * 打开或新建指定角色的 1v1 专属单聊会话；首次创建时自动注入角色的开场白消息（`openingGreeting`）并持久化 `character_chat` 绑定。
+   */
+  private async openCharacterSession(card: CharacterCard): Promise<boolean> {
     let existingSessionId: string | undefined = undefined;
     for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
       const b = this.studioSnapshot.bindings[i];
@@ -3729,12 +4430,12 @@ struct NativeChat {
     }
     if (existingSessionId) {
       this.activate(existingSessionId);
-      if (!this.wide()) this.setDrawer(false);
-      return;
+      return true;
     }
     let session = createConversation();
     session.title = card.name;
-    session = setConversationAutoCompact(session, true);
+    session = setConversationAutoCompact(session,
+      !nativeCompactionNeedsConsent(this.settings) || nativeAutomaticCompactionEnabled(this.settings));
     const greeting = card.openingGreeting.trim();
     if (greeting.length > 0) {
       const greetMsg = createConversationMessage('assistant', greeting, '', Date.now(), 'done', '');
@@ -3746,25 +4447,11 @@ struct NativeChat {
       characterId: card.id,
       createdAt: Date.now(),
     };
-    const filteredBindings = this.studioSnapshot.bindings.filter(
-      (b: SessionCreationBinding): boolean => !(b.mode === 'character_chat' && b.characterId === card.id)
-    );
-    const nextSnap: CharacterStudioSnapshot = {
-      version: this.studioSnapshot.version,
-      characters: this.studioSnapshot.characters,
-      creationGroups: this.studioSnapshot.creationGroups,
-      worldbookEntries: this.studioSnapshot.worldbookEntries,
-      bindings: [...filteredBindings, newBinding],
-      invocations: this.studioSnapshot.invocations,
-    };
-    this.history = upsertConversation(this.history, session, true);
-    this.saveStudioSnapshot(nextSnap);
-    void this.save(this.host());
-    if (!this.wide()) this.setDrawer(false);
-    this.jumpToNewestMessages();
+    return this.openBoundSession(session, newBinding);
   }
 
   private async clearCharacterChatHistory(card: CharacterCard): Promise<void> {
+    if (!this.canModifyHistory() || this.deletingSessions) return;
     const existingIds: string[] = [];
     for (let i = 0; i < this.studioSnapshot.bindings.length; i++) {
       const b = this.studioSnapshot.bindings[i];
@@ -3773,16 +4460,30 @@ struct NativeChat {
       }
     }
     if (existingIds.length > 0) {
-      await this.removeConversations(existingIds, false);
+      let failed = false;
+      this.backupBusy = true;
+      try {
+        await this.removeConversations(existingIds, false);
+      } catch (error) {
+        failed = true;
+        this.toast((error as Error)?.message || this.label('清空单聊记录失败，请稍后重试', 'Failed to clear chat history. Try again later.'));
+      } finally {
+        this.backupBusy = false;
+        this.trimConversationCache();
+      }
+      if (failed) return;
     }
-    this.openCharacterSession(card);
+    if (!await this.openCharacterSession(card)) return;
     this.toast(this.label(`已重置与「${card.name}」的单聊记录`, `Reset chat with ${card.name}`));
   }
 
-  private startNewCreationSession(group: CreationGroup): void {
+  /**
+   * 为指定多角色创作项目新建一个章节会话（`creation_session` 绑定），并在侧边栏自动展开该项目目录。
+   */
+  private async startNewCreationSession(group: CreationGroup): Promise<boolean> {
     let session = createConversation();
     session.title = `${group.name} · 新章节`;
-    if (this.settings.autoCompactEnabled) {
+    if (nativeAutomaticCompactionEnabled(this.settings)) {
       session = setConversationAutoCompact(session, true);
     }
     const newBinding: SessionCreationBinding = {
@@ -3791,40 +4492,32 @@ struct NativeChat {
       groupId: group.id,
       createdAt: Date.now(),
     };
-    const nextSnap: CharacterStudioSnapshot = {
-      version: this.studioSnapshot.version,
-      characters: this.studioSnapshot.characters,
-      creationGroups: this.studioSnapshot.creationGroups,
-      worldbookEntries: this.studioSnapshot.worldbookEntries,
-      bindings: [...this.studioSnapshot.bindings, newBinding],
-      invocations: this.studioSnapshot.invocations,
-    };
+    if (!await this.openBoundSession(session, newBinding)) return false;
     if (this.expandedProjectIds.indexOf(group.id) < 0) {
       this.expandedProjectIds = [...this.expandedProjectIds, group.id];
     }
-    this.history = upsertConversation(this.history, session, true);
-    this.saveStudioSnapshot(nextSnap);
-    void this.save(this.host());
-    if (!this.wide()) this.setDrawer(false);
-    this.jumpToNewestMessages();
+    return true;
   }
 
   private insertCharacterMention(card: CharacterCard): void {
     const mention = `@${card.name} `;
-    const cur = this.draft;
-    if (cur.length === 0 || cur.endsWith(' ') || cur.endsWith('\n')) {
-      this.draft = cur + mention;
-    } else {
-      this.draft = cur + ' ' + mention;
-    }
-    this.scheduleDraftSave(false);
+    const selection = this.composerSelection;
+    const limit = this.draft.length;
+    const start = Math.max(0, Math.min(selection.start ?? limit, limit));
+    const before = this.draft.slice(0, start);
+    const needsSpace = before.length > 0 && !before.endsWith(' ') && !before.endsWith('\n');
+    this.insertComposerText((needsSpace ? ' ' : '') + mention, selection);
   }
 
   private async exportStudioBackup(): Promise<void> {
     if (this.backupBusy) return;
     this.backupBusy = true;
     try {
-      const json = exportAllStudioDataJson(this.studioSnapshot);
+      await this.studioWrites;
+      if (this.studioReadError) throw new Error(this.label('请先重试读取工作室', 'Retry loading Studio first'));
+      const snapshot = this.studioSnapshot;
+      const avatars = await this.studioStorage.collectAvatars(this.host(), snapshot.characters);
+      const json = exportAllStudioDataJson(snapshot, avatars, this.history.sessions);
       const stamp = new Date().toISOString().slice(0, 10);
       const saved = await this.studioStorage.exportJsonToPicker(
         this.host(),
@@ -3848,7 +4541,8 @@ struct NativeChat {
     try {
       const cast = this.projectCast(group);
       const lore = this.studioSnapshot.worldbookEntries.filter((w: WorldbookEntry): boolean => w.groupId === group.id);
-      const json = exportProjectPackageJson(group, cast, lore);
+      const avatars = await this.studioStorage.collectAvatars(this.host(), cast);
+      const json = exportProjectPackageJson(group, cast, lore, avatars);
       const safeName = group.name.replace(/[^\u4e00-\u9fa5A-Za-z0-9_-]/g, '_').slice(0, 32) || 'project';
       const saved = await this.studioStorage.exportJsonToPicker(this.host(), json, `nuwa-project-${safeName}.json`);
       if (saved) {
@@ -3868,7 +4562,7 @@ struct NativeChat {
       opts.fileSuffixFilters = ['.json'];
       const uris = await docPicker.select(opts);
       if (!uris || uris.length === 0) return;
-      const bytes = await this.studioStorage.readFileBytesFromUri(uris[0], 16 * 1024 * 1024);
+      const bytes = await this.studioStorage.readFileBytesFromUri(uris[0], MAX_STUDIO_BACKUP_BYTES);
       if (!bytes) {
         this.toast(this.label('无法读取所选 JSON 文件', 'Unable to read JSON file'));
         return;
@@ -3880,8 +4574,11 @@ struct NativeChat {
         this.toast(this.label('未能识别为有效的世界书或创作项目 JSON', 'Unrecognized worldbook/project JSON'));
         return;
       }
-      const next = importStudioPayloadIntoSnapshot(this.studioSnapshot, payload, targetGroupId);
-      this.saveStudioSnapshot(next);
+      if (targetGroupId && (payload.sourceFormat === 'nuwa_full_backup' || payload.groups.length > 1)) {
+        this.toast(this.label('请从数据设置导入完整工作室备份。', 'Import a full Studio backup from Data settings.'));
+        return;
+      }
+      if (!await this.restoreStudioPayload(payload, targetGroupId)) return;
       this.toast(this.label(
         `导入成功：${payload.characters.length} 个角色，${payload.worldbook.length} 条世界书`,
         `Imported ${payload.characters.length} characters and ${payload.worldbook.length} lore entries`,
@@ -3891,7 +4588,7 @@ struct NativeChat {
     }
   }
 
-  private saveCharacterAvatarBytes(bytes: Uint8Array, ext: string): string | undefined {
+  private saveCharacterAvatarBytes(bytes: Uint8Array, ext: string): Promise<string> {
     return this.studioStorage.saveAvatarBytes(this.host(), bytes, ext);
   }
 
@@ -3903,88 +4600,68 @@ struct NativeChat {
     return this.studioStorage.saveAvatarBytes(this.host(), bytes, ext);
   }
 
-  private async importCharacterCardFromUri(uri: string, fileName: string): Promise<ImportedCharacterDraft | undefined> {
-    const bytes = await this.studioStorage.readFileBytesFromUri(uri, 24 * 1024 * 1024);
-    if (!bytes || bytes.length === 0) {
-      throw new Error(this.label('无法读取所选文件', 'Unable to read file'));
-    }
-    // Tier 1: Lossless binary/JSON card metadata parser (PNG tEXt/iTXt/zTXt, CHARX ZIP V3, SillyTavern JSON)
-    if (isPngBytes(bytes)) {
-      const pngDraft = await parsePngCardBytes(bytes);
-      if (pngDraft) return pngDraft;
-    } else if (isZipBytes(bytes) || fileName.toLowerCase().endsWith('.charx')) {
-      const charxDraft = await parseCharxBytes(bytes);
-      if (charxDraft) return charxDraft;
-    } else if (fileName.toLowerCase().endsWith('.json') || bytes[0] === 0x7b || bytes[0] === 0x5b || bytes[0] === 0xef) {
-      const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-      const text = decoder.decodeToString(bytes);
-      const jsonDraft = parseCharacterCardJson(text);
-      if (jsonDraft) return jsonDraft;
-    }
+  private async confirmCardVision(host: string): Promise<boolean> {
+    const choice = await this.getUIContext().getPromptAction().showDialog({
+      title: this.label('使用当前模型识图？', 'Read this image with the selected model?'),
+      message: this.label(
+        `图片中没有内嵌角色卡。是否将这张图片的缩小副本发送到 ${host} 提取角色设定？本次请求可能消耗额度或产生费用。`,
+        `No embedded card found. Send a resized copy to ${host} to read the character details? This request may use your quota or incur charges.`),
+      buttons: [
+        { text: this.label('取消', 'Cancel'), color: '#61666B' },
+        { text: this.label('仅本次发送', 'Send once'), color: '#2563EB' },
+      ],
+    }).catch(() => undefined);
+    return choice?.index === 1;
+  }
 
-    // Tier 2: AI Vision OCR/Understanding fallback for regular character sheet images
-    const lower = fileName.toLowerCase();
-    const isLikelyImage = isPngBytes(bytes) ||
-      (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) ||
-      lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.webp') || lower.endsWith('.png');
-    if (!isLikelyImage) {
-      throw new Error(this.label('未检测到有效的角色卡数据', 'No valid character card metadata found'));
-    }
-    const baseCfg = this.requestConfig();
-    if (!baseCfg.accountToken && (!baseCfg.baseUrl || !baseCfg.model ||
-      (!baseCfg.apiKey && !allowsKeylessNativeApi(baseCfg.baseUrl, baseCfg.protocol ?? 'openai')))) {
-      throw new Error(this.label('该图片不含内置角色卡元数据，需先配置模型 API 才能启用 AI 识图提取',
-        'Image has no embedded card metadata; configure an API model for AI Vision extraction'));
-    }
-    const mime = isPngBytes(bytes) ? 'image/png' : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
-    const b64Helper = new util.Base64Helper();
-    const b64 = b64Helper.encodeToStringSync(bytes);
-    const dataUrl = `data:${mime};base64,${b64}`;
-    const prompts = buildVisionExtractionPrompts();
-    const visionCfg: NativeChatConfig = {
-      baseUrl: baseCfg.baseUrl,
-      apiKey: baseCfg.apiKey,
-      model: baseCfg.model,
-      protocol: baseCfg.protocol,
-      accountToken: baseCfg.accountToken,
-      system: prompts.system,
-      thinking: false,
-      search: false,
-      omitExtended: true,
-    };
-    const fileRef: NativeChatFileRef = {
-      serverId: '',
-      isImage: true,
-      dataUrl,
-      name: fileName,
-    };
-    const msg: NativeChatMessage = {
-      role: 'user',
-      content: prompts.user,
-      files: [fileRef],
-    };
+  /**
+   * 从外部文件 URI 导入角色卡草稿：优先执行一级无损二进制/JSON 元数据解析（PNG 文本块、CHARX V3 压缩包、SillyTavern JSON），未检出内嵌卡时经用户二次确认后降级至二级多模态视觉识图提取。
+   */
+  private async importCharacterCardFromUri(uri: string, fileName: string): Promise<ImportedCharacterDraft | undefined> {
+    const binding = this.settings.attachmentBinding;
     const client = new NativeChatClient();
-    let collected = '';
-    await client.send(visionCfg, [msg], (delta: string, _reasoning: string): void => {
-      collected += delta;
-    });
-    const aiDraft = parseAiVisionCardJson(collected);
-    if (!aiDraft) {
-      throw new Error(this.label('AI 识图未能提取到结构化角色设定', 'AI Vision could not extract structured character fields'));
+    this.cardVision?.cancel();
+    this.cardVision = client;
+    try {
+      const bytes = await this.studioStorage.readFileBytesFromUri(uri, 24 * 1024 * 1024);
+      if (!bytes || bytes.length === 0) {
+        throw new Error(this.label('无法读取所选文件', 'Unable to read file'));
+      }
+      // Tier 1: Lossless binary/JSON card metadata parser (PNG tEXt/iTXt/zTXt, CHARX ZIP V3, SillyTavern JSON)
+      if (isPngBytes(bytes)) {
+        const pngDraft = await parsePngCardBytes(bytes);
+        if (pngDraft) return pngDraft;
+      } else if (isZipBytes(bytes) || fileName.toLowerCase().endsWith('.charx')) {
+        const charxDraft = await parseCharxBytes(bytes);
+        if (charxDraft) return charxDraft;
+      } else if (fileName.toLowerCase().endsWith('.json') || bytes[0] === 0x7b || bytes[0] === 0x5b || bytes[0] === 0xef) {
+        const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+        const text = decoder.decodeToString(bytes);
+        const jsonDraft = parseCharacterCardJson(text);
+        if (jsonDraft) return jsonDraft;
+      }
+      if (!nativeVisionImageMime(bytes)) {
+        throw new Error(this.label('未检测到有效的角色卡数据', 'No valid character card metadata found'));
+      }
+      const config = this.requestConfig();
+      const current = (): boolean => this.cardVision === client && this.characterStudioSheetVisible && this.visible &&
+        this.settings.attachmentBinding === binding && sameNativeVisionRoute(config, this.requestConfig());
+      if (!current()) return undefined;
+      if (!canRequestNativeModel(config)) {
+        throw new Error(this.label('识图前请先登录或配置当前模型渠道。',
+          'Sign in or configure the selected model before using image recognition.'));
+      }
+      try {
+        return await extractNativeVisionCard(bytes, config, client,
+          (host: string): Promise<boolean> => this.confirmCardVision(host), current);
+      } catch {
+        if (!current()) return undefined;
+        throw new Error(this.label('未能提取角色设定，请检查图片内容和当前模型的识图能力。',
+          'Unable to read character details. Check the image and the selected model’s image support.'));
+      }
+    } finally {
+      if (this.cardVision === client) this.cardVision = undefined;
     }
-    return {
-      name: aiDraft.name,
-      aliases: aiDraft.aliases,
-      persona: aiDraft.persona,
-      openingGreeting: aiDraft.openingGreeting,
-      alternateGreetings: aiDraft.alternateGreetings,
-      embeddedWorldbook: aiDraft.embeddedWorldbook,
-      worldbookName: aiDraft.worldbookName,
-      creatorNotes: aiDraft.creatorNotes,
-      avatarImageBytes: bytes,
-      avatarExt: mime === 'image/png' ? 'png' : (mime === 'image/webp' ? 'webp' : 'jpg'),
-      sourceKind: 'AI 识图提取',
-    };
   }
 
   private async tryImportStudioFileFromUri(uri: string): Promise<boolean> {
@@ -3992,15 +4669,14 @@ struct NativeChat {
     const looksJson = lower.endsWith('.json');
     const looksCard = lower.endsWith('.png') || lower.endsWith('.charx');
     if (!looksJson && !looksCard) return false;
-    const bytes = await this.studioStorage.readFileBytesFromUri(uri, 24 * 1024 * 1024);
+    const bytes = await this.studioStorage.readFileBytesFromUri(uri, looksJson ? MAX_STUDIO_BACKUP_BYTES : 24 * 1024 * 1024);
     if (!bytes || bytes.length === 0) return false;
     if (looksJson) {
       const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
       const text = decoder.decodeToString(bytes);
       const payload = importProjectOrWorldbookJson(text);
       if (!payload) return false;
-      const next = importStudioPayloadIntoSnapshot(this.studioSnapshot, payload);
-      this.saveStudioSnapshot(next);
+      if (!await this.restoreStudioPayload(payload)) throw new Error(this.label('工作室未保存，请重试', 'Retry saving Studio'));
       this.toast(this.label(
         `已恢复角色与项目备份：${payload.characters.length} 个角色，${payload.groups.length + (payload.group ? 1 : 0)} 个项目，${payload.worldbook.length} 条世界书`,
         `Restored Studio backup (${payload.characters.length} characters, ${payload.worldbook.length} lore)`,
@@ -4014,7 +4690,7 @@ struct NativeChat {
     const now = Date.now();
     const cid = generateStudioId();
     const avatarPath = draft.avatarImageBytes && draft.avatarImageBytes.length > 0
-      ? this.saveCharacterAvatarBytes(draft.avatarImageBytes, draft.avatarExt)
+      ? await this.saveCharacterAvatarBytes(draft.avatarImageBytes, draft.avatarExt)
       : undefined;
     const card: CharacterCard = {
       id: cid,
@@ -4029,49 +4705,53 @@ struct NativeChat {
       createdAt: now,
       updatedAt: now,
     };
-    let next = upsertCharacterInSnapshot(this.studioSnapshot, card);
-    if (draft.embeddedWorldbook.length > 0) {
-      const gid = generateStudioId();
-      const grp: CreationGroup = {
-        id: gid,
-        name: draft.worldbookName || `${draft.name} · 角色世界书`,
-        description: draft.creatorNotes.slice(0, 240),
-        characterIds: [cid],
-        createdAt: now,
-        updatedAt: now,
-      };
-      next = upsertGroupInSnapshot(next, grp);
-      for (let i = 0; i < draft.embeddedWorldbook.length; i++) {
-        const w = draft.embeddedWorldbook[i];
-        next = upsertWorldbookInSnapshot(next, {
-          id: w.id,
-          groupId: gid,
-          title: w.title,
-          category: w.category,
-          content: w.content,
-          keywords: w.keywords,
-          activationMode: w.activationMode,
-          visibilityScope: w.visibilityScope,
-          allowedCharacterIds: w.allowedCharacterIds,
-          priority: w.priority,
-          enabled: w.enabled,
-          createdAt: w.createdAt,
-          updatedAt: w.updatedAt,
-        });
-      }
+    if (!await this.saveCharacterWithLore(card, draft.worldbookName || `${draft.name} · 角色世界书`,
+      draft.embeddedWorldbook, draft.creatorNotes.slice(0, 240))) {
+      if (avatarPath) await this.studioStorage.discardAvatar(this.host(), avatarPath).catch(() => {});
+      throw new Error(this.label('角色卡未保存，请重试', 'Retry saving the character card'));
     }
-    this.saveStudioSnapshot(next);
     this.toast(this.label(`已导入角色卡「${card.name}」`, `Imported character card ${card.name}`));
     return true;
   }
 
+  // Only complete pairs can establish character facts or trigger local lore.
+  // Imported replies may predate stopReason, but still carry a final status.
+  private completedStudioHistory(session: NativeConversation, path: NativeConversationMessage[],
+    maxRounds: number): NativeConversationMessage[] {
+    const tail: NativeConversationMessage[] = [];
+    for (let i = path.length - 1; i > 0 && tail.length < maxRounds * 2; i--) {
+      const question = path[i - 1];
+      const answer = path[i];
+      if (question.role !== 'user' || answer.role !== 'assistant' || answer.status !== 'done' ||
+        question.failure || answer.failure || (question.status && question.status !== 'done') ||
+        (answer.stopReason && answer.stopReason !== 'end_turn') || !question.content.trim() ||
+        !answer.content.trim() || nativeArchivedReplyTemplate(session, answer.id) !== undefined) continue;
+      tail.unshift(question, answer);
+      i--;
+    }
+    return tail;
+  }
+
+  /**
+   * 从角色会话最近 5 轮已完成问答中异步提炼双轨角色记忆（不可变事件/偏好与可变状态槽位），校验会话与角色卡在提炼期间未发生并发变更后原子合并入快照。
+   */
   private async extractCharacterMemoriesFromSession(card: CharacterCard, sessionId?: string): Promise<number> {
     const sid = sessionId ?? this.history.activeId;
     if (!sid) return 0;
     const session = this.session(sid);
     if (!session) return 0;
+    // FL-01：只允许从严格绑定到该角色本人的单聊会话提炼记忆；普通助手会话、他角会话与群像导演会话一律拒绝，
+    // 避免把无关对话或导演上帝视角机密写入该角色的永久记忆库。手动提炼时抛出明确提示，自动提炼静默跳过。
+    const bound = this.bindingForSession(sid);
+    if (!bound || bound.mode !== 'character_chat' || bound.characterId !== card.id) {
+      if (sessionId === undefined) {
+        throw new Error(this.label('只能从该角色自己的单聊会话中提炼记忆，请先切换到与TA的单聊。',
+          'Memories can only be extracted from this character\'s own chat. Open this character\'s chat first.'));
+      }
+      return 0;
+    }
     const path = visibleMessages(session);
-    const tail = path.length > 10 ? path.slice(path.length - 10) : path;
+    const tail = this.completedStudioHistory(session, path, 5);
     const lines: string[] = [];
     for (let i = 0; i < tail.length; i++) {
       const m = tail[i];
@@ -4083,62 +4763,49 @@ struct NativeChat {
     const existingWindow = latestCard.memories.slice(0, 24);
     const prompts = buildMemoryExtractionPrompts(latestCard, existingWindow, lines.join('\n\n'));
 
-    const configs: NativeChatConfig[] = [];
-    const freeSecret = this.activeRankAISecret();
-    if (freeSecret.length > 0) {
-      configs.push({
-        baseUrl: RANKAI_BASE_URL,
-        model: RANKAI_MODEL,
-        apiKey: freeSecret,
-        protocol: 'openai',
-        thinking: false,
-        openAIIncludeThinking: false,
-        search: false,
-        accountToken: '',
-        system: prompts.system,
-        omitExtended: true,
-      });
-    }
-    const activeCfg = this.requestConfig();
-    if (activeCfg.accountToken || (activeCfg.baseUrl && activeCfg.model &&
-      (activeCfg.apiKey || allowsKeylessNativeApi(activeCfg.baseUrl, activeCfg.protocol ?? 'openai')))) {
-      configs.push({
-        baseUrl: activeCfg.baseUrl,
-        apiKey: activeCfg.apiKey,
-        model: activeCfg.model,
-        protocol: activeCfg.protocol,
-        accountToken: activeCfg.accountToken,
-        thinking: false,
-        search: false,
-        system: prompts.system,
-        omitExtended: true,
-      });
-    }
-    let rawOutput = '';
-    for (let cIdx = 0; cIdx < configs.length; cIdx++) {
+    const config = nativeAuxiliaryRoute(this.requestConfig(), prompts.system);
+    if (!canRequestNativeModel(config)) return 0;
+    const sourceMessageId = path[path.length - 1]?.id;
+    const originalCard = JSON.stringify(latestCard);
+    const binding = this.settings.attachmentBinding;
+    const previous = this.memoryExtractions.get(card.id);
+    const job: NativeMemoryExtraction = { sessionId: sid, client: new NativeChatClient() };
+    this.memoryExtractions.set(card.id, job);
+    previous?.client.cancel();
+    const currentJob = (): boolean => {
+      const current = this.session(sid);
+      if (this.memoryExtractions.get(card.id) !== job || !current || this.deletingSessionIds.has(sid) ||
+        binding !== this.settings.attachmentBinding) return false;
+      const visible = visibleMessages(current);
+      const latest = this.characterById(card.id);
+      return !!latest && visible[visible.length - 1]?.id === sourceMessageId &&
+        JSON.stringify(latest) === originalCard;
+    };
+    try {
+      let rawOutput = '';
+      if (!currentJob()) return 0;
       try {
-        const client = new NativeChatClient();
-        let buf = '';
-        await client.send(configs[cIdx], [{ role: 'user', content: prompts.user }], (delta: string): void => {
-          buf += delta;
+        const result = await job.client.send(config, [{ role: 'user', content: prompts.user }], (delta: string): void => {
+          rawOutput += delta;
         });
-        if (buf.trim().length > 0) {
-          rawOutput = buf;
-          break;
-        }
+        if (result.stopReason !== 'end_turn' || !rawOutput.trim()) return 0;
       } catch {
-        // Fallback to next available config
+        if (currentJob()) this.toast(this.label('当前渠道未能提炼角色记忆', 'This provider could not extract memories.'));
+        return 0;
       }
+      if (!rawOutput || !currentJob()) return 0;
+      const mutations = parseMemoryMutationsJson(rawOutput, latestCard.id, existingWindow, sid);
+      if (!mutations.length) return 0;
+      const saved = await this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot | undefined => {
+        if (!currentJob()) return undefined;
+        let next = current;
+        for (const mutation of mutations) next = upsertMemoryInSnapshot(next, mutation);
+        return next;
+      });
+      return saved ? mutations.length : 0;
+    } finally {
+      if (this.memoryExtractions.get(card.id) === job) this.memoryExtractions.delete(card.id);
     }
-    if (!rawOutput) return 0;
-    const mutations = parseMemoryMutationsJson(rawOutput, latestCard.id, existingWindow, sid);
-    if (mutations.length === 0) return 0;
-    let next = this.studioSnapshot;
-    for (let i = 0; i < mutations.length; i++) {
-      next = upsertMemoryInSnapshot(next, mutations[i]);
-    }
-    this.saveStudioSnapshot(next);
-    return mutations.length;
   }
 
   private characterLiveSearchStatus(message: NativeConversationMessage): string {
@@ -4158,6 +4825,12 @@ struct NativeChat {
     return '';
   }
 
+  /**
+   * 执行多角色创作项目的三阶段导演回合编排：
+   * 1. 导演规划阶段（`director`）：结合项目设定与世界书检索规划叙事及 `<call_character>` 指令（单轮上限 3 次角色调用）；
+   * 2. 角色隔离演绎阶段（`character`）：在严格信息迷雾下为每位受召角色独立构建专属世界书、记忆与视角历史并发起独立模型调用，实时更新调用卡片并持久化 `CharacterInvocationRecord`；
+   * 3. 终局叙事合成阶段（`synthesis`）：将所有 `<character_response>` 注入导演二阶段上下文，流式合成最终章节正文。
+   */
   private async runCreationDirectorTurn(
     context: common.UIAbilityContext,
     baseConfig: NativeChatConfig,
@@ -4165,23 +4838,29 @@ struct NativeChat {
     reply: NativeReply,
     group: CreationGroup,
   ): Promise<void> {
+    if (reply.stopped) return;
     const current = this.session(session.id) ?? session;
+    const requireCurrentStage = (): void => {
+      const latest = this.session(session.id);
+      const messages = latest ? visibleMessages(latest) : [];
+      if (messages[messages.length - 1]?.id !== reply.message.id ||
+        reply.attachmentBinding !== this.settings.attachmentBinding) {
+        throw new Error(this.label('会话或账号已切换，请重试', 'Chat or account changed. Please retry.'));
+      }
+    };
     const path = visibleMessages(current);
     const promptMsg = path.length >= 2 ? path[path.length - 2] : undefined;
     const promptText = promptMsg?.content ?? '';
     const recentLines: string[] = [];
-    const startIdx = Math.max(0, path.length - 8);
-    for (let i = startIdx; i < path.length - 1; i++) {
-      if (path[i].content.trim().length > 0) {
-        recentLines.push(path[i].content.trim().slice(0, 400));
-      }
-    }
+    const previousTurns = this.completedStudioHistory(current, path.slice(0, -2), 3);
+    for (const message of previousTurns) recentLines.push(message.content.trim().slice(0, 400));
+    if (promptText.trim()) recentLines.push(promptText.trim().slice(0, 400));
     const recentText = recentLines.join('\n');
     const cast = this.projectCast(group);
     const groupLore = this.studioSnapshot.worldbookEntries.filter((w: WorldbookEntry): boolean => w.groupId === group.id);
     const directorRetrieval = retrieveLocalKnowledge(promptText, recentText, groupLore, undefined, 3200);
     const directorSystem = buildCreationDirectorSystemPrompt(baseConfig.system ?? '', group, cast, directorRetrieval.pinnedLore);
-    const directorPrefix = buildDirectorTurnKnowledgePrefix(directorRetrieval);
+    const directorPrefix = buildDirectorTurnKnowledgePrefix(directorRetrieval, cast);
 
     const pass1Config: NativeChatConfig = {
       baseUrl: baseConfig.baseUrl,
@@ -4194,56 +4873,56 @@ struct NativeChat {
       search: baseConfig.search,
       omitExtended: baseConfig.omitExtended,
       requestTitle: baseConfig.requestTitle,
+      prefill: baseConfig.prefill,
     };
 
     if (directorPrefix.length > 0) {
       this.studioActiveTurnPrefix.set(reply.message.id, directorPrefix);
     }
 
-    // Pass 1: Stream Director response, cutting over cleanly if <call_character> tags complete
-    const pass1Messages = this.buildPreparedMessages(
-      current,
-      pass1Config,
-      reply,
-      new Map<string, NativeChatFileRef>(),
-      new Set<string>(),
-    );
-    const pass1Client = new NativeChatClient();
-    let rawPass1 = '';
-    let cutoverTriggered = false;
-    try {
-      await pass1Client.send(pass1Config, pass1Messages, (delta: string, reasoning: string): void => {
-        if (reply.stopped || cutoverTriggered) return;
-        rawPass1 += delta;
-        reply.message.reasoning += reasoning;
-        reply.message.content = visibleDirectorStreamPrefix(rawPass1);
-        this.paintLiveReplies();
-        if (shouldCutoverToCharacterExecution(rawPass1)) {
-          cutoverTriggered = true;
-          pass1Client.cancel();
-        }
-      });
-    } catch (err) {
-      if (!cutoverTriggered) throw err as Error;
+    const turn = new NativeDirectorTurn(baseConfig.prefill?.text ?? '');
+    reply.message.creationStage = 'director';
+    const outcome = await this.requestReply(context, pass1Config, current, reply, turn);
+    if (!outcome || reply.stopped || outcome.stopReason !== 'end_turn') return;
+    const parsedCalls = planNativeDirectorCalls(turn.raw, cast);
+    if (parsedCalls.error === 'incomplete') {
+      throw new Error(this.label('角色调用内容不完整，请重试', 'Incomplete character call. Please retry.'));
     }
-
-    if (reply.stopped) return;
-    const parsedCalls = extractCharacterCalls(rawPass1);
+    if (parsedCalls.error === 'unknown') {
+      throw new Error(this.label('导演指定的角色不存在或重名，请检查项目角色后重试', 'Unknown or ambiguous character. Check the project cast.'));
+    }
+    if (parsedCalls.omitted > 0) {
+      this.toast(this.label('本轮仅自动调用前 3 个角色，其余调用已跳过。', 'Only the first 3 character calls will run this turn.'));
+    }
     if (parsedCalls.calls.length === 0) {
-      reply.message.content = rawPass1.trim() || reply.message.content;
+      reply.message.content = reply.message.content.trim() || reply.message.content;
       this.paintLiveReplies();
       return;
     }
 
     // Stage 2: Execute each isolated Character Dialogue API call with strict Information Fog
+    reply.message.creationStage = 'character';
+    reply.message.canPrefill = false;
     const responseBlocks: string[] = [];
     for (let idx = 0; idx < parsedCalls.calls.length && !reply.stopped; idx++) {
-      const call = parsedCalls.calls[idx];
-      const targetChar = matchCharacterInCast(call.characterName, cast);
-      if (!targetChar) continue;
+      requireCurrentStage();
+      const call = parsedCalls.calls[idx].call;
+      const targetChar = parsedCalls.calls[idx].actor;
+      // FL-43：Stage 2 子角色检索严禁使用导演上帝视角 `recentText`（会隔着信息迷雾命中该角色场外并不知情的词条/记忆）。
+      // 仅传入导演经 `<knowledge>` 明确授权的情景摘要与该角色自身在当前可见分支上的历史演绎文本。
+      const actorOwnMessages = nativeDirectorActorMessages(current, previousTurns, this.studioSnapshot.invocations,
+        targetChar.id, '');
+      const actorOwnHistory = actorOwnMessages
+        .filter((item: NativeChatMessage): boolean => item.role === 'assistant' || (item.content ?? '').trim().length > 0)
+        .map((item: NativeChatMessage): string => (item.content ?? '').trim())
+        .filter((text: string): boolean => text.length > 0)
+        .join('\n');
+      const actorVisibleContext = [call.injectedKnowledge.trim(), actorOwnHistory]
+        .filter((text: string): boolean => text.length > 0)
+        .join('\n');
       const charRetrieval = retrieveLocalKnowledge(
         `${call.promptToCharacter}\n${call.injectedKnowledge}`,
-        recentText,
+        actorVisibleContext,
         groupLore,
         targetChar,
         2400,
@@ -4284,12 +4963,12 @@ struct NativeChat {
         seqOrder: idx,
         createdAt: startedAt,
       };
-      this.upsertInvocationRecord(streamingRec);
+      this.liveInvocations = [...this.liveInvocations, streamingRec];
 
       const charCfg: NativeChatConfig = {
         baseUrl: baseConfig.baseUrl,
         apiKey: baseConfig.apiKey,
-        model: baseConfig.model,
+        model: nativeDirectorModel(baseConfig),
         protocol: baseConfig.protocol,
         accountToken: baseConfig.accountToken,
         system: charSystem,
@@ -4300,71 +4979,70 @@ struct NativeChat {
       let charOut = '';
       let charFailed = false;
       try {
-        const charClient = new NativeChatClient();
-        await charClient.send(charCfg, [{ role: 'user', content: charUserPrompt }], (delta: string): void => {
-          charOut += delta;
+        const actorMessages = nativeDirectorActorMessages(current, previousTurns, this.studioSnapshot.invocations,
+          targetChar.id, charUserPrompt);
+        const characterOutcome = await reply.client.send(charCfg, actorMessages, (delta: string): void => {
+          if (!reply.stopped) charOut += delta;
         });
+        if (!reply.stopped && characterOutcome.usage) {
+          reply.message.usage = mergeNativeRequestUsage(reply.message.usage, characterOutcome.usage,
+            reply.requestRevision ?? 0, false);
+        }
+        if (!reply.stopped && (characterOutcome.stopReason !== 'end_turn' || !charOut.trim())) {
+          charFailed = true;
+          charOut = '[角色调用未完整返回]';
+        }
       } catch (e) {
         charFailed = true;
-        charOut = `[角色调用失败：${(e as Error).message || '网络异常'}]`;
+        charOut = '[角色调用失败：网络异常]';
+      } finally {
+        this.liveInvocations = this.liveInvocations.filter((item: CharacterInvocationRecord): boolean => item.id !== invId);
       }
-      const doneRec: CharacterInvocationRecord = {
-        id: invId,
-        sessionId: session.id,
-        assistantMessageId: reply.message.id,
-        characterId: targetChar.id,
-        characterName: targetChar.name,
-        avatarPreset: targetChar.avatarPreset,
-        avatarUri: targetChar.avatarUri,
-        injectedKnowledge: call.injectedKnowledge,
-        promptToCharacter: call.promptToCharacter,
-        characterReply: charOut.trim(),
-        recalledMemoriesUsed: recalledMemCount,
-        triggeredLoreTitles: matchedLoreTitles,
-        status: charFailed ? 'error' : 'done',
-        elapsedMs: Date.now() - startedAt,
-        seqOrder: idx,
-        createdAt: startedAt,
-      };
-      this.upsertInvocationRecord(doneRec);
-      responseBlocks.push(`<character_response name="${targetChar.name}">\n${charOut.trim()}\n</character_response>`);
+      if (reply.stopped) return;
+      requireCurrentStage();
+      streamingRec.status = charFailed ? 'error' : 'done';
+      streamingRec.characterReply = charOut.trim();
+      streamingRec.elapsedMs = Date.now() - startedAt;
+      const recorded = await this.upsertInvocationRecord(streamingRec, reply);
+      if (reply.stopped) return;
+      if (!recorded) throw new Error(this.label('角色调用记录未保存，请重试', 'Could not save the character call. Please retry.'));
+      if (charFailed) throw new Error(this.label('角色调用未完成，已停止合成', 'Character call failed. Synthesis stopped.'));
+      // FL-58：演员输出与姓名一律做 XML 实体转义后再封装，屏蔽 `<call_character>`/`<character_response>` 等递归控制标签。
+      responseBlocks.push(buildDirectorCharacterResponseBlock(targetChar.name, charOut));
     }
 
     if (reply.stopped || responseBlocks.length === 0) return;
 
+    requireCurrentStage();
     // Stage 3: Final Narrative Synthesis Pass using character_response blocks
     reply.message.content = parsedCalls.preText ? `${parsedCalls.preText}\n\n` : '';
     this.paintLiveReplies();
-    const synthesisMessages: NativeChatMessage[] = [
-      ...pass1Messages,
-      { role: 'assistant', content: rawPass1 },
-      {
-        role: 'user',
-        content: `系统已收到上述角色的独立反馈：\n\n${responseBlocks.join('\n\n')}\n\n请立刻基于这些真实角色表现，融合场景与叙事节奏，直接输出最终正文（严禁再次输出 <call_character> 标签）。`,
-      },
-    ];
-    await reply.client.send(pass1Config, synthesisMessages, (delta: string, reasoning: string): void => {
-      if (reply.stopped) return;
-      reply.message.content += delta;
-      reply.message.reasoning += reasoning;
-      this.paintLiveReplies();
-      this.scheduleStreamCheckpoint(context);
-    });
+    turn.synthesize(responseBlocks);
+    reply.message.creationStage = 'synthesis';
+    reply.message.stopReason = undefined;
+    pass1Config.prefill = undefined;
+    pass1Config.requestTitle = false;
+    pass1Config.thinking = false;
+    pass1Config.model = nativeDirectorModel(baseConfig);
+    const synthesis = await this.requestReply(context, pass1Config, current, reply, turn);
+    if (!reply.stopped && synthesis && !turn.hasSynthesisText && synthesis.stopReason !== 'refusal') {
+      throw new Error(this.label('未收到合成正文，请重试', 'No synthesis text received. Please retry.'));
+    }
   }
 
   private requestConfig(): NativeChatConfig {
+    if (this.signingOut) return { baseUrl: '', model: '', apiKey: '' };
+    return activeNativeModelRoute(this.settings, this.accountToken(),
+      this.isUsingRankAIFree() ? this.activeRankAISecret() : '', RANKAI_BASE_URL, RANKAI_MODEL);
+  }
+
+  private requestAccessRequired(): void {
     if (this.isUsingRankAIFree()) {
-      return {
-        baseUrl: RANKAI_BASE_URL, model: RANKAI_MODEL, apiKey: this.activeRankAISecret(),
-        protocol: 'openai', thinking: this.settings.thinking, search: this.settings.search,
-        accountToken: '',
-      };
+      this.toast(this.label('正在重新获取托管授权，请稍后重试', 'Refreshing managed access. Please retry shortly.'));
+      void this.syncRankChordOnActive(true);
+    } else {
+      this.openSettings('account');
     }
-    return {
-      baseUrl: this.settings.baseUrl.trim(), model: this.settings.model.trim(), apiKey: this.settings.apiKey.trim(),
-      protocol: this.settings.protocol, thinking: this.settings.thinking, search: this.settings.search,
-      accountToken: this.accountToken(),
-    };
   }
 
   private pasteComposerAttachments(selection: TextRange): boolean {
@@ -4379,9 +5057,12 @@ struct NativeChat {
         return this.label('上传的文件包含暂未支持的文件格式，请转换文件格式后重试。支持 PDF、DOC、XLSX、PPT、图片、文本、代码等。',
           'The selected files include unsupported formats. Please convert them and try again. Supported: ' +
           'PDF, DOC, XLSX, PPT, images, text, code, and more.');
+      case 'vision':
+        return this.label('图片处理后仍超过 RankAI 单图识别上限 20 MiB，请缩小后重试。',
+          'Processed image exceeds the 20 MiB RankAI vision limit. Resize it and retry.');
       case 'size':
-        return this.label(`单个文件大小超过限制（${error.limit}MB），请调整后重试`,
-          `File exceeds the size limit (${error.limit} MB). Please adjust and try again.`);
+        return this.label(`单个文件大小超过限制（${error.limit} MiB），请调整后重试`,
+          `File exceeds the size limit (${error.limit} MiB). Please adjust and try again.`);
       case 'count':
         return this.label(`上传文件最多支持 ${error.limit} 个`, `You can upload up to ${error.limit} files`);
       case 'unreadable':
@@ -4389,6 +5070,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 统一接收并导入草稿附件（支持系统文件/相册选择器、跨应用拖拽 `DragEvent` 及剪贴板粘贴）：若单文件拖入 DeepSeek 备份包则转入历史增量导入，否则拷贝入沙箱并根据当前协议能力触发预上传或本地内联就绪。
+   */
   private async acceptDraftFiles(drop?: DragEvent, pasteSelection?: TextRange): Promise<void> {
     if (this.attachmentIntakeDraftId !== null || !this.canModifyHistory() ||
       (!drop && (!this.authenticated() || this.session()?.unreadable))) {
@@ -4426,14 +5110,15 @@ struct NativeChat {
       const config = this.requestConfig();
       const geminiMode = !config.accountToken && config.protocol === 'gemini';
       const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
+      const standardAnthropicProxy = isStandardNativeAnthropicProxy(config);
       const existingCount = this.draftItems(id).length;
       let items: NativeAttachment[];
       if (clipboard) {
-        items = await this.attachments.importClipboard(context, clipboard, existingCount);
+        items = await this.attachments.importClipboard(context, clipboard, existingCount, config);
       } else if (uris) {
-        items = await this.attachments.importUris(context, uris, existingCount);
+        items = await this.attachments.importUris(context, uris, existingCount, config);
       } else {
-        items = await this.attachments.pick(context, existingCount);
+        items = await this.attachments.pick(context, existingCount, config);
       }
       if (!this.canModifyHistory() || !this.authenticated() ||
         this.settings.attachmentBinding !== binding || (id && !this.session(id))) {
@@ -4467,7 +5152,10 @@ struct NativeChat {
       const drafts: NativeDraftAttachment[] = [];
       const toUpload: NativeAttachment[] = [];
       for (const item of items) {
+        if (item.local) this.newDraftFiles.add(item.id);
         const localReady = geminiMode ||
+          (standardAnthropicProxy &&
+            canInlineNativeStandardAnthropicFile(item.name, item.isImage, item.mimeType, item.size)) ||
           (openAIMode && (openAICap === 'unsupported' || (openAICap === 'unknown' && item.isImage)));
         drafts.push({ item, state: localReady ? 'ready' : 'uploading', error: '' });
         if (!localReady) {
@@ -4517,11 +5205,30 @@ struct NativeChat {
     void this.acceptDraftFiles(event);
   }
 
+  /**
+   * 异步上传草稿中的单个附件至当前模型渠道 Files API：Gemini 模式与不支持 `/files` 的 OpenAI 兼容图片/小文本自动降级为本地内联 `ready` 状态，401/配额超限时同步更新鉴权或配额提示。
+   */
   private async uploadDraftFile(draftId: string, item: NativeAttachment): Promise<void> {
     const config = this.requestConfig();
+    const binding = this.settings.attachmentBinding;
+    this.draftUploadAttempts.delete(item.id);
+    if (!canRequestNativeModel(config)) {
+      this.replaceDraftFile(draftId, item, 'failed', this.label('请先获取当前渠道授权', 'Provider access required'), true);
+      this.requestAccessRequired();
+      return;
+    }
     if (!config.accountToken && config.protocol === 'gemini') {
       item.serverId = null;
-      item.serverBinding = undefined;
+      item.serverBinding = binding;
+      this.replaceDraftFile(draftId, item, 'ready', '');
+      return;
+    }
+    const standardAnthropicProxy = isStandardNativeAnthropicProxy(config);
+    if (standardAnthropicProxy &&
+      canInlineNativeStandardAnthropicFile(item.name, item.isImage, item.mimeType, item.size)) {
+      // 标准 Anthropic 兼容代理通常只实现 /v1/messages：图片、PDF 与可内联纯文本直接本地就绪，不强制依赖 Files API。
+      item.serverId = null;
+      item.serverBinding = binding;
       this.replaceDraftFile(draftId, item, 'ready', '');
       return;
     }
@@ -4529,22 +5236,48 @@ struct NativeChat {
     if (openAIMode && getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported') {
       clearNativeOpenAIFileCapability(config.baseUrl);
     }
-    const binding = this.settings.attachmentBinding;
+    const attempt = util.generateRandomUUID(true);
+    this.draftUploadAttempts.set(item.id, attempt);
     this.replaceDraftFile(draftId, item, 'uploading', '');
+    const current = (): boolean => {
+      if (this.draftUploadAttempts.get(item.id) !== attempt) return false;
+      if (binding === this.settings.attachmentBinding) return true;
+      this.replaceDraftFile(draftId, item, 'failed', this.label('渠道已切换，请重新上传', 'Endpoint changed. Retry upload.'), true);
+      return false;
+    };
     try {
-      item.serverId = await this.attachments.upload(this.host(), config, item);
+      const serverId = await this.attachments.upload(this.host(), config, item);
+      if (!current()) return;
+      item.serverId = serverId;
       item.serverBinding = binding;
       this.replaceDraftFile(draftId, item, 'ready', '');
     } catch (error) {
+      if (!current()) return;
+      if (error instanceof NativeAttachmentValidationError) {
+        const detail = this.attachmentValidationMessage(error);
+        this.replaceDraftFile(draftId, item, 'failed', detail, false);
+        this.toast(detail);
+        return;
+      }
       const failure = error instanceof NativeAttachmentUploadError ? error : undefined;
+      if (failure?.status === 401 && config.accountToken) {
+        void this.disconnectDeepSeek(config.accountToken, binding, false);
+      }
       if (openAIMode && failure?.filesEndpointUnsupported) {
         setNativeOpenAIFileCapability(config.baseUrl, 'unsupported');
         if (item.isImage || canInlineNativeTextFile(item.name, item.size)) {
           item.serverId = null;
-          item.serverBinding = undefined;
+          item.serverBinding = binding;
           this.replaceDraftFile(draftId, item, 'ready', '');
           return;
         }
+      }
+      if (standardAnthropicProxy && failure?.filesEndpointUnsupported &&
+        canInlineNativeStandardAnthropicFile(item.name, item.isImage, item.mimeType, item.size)) {
+        item.serverId = null;
+        item.serverBinding = binding;
+        this.replaceDraftFile(draftId, item, 'ready', '');
+        return;
       }
       const message = failure?.filesEndpointUnsupported ? this.label('接口不支持', 'Unsupported') :
         failure?.contentRejected ? this.label('解析失败', 'Parsing failed') :
@@ -4559,6 +5292,8 @@ struct NativeChat {
           this.toast(toastDetail || message);
         }
       }
+    } finally {
+      if (this.draftUploadAttempts.get(item.id) === attempt) this.draftUploadAttempts.delete(item.id);
     }
   }
 
@@ -4609,6 +5344,9 @@ struct NativeChat {
       this.draftFiles.every((file: NativeDraftAttachment): boolean => file.state === 'ready');
   }
 
+  /**
+   * 收起软键盘并展开输入区上方的内嵌实时取景相机卡片（若存在未提交的旧暂存照片则先行清理）。
+   */
   private openInlineCamera(): void {
     if (!this.canModifyHistory() || !this.authenticated() || this.session()?.unreadable || this.backupBusy) {
       return;
@@ -4659,6 +5397,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 将内嵌相机或系统相机回退拍摄的照片文件导入当前会话草稿，上传就绪后若 `autoSendAfterReady` 为 true 则自动触发消息发送。
+   */
   private async importCapturedCameraFile(
     uriOrPath: string,
     autoSendAfterReady: boolean,
@@ -4680,9 +5421,10 @@ struct NativeChat {
       const config = this.requestConfig();
       const geminiMode = !config.accountToken && config.protocol === 'gemini';
       const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
+      const standardAnthropicProxy = isStandardNativeAnthropicProxy(config);
       const openAICap = openAIMode ? getNativeOpenAIFileCapability(config.baseUrl) : 'unknown';
       const existingCount = this.draftItems(id).length;
-      const items = await this.attachments.importUris(context, [uriOrPath], existingCount);
+      const items = await this.attachments.importUris(context, [uriOrPath], existingCount, config);
       if (!this.canModifyHistory() || !this.authenticated() ||
         this.settings.attachmentBinding !== binding || (id && !this.session(id))) {
         await Promise.all(items.map((f: NativeAttachment): Promise<void> =>
@@ -4691,7 +5433,10 @@ struct NativeChat {
       }
       const drafts: NativeDraftAttachment[] = [];
       for (const item of items) {
+        if (item.local) this.newDraftFiles.add(item.id);
         const localReady = geminiMode ||
+          (standardAnthropicProxy &&
+            canInlineNativeStandardAnthropicFile(item.name, item.isImage, item.mimeType, item.size)) ||
           (openAIMode && (openAICap === 'unsupported' || (openAICap === 'unknown' && item.isImage)));
         const draftItem: NativeDraftAttachment = {
           item: item,
@@ -4726,20 +5471,23 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 为无 Files API 能力的 OpenAI 兼容渠道或原生 Gemini 协议准备内联附件兜底（最多 16 张 Base64 图片、1.5MB 内联文本及 Gemini 24MiB 二进制文档），必要时自动从导入归档水合原件。
+   */
   private async prepareOpenAIInlineFallbacks(context: common.UIAbilityContext, session: NativeConversation,
     reply: NativeReply, path: NativeConversationMessage[], prepared: Map<string, NativeChatFileRef>,
-    allowGeminiBinary: boolean = false): Promise<void> {
+    config: NativeChatConfig, allowGeminiBinary: boolean = false): Promise<void> {
     let imageBudget = 16;
     let inlineTextByteBudget = 1_500_000;
     let binaryInlineByteBudget = 24 * 1024 * 1024;
-    const encodeOne = async (original: NativeAttachment, isCurrentPrompt: boolean): Promise<void> => {
+    const encodeOne = async (original: NativeAttachment): Promise<void> => {
       if (prepared.has(original.id) || reply.stopped) {
         return;
       }
       if (original.isImage && imageBudget <= 0) {
         return;
       }
-      if (!original.isImage && !isCurrentPrompt && inlineTextByteBudget <= 0 &&
+      if (!original.isImage && inlineTextByteBudget <= 0 &&
         (!allowGeminiBinary || binaryInlineByteBudget <= 0)) {
         return;
       }
@@ -4755,23 +5503,23 @@ struct NativeChat {
       }
       if (reply.stopped) return;
       if (file.isImage) {
-        const dataUrl = await this.attachments.encodeImageDataUrl(context, file);
+        const dataUrl = await this.attachments.encodeImageDataUrl(context, file, config);
         if (dataUrl && !reply.stopped) {
           prepared.set(file.id, { serverId: '', isImage: true, dataUrl, name: file.name });
           imageBudget -= 1;
         }
       } else {
         const estimatedBytes = Math.max(0, file.size || 0);
-        const allowText = isCurrentPrompt || (inlineTextByteBudget > 0 && estimatedBytes <= inlineTextByteBudget);
+        const allowText = estimatedBytes > 0 && estimatedBytes <= inlineTextByteBudget;
         const inlineText = allowText ? await this.attachments.readInlineText(context, file) : null;
-        if (inlineText && !reply.stopped) {
+        if (inlineText && !reply.stopped && inlineText.length <= inlineTextByteBudget) {
           prepared.set(file.id, { serverId: '', isImage: false, inlineText, name: file.name });
           inlineTextByteBudget -= Math.max(estimatedBytes, inlineText.length);
         } else if (allowGeminiBinary &&
-          (isCurrentPrompt || (binaryInlineByteBudget > 0 && estimatedBytes <= binaryInlineByteBudget)) &&
+          estimatedBytes > 0 && estimatedBytes <= binaryInlineByteBudget &&
           canInlineNativeGeminiBinaryFile(file.mimeType || attachmentMime(file.name), file.size)) {
           const dataUrl = await this.attachments.encodeBinaryDataUrl(context, file);
-          if (dataUrl && !reply.stopped) {
+          if (dataUrl && !reply.stopped && dataUrl.length <= binaryInlineByteBudget) {
             prepared.set(file.id, { serverId: '', isImage: false, dataUrl, name: file.name });
             binaryInlineByteBudget -= Math.max(estimatedBytes, dataUrl.length);
           }
@@ -4782,29 +5530,191 @@ struct NativeChat {
     const historyFiles = this.collectActiveHistoryFiles(session, path);
     for (const item of prompt?.files ?? []) {
       if (reply.stopped) break;
-      await encodeOne(item, true);
+      await encodeOne(item);
     }
     for (let fileIndex = historyFiles.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
       if (imageBudget <= 0 && inlineTextByteBudget <= 0 && (!allowGeminiBinary || binaryInlineByteBudget <= 0)) {
         break;
       }
-      await encodeOne(historyFiles[fileIndex], false);
+      await encodeOne(historyFiles[fileIndex]);
     }
   }
 
+  /**
+   * 为标准第三方 Anthropic 兼容代理准备内联附件引用：图片/PDF 以 Base64 DataURL 发送标准 image/document 块，
+   * 200KB 以内纯文本/代码以内联文本发送；不在协议内联范围的文档仍尝试 Files API，当前轮任何无法送达的附件都返回明确失败。
+   */
+  private async prepareStandardAnthropicInlineFallbacks(context: common.UIAbilityContext, session: NativeConversation,
+    reply: NativeReply, path: NativeConversationMessage[], prepared: Map<string, NativeChatFileRef>,
+    config: NativeChatConfig): Promise<void> {
+    let remainingBinaryBytes = MAX_NATIVE_ANTHROPIC_INLINE_BYTES;
+    let remainingTextBytes = MAX_NATIVE_ANTHROPIC_INLINE_TEXT_BYTES;
+    let imageBudget = MAX_NATIVE_REQUEST_IMAGES;
+    const binaryBudgetReason = this.label(
+      `本轮图片/PDF 内联合计超过 ${MAX_NATIVE_ANTHROPIC_INLINE_BYTES / (1024 * 1024)} MB 上限，请减少或压缩附件后重试。`,
+      `Images/PDFs exceed the ${MAX_NATIVE_ANTHROPIC_INLINE_BYTES / (1024 * 1024)} MB combined inline limit. ` +
+      'Reduce or compress attachments and retry.');
+    const textBudgetReason = this.label('本轮内联纯文本附件合计超过预算，请减少或拆分文档后重试。',
+      'Inline text attachments exceed the request budget. Reduce or split the documents and retry.');
+    const encodeOne = async (original: NativeAttachment, isCurrent: boolean): Promise<void> => {
+      if (prepared.has(original.id) || reply.stopped) return;
+      let file = original;
+      if (!file.local) {
+        const hydrated = await hydrateImportedAttachment(context, session, file);
+        if (!hydrated) {
+          if (isCurrent) {
+            throw this.attachmentRequestError(reply, original, this.label('无法读取附件原件，请重新选择或重新导入。',
+              'The original attachment is unavailable. Reattach it and retry.'));
+          }
+          return;
+        }
+        if (reply.stopped || !this.updatePreparedAttachment(session.id, file.id, hydrated)) {
+          await this.attachments.remove(context, hydrated).catch((): void => {});
+          return;
+        }
+        file = hydrated;
+      }
+      if (reply.stopped) return;
+      if (this.settings.attachmentBinding !== reply.attachmentBinding) {
+        if (isCurrent) {
+          throw this.attachmentRequestError(reply, original, this.label('渠道已切换，请重新上传', 'Endpoint changed. Retry upload.'));
+        }
+        return;
+      }
+      if (!canInlineNativeStandardAnthropicFile(file.name, file.isImage, file.mimeType, file.size)) {
+        // 不可内联的文档或单文件超过内联上限：保留 Files API 能力探测路径，失败时当前轮明确报错、历史轮沿用既有跳过策略。
+        const result = await this.prepareReplyFile(context, session, config, reply, file);
+        if (result.file) {
+          prepared.set(result.attachmentId ?? file.id, result.file);
+          return;
+        }
+        if (result.failure) {
+          if (isCurrent || result.failure.status === 401 || result.failure.status === 402) {
+            reply.message.failure = {
+              kind: 'upload', detail: result.failure.detail, status: result.failure.status, uploadFiles: [result.failure],
+            };
+            throw new Error(result.failure.detail);
+          }
+        }
+        return;
+      }
+      if (file.isImage) {
+        if (imageBudget <= 0) {
+          if (isCurrent) {
+            throw this.attachmentRequestError(reply, original, this.label('本轮图片数量超过上限，请减少后重试。',
+              'Too many images in this request. Remove some and retry.'));
+          }
+          return;
+        }
+        const dataUrl = await this.attachments.encodeImageDataUrl(context, file, config);
+        if (reply.stopped) return;
+        if (!dataUrl) {
+          if (isCurrent) {
+            throw this.attachmentRequestError(reply, original, this.label('图片无法内联发送，请确认原件可读且不超过 18 MB。',
+              'The image could not be inlined. Check that the original is readable and within 18 MB.'));
+          }
+          return;
+        }
+        const bytes = nativeDataUrlByteLength(dataUrl);
+        if (bytes <= 0 || bytes > remainingBinaryBytes) {
+          if (isCurrent) throw this.attachmentRequestError(reply, original, binaryBudgetReason);
+          return;
+        }
+        remainingBinaryBytes -= bytes;
+        imageBudget -= 1;
+        prepared.set(file.id, { serverId: '', isImage: true, dataUrl: dataUrl, name: file.name });
+        return;
+      }
+      if (isNativeAnthropicPdfAttachment(file.name, file.mimeType)) {
+        const dataUrl = await this.attachments.encodeStandardAnthropicPdfDataUrl(context, file);
+        if (reply.stopped) return;
+        if (!dataUrl) {
+          if (isCurrent) {
+            throw this.attachmentRequestError(reply, original, this.label('PDF 无法内联发送，请确认原件可读且不超过 18 MB。',
+              'The PDF could not be inlined. Check that the original is readable and within 18 MB.'));
+          }
+          return;
+        }
+        const bytes = nativeDataUrlByteLength(dataUrl);
+        if (bytes <= 0 || bytes > remainingBinaryBytes) {
+          if (isCurrent) throw this.attachmentRequestError(reply, original, binaryBudgetReason);
+          return;
+        }
+        remainingBinaryBytes -= bytes;
+        prepared.set(file.id, { serverId: '', isImage: false, dataUrl: dataUrl, name: file.name });
+        return;
+      }
+      const estimatedBytes = Math.max(0, file.size || 0);
+      if (estimatedBytes <= 0 || estimatedBytes > remainingTextBytes) {
+        if (isCurrent) throw this.attachmentRequestError(reply, original, textBudgetReason);
+        return;
+      }
+      const inlineText = await this.attachments.readInlineText(context, file);
+      if (reply.stopped) return;
+      if (!inlineText) {
+        if (isCurrent) {
+          throw this.attachmentRequestError(reply, original, this.label(
+            '纯文本附件无法内联读取，请确认文件为 UTF-8 文本或改用 PDF。',
+            'The text attachment could not be inlined. Use UTF-8 text or PDF.'));
+        }
+        return;
+      }
+      if (inlineText.length > remainingTextBytes) {
+        if (isCurrent) throw this.attachmentRequestError(reply, original, textBudgetReason);
+        return;
+      }
+      remainingTextBytes -= Math.max(estimatedBytes, inlineText.length);
+      prepared.set(file.id, { serverId: '', isImage: false, inlineText: inlineText, name: file.name });
+    };
+    const prompt = path[path.length - 2];
+    for (const item of prompt?.files ?? []) {
+      if (reply.stopped) break;
+      await encodeOne(item, true);
+    }
+    const historyFiles = this.collectActiveHistoryFiles(session, path);
+    for (let fileIndex = historyFiles.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
+      const item = historyFiles[fileIndex];
+      if (item.isImage && imageBudget <= 0) continue;
+      await encodeOne(item, false);
+    }
+  }
+
+  /**
+   * 按当前模型协议（Gemini 内联、Anthropic/DeepSeek Files API、OpenAI Files API + 内联混合降级）构建本轮请求所需的全量附件 ID 到 `NativeChatFileRef` 映射表。
+   */
   private async prepareReplyAttachmentMap(context: common.UIAbilityContext, session: NativeConversation,
     config: NativeChatConfig, reply: NativeReply, forceInlineOpenAI: boolean = false): Promise<Map<string, NativeChatFileRef>> {
     const current = this.session(session.id) ?? session;
     const path = visibleMessages(current);
     const geminiMode = !config.accountToken && config.protocol === 'gemini';
     const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
+    const standardAnthropicProxy = isStandardNativeAnthropicProxy(config);
     const prepared = new Map<string, NativeChatFileRef>();
+    if (reply.stopped) return prepared;
+    await primeNativeCompactionRuleDocCache(current,
+      (file: NativeAttachment): Promise<NativeDocumentTextReadResult> => file.local ?
+        this.attachments.readTextForCompactionDetailed(context, file, MAX_COMPACTION_DOC_SOURCE_CHARS) :
+        readImportedCompactionDocumentResult(context, current, file, MAX_COMPACTION_DOC_SOURCE_CHARS),
+      undefined, [],
+      (file: NativeAttachment): Promise<string> => file.local ?
+        this.attachments.localAttachmentContentVersion(context, file) :
+        importedAttachmentLiveVersion(context, current, file));
+    if (reply.stopped) return prepared;
+    for (const item of path[path.length - 2]?.files ?? []) {
+      try {
+        validateNativeAttachmentBytes(item.name, item.isImage, item.size, config);
+      } catch (error) {
+        throw this.attachmentRequestError(reply, item, this.attachmentValidationMessage(error as NativeAttachmentValidationError));
+      }
+    }
     const stopped = new Promise<void>((resolve): void => {
       reply.stopPreparing = (): void => { resolve(); };
     });
     try {
       if (geminiMode) {
-        await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared, true), stopped]);
+        await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared, config, true), stopped]);
+      } else if (standardAnthropicProxy) {
+        await Promise.race([this.prepareStandardAnthropicInlineFallbacks(context, current, reply, path, prepared, config), stopped]);
       } else if (!openAIMode) {
         await Promise.race([this.prepareReplyFiles(context, current, config, reply, path, prepared), stopped]);
       } else {
@@ -4814,17 +5724,20 @@ struct NativeChat {
           const unsupportedDoc = (prompt?.files ?? []).find((file: NativeAttachment): boolean =>
             !file.isImage && !canInlineNativeTextFile(file.name, file.size));
           if (unsupportedDoc) {
-            throw new Error(this.label(
+            throw this.attachmentRequestError(reply, unsupportedDoc, this.label(
               '当前接口暂不支持文件上传解析，请使用支持 Files API 的接口（如 DeepSeek 官方 / RankAI）或切换为 Anthropic 兼容协议',
               'This endpoint does not support file uploads.'
             ));
           }
-          await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared), stopped]);
+          await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared, config), stopped]);
         } else {
           // 优先复用/上传 Files API；对未知端点的图片及降级后的附件再补充 base64 / 内联文本兜底
           await Promise.race([this.prepareOpenAIReplyFiles(context, current, config, reply, path, prepared), stopped]);
           if (!reply.stopped) {
-            await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared), stopped]);
+            if (getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported') prepared.clear();
+            const hydrated = this.session(session.id) ?? current;
+            await Promise.race([this.prepareOpenAIInlineFallbacks(context, hydrated, reply, visibleMessages(hydrated),
+              prepared, config), stopped]);
           }
         }
       }
@@ -4841,7 +5754,7 @@ struct NativeChat {
     const prompt = path[path.length - 2];
     for (const item of prompt?.files ?? []) {
       if (reply.stopped) return;
-      if (cap === 'unknown' && item.isImage) {
+      if (cap === 'unknown' && item.isImage && !(item.serverId && item.serverBinding === reply.attachmentBinding)) {
         continue;
       }
       if (item.serverId && item.serverBinding === reply.attachmentBinding) {
@@ -4850,7 +5763,7 @@ struct NativeChat {
       }
       const result = await this.prepareReplyFile(context, session, config, reply, item);
       if (result.file) {
-        prepared.set(item.id, result.file);
+        prepared.set(result.attachmentId ?? item.id, result.file);
       } else if (result.failure) {
         if (getNativeOpenAIFileCapability(config.baseUrl) === 'unsupported' &&
           (item.isImage || canInlineNativeTextFile(item.name, item.size))) {
@@ -4884,7 +5797,7 @@ struct NativeChat {
       }
       const result = await this.prepareReplyFile(context, session, config, reply, item);
       if (result.file) {
-        prepared.set(item.id, result.file);
+        prepared.set(result.attachmentId ?? item.id, result.file);
       } else if (result.failure && (result.failure.status === 401 || result.failure.status === 402)) {
         reply.message.failure = {
           kind: 'upload', detail: result.failure.detail, status: result.failure.status, uploadFiles: [result.failure],
@@ -4896,13 +5809,18 @@ struct NativeChat {
 
   private collectActiveHistoryFiles(session: NativeConversation, path: NativeConversationMessage[]): NativeAttachment[] {
     const historySlice = path.length >= 2 ? path.slice(0, path.length - 2) : [];
-    const projected = projectNativeContextItems(session, historySlice);
+    const rootCandidate = historySlice[0];
+    const opening = rootCandidate?.role === 'assistant' && rootCandidate.parentId === null &&
+      usableNativeContextReply(session, rootCandidate) && this.bindingForSession(session.id)?.mode === 'character_chat' ?
+      rootCandidate : undefined;
+    const projected = projectNativeContextItems(session, historySlice, path[path.length - 2]?.files, opening);
     const out: NativeAttachment[] = [];
     const seen = new Set<string>();
+    for (const file of path[path.length - 2]?.files ?? []) seen.add(file.id);
     for (const item of projected) {
       const files = item.kind === 'compaction' ? (item.carriedFiles ?? []) : (item.round?.question.files ?? []);
       for (const f of files) {
-        if (!seen.has(f.id)) {
+        if (!f.excludeFromMemory && !seen.has(f.id)) {
           seen.add(f.id);
           out.push(f);
         }
@@ -4911,33 +5829,111 @@ struct NativeChat {
     return out;
   }
 
+  private attachmentRequestError(reply: NativeReply, item: NativeAttachment, reason: string): Error {
+    const detail = (item.name.slice(0, 120) + ' · ' + reason).slice(0, 512);
+    reply.message.failure = { kind: 'upload', detail, uploadFiles: [{ id: item.id, detail, retryable: item.local }] };
+    return new Error(detail);
+  }
+
+  /**
+   * 组装并严格校验即将发往模型的消息序列：确认本轮用户附件无一遗漏，快照请求前累计 Token 用量与压缩修订号，并记录压缩批次诊断日志。
+   */
+  private prepareRequestMessages(session: NativeConversation, config: NativeChatConfig, reply: NativeReply,
+    prepared: Map<string, NativeChatFileRef>, rejectedImages: Set<string>, imageCap: number): NativeChatMessage[] {
+    const current = this.session(session.id);
+    const path = current ? visibleMessages(current) : [];
+    const prompt = path[path.length - 2];
+    if (!current || path[path.length - 1]?.id !== reply.message.id || prompt?.role !== 'user' ||
+      this.settings.attachmentBinding !== reply.attachmentBinding) {
+      throw new Error(this.label('会话或账号已切换，请重试', 'Chat or account changed. Please retry.'));
+    }
+    const messages = this.buildPreparedMessages(current, config, reply, prepared, rejectedImages, imageCap);
+    const last = messages[messages.length - 1];
+    const sent = last?.role === 'user' ? last.files ?? [] : [];
+    const expected = prompt.files ?? [];
+    for (let i = 0; i < expected.length; i++) {
+      const item = expected[i];
+      const ref = prepared.get(item.id);
+      if (!ref || sent[i] !== ref || !canSendNativeFileRef(config, ref)) {
+        throw this.attachmentRequestError(reply, item, this.label(
+          '附件无法加入本轮请求，请检查原件、格式及数量后重试。', 'Attachment missing. Check the original, format and count.'));
+      }
+    }
+    // Streaming usage events are cumulative snapshots of this one request.
+    reply.usageBeforeRequest = reply.message.usage;
+    reply.requestRevision = current.compactionsUpdatedAt ?? 0;
+    reply.reportedInput = undefined;
+    const batch = this.nextCompactionBatch.get(session.id);
+    if (batch) {
+      reply.compactionBatch = batch;
+      this.nextCompactionBatch.delete(session.id);
+    }
+    if (reply.compactionBatch) {
+      const historySlice = path.slice(0, path.length - 2);
+      const rootCandidate = historySlice[0];
+      const opening = rootCandidate?.role === 'assistant' && rootCandidate.parentId === null &&
+        usableNativeContextReply(current, rootCandidate) && this.bindingForSession(current.id)?.mode === 'character_chat' ?
+        rootCandidate : undefined;
+      const stats = inspectNativeContextStats(current, historySlice, opening);
+      void recordNativeFeedbackLog(this.host(), 'info', 'context', 'Next request',
+        `batch=${reply.compactionBatch} ${nativeContextDiagnostics(stats)} ${nativeRequestDiagnostics(messages)}`);
+    }
+    return messages;
+  }
+
+  private restoreFailedAttachmentDraft(reply: NativeReply): void {
+    const draft = reply.outboundDraft;
+    if (!draft || this.deletingSessionIds.has(reply.sessionId) || !this.session(reply.sessionId)) return;
+    const active = this.history.activeId === reply.sessionId;
+    const newer = this.drafts.get(reply.sessionId);
+    if (active ? !!this.draft || this.draftFiles.length > 0 : !!newer?.text || !!newer?.files.length) return;
+    this.drafts.set(reply.sessionId, draft);
+    if (active) this.restoreDraft(reply.sessionId);
+    this.scheduleDraftSave(true);
+  }
+
+  /**
+   * 将当前会话分支投影为协议层 `NativeChatMessage[]`：融合已生效的阶段压缩摘要对、召回的历史记忆块、角色动态世界书前缀、时间地点提醒（`latest_reminder`）、跨渠道过滤后的 `readLinks`、总图数截断以及角色首轮开场白拼装。
+   */
   private buildPreparedMessages(session: NativeConversation, config: NativeChatConfig,
-    reply: NativeReply, prepared: Map<string, NativeChatFileRef>, rejectedImages: Set<string>): NativeChatMessage[] {
+    reply: NativeReply, prepared: Map<string, NativeChatFileRef>, rejectedImages: Set<string>,
+    imageCap: number): NativeChatMessage[] {
     const messages: NativeChatMessage[] = [];
     const current = this.session(session.id) ?? session;
     const path = visibleMessages(current);
     const prompt = path[path.length - 2];
     const usesFiles = !!config.accountToken || config.protocol === 'anthropic';
     if (reply.stopped) return [];
-    let previousReminder: string | undefined;
+
+    // FL-31：角色单聊开场白作为第 1 个真实用户轮次的上下文参与投影/压缩（由 extractNativeContextRounds 挂载到首轮副本），
+    // 不再在压缩后盲查 `limited` 的首条 user 消息而把开场白拼到 `<context_memory>` 记忆锚定块顶部。
+    const historySlice = path.length >= 2 ? path.slice(0, path.length - 2) : [];
+    const openingCandidate = historySlice[0];
+    const characterOpening = openingCandidate?.role === 'assistant' && openingCandidate.parentId === null &&
+      usableNativeContextReply(current, openingCandidate) && this.bindingForSession(current.id)?.mode === 'character_chat' ?
+      openingCandidate : undefined;
+    const openingOnCurrentPrompt = !!characterOpening && !historySlice.some((item: NativeConversationMessage): boolean =>
+      item.role === 'user');
+    const realUserIndexes: number[] = [];
 
     const appendTurnMessage = (message: NativeConversationMessage,
       associatedReply: NativeConversationMessage | undefined,
       isCurrentPrompt: boolean): void => {
       const files: NativeChatFileRef[] = [];
-      let rejectedImageRemoved = false;
+      const origins: NativeFileOrigin[] = [];
       if (message.role === 'user') {
-        for (const item of message.files ?? []) {
+        const attachments = message.files ?? [];
+        for (let i = 0; i < attachments.length; i++) {
+          const item = attachments[i];
+          if (!isCurrentPrompt && item.excludeFromMemory) continue;
           const file = prepared.get(item.id);
           if (!file) continue;
-          if (file.isImage && file.serverId && rejectedImages.has(file.serverId)) {
-            rejectedImageRemoved = true;
-          } else {
-            files.push(file);
-          }
+          const origin = nativeFileOrigin(isCurrentPrompt ? 'current' : 'history', message.id, i, item.id);
+          files.push(file);
+          origins.push(origin);
         }
       }
-      let content = message.content || (rejectedImageRemoved && files.length === 0 ? '[图片]' : '');
+      let content = message.content || '';
       if (message.role === 'user') {
         const recalledBlock = isCurrentPrompt
           ? (reply.transientRecallBlock || reply.message.recalledMemory?.blockText)
@@ -4952,19 +5948,28 @@ struct NativeChat {
           if (studioPrefix) {
             content = content ? `${studioPrefix}\n\n${content}` : studioPrefix;
           }
+          if (openingOnCurrentPrompt && characterOpening) {
+            content = NATIVE_OPENING_GREETING_PREFIX + characterOpening.content + NATIVE_OPENING_GREETING_SUFFIX + content;
+          }
         }
       }
       if (content || files.length) {
-        const reminder = isCurrentPrompt ? reply.message.latestReminder : associatedReply?.latestReminder;
-        if (message.role === 'user' && reminder && reminder !== previousReminder && usesFiles) {
-          messages.push({ role: 'latest_reminder', content: reminder });
-          previousReminder = reminder;
+        if (message.role === 'user' && isCurrentPrompt && !config.prefill &&
+          reply.attachmentBinding === this.settings.attachmentBinding && nativeLocationReminderEnabled(this.settings)) {
+          const reminder = createNativeLatestReminder(this.settings.locale, this.settings.location);
+          if (config.accountToken || (config.protocol === 'anthropic' && isDeepSeekOfficialNativeHost(config.baseUrl))) {
+            messages.push({ role: 'latest_reminder', content: reminder });
+          } else {
+            content = this.label('[本轮日期和所选位置] ', '[Current date and selected location] ') + reminder + '\n\n' + content;
+          }
         }
         const readLinks = message.role === 'assistant' ? message.readLinks : undefined;
+        if (message.role === 'user') realUserIndexes.push(messages.length);
         messages.push({
           role: message.role,
           content: content,
           files: files,
+          fileOrigins: origins.length > 0 ? origins : undefined,
           readLinks: usesFiles ? readLinks?.filter((link: NativeReadLink): boolean =>
             useNativeReadLink(link, reply.attachmentBinding, config.baseUrl, !!config.accountToken)) : readLinks,
           prefillBlocks: message.role === 'assistant' ? message.prefillBlocks : undefined,
@@ -4972,21 +5977,28 @@ struct NativeChat {
       }
     };
 
-    const historySlice = path.length >= 2 ? path.slice(0, path.length - 2) : [];
-    const projected = projectNativeContextItems(current, historySlice);
+    const projected = projectNativeContextItems(current, historySlice, prompt?.files, characterOpening);
+    // Build attachment-specific descriptions only after all filters and the image cap.
+    const descriptions = new Map<number, NativeCompactionSpan>();
+    const carriedFiles = new Map<number, NativeAttachment[]>();
     for (const item of projected) {
       if (item.kind === 'compaction' && item.span) {
         const carried = item.carriedFiles ?? [];
-        const pair = toNativeCompactionMessagePair(item.span, carried);
+        descriptions.set(messages.length, item.span);
+        carriedFiles.set(messages.length, carried);
         const compFiles: NativeChatFileRef[] = [];
-        for (const att of carried) {
+        const origins: NativeFileOrigin[] = [];
+        for (let i = 0; i < carried.length; i++) {
+          const att = carried[i];
           const ref = prepared.get(att.id);
-          if (!ref) continue;
-          if (ref.isImage && ref.serverId && rejectedImages.has(ref.serverId)) continue;
+          if (!ref || !canSendNativeFileRef(config, ref)) continue;
+          const origin = nativeFileOrigin('compaction', item.span.id, i, att.id);
           compFiles.push(ref);
+          origins.push(origin);
         }
-        messages.push({ role: 'user', content: pair.userText, files: compFiles.length > 0 ? compFiles : undefined });
-        messages.push({ role: 'assistant', content: pair.assistantText });
+        messages.push({ role: 'user', content: '', files: compFiles.length > 0 ? compFiles : undefined,
+          fileOrigins: origins.length > 0 ? origins : undefined });
+        messages.push({ role: 'assistant', content: '' });
       } else if (item.kind === 'round' && item.round) {
         appendTurnMessage(item.round.question, item.round.reply, false);
         if (messages.length > 0 && messages[messages.length - 1].role === 'user') {
@@ -4998,7 +6010,35 @@ struct NativeChat {
     if (prompt && prompt.role === 'user') {
       appendTurnMessage(prompt, reply.message, true);
     }
-    return messages;
+    const limited = limitNativeRequestImages(messages, imageCap);
+    omitRejectedNativeHistoryImages(limited, rejectedImages);
+    descriptions.forEach((span: NativeCompactionSpan, index: number): void => {
+      const sent = limited[index].files ?? [];
+      const included = (carriedFiles.get(index) ?? []).filter((file: NativeAttachment): boolean => {
+        const ref = prepared.get(file.id);
+        return ref !== undefined && sent.includes(ref);
+      });
+      const pair = toNativeCompactionMessagePair(span, included);
+      limited[index].content = pair.userText;
+      limited[index + 1].content = pair.assistantText;
+    });
+    // Use the actual visible greeting, never the current (possibly edited) card. 若首轮已被压缩且模型摘要未复述开场白，
+    // 则兜底挂到首条“真实”用户消息（绝不挂到合成 `<context_memory>`/规则锚定块），保证开场白全链路仅出现一次。
+    if (characterOpening) {
+      const openingPresent = limited.some((item: NativeChatMessage): boolean =>
+        (item.content ?? '').includes(characterOpening.content));
+      if (!openingPresent) {
+        for (let idx = 0; idx < realUserIndexes.length; idx++) {
+          const target = limited[realUserIndexes[idx]];
+          if (target && target.role === 'user') {
+            target.content = NATIVE_OPENING_GREETING_PREFIX + characterOpening.content +
+              NATIVE_OPENING_GREETING_SUFFIX + target.content;
+            break;
+          }
+        }
+      }
+    }
+    return limited;
   }
 
   private async prepareReplyFiles(context: common.UIAbilityContext, session: NativeConversation, config: NativeChatConfig,
@@ -5009,7 +6049,7 @@ struct NativeChat {
       if (previous) return previous;
       const attempt = this.prepareReplyFile(context, session, config, reply, item).then(
         (result: NativePreparedReplyFile): NativePreparedReplyFile => {
-          if (result.file) prepared.set(item.id, result.file);
+          if (result.file) prepared.set(result.attachmentId ?? item.id, result.file);
           return result;
         });
       attempts.set(item.id, attempt);
@@ -5056,6 +6096,9 @@ struct NativeChat {
     reply: NativeReply, original: NativeAttachment): Promise<NativePreparedReplyFile> {
     let file = original;
     try {
+      if (file.serverId && file.serverBinding === reply.attachmentBinding) {
+        return { file: { serverId: file.serverId, isImage: file.isImage } };
+      }
       if (!file.local) {
         const hydrated = await hydrateImportedAttachment(context, session, file);
         if (!hydrated) return {};
@@ -5065,10 +6108,7 @@ struct NativeChat {
         }
         file = hydrated;
       }
-      if (reply.stopped) return {};
-      if (file.serverId && file.serverBinding === reply.attachmentBinding) {
-        return { file: { serverId: file.serverId, isImage: file.isImage } };
-      }
+      if (reply.stopped || this.settings.attachmentBinding !== reply.attachmentBinding) return {};
       reply.uploadingIds.push(file.id);
       this.paintLiveReplies();
       try {
@@ -5076,14 +6116,14 @@ struct NativeChat {
         const ready: NativeAttachment = {
           id: file.id, name: file.name, size: file.size, isImage: file.isImage, mimeType: file.mimeType,
           purpose: file.purpose, createdAt: file.createdAt, serverId, serverBinding: reply.attachmentBinding,
-          archiveId: file.archiveId, nativeAvifPreview: file.nativeAvifPreview, local: file.local,
+          archiveId: file.archiveId, excludeFromMemory: file.excludeFromMemory, nativeAvifPreview: file.nativeAvifPreview, local: file.local,
         };
         const keepResult = !reply.stopped || this.stoppedUploadReplies.has(reply.client);
         if (keepResult && this.settings.attachmentBinding === reply.attachmentBinding) {
           const updated = this.updatePreparedAttachment(session.id, file.id, ready);
           if (updated && reply.stopped) void this.save(context);
         }
-        return reply.stopped ? {} : { file: { serverId, isImage: file.isImage } };
+        return reply.stopped ? {} : { attachmentId: file.id, file: { serverId, isImage: file.isImage } };
       } finally {
         reply.uploadingIds = reply.uploadingIds.filter((id: string): boolean => id !== file.id);
         if (reply.stopped) {
@@ -5096,7 +6136,8 @@ struct NativeChat {
       }
     } catch (cause) {
       if (reply.stopped) return {};
-      const detail = (cause as Error)?.message || '';
+      const detail = cause instanceof NativeAttachmentValidationError ? this.attachmentValidationMessage(cause) :
+        (cause as Error)?.message || '';
       const error = cause instanceof NativeAttachmentUploadError ? cause : undefined;
       if (error?.filesEndpointUnsupported && !config.accountToken &&
         (config.protocol === 'openai' || !config.protocol)) {
@@ -5108,7 +6149,7 @@ struct NativeChat {
         reply.uploadQuotaShown = true;
         this.showUploadQuota(error.quota);
       }
-      return { failure: { id: file.id, detail: detail.slice(0, 512), retryable: error?.retryable ?? true,
+      return { failure: { id: file.id, detail: detail.slice(0, 512), retryable: !(cause instanceof NativeAttachmentValidationError) && (error?.retryable ?? true),
         status: error?.status } };
     }
   }
@@ -5118,6 +6159,8 @@ struct NativeChat {
     if (!current || this.deletingSessionIds.has(sessionId)) return false;
     const next = replaceConversationAttachment(current, originalId, file);
     if (next === current) return false;
+    invalidateNativeCompactionDocTextCache(sessionId, originalId);
+    if (file.id !== originalId) invalidateNativeCompactionDocTextCache(sessionId, file.id);
     this.history = upsertConversation(this.history, next);
     return true;
   }
@@ -5127,25 +6170,37 @@ struct NativeChat {
       (message.status === 'done' || message.status === 'stopped') && nativeArchivedReplyTemplate(session, message.id) === undefined;
   }
 
+  /**
+   * 在指定父消息节点下追加新一轮（或重试分支）待生成助手消息，初始化 `NativeReply` 保活上下文、转移已发送草稿所有权并异步启动 `receive` 流式管线。
+   */
   private startReply(session: NativeConversation, parentId: string | null,
     prompt?: NativeConversationMessage, clearDraft: boolean = false): boolean {
     if (!this.loaded || session.unloaded || session.unreadable || !this.canModifyHistory() || this.reply(session.id)) {
       return false;
     }
     const config = this.requestConfig();
-    if (!config.accountToken && (!config.baseUrl || !config.model ||
-      (!config.apiKey && !allowsKeylessNativeApi(config.baseUrl, this.settings.protocol)))) {
-      this.openSettings('account');
+    if (!canRequestNativeModel(config)) {
+      this.requestAccessRequired();
       return false;
+    }
+    // FL-32：角色单聊回合局部关闭思考并降级 reasoner（不改写用户全局设置），与 Android 对齐，避免 IM 隐藏思考块导致长时静默假死与空耗推理 Token。
+    if (this.bindingForSession?.(session.id)?.mode === 'character_chat') {
+      config.thinking = false;
+      if (config.model.trim().toLowerCase() === 'deepseek-reasoner') config.model = 'deepseek-chat';
     }
     const message = createConversationMessage('assistant', '', '', Date.now(), 'pending',
       config.accountToken ? 'deepseek-flash' : config.model);
-    message.billingSource = resolveNativeBillingSource(this.settings, this.isUsingRankAIFree(), !!config.accountToken);
+    message.billingSource = resolveNativeBillingSource(this.settings, this.isUsingRankAIFree(), !!config.accountToken,
+      this.rcSession ? currentRankChordSession(this.rcSession)?.dailyQuotaMode : undefined);
     message.thinking = config.thinking;
     message.search = config.search;
     message.canPrefill = true;
     config.requestTitle = !session.title;
     const next = appendBranch(session, parentId, prompt ? [prompt, message] : [message], Date.now(), false);
+    for (const file of prompt?.files ?? []) {
+      this.newDraftFiles.delete(file.id);
+      this.unreferencedByHistory.delete(file.id);
+    }
     const reply: NativeReply = {
       sessionId: next.id, message, client: new NativeChatClient(), stopped: false, uploadingIds: [],
       attachmentBinding: this.settings.attachmentBinding,
@@ -5153,6 +6208,7 @@ struct NativeChat {
     this.replies = [...this.replies, reply];
     this.syncReplyKeepAlive();
     if (clearDraft) {
+      if (this.draftFiles.length) reply.outboundDraft = { text: this.draft, files: this.draftFiles.slice() };
       void this.persistDrafts();
       this.draftHistoryWrites.set(message.id, next.id);
       const draftId = this.history.activeId ?? '';
@@ -5182,9 +6238,9 @@ struct NativeChat {
     return {
       id: reply.message.id, role: 'assistant', createdAt: reply.message.createdAt,
       parentId: reply.message.parentId, content: reply.message.content, reasoning: reply.message.reasoning,
-      model: reply.message.model, status,
+      model: reply.message.model, billingSource: reply.message.billingSource, status,
       failure: reply.message.failure,
-      stopReason: reply.message.stopReason, canPrefill: reply.message.canPrefill,
+      stopReason: reply.message.stopReason, canPrefill: reply.message.canPrefill, creationStage: reply.message.creationStage,
       thinking: reply.message.thinking, search: reply.message.search, thinkingSignature: reply.message.thinkingSignature,
       prefillBlocks: reply.message.prefillBlocks,
       latestReminder: reply.message.latestReminder,
@@ -5195,14 +6251,23 @@ struct NativeChat {
     };
   }
 
-  private historyWithPartialReplies(): NativeConversationState {
-    let state = this.history;
+  /**
+   * 将内存中正在流式输出的 `replies` 实时叠加到会话历史快照上（状态标记为 `'streaming'`），供增量落盘、导出与删除前保护快照使用。
+   * 若某回复处于可回滚的原位重生成（持有 `retrySnapshot`），在正式提交前始终写出重试前的旧版完整回复。
+   */
+  private historyWithPartialReplies(source: NativeConversationState = this.history): NativeConversationState {
+    let state = source;
     for (const reply of this.replies) {
       const session = state.sessions.find((item: NativeConversation): boolean => item.id === reply.sessionId);
       const pending = session?.messages.find((message: NativeConversationMessage): boolean => message.id === reply.message.id);
-      if (session && pending?.status === 'pending' &&
-        (reply.message.content || reply.message.reasoning || reply.message.latestReminder || reply.message.stopReason ||
-          reply.message.toolTimeline?.steps.length || reply.message.sources?.length || reply.message.readLinks?.length)) {
+      if (!session || pending?.status !== 'pending') continue;
+      if (reply.retrySnapshot) {
+        state = upsertConversation(state, restoreConversationMessage(session, reply.retrySnapshot,
+          reply.retryUpdatedAt ?? session.updatedAt));
+        continue;
+      }
+      if (reply.message.content || reply.message.reasoning || reply.message.latestReminder || reply.message.stopReason ||
+        reply.message.toolTimeline?.steps.length || reply.message.sources?.length || reply.message.readLinks?.length) {
         state = upsertConversation(state, updateConversationMessage(session, this.streamMessage(reply, 'streaming')));
       }
     }
@@ -5210,26 +6275,27 @@ struct NativeChat {
   }
 
   private invalidateReplyFiles(session: NativeConversation, sent: NativeChatMessage[], error: NativeModelError,
-    binding: string): boolean {
-    const sentIds = new Set<string>();
+    binding: string, prepared: Map<string, NativeChatFileRef>): boolean {
+    const sentFiles = new Set<NativeChatFileRef>();
     for (const message of sent) {
       for (const file of message.files ?? []) {
-        if (!error.fileIds.length || error.fileIds.includes(file.serverId)) {
-          sentIds.add(file.serverId);
-        }
+        if (file.serverId && (!error.fileIds.length || error.fileIds.includes(file.serverId))) sentFiles.add(file);
       }
     }
-    let invalidated = false;
     const current = this.session(session.id);
-    for (const snapshot of [session, current]) {
-      for (const message of snapshot?.messages ?? []) {
-        for (const file of message.files ?? []) {
-          if (file.local && file.serverId && file.serverBinding === binding && sentIds.has(file.serverId)) {
-            file.serverId = null;
-            file.serverBinding = undefined;
-            invalidated = true;
-          }
-        }
+    if (!current) return false;
+    let invalidated = false;
+    for (const message of visibleMessages(current)) {
+      for (const file of message.files ?? []) {
+        const ref = prepared.get(file.id);
+        if (!ref || !sentFiles.has(ref) || !file.local || file.serverId !== ref.serverId ||
+          file.serverBinding !== binding) continue;
+        const updated: NativeAttachment = {
+          id: file.id, name: file.name, size: file.size, isImage: file.isImage, mimeType: file.mimeType,
+          purpose: file.purpose, createdAt: file.createdAt, serverId: null,
+          archiveId: file.archiveId, excludeFromMemory: file.excludeFromMemory, nativeAvifPreview: file.nativeAvifPreview, local: file.local,
+        };
+        if (this.updatePreparedAttachment(session.id, file.id, updated)) invalidated = true;
       }
     }
     return invalidated;
@@ -5247,36 +6313,35 @@ struct NativeChat {
     });
   }
 
+  /**
+   * 单次（含自愈重试循环）流式模型请求核心执行器：
+   * - 发送前根据上下文水位主动切换 1M 长上下文模式（`omitExtended`）；
+   * - 流式接收文本增量、思考链、联网搜索工具时间线、网页引用角标（`NativeChatSources`）、网页阅读记录（`NativeReadLinkCollector`）与自动标题；
+   * - 捕获未输出内容前的协议兼容错误（坏图剔除、Files API 降级内联、32K 超限切 1M 模式、图片数上限收缩、过期 `file_id` 失效重传）并透明自愈重试。
+   */
   private async requestReply(context: common.UIAbilityContext, config: NativeChatConfig,
-    session: NativeConversation, reply: NativeReply): Promise<NativeReplyOutcome | undefined> {
-    await this.loadRejectedHistoryImages(context, reply.attachmentBinding);
-    const rejectedImages = this.historyImageRejections(reply.attachmentBinding);
+    session: NativeConversation, reply: NativeReply, director?: NativeDirectorTurn): Promise<NativeReplyOutcome | undefined> {
+    // A refusal describes one serialized occurrence in this request. Old per-account guesses are never read.
+    const rejectedImages = new Set<string>();
     const prefixBlocks = config.prefill?.blocks ?? [];
     const previousSources = reply.message.sources ?? [];
     const previousCitations = reply.message.citations ?? [];
     const previousTextLength = reply.message.content.length;
     const maxSkippedBadImages = 60;
-    let skippedBadImages = 0;
     let fileRetries = 0;
-    let imageCap = MAX_NATIVE_REQUEST_IMAGES;
-    let cachedPrepared: Map<string, NativeChatFileRef> | null = null;
-    const geminiMode = !config.accountToken && config.protocol === 'gemini';
-    const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
-    let geminiIncludeThinking = geminiMode && config.thinking === true;
-    let geminiEnableSearch = geminiMode && config.search === true;
-    let forceInlineOpenAI = false;
-    const initialOpenAICap = openAIMode ? getNativeOpenAIFileCapability(config.baseUrl) : 'unknown';
-    let openAIFileBlockStyle: NativeOpenAIFileBlockStyle =
-      initialOpenAICap === 'openai-nested' ? 'openai-nested' : 'deepseek-flat';
-    let triedOpenAIFileBlockFallback = false;
-    let openAISearchMode: NativeOpenAISearchMode = openAIMode && config.search === true
-      ? getNativeOpenAISearchMode(config.baseUrl, config.model)
-      : 'none';
-    const triedOpenAISearchModes: Set<NativeOpenAISearchMode> = new Set<NativeOpenAISearchMode>();
-    if (openAISearchMode !== 'none') {
-      triedOpenAISearchModes.add(openAISearchMode);
-    }
-    let openAIIncludeThinking = openAIMode && shouldIncludeNativeOpenAIThinking(config.baseUrl, config.model);
+    let imageCap = director?.imageCap ?? MAX_NATIVE_REQUEST_IMAGES;
+    let cachedPrepared: Map<string, NativeChatFileRef> | null = director?.prepared ?? null;
+    const compatibility = new NativeRequestCompatibility(config);
+    const primeSession = this.session(session.id) ?? session;
+    await primeNativeCompactionRuleDocCache(primeSession,
+      (file: NativeAttachment): Promise<NativeDocumentTextReadResult> => file.local ?
+        this.attachments.readTextForCompactionDetailed(context, file, MAX_COMPACTION_DOC_SOURCE_CHARS) :
+        readImportedCompactionDocumentResult(context, primeSession, file, MAX_COMPACTION_DOC_SOURCE_CHARS),
+      undefined, [],
+      (file: NativeAttachment): Promise<string> => file.local ?
+        this.attachments.localAttachmentContentVersion(context, file) :
+        importedAttachmentLiveVersion(context, primeSession, file));
+    if (reply.stopped) return undefined;
     if (!config.omitExtended && config.search !== true) {
       const latestForStats = this.session(session.id) ?? session;
       const fullPath = visibleMessages(latestForStats);
@@ -5284,11 +6349,15 @@ struct NativeChat {
       const histSlice = fullPath.length >= 2 ? fullPath.slice(0, fullPath.length - 2) : [];
       const promptContent = promptMsg?.role === 'user' ? promptMsg.content : '';
       const hasUrl = /https?:\/\//i.test(promptContent);
-      const stats = inspectNativeContextStats(latestForStats, histSlice);
+      const histOpening = histSlice[0];
+      const characterOpening = histOpening?.role === 'assistant' && histOpening.parentId === null &&
+        usableNativeContextReply(latestForStats, histOpening) &&
+        this.bindingForSession(latestForStats.id)?.mode === 'character_chat' ? histOpening : undefined;
+      const stats = inspectNativeContextStats(latestForStats, histSlice, characterOpening);
       const promptTok = estimateNativeTextTokens(promptContent);
       if (this.sessionsRequiring1M.has(session.id)) {
-        const projectedFor1M = projectNativeContextItems(latestForStats, histSlice);
-        if (!hasUrl && shouldReleaseNative1MMode(stats.effectiveTokens, promptTok, projectedFor1M)) {
+        const projectedFor1M = projectNativeContextItems(latestForStats, histSlice, promptMsg?.files, characterOpening);
+        if (!hasUrl && shouldReleaseNative1MMode(stats.effectiveTokens, promptTok, projectedFor1M, promptMsg?.files)) {
           this.sessionsRequiring1M.delete(session.id);
         } else {
           config.omitExtended = true;
@@ -5303,12 +6372,10 @@ struct NativeChat {
       let messages: NativeChatMessage[];
       try {
         if (!cachedPrepared) {
-          cachedPrepared = await this.prepareReplyAttachmentMap(context, session, config, reply, forceInlineOpenAI);
+          cachedPrepared = await this.prepareReplyAttachmentMap(context, session, config, reply, compatibility.inlineOnly);
         }
-        messages = limitNativeRequestImages(
-          this.buildPreparedMessages(session, config, reply, cachedPrepared, rejectedImages),
-          imageCap
-        );
+        if (reply.stopped) return undefined;
+        messages = this.prepareRequestMessages(session, config, reply, cachedPrepared, rejectedImages, imageCap);
       } catch (cause) {
         const detail = cause instanceof Error ? cause.message : '';
         if (!reply.stopped && !reply.message.failure) {
@@ -5317,63 +6384,36 @@ struct NativeChat {
         throw new Error(detail);
       }
       if (reply.stopped) return undefined;
-      let usedOpenAIFileBlock = false;
-      if (openAIMode && !forceInlineOpenAI) {
-        for (const msg of messages) {
-          for (const file of msg.files ?? []) {
-            if (file.serverId && !file.dataUrl && !file.inlineText) {
-              usedOpenAIFileBlock = true;
-              break;
-            }
-          }
-          if (usedOpenAIFileBlock) break;
-        }
-        config.openAIFileBlockStyle = openAIFileBlockStyle;
-        config.openAISearchMode = openAISearchMode;
-        config.openAIIncludeThinking = openAIIncludeThinking;
-      } else if (openAIMode) {
-        config.openAIFileBlockStyle = openAIFileBlockStyle;
-        config.openAISearchMode = openAISearchMode;
-        config.openAIIncludeThinking = openAIIncludeThinking;
-      } else if (geminiMode) {
-        config.geminiIncludeThinking = geminiIncludeThinking;
-        config.geminiEnableSearch = geminiEnableSearch;
-      }
-      let confirmedOpenAICapabilities = false;
+      const outbound = director ? director.messages(messages) : messages;
+      compatibility.prepare(outbound);
       config.requestTitle = config.requestTitle === true && !this.session(session.id)?.title;
       const sources = new NativeChatSources(previousSources, previousCitations, previousTextLength);
       const timeline = new NativeToolTimeline();
       const readLinks = new NativeReadLinkCollector(isOfficialNativeReadLinkRoute(config.baseUrl, !!config.accountToken) ?
         undefined : reply.attachmentBinding);
       const prefix = reply.message.content;
+      const reasoningBeforeRequest = reply.message.reasoning;
       const prefixTimeline = reply.message.toolTimeline;
       let hasTimeline = false;
       try {
-        const outcome = await reply.client.send(config, messages, (content: string, reasoning: string,
+        const outcome = await reply.client.send(config, outbound, (content: string, reasoning: string,
           outcome?: NativeReplyOutcome): void => {
-          if (reply.message.stopReason === 'refusal') return;
-          if (openAIMode && !confirmedOpenAICapabilities && (content.length > 0 || reasoning.length > 0)) {
-            confirmedOpenAICapabilities = true;
-            if (usedOpenAIFileBlock) {
-              setNativeOpenAIFileCapability(config.baseUrl, openAIFileBlockStyle);
-            }
-            if (openAISearchMode !== 'none') {
-              setNativeOpenAISearchMode(config.baseUrl, config.model, openAISearchMode);
-            }
-          }
+          if (reply.stopped || reply.message.stopReason === 'refusal') return;
+          compatibility.received(content.length > 0 || reasoning.length > 0);
           if (outcome?.stopReason === 'refusal') {
             this.applyReplyOutcome(reply, outcome, prefixBlocks);
             this.paintLiveReplies();
             void this.save(context, true);
             return;
           }
-          reply.message.content += content;
+          reply.message.content = director ? director.append(reply.message.content, content) : reply.message.content + content;
           reply.message.reasoning += reasoning;
           if (outcome) this.applyReplyOutcome(reply, outcome, prefixBlocks);
           this.paintLiveReplies();
           this.scheduleStreamCheckpoint(context);
         }, (event: string, outcome: NativeReplyOutcome): void => {
-          if (reply.message.stopReason === 'refusal') return;
+          compatibility.received(false);
+          if (reply.stopped || reply.message.stopReason === 'refusal') return;
           this.applyReplyOutcome(reply, outcome, prefixBlocks);
           if (outcome.stopReason === 'refusal') {
             this.paintLiveReplies();
@@ -5399,55 +6439,51 @@ struct NativeChat {
             this.paintLiveReplies();
             this.scheduleStreamCheckpoint(context);
           }
-        }, (title: string): void => { this.applyReplyTitle(context, config, reply, title); });
-        this.applyReplyOutcome(reply, outcome, prefixBlocks);
+        }, (title: string): void => {
+          compatibility.received(false);
+          this.applyReplyTitle(context, config, reply, title);
+        });
+        if (!reply.stopped) {
+          this.applyReplyOutcome(reply, outcome, prefixBlocks);
+          if (director) {
+            director.prepared = cachedPrepared;
+            director.imageCap = imageCap;
+          }
+        }
         return outcome;
       } catch (cause) {
         if (!(cause instanceof NativeModelError)) {
           throw new Error(cause instanceof Error ? cause.message : '');
         }
-        if (cause.receivedContent || reply.stopped) {
+        if (!compatibility.canRetry(cause) || reply.stopped || reply.message.content !== prefix ||
+          reply.message.reasoning !== reasoningBeforeRequest || this.settings.attachmentBinding !== reply.attachmentBinding) {
           throw cause;
         }
-        if (geminiMode && geminiIncludeThinking && cause.thinkingParamRejected) {
-          geminiIncludeThinking = false;
-          continue;
-        }
-        if (geminiMode && geminiEnableSearch && (cause.searchParamRejected || cause.geminiSearchQuotaRejected)) {
-          geminiEnableSearch = false;
-          continue;
-        }
-        if (openAIMode && openAISearchMode !== 'none' && cause.searchParamRejected) {
-          const nextMode = nextNativeOpenAISearchFallback(openAISearchMode, triedOpenAISearchModes, config.baseUrl);
-          openAISearchMode = nextMode;
-          triedOpenAISearchModes.add(nextMode);
-          if (nextMode === 'none') {
-            setNativeOpenAISearchMode(config.baseUrl, config.model, 'none');
+        const current = this.session(session.id);
+        const path = current ? visibleMessages(current) : [];
+        if (path[path.length - 1]?.id !== reply.message.id) throw cause;
+        const rejected = cause.rejectedImage;
+        if (rejected) {
+          if (rejected.kind === 'history' && rejected.occurrence && !rejectedImages.has(rejected.occurrence) &&
+            rejectedImages.size < maxSkippedBadImages) {
+            rejectedImages.add(rejected.occurrence);
+            continue;
           }
-          continue;
-        }
-        if (openAIMode && openAIIncludeThinking && cause.thinkingParamRejected) {
-          markNativeOpenAIThinkingUnsupported(config.baseUrl, config.model);
-          openAIIncludeThinking = false;
-          continue;
-        }
-        if (openAIMode && usedOpenAIFileBlock && cause.modelFileUnsupported) {
+          reply.message.failure = { kind: 'unsupported-image', detail: '' };
           throw cause;
         }
-        if (openAIMode && usedOpenAIFileBlock && cause.fileBlockRejected) {
-          if (!triedOpenAIFileBlockFallback && !isDeepSeekOfficialNativeHost(config.baseUrl)) {
-            triedOpenAIFileBlockFallback = true;
-            openAIFileBlockStyle = openAIFileBlockStyle === 'deepseek-flat' ? 'openai-nested' : 'deepseek-flat';
-            continue;
-          }
-          if (!forceInlineOpenAI) {
-            setNativeOpenAIFileCapability(config.baseUrl, 'unsupported');
-            forceInlineOpenAI = true;
-            cachedPrepared = null;
-            continue;
-          }
+        const action = compatibility.retry(cause);
+        if (action === 'retry') continue;
+        if (action === 'prepareInline') {
+          cachedPrepared = null;
+          continue;
         }
-        if (cause.inputLimit && usesExtendedNativeRequest(config, messages)) {
+        if (action === 'rejectFile') {
+          reply.message.failure = { kind: 'upload', detail: this.label('当前模型不支持本轮附件，请切换模型或移除附件。',
+            'The current model does not support these attachments. Choose another model or remove them.') };
+          throw cause;
+        }
+        if (cause.inputLimit && usesExtendedNativeRequest(config, outbound)) {
           config.omitExtended = true;
           this.sessionsRequiring1M.add(session.id);
           if (config.search === true) {
@@ -5458,40 +6494,27 @@ struct NativeChat {
           }
           continue;
         }
-        if (cause.maxImagesLimit > 0 && cause.maxImagesLimit < imageCap) {
+        if (cause.maxImagesLimit > 0 && cause.maxImagesLimit < Math.min(imageCap, cause.sentImageCount)) {
           imageCap = cause.maxImagesLimit;
           continue;
         }
-        if (cause.imageMessageIndex >= 0) {
-          const resolved = this.resolveBadHistoryImageIds(
-            messages, cause.imageMessageIndex, cause.imageBlockIndex, rejectedImages
-          );
-          if (resolved.ids.length > 0 && skippedBadImages < maxSkippedBadImages) {
-            let added = 0;
-            for (const fileId of resolved.ids) {
-              if (this.markRejectedHistoryImage(context, reply.attachmentBinding, fileId)) {
-                added += 1;
-              }
-            }
-            if (added > 0) {
-              skippedBadImages += added;
-              continue;
-            }
-          }
-          if (resolved.isCurrentTurn) {
-            reply.message.failure = { kind: 'unsupported-image', detail: '' };
-            throw cause;
-          }
-        }
         if (cause.invalidFile && fileRetries < 2 &&
-          this.invalidateReplyFiles(session, messages, cause, reply.attachmentBinding)) {
+          this.invalidateReplyFiles(session, messages, cause, reply.attachmentBinding, cachedPrepared)) {
           cachedPrepared = null;
           void this.save(context);
           await this.waitForFileRetry(reply, fileRetries++);
           continue;
         }
+        if (cause.invalidFile || cause.modelFileUnsupported) {
+          reply.message.failure = { kind: 'upload', detail: this.label('附件已失效或不受支持，请重新添加后重试。',
+            'Attachment expired or unsupported. Reattach it and retry.') };
+        }
         throw cause;
       } finally {
+        if (director && (director.isSynthesis() || director.raw !== reply.message.content)) {
+          reply.message.canPrefill = false;
+          reply.message.prefillBlocks = undefined;
+        }
         if (hasTimeline && reply.message.stopReason !== 'refusal') {
           reply.message.toolTimeline = this.mergeReplyTimeline(prefix, prefixTimeline, timeline.snapshot(false));
         }
@@ -5500,9 +6523,16 @@ struct NativeChat {
     return undefined;
   }
 
+  /**
+   * 将流式事件或请求结束时的 `NativeReplyOutcome`（累计 Token 用量、结束原因、拒答清空保护、续写签名与预填块）归并至活跃回复消息。
+   */
   private applyReplyOutcome(reply: NativeReply, outcome: NativeReplyOutcome, prefixBlocks: NativePrefillBlock[]): void {
     const message = reply.message;
     if (message.stopReason === 'refusal') return;
+    if (outcome.usage) {
+      if (outcome.usage.inputTokens > 0) reply.reportedInput = outcome.usage.inputTokens;
+      message.usage = mergeNativeRequestUsage(reply.usageBeforeRequest, outcome.usage, reply.requestRevision ?? 0);
+    }
     if (outcome.stopReason) message.stopReason = outcome.stopReason;
     if (message.stopReason === 'refusal') {
       message.canPrefill = false;
@@ -5518,7 +6548,6 @@ struct NativeChat {
     message.canPrefill = outcome.canPrefill;
     if (outcome.thinkingSignature) message.thinkingSignature = outcome.thinkingSignature;
     if (outcome.prefillBlocks !== undefined) message.prefillBlocks = [...prefixBlocks, ...outcome.prefillBlocks];
-    if (outcome.usage) message.usage = outcome.usage;
   }
 
   private applyReplyTitle(context: common.UIAbilityContext, config: NativeChatConfig, reply: NativeReply,
@@ -5531,152 +6560,26 @@ struct NativeChat {
     void this.save(context, true);
   }
 
-  private historyImageRejections(binding: string): Set<string> {
-    if (this.rejectedImageBinding !== binding) {
-      this.rejectedImageBinding = binding;
-      this.rejectedHistoryImageOrder = [];
-      this.rejectedHistoryImages = new Set<string>();
-    }
-    return this.rejectedHistoryImages;
-  }
-
-  private async loadRejectedHistoryImages(context: common.UIAbilityContext, binding: string): Promise<void> {
-    if (!binding || this.rejectedImagesLoadedBinding === binding) {
-      return;
-    }
-    this.historyImageRejections(binding);
-    this.rejectedImagesLoadedBinding = binding;
-    try {
-      const store = await preferences.getPreferences(context, 'nuwa_rejected_history_images');
-      const raw = await store.get('ids_' + binding, '') as string;
-      if (!raw) return;
-      const parsed: Object = JSON.parse(raw) as Object;
-      if (!Array.isArray(parsed)) return;
-      for (let i = 0; i < parsed.length; i++) {
-        const id = parsed[i] as Object;
-        if (typeof id === 'string' && id && !this.rejectedHistoryImages.has(id)) {
-          this.rejectedHistoryImages.add(id);
-          this.rejectedHistoryImageOrder.push(id);
-        }
-      }
-      if (this.rejectedHistoryImageOrder.length > 500) {
-        this.rejectedHistoryImageOrder = this.rejectedHistoryImageOrder.slice(-500);
-        this.rejectedHistoryImages = new Set<string>(this.rejectedHistoryImageOrder);
-      }
-    } catch {
-      // Ignore storage errors for cached bad-image skips.
-    }
-  }
-
-  private markRejectedHistoryImage(context: common.UIAbilityContext, binding: string, fileId: string): boolean {
-    const set = this.historyImageRejections(binding);
-    if (!fileId || set.has(fileId)) {
-      return false;
-    }
-    set.add(fileId);
-    this.rejectedHistoryImageOrder.push(fileId);
-    if (this.rejectedHistoryImageOrder.length > 500) {
-      this.rejectedHistoryImageOrder = this.rejectedHistoryImageOrder.slice(-500);
-      this.rejectedHistoryImages = new Set<string>(this.rejectedHistoryImageOrder);
-    }
-    const snapshot = this.rejectedHistoryImageOrder.slice();
-    void preferences.getPreferences(context, 'nuwa_rejected_history_images').then(async (store: preferences.Preferences) => {
-      await store.put('ids_' + binding, JSON.stringify(snapshot));
-      await store.flush();
-    }).catch(() => {});
-    return true;
-  }
-
-  private resolveBadHistoryImageIds(
-    messages: NativeChatMessage[],
-    messageIndex: number,
-    blockIndex: number,
-    rejectedImages: Set<string>
-  ): NativeBadImageResolution {
-    let lastUserIndex = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'user') {
-        lastUserIndex = i;
-        break;
-      }
-    }
-    const nonReminderIndices: number[] = [];
-    for (let i = 0; i < messages.length; i++) {
-      if (messages[i].role !== 'latest_reminder') {
-        nonReminderIndices.push(i);
-      }
-    }
-    const candidates: number[] = [];
-    if (messageIndex >= 0 && messageIndex < nonReminderIndices.length) {
-      const mapped = nonReminderIndices[messageIndex];
-      if (mapped !== messageIndex) {
-        candidates.push(mapped);
-      }
-    }
-    if (messageIndex >= 0 && messageIndex < messages.length) {
-      candidates.push(messageIndex);
-    }
-
-    for (let c = 0; c < candidates.length; c++) {
-      const cIdx = candidates[c];
-      const msg = messages[cIdx];
-      const files = msg.files ?? [];
-      if (msg.role !== 'user' || files.length === 0) continue;
-      if (cIdx === lastUserIndex) {
-        return { ids: [], isCurrentTurn: true };
-      }
-      const indicesToCheck = [blockIndex, blockIndex - 1];
-      for (let k = 0; k < indicesToCheck.length; k++) {
-        const idx = indicesToCheck[k];
-        if (idx >= 0 && idx < files.length) {
-          const item = files[idx];
-          if (item.isImage && item.serverId && !rejectedImages.has(item.serverId)) {
-            return { ids: [item.serverId], isCurrentTurn: false };
-          }
-        }
-      }
-      const imageFiles = files.filter((file: NativeChatFileRef): boolean => file.isImage);
-      if (blockIndex >= 0 && blockIndex < imageFiles.length) {
-        const item = imageFiles[blockIndex];
-        if (item.serverId && !rejectedImages.has(item.serverId)) {
-          return { ids: [item.serverId], isCurrentTurn: false };
-        }
-      }
-    }
-
-    for (let c = 0; c < candidates.length; c++) {
-      const cIdx = candidates[c];
-      if (cIdx === lastUserIndex) continue;
-      const msg = messages[cIdx];
-      const files = msg.files ?? [];
-      if (msg.role !== 'user' || files.length === 0) continue;
-      const ids: string[] = [];
-      for (let f = 0; f < files.length; f++) {
-        const item = files[f];
-        if (item.isImage && item.serverId && !rejectedImages.has(item.serverId)) {
-          ids.push(item.serverId);
-        }
-      }
-      if (ids.length > 0) {
-        return { ids, isCurrentTurn: false };
-      }
-    }
-
-    return { ids: [], isCurrentTurn: false };
-  }
-
   private mergeReplyTimeline(prefix: string, previous: NativeToolTimelineView | undefined,
     current: NativeToolTimelineView): NativeToolTimelineView | undefined {
     if (!current.steps.length) return previous;
     const steps = previous?.steps.slice() ?? [];
-    if (prefix) {
-      const offset = previous?.answerOffset ?? 0;
+    const offset = previous?.answerOffset ?? 0;
+    // FL-03：续写前已落定的正文（previous.answer；若首段本无时间线则整个 prefix）属于最终回答，
+    // 绝不能因续写段再次出现思考块而被 flush 回工具前置步骤，也不能把 answerOffset 前移到旧正文之后。
+    const previousAnswer = previous ? previous.answer : prefix;
+    const hasSettledAnswer = previousAnswer.trim().length > 0;
+    if (!hasSettledAnswer && prefix) {
+      // 仅当首段尚未落定任何正文（只有工具调用前的过渡说明/空白）时，未计入步骤的剩余前缀才是 preamble。
       const text = prefix.slice(offset);
       if (text.trim()) {
         steps.push({ type: 'text', key: `prefill-${offset}-${prefix.length}`, text, startOffset: offset });
       }
     }
     for (const step of current.steps) {
+      // 已落定旧正文时，当前段落的正文（含思考间过渡文本）都处在旧 answerOffset 之后、随最终回答一并展示，
+      // 若再作为 text 步骤追加会与回答重复且违反 text 步骤必须早于 answerOffset 的时间线不变量。
+      if (hasSettledAnswer && step.type === 'text') continue;
       const adjusted: NativeToolTimelineStep = {
         type: step.type, key: `${prefix.length}-${step.key}`, kind: step.kind, status: step.status,
         queries: step.queries, resultUrls: step.resultUrls, hasSuccessfulSearch: step.hasSuccessfulSearch,
@@ -5687,123 +6590,198 @@ struct NativeChat {
       steps.push(adjusted);
     }
     return {
-      steps, answer: '', answerOffset: prefix.length + current.answerOffset,
+      steps, answer: '', answerOffset: hasSettledAnswer ? offset : prefix.length + current.answerOffset,
       thinkingSeconds: (previous?.thinkingSeconds ?? 0) + (current.thinkingSeconds ?? 0),
     };
   }
 
+  /**
+   * 单轮助手回复的完整生命周期总控管线：依次执行发送前自动上下文压缩、相关压缩历史召回、角色单聊设定与知识库检索（或转交三阶段创作导演编排）、流式响应落盘、401/附件失败回填草稿、余额延迟补刷、后台角色自动记忆提炼及未静音 TTS 自动朗读。
+   */
   private async receive(context: common.UIAbilityContext, config: NativeChatConfig,
     session: NativeConversation, reply: NativeReply): Promise<void> {
     void this.save(context);
     let error = false;
     const binding = this.bindingForSession(session.id);
+    const characterSession = binding?.mode === 'character_chat';
     const boundCharacter = binding?.mode === 'character_chat' ? this.characterById(binding.characterId) : undefined;
     const boundGroup = binding?.mode === 'creation_session' ? this.projectById(binding.groupId) : undefined;
+    // FL-32：即使调用方直接传入思考配置，角色单聊回合也强制局部关闭思考并降级 reasoner，确保不向模型请求推理内容。
+    if (characterSession) {
+      config.thinking = false;
+      if (config.model.trim().toLowerCase() === 'deepseek-reasoner') config.model = 'deepseek-chat';
+    }
     try {
       if (!config.prefill) {
-        let beforeSend = this.session(session.id) ?? session;
-        if (boundCharacter && beforeSend.autoCompact !== true) {
-          beforeSend = setConversationAutoCompact(beforeSend, true);
-          this.history = upsertConversation(this.history, beforeSend);
-        }
-        const shouldAutoCompact = boundCharacter !== undefined ||
-          (this.settings.autoCompactEnabled && beforeSend.autoCompact === true);
+        const beforeSend = this.session(session.id) ?? session;
+        const characterDefault = !!boundCharacter && !nativeCompactionNeedsConsent(this.settings);
+        const shouldAutoCompact = (characterDefault && beforeSend.autoCompact !== false) ||
+          (nativeAutomaticCompactionEnabled(this.settings) && beforeSend.autoCompact === true);
         if (shouldAutoCompact && !this.compactionRunners.has(session.id)) {
-          await this.runAutoCompactionBeforeSend(context, session.id);
+          await this.runAutoCompactionBeforeSend(context, session.id, reply);
         }
-        if (!reply.stopped) {
-          const latest = this.session(session.id) ?? session;
-          const currentPath = visibleMessages(latest);
-          const promptMsg = currentPath.length >= 2 ? currentPath[currentPath.length - 2] : undefined;
-          const historySlice = currentPath.length >= 2 ? currentPath.slice(0, currentPath.length - 2) : [];
-          if (promptMsg && promptMsg.role === 'user') {
-            const recalled = recallNativeRelevantHistory(promptMsg.content, latest, historySlice);
-            if (recalled) {
-              reply.transientRecallBlock = recalled.blockText;
-              reply.message.recalledMemory = {
-                roundNumbers: recalled.roundNumbers,
-                spanTitles: recalled.spanTitles,
-                blockText: recalled.blockText,
-              };
-              this.paintLiveReplies();
-            }
+      }
+      if (reply.stopped) return;
+      if (!config.prefill || boundCharacter) {
+        const latest = this.session(session.id) ?? session;
+        const currentPath = visibleMessages(latest);
+        const promptMsg = currentPath.length >= 2 ? currentPath[currentPath.length - 2] : undefined;
+        const historySlice = currentPath.length >= 2 ? currentPath.slice(0, currentPath.length - 2) : [];
+        if (!config.prefill && promptMsg && promptMsg.role === 'user') {
+          const recallRoot = historySlice[0];
+          const recallOpening = recallRoot?.role === 'assistant' && recallRoot.parentId === null &&
+            usableNativeContextReply(latest, recallRoot) && boundCharacter ? recallRoot : undefined;
+          const recalled = recallNativeRelevantHistory(promptMsg.content, latest, historySlice, recallOpening);
+          if (recalled) {
+            reply.transientRecallBlock = recalled.blockText;
+            reply.message.recalledMemory = {
+              roundNumbers: recalled.roundNumbers,
+              spanTitles: recalled.spanTitles,
+              blockText: recalled.blockText,
+            };
+            this.paintLiveReplies();
           }
-          if (boundCharacter && promptMsg && promptMsg.role === 'user') {
-            const recentLines: string[] = [];
-            const startIdx = Math.max(0, historySlice.length - 6);
-            for (let i = startIdx; i < historySlice.length; i++) {
-              if (historySlice[i].content.trim().length > 0) {
-                recentLines.push(historySlice[i].content.trim().slice(0, 320));
-              }
-            }
-            const retrieval = retrieveLocalKnowledge(
-              promptMsg.content,
-              recentLines.join('\n'),
-              [],
-              boundCharacter,
-              2400,
-            );
-            config.system = buildCharacterSystemPrompt(
-              boundCharacter,
-              undefined,
-              retrieval.pinnedLore,
-              retrieval.pinnedMemories,
-              false,
-              retrieval.activeStateMemories,
-              promptMsg.content,
-              config.search === true,
-            );
-            const dynPrefix = buildDynamicCharacterKnowledgePrefix(retrieval);
-            if (dynPrefix.length > 0) {
-              this.studioActiveTurnPrefix.set(reply.message.id, dynPrefix);
-            }
+        }
+        if (boundCharacter && promptMsg && promptMsg.role === 'user') {
+          const recentLines: string[] = [];
+          for (const previous of this.completedStudioHistory(latest, historySlice, 3)) {
+            recentLines.push(previous.content.trim().slice(0, 320));
+          }
+          const retrieval = retrieveLocalKnowledge(
+            promptMsg.content,
+            recentLines.join('\n'),
+            characterChatLore(this.studioSnapshot, boundCharacter.id),
+            boundCharacter,
+            2400,
+          );
+          config.system = buildCharacterSystemPrompt(
+            boundCharacter,
+            undefined,
+            retrieval.pinnedLore,
+            retrieval.pinnedMemories,
+            false,
+            retrieval.activeStateMemories,
+            promptMsg.content,
+            config.search === true,
+          );
+          const dynPrefix = buildDynamicCharacterKnowledgePrefix(retrieval);
+          if (dynPrefix.length > 0) {
+            this.studioActiveTurnPrefix.set(reply.message.id, dynPrefix);
           }
         }
       }
-      if (!config.prefill && (config.accountToken || config.protocol === 'anthropic')) {
-        reply.message.latestReminder = createNativeLatestReminder(this.settings.locale, this.settings.location);
-        void this.save(context);
-      }
-      if (boundGroup && !config.prefill) {
+      if (boundGroup) {
         await this.runCreationDirectorTurn(context, config, this.session(session.id) ?? session, reply, boundGroup);
       } else {
         await this.requestReply(context, config, this.session(session.id) ?? session, reply);
+      }
+      if (!reply.stopped && reply.message.stopReason !== 'refusal') {
+        const reason = reply.message.stopReason;
+        if (reason === 'unknown' || reason === 'tool_use' || !reason) {
+          throw new Error(this.label('模型未正常结束回复，请重试', 'Model reply did not finish normally. Please retry.'));
+        }
+        if (reason !== 'max_tokens' && !reply.message.content.trim()) {
+          throw new Error(this.label('未收到有效回复正文，请重试', 'No reply text received. Please retry.'));
+        }
       }
     } catch (cause) {
       error = !reply.stopped;
       if (error && !reply.message.failure) {
         const status = cause instanceof NativeModelError ? cause.status : undefined;
+        const missingFile = cause instanceof NativeModelError && !cause.receivedContent &&
+          (cause.invalidFile || cause.modelFileUnsupported || cause.fileBlockRejected || cause.maxImagesLimit > 0);
         reply.message.failure = {
-          kind: cause instanceof NativeModelError && cause.kind === 'network' ? 'network' : 'response',
+          kind: missingFile ? 'upload' : cause instanceof NativeModelError && cause.kind === 'network' ? 'network' : 'response',
           detail: ((cause as Error).message || '').slice(0, 512),
           status: status && status >= 100 && status <= 599 ? status : undefined,
         };
       }
     } finally {
       this.studioActiveTurnPrefix.delete(reply.message.id);
+      if (reply.compactionBatch) {
+        const status = error ? 'failed' : reply.stopped ? 'stopped' : 'done';
+        void recordNativeFeedbackLog(context, 'info', 'context', 'Next request settled',
+          `batch=${reply.compactionBatch} status=${status} U=${reply.reportedInput ?? 'unknown'} expanded=unknown`);
+      }
       const failure = reply.message.failure;
+      if (error && failure?.status === 401 && config.accountToken) {
+        void this.disconnectDeepSeek(config.accountToken, reply.attachmentBinding, false);
+      }
+      if (error && (failure?.kind === 'upload' || failure?.kind === 'unsupported-image' ||
+        (failure?.status === 413 && !reply.message.content))) {
+        this.restoreFailedAttachmentDraft(reply);
+      }
       if (error && failure) {
         void recordNativeFeedbackLog(context, 'error', 'chat', 'Model request failed',
           failure.status === undefined ? failure.kind : `${failure.kind} (HTTP ${failure.status})`);
       }
       let settledMessage: NativeConversationMessage | undefined = undefined;
+      let restoredRetry = false;
       const current = this.session(session.id);
       if (current) {
-        const message = this.streamMessage(reply, error ? 'error' : reply.stopped ? 'stopped' : 'done');
-        settledMessage = message;
-        this.history = upsertConversation(this.history, updateConversationMessage(current, message));
+        // 普通与创作会话允许重试后命中 max_tokens 的正文保留下来继续续写；角色单聊仍回滚到旧的有效回复。
+        const rejectedRetry = reply.message.stopReason === 'refusal' || (characterSession && reply.message.stopReason === 'max_tokens') ||
+          !reply.message.content.trim();
+        if (reply.retrySnapshot && (error || reply.stopped || rejectedRetry)) {
+          const restored = reply.retrySnapshot;
+          restoredRetry = true;
+          settledMessage = restored;
+          this.history = upsertConversation(this.history, restoreConversationMessage(current, restored));
+          if (error) {
+            const newFailure = reply.message.failure;
+            const detail = newFailure ? describeNativeReplyFailure(newFailure, this.settings.locale).text : '';
+            this.toast(detail || this.label('重新生成失败，已恢复原回复。', 'Regeneration failed. Restored the previous reply.'));
+          }
+        } else {
+          const message = this.streamMessage(reply, error ? 'error' : reply.stopped ? 'stopped' : 'done');
+          settledMessage = message;
+          let updated = updateConversationMessage(current, message);
+          if (reply.retrySnapshot && updated.compactions?.some((span: NativeCompactionSpan): boolean =>
+            span.endMessageId === message.id && span.disabled !== true)) {
+            const now = Date.now();
+            const disabledSpans = updated.compactions.map((span: NativeCompactionSpan): NativeCompactionSpan => {
+              if (span.endMessageId !== message.id || span.disabled === true) return span;
+              const copy = copyCompactionSpan(span);
+              copy.disabled = true;
+              copy.updatedAt = now;
+              return copy;
+            });
+            updated = updateConversationCompactions(updated, disabledSpans, now);
+          }
+          this.history = upsertConversation(this.history, updated);
+        }
         if (!this.deletingSessions) {
           void this.save(context);
+        }
+      }
+      // FL-42：重试失败/中止/拒答并回滚旧正文时，移除本次重生成写入的任何记录并恢复旧调用快照；成功后旧记录已由新记录替代。
+      if (reply.invocationRetrySnapshot && restoredRetry) {
+        const messageId = reply.message.id;
+        const oldInvocations = JSON.parse(JSON.stringify(reply.invocationRetrySnapshot)) as CharacterInvocationRecord[];
+        const restoreInvocations = (snapshot: CharacterStudioSnapshot): CharacterStudioSnapshot => ({
+          version: snapshot.version, characters: snapshot.characters, creationGroups: snapshot.creationGroups,
+          worldbookEntries: snapshot.worldbookEntries, bindings: snapshot.bindings,
+          invocations: [
+            ...snapshot.invocations.filter((item: CharacterInvocationRecord): boolean =>
+              item.assistantMessageId !== messageId),
+            ...oldInvocations,
+          ],
+        });
+        if (this.studioSnapshot) {
+          this.studioSnapshot = restoreInvocations(this.studioSnapshot);
+          if (this.loaded && !this.studioReadError) void this.saveStudioSnapshot(restoreInvocations);
         }
       }
       this.replies = this.replies.filter((item: NativeReply): boolean => item.sessionId !== reply.sessionId);
       if (!this.replies.length) this.cancelStreamCheckpoint();
       this.syncReplyKeepAlive();
       this.queueBalanceRefresh(reply.attachmentBinding);
-      if (!error && !reply.stopped && boundCharacter && settledMessage && settledMessage.content.trim().length > 0) {
+      if (!restoredRetry && !error && !reply.stopped && boundCharacter && settledMessage?.stopReason === 'end_turn' &&
+        settledMessage.content.trim().length > 0 && reply.attachmentBinding === this.settings.attachmentBinding &&
+        nativeAutomaticMemoryEnabled(this.settings)) {
         void this.extractCharacterMemoriesFromSession(boundCharacter, session.id);
       }
-      if (!error && !reply.stopped && settledMessage && !this.settings.ttsMuted &&
+      if (!restoredRetry && !error && !reply.stopped && settledMessage && !this.settings.ttsMuted &&
         this.visible && this.history.activeId === session.id) {
         this.readMessage(settledMessage);
       }
@@ -5871,6 +6849,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 根据当前是否存在在途流式回复同步窗口屏幕常亮（`setWindowKeepScreenOn`）与后台短时挂起延迟锁（`requestSuspendDelay`）。
+   */
   private syncReplyKeepAlive(): void {
     const active = this.replies.length > 0;
     this.setReplyScreenKeepOn(active);
@@ -5881,6 +6862,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 校验当前输入框文本与草稿附件字节限制，按需创建新会话并提交首轮或追问消息启动流式回复。
+   */
   private sendDraft(): void {
     const text = this.draft.trim();
     if (!this.canSendDraft()) {
@@ -5889,8 +6873,18 @@ struct NativeChat {
     let session = this.session();
     if (!session) {
       session = createConversation();
-      if (this.settings.autoCompactEnabled) {
+      if (nativeAutomaticCompactionEnabled(this.settings)) {
         session.autoCompact = true;
+      }
+    }
+    const config = this.requestConfig();
+    for (const entry of this.draftFiles) {
+      const file = entry.item;
+      try {
+        validateNativeAttachmentBytes(file.name, file.isImage, file.size, config);
+      } catch (error) {
+        this.toast(file.name + ' · ' + this.attachmentValidationMessage(error as NativeAttachmentValidationError));
+        return;
       }
     }
     const thread = visibleMessages(session);
@@ -5902,33 +6896,37 @@ struct NativeChat {
   }
 
   private compactionRequestConfig(): NativeChatConfig {
-    // Always route context compaction to built-in free RankAI (thinking disabled) without consuming user API quota.
+    // Platform-paid credential is scoped to summarization, never to chat, uploads, memory extraction or billing.
     return {
-      baseUrl: RANKAI_BASE_URL,
-      model: RANKAI_MODEL,
-      apiKey: this.activeRankAISecret(),
-      protocol: 'openai',
-      thinking: false,
-      openAIIncludeThinking: true,
-      search: false,
-      accountToken: '',
+      baseUrl: RANKAI_BASE_URL, model: RANKAI_MODEL, apiKey: RANKAI_API_KEY,
+      protocol: 'openai', thinking: false, openAIIncludeThinking: true, search: false, accountToken: '',
     };
   }
 
+  /**
+   * 计算并按引用相等性缓存当前激活会话的上下文统计指标（总轮数、有效 Token 数、压力百分比及生效/已停用压缩段）。
+   */
   private activeContextStats(): NativeContextStats {
     const current = this.session();
     if (!current || current.unloaded || current.unreadable) {
       return emptyNativeContextStats();
     }
+    // 读取锚定预热代数，确保预热完成后的统计重算能驱动 ArkUI 状态刷新。
+    const anchorRevision = this.contextAnchorRevision;
     const path = this.messages();
+    const rootCandidate = path[0];
+    const characterOpening = rootCandidate?.role === 'assistant' && rootCandidate.parentId === null &&
+      usableNativeContextReply(current, rootCandidate) && this.bindingForSession(current.id)?.mode === 'character_chat' ?
+      rootCandidate : undefined;
     if (this.cachedContextStats &&
       current === this.cachedContextSession &&
       path === this.cachedContextPath &&
       current.compactions === this.cachedContextCompactions &&
-      current.autoCompact === this.cachedContextAutoCompact) {
+      current.autoCompact === this.cachedContextAutoCompact &&
+      anchorRevision >= 0) {
       return this.cachedContextStats;
     }
-    const computed = inspectNativeContextStats(current, path);
+    const computed = inspectNativeContextStats(current, path, characterOpening);
     this.cachedContextSession = current;
     this.cachedContextPath = path;
     this.cachedContextCompactions = current.compactions;
@@ -5937,25 +6935,57 @@ struct NativeChat {
     return computed;
   }
 
+  /**
+   * FL-29：为当前活跃分支的已压缩规则附件预热完整原文缓存（本地草稿箱/导入归档原件），
+   * 使冷启动后的上下文状态栏、手动压缩 `before` 统计与交接/投影都按同一批锚定 Token 计算。
+   */
+  private async primeActiveContextRuleDocs(): Promise<void> {
+    const current = this.session();
+    if (!current || current.unloaded || current.unreadable || this.signingOut || this.settings.signedOut) return;
+    const token = ++this.anchorPrimeToken;
+    const sessionId = current.id;
+    const binding = this.settings.attachmentBinding;
+    try {
+      await primeNativeCompactionRuleDocCache(current,
+        (file: NativeAttachment): Promise<NativeDocumentTextReadResult> => file.local ?
+          this.attachments.readTextForCompactionDetailed(this.host(), file, MAX_COMPACTION_DOC_SOURCE_CHARS) :
+          readImportedCompactionDocumentResult(this.host(), current, file, MAX_COMPACTION_DOC_SOURCE_CHARS),
+        undefined, [],
+        (file: NativeAttachment): Promise<string> => file.local ?
+          this.attachments.localAttachmentContentVersion(this.host(), file) :
+          importedAttachmentLiveVersion(this.host(), current, file));
+    } catch {
+      return;
+    }
+    if (token !== this.anchorPrimeToken || this.history.activeId !== sessionId ||
+      this.settings.attachmentBinding !== binding) return;
+    this.cachedContextStats = undefined;
+    this.cachedContextSession = undefined;
+    this.cachedContextPath = undefined;
+    this.contextAnchorRevision += 1;
+  }
+
   private currentSessionAutoCompact(): boolean {
+    if (nativeCompactionNeedsConsent(this.settings) && !nativeAutomaticCompactionEnabled(this.settings)) return false;
     const current = this.session();
     if (current) {
       return current.autoCompact === true;
     }
-    return this.settings.autoCompactEnabled;
+    return nativeAutomaticCompactionEnabled(this.settings);
   }
 
   private openContextSheet(): void {
     this.dismissComposerTooltip();
     this.getUIContext().getFocusController().clearFocus();
     this.contextSheetVisible = true;
+    void this.primeActiveContextRuleDocs();
   }
 
   private ensureActiveSessionForContextSettings(): NativeConversation {
     const existing = this.session();
     if (existing) return existing;
     const created = createConversation();
-    if (this.settings.autoCompactEnabled) {
+    if (nativeAutomaticCompactionEnabled(this.settings)) {
       created.autoCompact = true;
     }
     const emptyDraft = this.draft;
@@ -5969,6 +6999,9 @@ struct NativeChat {
     return created;
   }
 
+  /**
+   * 切换当前会话的自动上下文压缩开关；开启前检查渠道授权同意状态并弹出隐私与保留最近 8 轮原文说明确认框。
+   */
   private toggleActiveSessionAutoCompact(enabled: boolean): void {
     if (!enabled) {
       const current = this.session();
@@ -5981,77 +7014,203 @@ struct NativeChat {
       }
       return;
     }
+    if (nativeCompactionNeedsConsent(this.settings) && !nativeAutomaticCompactionEnabled(this.settings)) {
+      this.toast(this.label('请先在数据设置中允许当前渠道自动压缩', 'Allow this provider to auto-compact in Data settings first.'));
+      return;
+    }
+    const originalBinding = this.settings.attachmentBinding;
+    const originalSession = this.history.activeId;
     void this.getUIContext().getPromptAction().showDialog({
       title: this.label('开启自动上下文压缩？', 'Enable Auto Context Compaction?'),
       message: this.label(
-        '开启后，当对话超过 20 轮或 28k Tokens 时将自动把早期轮次提炼为阶段记忆（保留近期 8 轮完整原文）。原始聊天记录完整保存在本地，可随时一键恢复原文。',
-        'When enabled, turns beyond 20 rounds or 28k tokens are automatically summarized into memory blocks while keeping recent 8 turns verbatim. Local messages stay intact and restorable.'
+        '超过 20 轮或 28k Tokens 后，会将早期对话、摘要和附件文本发给 RankAI 压缩，费用由平台承担。保留近期 8 轮原文，本地记录可随时恢复。',
+        'After 20 rounds or 28k tokens, earlier turns, summaries and attachment text will go to RankAI. The platform pays for compaction. The last 8 rounds stay verbatim and originals remain local.'
       ),
       buttons: [
         { text: this.label('取消', 'Cancel'), color: '#61666B' },
         { text: this.label('确认开启', 'Enable'), color: '#2563EB' },
       ],
     }).then((res) => {
-      if (res.index !== 1) return;
+      if (res.index !== 1 || this.settings.attachmentBinding !== originalBinding ||
+        this.history.activeId !== originalSession) return;
       const target = this.ensureActiveSessionForContextSettings();
       this.history = upsertConversation(this.history, setConversationAutoCompact(target, true));
       void this.save();
     }).catch(() => {});
   }
 
-  private async runAutoCompactionBeforeSend(context: common.UIAbilityContext, sessionId: string): Promise<void> {
+  private async runAutoCompactionBeforeSend(context: common.UIAbilityContext, sessionId: string, reply: NativeReply): Promise<void> {
     const initial = this.session(sessionId);
     if (!initial || initial.unloaded || initial.unreadable || this.compactionRunners.has(sessionId)) return;
-    const targets = selectAutoNativeCompactionTargets(initial);
+    const autoPath = initial.messages ? visibleMessages(initial) : [];
+    const autoRoot = autoPath[0];
+    const autoOpening = autoRoot?.role === 'assistant' && autoRoot.parentId === null &&
+      usableNativeContextReply(initial, autoRoot) && this.bindingForSession?.(initial.id)?.mode === 'character_chat' ?
+      autoRoot : undefined;
+    const targets = selectAutoNativeCompactionTargets(initial, autoOpening);
     if (targets.length === 0) return;
+    await this.executeCompaction(context, initial, targets, false, reply);
+  }
+
+  private syncActiveCompactionProgress(): void {
+    const id = this.history.activeId ?? '';
+    this.activeCompactSessionId = this.compactionProgress.has(id) ? id : '';
+    this.activeCompactProgress = this.compactionProgress.get(id) ?? null;
+  }
+
+  private compactionFailureLabel(reason?: NativeCompactionFailure): string {
+    if (reason === 'rate_limit') return this.label('请求受限，请稍后继续', 'Rate limited. Resume later.');
+    if (reason === 'timeout') return this.label('请求超时，请稍后继续', 'Request timed out. Resume later.');
+    if (reason === 'service') return this.label('服务暂不可用，请稍后继续', 'Service unavailable. Resume later.');
+    if (reason === 'network') return this.label('网络连接失败，请稍后继续', 'Network unavailable. Resume later.');
+    if (reason === 'too_large') return this.label('本段输入过长', 'Block input too long');
+    if (reason === 'truncated') return this.label('摘要被截断', 'Truncated summary');
+    if (reason === 'incomplete') return this.label('模型未完整返回', 'Incomplete response');
+    if (reason === 'invalid') return this.label('摘要正文无效', 'Invalid summary');
+    if (reason === 'no_savings') return this.label('未节省上下文', 'No context savings');
+    if (reason === 'changed') return this.label('对话或记忆已变化', 'Chat or memory changed');
+    return this.label('整理请求失败', 'Compaction request failed');
+  }
+
+  /**
+   * 执行自动或手动上下文阶段压缩任务：使用平台承担费用的专用压缩路由，通过 `NativeCompactionCommitGuard` 校验会话一致性后逐段提交摘要并落盘，自动模式下即使压缩失败也不阻塞后续对话发送。
+   */
+  private async executeCompaction(context: common.UIAbilityContext, initial: NativeConversation,
+    targets: NativeCompactionTarget[], replaceRestored: boolean, reply?: NativeReply,
+    confirmedBinding?: string): Promise<void> {
+    const sessionId = initial.id;
+    const source = reply ? 'auto' : 'manual';
+    const binding = this.settings.attachmentBinding;
+    const permitted = (): boolean => !this.settings.signedOut && !this.signingOut &&
+      this.settings.attachmentBinding === binding && (!nativeCompactionNeedsConsent(this.settings) ||
+        nativeAutomaticCompactionEnabled(this.settings) || (!reply && !!binding && confirmedBinding === binding));
+    if (!permitted()) return;
+    const config = this.compactionRequestConfig();
+    if (!canRequestNativeModel(config)) {
+      if (!reply) this.requestAccessRequired();
+      return;
+    }
+    if (reply && reply.attachmentBinding !== binding) return;
+    const openingFor = (row: NativeConversation): NativeConversationMessage | undefined => {
+      const rowPath = row.messages ? visibleMessages(row) : [];
+      const rootCandidate = rowPath[0];
+      return rootCandidate?.role === 'assistant' && rootCandidate.parentId === null &&
+        usableNativeContextReply(row, rootCandidate) && this.bindingForSession?.(row.id)?.mode === 'character_chat' ?
+        rootCandidate : undefined;
+    };
+    // FL-29：压缩前先预热活跃规则原文锚定缓存，使 `before`/`after` 统计与净收益校验使用一致的锚定基线。
+    const primeTarget = this.session(sessionId) ?? initial;
+    await primeNativeCompactionRuleDocCache(primeTarget,
+      (file: NativeAttachment): Promise<NativeDocumentTextReadResult> => file.local ?
+        this.attachments.readTextForCompactionDetailed(context, file, MAX_COMPACTION_DOC_SOURCE_CHARS) :
+        readImportedCompactionDocumentResult(context, primeTarget, file, MAX_COMPACTION_DOC_SOURCE_CHARS),
+      undefined, [],
+      (file: NativeAttachment): Promise<string> => file.local ?
+        this.attachments.localAttachmentContentVersion(context, file) :
+        importedAttachmentLiveVersion(context, primeTarget, file));
+    if (!permitted()) return;
     const runner = new NativeCompactionRunner();
+    const guard = new NativeCompactionCommitGuard(initial);
+    const current = (): boolean => {
+      const latest = this.session(sessionId);
+      return !!latest && !this.deletingSessionIds.has(sessionId) && !reply?.stopped &&
+        permitted() &&
+        this.compactionRunners.get(sessionId) === runner && guard.matches(latest);
+    };
+    if (reply) reply.autoCompaction = runner;
     this.compactionRunners.set(sessionId, runner);
-    this.activeCompactSessionId = sessionId;
-    this.activeCompactProgress = { done: 0, total: targets.length };
+    const batch = util.generateRandomUUID(true).slice(0, 12);
+    const before = inspectNativeContextStats(initial, undefined, openingFor(initial));
+    void recordNativeFeedbackLog(context, 'info', 'context', 'Compaction started',
+      `batch=${batch} mode=${source} blocks=${targets.length} ${nativeContextDiagnostics(before)}`);
+    let outcome: NativeCompactionOutcome = {
+      status: 'failed', succeeded: 0, failed: 0, skipped: 0, uncovered: [], total: targets.length,
+    };
     try {
-      await runner.runTargets(
-        this.compactionRequestConfig(),
-        targets,
-        'auto',
-        (span: NativeCompactionSpan): void => {
-          const cur = this.session(sessionId);
-          if (!cur) return;
-          const nextSpans = upsertNativeCompactionSpan(span, cur.compactions, false);
-          this.history = upsertConversation(this.history, updateConversationCompactions(cur, nextSpans));
+      outcome = await runner.runTargets(
+        config, targets, source,
+        (span: NativeCompactionSpan, target: NativeCompactionTarget): boolean => {
+          const latest = this.session(sessionId);
+          if (!latest || !current()) return false;
+          const next = guard.commit(latest, span, target, replaceRestored);
+          if (!next) return false;
+          this.history = upsertConversation(this.history, next);
           void this.save(context);
+          return true;
         },
         (progress: NativeCompactionProgress): void => {
-          if (this.activeCompactSessionId === sessionId) {
-            this.activeCompactProgress = { done: progress.done, total: progress.total };
-          }
+          this.compactionProgress.set(sessionId, progress);
+          this.syncActiveCompactionProgress();
         },
         (beforeRoundIndex: number): NativeCompactionSpan[] =>
-          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex, false),
-        (file: NativeAttachment): Promise<string | null> =>
-          this.attachments.readTextForCompaction(context, file)
+          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex),
+        (file: NativeAttachment): Promise<NativeDocumentTextReadResult> => file.local ?
+          this.attachments.readTextForCompactionDetailed(context, file, MAX_COMPACTION_DOC_SOURCE_CHARS) :
+          readImportedCompactionDocumentResult(context, initial, file, MAX_COMPACTION_DOC_SOURCE_CHARS),
+        (block: NativeCompactionBlockResult): void => {
+          void recordNativeFeedbackLog(context, 'info', 'context', 'Compaction block',
+            `batch=${batch} rounds=${block.start}-${block.end} status=${block.result} original=${block.original}` +
+            ` summary=${block.summary} saved=${block.result === 'accepted' ? block.original - block.summary : 0}`);
+        },
+        current
       );
     } catch {
-      // Auto-compaction failure never blocks sending the user's message.
+      // An unsuccessful automatic batch must not block the pending user request.
+      outcome.failureReason = 'failed';
     } finally {
+      if (reply) reply.autoCompaction = undefined;
       this.compactionRunners.delete(sessionId);
-      if (this.activeCompactSessionId === sessionId) {
-        this.activeCompactSessionId = '';
-        this.activeCompactProgress = null;
+      this.compactionProgress.delete(sessionId);
+      this.syncActiveCompactionProgress();
+      const latest = this.session(sessionId);
+      const after = inspectNativeContextStats(latest, undefined, latest ? openingFor(latest) : undefined);
+      const retained = outcome.total - outcome.succeeded;
+      void recordNativeFeedbackLog(context, 'info', 'context', 'Compaction settled',
+        `batch=${batch} status=${outcome.status} accepted=${outcome.succeeded} retained=${retained}` +
+        ` failed=${outcome.failed} skipped=${outcome.skipped}` +
+        ` delta=${before.estimatedProjectedTokens - after.estimatedProjectedTokens} ${nativeContextDiagnostics(after)}`);
+      if (latest && !this.deletingSessionIds.has(sessionId) && (!runner.isAborted() || outcome.succeeded > 0)) {
+        this.nextCompactionBatch.set(sessionId, batch);
       }
+    }
+    if (this.history.activeId !== sessionId || reply?.stopped || outcome.status === 'aborted') return;
+    if (outcome.status === 'success') {
+      if (!reply) this.toast(this.label(`已整理 ${outcome.succeeded} 段阶段记忆`, `Compacted ${outcome.succeeded} memory blocks`));
+    } else {
+      const retained = outcome.total - outcome.succeeded;
+      const reason = this.compactionFailureLabel(outcome.failureReason);
+      const ranges = nativeUncoveredRoundRanges(outcome.uncovered);
+      const detail = !ranges ? '' : this.label(
+        `（失败 ${outcome.failed}，未处理 ${outcome.skipped}，第 ${ranges} 轮）`,
+        ` (${outcome.failed} failed, ${outcome.skipped} skipped, rounds ${ranges})`);
+      this.toast(this.label(`已整理 ${outcome.succeeded} 段，${retained} 段保留原文${detail} · ${reason}`,
+        `Compacted ${outcome.succeeded}, kept ${retained} verbatim${detail} · ${reason}`));
     }
   }
 
+  /**
+   * 触发当前会话的手动阶段记忆整理；若存在先前已恢复原文的旧压缩段，提示用户确认仅替换被新摘要完整覆盖的旧备份。
+   */
   private startManualCompaction(): void {
     const current = this.session();
     if (!current || current.unloaded || current.unreadable || this.compactionRunners.has(current.id)) return;
-    const stats = inspectNativeContextStats(current);
+    if (this.reply(current.id)) {
+      this.toast(this.label('请等待本轮回复结束后再压缩', 'Wait for the current reply before compacting.'));
+      return;
+    }
+    const manualPath = this.messages ? this.messages() : (current.messages ? visibleMessages(current) : []);
+    const manualRoot = manualPath[0];
+    const manualOpening = manualRoot?.role === 'assistant' && manualRoot.parentId === null &&
+      usableNativeContextReply(current, manualRoot) && this.bindingForSession?.(current.id)?.mode === 'character_chat' ?
+      manualRoot : undefined;
+    const stats = inspectNativeContextStats(current, undefined, manualOpening);
     if (!stats.canManualCompact) return;
     if (stats.disabledCompactions.length > 0) {
       void this.getUIContext().getPromptAction().showDialog({
         title: this.label('重新压缩已恢复的对话？', 'Re-compact Restored Rounds?'),
         message: this.label(
-          `当前有 ${stats.disabledCompactions.length} 段已恢复原文的旧记忆，重新整理将生成最新阶段记忆并覆盖旧备份。`,
-          `${stats.disabledCompactions.length} previously restored memory blocks will be replaced by fresh summaries.`
+          `当前有 ${stats.disabledCompactions.length} 段已恢复原文的旧记忆，仅替换新摘要成功覆盖的完整备份，其余保留。`,
+          `${stats.disabledCompactions.length} restored blocks. Only backups fully covered by accepted summaries will be replaced.`
         ),
         buttons: [
           { text: this.label('取消', 'Cancel'), color: '#61666B' },
@@ -6069,54 +7228,32 @@ struct NativeChat {
 
   private async executeManualCompaction(sessionId: string, purgeDisabled: boolean): Promise<void> {
     const current = this.session(sessionId);
-    if (!current || this.compactionRunners.has(sessionId)) return;
-    const targets: NativeCompactionTarget[] = selectBatchNativeCompactionTargets(current);
-    if (targets.length === 0) return;
-    const runner = new NativeCompactionRunner();
-    this.compactionRunners.set(sessionId, runner);
-    this.activeCompactSessionId = sessionId;
-    this.activeCompactProgress = { done: 0, total: targets.length };
-    let firstSpan = true;
-    try {
-      const outcome: NativeCompactionOutcome = await runner.runTargets(
-        this.compactionRequestConfig(),
-        targets,
-        'manual',
-        (span: NativeCompactionSpan): void => {
-          const latest = this.session(sessionId);
-          if (!latest) return;
-          const nextSpans = upsertNativeCompactionSpan(span, latest.compactions, purgeDisabled && firstSpan);
-          firstSpan = false;
-          this.history = upsertConversation(this.history, updateConversationCompactions(latest, nextSpans));
-          void this.save();
-        },
-        (progress: NativeCompactionProgress): void => {
-          if (this.activeCompactSessionId === sessionId) {
-            this.activeCompactProgress = { done: progress.done, total: progress.total };
-          }
-        },
-        (beforeRoundIndex: number): NativeCompactionSpan[] =>
-          resolveNativeRecentPreviousSummaries(this.session(sessionId), beforeRoundIndex, purgeDisabled && firstSpan),
-        (file: NativeAttachment): Promise<string | null> =>
-          this.attachments.readTextForCompaction(this.host(), file)
-      );
-      if (outcome.status === 'success') {
-        this.toast(this.label(`已整理 ${outcome.succeeded} 段阶段记忆`, `Compacted ${outcome.succeeded} memory blocks`));
-      } else if (outcome.status === 'partial') {
-        this.toast(this.label(
-          `已完成 ${outcome.succeeded} 段记忆，${outcome.failed} 段失败`,
-          `Compacted ${outcome.succeeded} blocks (${outcome.failed} failed)`
-        ));
-      } else if (outcome.status === 'failed') {
-        this.toast(outcome.errorMessage || this.label('压缩记忆失败，请稍后重试', 'Compaction failed. Please retry.'));
-      }
-    } finally {
-      this.compactionRunners.delete(sessionId);
-      if (this.activeCompactSessionId === sessionId) {
-        this.activeCompactSessionId = '';
-        this.activeCompactProgress = null;
-      }
+    if (!current || current.unloaded || current.unreadable || this.history.activeId !== sessionId ||
+      this.reply(sessionId) || this.compactionRunners.has(sessionId)) return;
+    const binding = this.settings.attachmentBinding;
+    if (nativeCompactionNeedsConsent(this.settings) && !nativeAutomaticCompactionEnabled(this.settings)) {
+      const choice = await this.getUIContext().getPromptAction().showDialog({
+        title: this.label('把本次压缩内容发给 RankAI？', 'Send this content to RankAI?'),
+        message: this.label(
+          '压缩会把这次选中的对话、相关摘要和可读取的附件文本发送给 RankAI。费用由平台承担，不使用你的 API Key。本次确认不会开启自动压缩。',
+          'RankAI will receive the selected turns, related summaries and readable attachment text. The platform pays. Your API key is not used, and automatic compaction stays off.'
+        ),
+        buttons: [
+          { text: this.label('取消', 'Cancel'), color: '#61666B' },
+          { text: this.label('仅本次允许', 'Allow once'), color: '#2563EB' },
+        ],
+      }).catch(() => undefined);
+      if (choice?.index !== 1 || this.settings.attachmentBinding !== binding || this.history.activeId !== sessionId ||
+        this.reply(sessionId) || this.compactionRunners.has(sessionId) || this.session(sessionId) !== current) return;
     }
+    const batchPath = this.messages ? this.messages() : (current.messages ? visibleMessages(current) : []);
+    const batchRoot = batchPath[0];
+    const batchOpening = batchRoot?.role === 'assistant' && batchRoot.parentId === null &&
+      usableNativeContextReply(current, batchRoot) && this.bindingForSession?.(current.id)?.mode === 'character_chat' ?
+      batchRoot : undefined;
+    const targets: NativeCompactionTarget[] = selectBatchNativeCompactionTargets(current, batchOpening);
+    if (targets.length === 0) return;
+    await this.executeCompaction(this.host(), current, targets, purgeDisabled, undefined, binding);
   }
 
   private stopActiveCompaction(): void {
@@ -6131,7 +7268,12 @@ struct NativeChat {
 
   private copySessionHandoff(): void {
     const current = this.session();
-    const text = buildNativeSessionHandoffText(current);
+    const handoffPath = current && current.messages ? visibleMessages(current) : [];
+    const handoffRoot = handoffPath[0];
+    const handoffOpening = current && handoffRoot?.role === 'assistant' && handoffRoot.parentId === null &&
+      usableNativeContextReply(current, handoffRoot) && this.bindingForSession?.(current.id)?.mode === 'character_chat' ?
+      handoffRoot : undefined;
+    const text = buildNativeSessionHandoffText(current, handoffOpening);
     if (!text) return;
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
@@ -6144,7 +7286,12 @@ struct NativeChat {
 
   private startSessionHandoffNewChat(): void {
     const current = this.session();
-    const text = buildNativeSessionHandoffText(current);
+    const handoffPath = current && current.messages ? visibleMessages(current) : [];
+    const handoffRoot = handoffPath[0];
+    const handoffOpening = current && handoffRoot?.role === 'assistant' && handoffRoot.parentId === null &&
+      usableNativeContextReply(current, handoffRoot) && this.bindingForSession?.(current.id)?.mode === 'character_chat' ?
+      handoffRoot : undefined;
+    const text = buildNativeSessionHandoffText(current, handoffOpening);
     if (!text) return;
     this.contextSheetVisible = false;
     this.activate(null);
@@ -6189,7 +7336,8 @@ struct NativeChat {
 
   private updateActiveCompactionSpan(spanId: string, summary: string): void {
     const current = this.session();
-    if (!current) return;
+    if (!current || this.reply(current.id) || this.activeCompactSessionId === current.id ||
+      this.compactionRunners.has(current.id)) return;
     const res = updateNativeCompactionSummary(spanId, summary, current.compactions);
     if (res.count > 0) {
       this.history = upsertConversation(this.history, updateConversationCompactions(current, res.spans));
@@ -6222,39 +7370,68 @@ struct NativeChat {
 
   private totalActiveCompactionCount(): number {
     let total = 0;
-    for (const s of this.history.sessions) {
-      for (const span of s.compactions ?? []) {
-        if (span.disabled !== true) total += 1;
+    const checked = this.clearedMemoryCatalog > 0 &&
+      this.storage.searchCatalog(this.host())?.generation === this.clearedMemoryCatalog;
+    for (const session of this.history.sessions) {
+      if (session.unreadable || (session.unloaded && !checked)) return -1;
+      for (const span of session.compactions ?? []) {
+        if (span.disabled !== true) total++;
       }
     }
     return total;
   }
 
+  /**
+   * 全局停用本地所有会话中已生效的上下文压缩记忆段（恢复原始逐轮对话上下文），通过存储层回调同时覆盖内存已加载与磁盘冷卸载会话。
+   */
   private async disableAllCompactionsGlobally(): Promise<void> {
-    if (this.backupBusy) return;
+    if (!this.canModifyHistory()) return;
     this.backupBusy = true;
+    const previous = this.history;
+    let disabledTotal = 0;
+    const disableMemory = (session: NativeConversation): NativeConversation => {
+      if (!session.compactions?.length) return session;
+      const result = disableAllNativeCompactionSpans(session.compactions);
+      if (!result.count) return session;
+      disabledTotal += result.count;
+      return updateConversationCompactions(session, result.spans);
+    };
     try {
-      await this.loadHistoryBodies();
-      let disabledTotal = 0;
-      const updatedSessions: NativeConversation[] = this.history.sessions.map(
-        (s: NativeConversation): NativeConversation => {
-          if (!s.compactions || s.compactions.length === 0) return s;
-          const res = disableAllNativeCompactionSpans(s.compactions);
-          if (res.count > 0) {
-            disabledTotal += res.count;
-            return updateConversationCompactions(s, res.spans);
-          }
-          return s;
-        }
-      );
-      if (disabledTotal > 0) {
-        this.history = { sessions: updatedSessions, activeId: this.history.activeId };
-        await this.save();
-        this.toast(this.label(`已停用 ${disabledTotal} 段压缩记忆`, `Restored ${disabledTotal} memory blocks`));
+      const sessions = previous.sessions.map<NativeConversation>(disableMemory);
+      const next: NativeConversationState = { sessions, activeId: previous.activeId };
+      const saved = this.historyWithPartialReplies(next);
+      let pendingSync = false;
+      try {
+        await this.storage.saveConversations(this.host(), saved, undefined, {
+          checkCurrent: (): boolean => this.history === previous,
+          disableMemory,
+        });
+      } catch (error) {
+        if (!(error instanceof NativeHistoryPublishedError)) throw error as Error;
+        pendingSync = true;
       }
+      if (this.history === previous) {
+        this.clearedMemoryCatalog = pendingSync ? 0 : (this.storage.searchCatalog(this.host())?.generation ?? 0);
+        this.history = next;
+      }
+      if (pendingSync) {
+        this.historyFailedSaveSequence = ++this.historySaveSequence;
+        this.historySaveError = true;
+        this.scheduleHistorySaveRetry();
+        this.toast(this.label('记忆已更新，写盘待确认。', 'Memory was updated. Saving is pending.'));
+      } else if (disabledTotal > 0) {
+        this.conversationCache.confirm(saved.sessions);
+        this.toast(this.label(`已停用 ${disabledTotal} 段压缩记忆`, `Restored ${disabledTotal} memory blocks`));
+      } else {
+        this.toast(this.label('当前没有生效的压缩记忆', 'No active memory blocks.'));
+      }
+    } catch {
+      this.toast(this.label('无法完整检查或保存会话，未停用压缩记忆。请重试。',
+        'Could not verify or save all chats. Memory was left unchanged. Retry the operation.'));
     } finally {
       this.backupBusy = false;
       this.trimConversationCache();
+      this.scheduleSearchIndexBackfill();
     }
   }
 
@@ -6262,16 +7439,21 @@ struct NativeChat {
     const current = this.session();
     const spans = current?.compactions;
     if (!current || !spans || spans.length === 0) return undefined;
-    if (current !== this.cachedCompactionEndSession || spans !== this.cachedCompactionEndSpans) {
+    const path = this.messages();
+    if (current !== this.cachedCompactionEndSession || spans !== this.cachedCompactionEndSpans ||
+      path !== this.cachedCompactionEndPath) {
       this.cachedCompactionEndMap.clear();
-      for (let i = 0; i < spans.length; i++) {
-        const span = spans[i];
-        if (span.disabled !== true && !this.cachedCompactionEndMap.has(span.endMessageId)) {
-          this.cachedCompactionEndMap.set(span.endMessageId, span);
-        }
+      // FL-08：压缩卡片必须按当前活跃分支解析出生效跨度（去重、已停用与隐藏分支跨度均不渲染），
+      // 与上下文投影/统计使用同一套 resolveActiveNativeCompactions 结果，避免切分支后出现幽灵或重叠卡片。
+      const rounds = extractNativeContextRounds(current, path);
+      const resolved = resolveActiveNativeCompactions(rounds, spans);
+      for (let i = 0; i < resolved.length; i++) {
+        const endId = rounds[resolved[i].endRoundIndex]?.reply.id ?? resolved[i].span.endMessageId;
+        this.cachedCompactionEndMap.set(endId, resolved[i].span);
       }
       this.cachedCompactionEndSession = current;
       this.cachedCompactionEndSpans = spans;
+      this.cachedCompactionEndPath = path;
     }
     return this.cachedCompactionEndMap.get(messageId);
   }
@@ -6281,12 +7463,17 @@ struct NativeChat {
     const session = this.session();
     const hasServerTools = !!message.readLinks?.length ||
       message.toolTimeline?.steps.some((step: NativeToolTimelineStep): boolean => step.type !== 'thinking' && step.type !== 'text');
+    // A synthesis depends on private per-character calls that are not part of the visible branch.
+    if (this.activeBinding()?.mode === 'creation_session' && message.creationStage !== 'director') return false;
     return !!session && path[path.length - 1]?.id === message.id && path[path.length - 2]?.role === 'user' &&
       message.canPrefill === true && message.stopReason !== 'refusal' && message.stopReason !== 'tool_use' &&
       !hasServerTools && nativeArchivedReplyTemplate(session, message.id) === undefined &&
       (message.status === 'stopped' || (message.status === 'done' && message.stopReason === 'max_tokens'));
   }
 
+  /**
+   * 对因用户主动停止或达到 `max_tokens` 而截断的末尾助手回复发起无缝原地续写（携带已有正文、思考链、`thinkingSignature` 与 `prefillBlocks`）。
+   */
   private continueReply(message: NativeConversationMessage): void {
     const session = this.session();
     if (!session || !this.canModifyHistory() || this.reply(session.id) || !this.canContinue(message)) {
@@ -6294,8 +7481,17 @@ struct NativeChat {
     }
     const config = this.requestConfig();
     config.model = config.model || message.model || 'deepseek-flash';
+    if (!canRequestNativeModel(config)) {
+      this.requestAccessRequired();
+      return;
+    }
     config.thinking = message.thinking ?? config.thinking;
     config.search = message.search ?? config.search;
+    // FL-32：角色单聊续写保持局部关闭思考（含历史遗留 thinking=true 的旧消息），避免重开长时静默推理。
+    if (this.bindingForSession?.(session.id)?.mode === 'character_chat') {
+      config.thinking = false;
+      if (config.model.trim().toLowerCase() === 'deepseek-reasoner') config.model = 'deepseek-chat';
+    }
     config.requestTitle = !session.title;
     config.prefill = {
       text: message.content, reasoning: message.reasoning, thinkingSignature: message.thinkingSignature ?? '',
@@ -6312,6 +7508,12 @@ struct NativeChat {
       attachmentBinding: this.settings.attachmentBinding,
     };
     const pending = this.streamMessage(reply, 'pending');
+    pending.model = config.accountToken ? 'deepseek-flash' : config.model;
+    const source = resolveNativeBillingSource(this.settings, this.isUsingRankAIFree(), !!config.accountToken,
+      this.rcSession ? currentRankChordSession(this.rcSession)?.dailyQuotaMode : undefined);
+    // Usage totals include all calls. A single tariff cannot describe a cross-provider continuation.
+    pending.billingSource = message.usage && (message.model !== pending.model || message.billingSource !== source) ?
+      'mixed' : source;
     pending.stopReason = undefined;
     pending.failure = undefined;
     const next = updateConversationMessage(session, pending, Date.now());
@@ -6360,11 +7562,11 @@ struct NativeChat {
     const failed = this.failedUploadReply(prompt.id);
     if (!session || !failed || !this.canRetryMessageUpload(prompt, file)) return;
     const config = this.requestConfig();
-    if (!config.accountToken && (config.protocol !== 'anthropic' || !config.baseUrl || !config.apiKey)) {
-      this.openSettings('account');
+    config.model = config.model || failed.model || 'deepseek-flash';
+    if (!canRequestNativeModel(config)) {
+      this.requestAccessRequired();
       return;
     }
-    config.model = config.model || failed.model || 'deepseek-flash';
     config.thinking = failed.thinking ?? config.thinking;
     config.search = failed.search ?? config.search;
     config.requestTitle = !session.title;
@@ -6382,37 +7584,112 @@ struct NativeChat {
     return userTurns > 0 ? userTurns : 1;
   }
 
-  private performRetry(message: NativeConversationMessage): void {
+  private characterOpeningReply(message: NativeConversationMessage): boolean {
     const session = this.session();
-    if (session && this.startReply(session, message.parentId)) {
-      this.stopReadAloud();
-    }
+    return !!session && message.role === 'assistant' && message.parentId === null &&
+      this.bindingForSession(session.id)?.mode === 'character_chat';
   }
 
-  private retry(message: NativeConversationMessage): void {
+  private performRetry(message: NativeConversationMessage): void {
     const session = this.session();
-    if (!session) return;
-    const followingRounds = this.countFollowingRoundsAfter(message.id);
-    if (followingRounds <= 0) {
-      this.performRetry(message);
-      return;
+    const path = this.messages();
+    if (!session || this.characterOpeningReply(message) || path.length === 0 || path[path.length - 1].id !== message.id) return;
+    if (this.replaceReply(session, message)) this.stopReadAloud();
+  }
+
+  /** 原位重生成只适用于当前可见路径最后一条助手回复，避免误用末尾轮次上下文覆盖中间历史。 */
+  private canInPlaceRetry(message: NativeConversationMessage): boolean {
+    const path = this.messages();
+    return path.length > 0 && path[path.length - 1].id === message.id;
+  }
+
+  /**
+   * 重新生成指定助手回复：角色开场白不可重生成。其余回复在原消息上替换，不把旧回复藏进没有切换器的分支。
+   */
+  private retry(message: NativeConversationMessage): void {
+    if (this.characterOpeningReply(message)) return;
+    this.performRetry(message);
+  }
+
+  private replaceReply(session: NativeConversation, previous: NativeConversationMessage): boolean {
+    const currentPath = this.messages();
+    if (currentPath.length === 0 || currentPath[currentPath.length - 1].id !== previous.id) return false;
+    if (!this.loaded || session.unloaded || session.unreadable || !this.canModifyHistory() || this.reply(session.id) ||
+      previous.role !== 'assistant' || this.characterOpeningReply(previous)) {
+      return false;
     }
-    const targetSessionId = session.id;
-    void this.getUIContext().getPromptAction().showDialog({
-      title: this.label('重新生成该历史回复？', 'Regenerate earlier reply?'),
-      message: this.label(
-        `该条回复下方还有 ${followingRounds} 轮后续对话。重新生成将创建新分支并暂时折叠后续内容（原剧情不会丢失，随时可点击消息下方的「< 1/2 >」切回原分支）。`,
-        `There are ${followingRounds} later turn(s) below this reply. Regenerating creates a new branch and temporarily hides later turns (nothing is lost — tap "< 1/2 >" below the message anytime to switch back).`
-      ),
-      buttons: [
-        { text: this.label('取消', 'Cancel'), color: '#61666B' },
-        { text: this.label('继续重新生成', 'Regenerate'), color: '#2563EB' },
-      ],
-    }).then((res) => {
-      if (res.index !== 1) return;
-      if (this.session()?.id !== targetSessionId) return;
-      this.performRetry(message);
-    }).catch(() => {});
+    const config = this.requestConfig();
+    if (!canRequestNativeModel(config)) {
+      this.requestAccessRequired();
+      return false;
+    }
+    // FL-32：角色单聊原地重试同样局部关闭思考并降级 reasoner。
+    if (this.bindingForSession?.(session.id)?.mode === 'character_chat') {
+      config.thinking = false;
+      if (config.model.trim().toLowerCase() === 'deepseek-reasoner') config.model = 'deepseek-chat';
+    }
+    const message = createConversationMessage('assistant', '', '', previous.createdAt, 'pending',
+      config.accountToken ? 'deepseek-flash' : config.model);
+    message.id = previous.id;
+    message.parentId = previous.parentId;
+    message.billingSource = resolveNativeBillingSource(this.settings, this.isUsingRankAIFree(), !!config.accountToken,
+      this.rcSession ? currentRankChordSession(this.rcSession)?.dailyQuotaMode : undefined);
+    message.thinking = config.thinking;
+    message.search = config.search;
+    message.canPrefill = true;
+    message.sources = [];
+    message.citations = [];
+    message.toolTimeline = undefined;
+    message.readLinks = [];
+    message.stopReason = '';
+    message.failure = undefined;
+    message.prefillBlocks = undefined;
+    message.thinkingSignature = '';
+    config.requestTitle = false;
+    const next = updateConversationMessage(session, message, Date.now());
+    const reply: NativeReply = {
+      sessionId: next.id, message, client: new NativeChatClient(), stopped: false, uploadingIds: [],
+      attachmentBinding: this.settings.attachmentBinding,
+    };
+    // 只对真正可用的已完成旧回复拍快照；旧消息本身是错误/空回复时保留重试后的新错误，避免回滚覆盖排障信息。
+    if (usableNativeReplyText(previous)) {
+      reply.retrySnapshot = JSON.parse(JSON.stringify(previous)) as NativeConversationMessage;
+      reply.retryUpdatedAt = session.updatedAt;
+    }
+    // FL-42：群像导演原地重生成会复用旧 `message.id`；必须在新生成开始前移走该消息名下的旧角色调用记录，
+    // 否则每次重生成都会叠加幽灵子角色卡片并把废弃与新生发言一起注入后续轮次。旧记录先快照在 reply 上，失败回滚时恢复。
+    const previousInvocations = this.studioSnapshot ?
+      this.studioSnapshot.invocations.filter((item: CharacterInvocationRecord): boolean =>
+        item.assistantMessageId === previous.id) : [];
+    if (reply.retrySnapshot !== undefined) {
+      reply.invocationRetrySnapshot = JSON.parse(JSON.stringify(previousInvocations)) as CharacterInvocationRecord[];
+    }
+    if (previousInvocations.length > 0) {
+      const snapshot = this.studioSnapshot;
+      this.studioSnapshot = {
+        version: snapshot.version, characters: snapshot.characters, creationGroups: snapshot.creationGroups,
+        worldbookEntries: snapshot.worldbookEntries, bindings: snapshot.bindings,
+        invocations: snapshot.invocations.filter((item: CharacterInvocationRecord): boolean =>
+          item.assistantMessageId !== previous.id),
+      };
+      if (this.loaded && !this.studioReadError) {
+        void this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot => ({
+          version: current.version, characters: current.characters, creationGroups: current.creationGroups,
+          worldbookEntries: current.worldbookEntries, bindings: current.bindings,
+          invocations: current.invocations.filter((item: CharacterInvocationRecord): boolean =>
+            item.assistantMessageId !== previous.id),
+        }));
+      }
+    }
+    this.replies = [...this.replies, reply];
+    this.syncReplyKeepAlive();
+    this.history = upsertConversation(this.history, next, true);
+    this.status = '';
+    this.compactToolsOpen = false;
+    if (!this.wide()) this.getUIContext().getFocusController().clearFocus();
+    this.jumpToNewestMessages();
+    reply.completion = this.receive(this.host(), config, next, reply);
+    return true;
   }
 
   private openMessageEditor(message: NativeConversationMessage): void {
@@ -6481,6 +7758,9 @@ struct NativeChat {
     return true;
   }
 
+  /**
+   * 提交已编辑的历史用户消息：继承原消息附件列表并在原 `parentId` 下派生新的问答分支，保留原消息分支可随时切回。
+   */
   private edit(message: NativeConversationMessage): void {
     const session = this.session();
     if (session && this.canSendMessageEdit(message)) {
@@ -6507,6 +7787,9 @@ struct NativeChat {
     return this.canModifyHistory() && !this.reply();
   }
 
+  /**
+   * 在同一父节点下的兄弟消息分支（`< 1 / N >`）间切换，并通过 `NativeBranchScrollAnchor` 锁定分支切换控件的屏幕纵向坐标以防止消息高度差异导致视口跳变。
+   */
   private changeVersion(message: NativeConversationMessage, offset: number): void {
     if (!this.canChangeVersion()) return;
     const session = this.session();
@@ -6523,6 +7806,8 @@ struct NativeChat {
       this.closeMessageEditor();
       this.followLatest = false;
       this.closeSources();
+      // FL-50：切换兄弟分支后原分支已被隐藏，必须停止当前 TTS 朗读，否则隐藏分支音频继续播放且 UI 失去停止入口。
+      this.stopReadAloud();
       this.history = upsertConversation(this.history, selectMessageVersion(session, sibling.id));
       if (keepPosition && pathIndex >= this.messageRange.start && pathIndex < this.messageRange.end) {
         const targetIndex = pathIndex - this.messageRange.start + Number(this.earlierCount > 0);
@@ -6580,6 +7865,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 校验麦克风权限并启动按住说话语音识别会话（`HarmonySpeechRecognition`）；若尚未授权则引导请求权限供下次长按使用。
+   */
   private startHoldRecognition(): boolean {
     if (this.recognitionId || !this.canModifyHistory() || this.reply() || !this.authenticated()) {
       return false;
@@ -6601,6 +7889,8 @@ struct NativeChat {
     this.composerFocused = false;
     this.getUIContext().getFocusController().clearFocus();
     void inputMethod.getController().stopInputSession().catch((): void => {});
+    // FL-24：长按说话前必须先停止 TTS 朗读，避免把扬声器中的朗读声录进麦克风或引发音频焦点抢占。
+    this.stopReadAloud();
     this.holdVoiceMode = true;
     this.holdVoiceCanceling = false;
     this.recognitionId = util.generateRandomUUID(true);
@@ -6635,6 +7925,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 处理未聚焦空白输入框的长按直接说话手势：按住满 210ms 触发录音，上滑超过 62vp 切换为松手取消状态。
+   */
   private handleComposerFieldHoldTouch(event: TouchEvent, inline: boolean): void {
     if (inline || this.wide() || !event.touches || event.touches.length === 0) {
       return;
@@ -6674,6 +7967,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 处理语音按钮触摸手势：轻点收起键盘切换至“按住说话”长条模式，长按满 185ms 直接进入按住录音模式并支持上滑取消。
+   */
   private handleVoiceButtonTouch(event: TouchEvent): void {
     if (!event.touches || event.touches.length === 0) {
       return;
@@ -6732,6 +8028,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 处理“按住说话”专属长条的按下即录、上滑取消与松手提交识别手势。
+   */
   private handleHoldBarTouch(event: TouchEvent): void {
     if (this.reply() || !event.touches || event.touches.length === 0) {
       return;
@@ -6784,6 +8083,9 @@ struct NativeChat {
     this.voiceLevel = 0;
   }
 
+  /**
+   * 立即中止并清理所有正在进行的语音识别录制计时与 TTS 语音朗读状态。
+   */
   private stopVoice(): void {
     this.clearHoldTouchTimer();
     this.holdTouchTriggered = false;
@@ -6802,6 +8104,9 @@ struct NativeChat {
     this.speaker.stop();
   }
 
+  /**
+   * 朗读或切换停止指定助手回复正文（再次点击正在朗读的同一条消息则停止朗读）。
+   */
   private readMessage(message: NativeConversationMessage): void {
     const text = this.assistantResponseText(message);
     if (!text) return;
@@ -6814,11 +8119,16 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 组装语音识别与 TTS 朗读所需的运行配置（仅在已认证的非 Gemini 自定义 API Key 模式下透传云端语音密钥与端点）。
+   */
   private speechOptions(): HarmonySpeechOptions {
+    const activeApi = this.settings.authMode === 'api-key' && !this.settings.signedOut && !this.signingOut &&
+      this.settings.protocol !== 'gemini';
     return {
       engine: this.settings.speechEngine, voice: this.settings.speechVoice,
-      apiKey: this.settings.apiKey, baseUrl: this.settings.baseUrl,
-      accountActive: !!this.accountToken(), locale: this.settings.locale,
+      apiKey: activeApi ? this.settings.apiKey : '', baseUrl: activeApi ? this.settings.baseUrl : '',
+      protocol: this.settings.protocol, accountActive: this.settings.authMode !== 'api-key', locale: this.settings.locale,
     };
   }
 
@@ -7118,6 +8428,9 @@ struct NativeChat {
     })
   }
 
+  /**
+   * 构建宽屏桌面/平板模式的顶部悬浮导航栏（含侧边栏展开胶囊、会话标题/角色状态、上下文压力环、朗读静音、分享与新对话按钮）。
+   */
   @Builder
   private desktopHeader() {
     Row({ space: 10 }) {
@@ -7234,6 +8547,9 @@ struct NativeChat {
     .width('100%').height(60).padding({ left: 18, right: 18, top: 8 })
   }
 
+  /**
+   * 构建手机/窄屏模式的顶部悬浮导航栏。
+   */
   @Builder
   private header() {
     Row({ space: 10 }) {
@@ -8015,6 +9331,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 构建底部悬浮玻璃拟态输入总成（草稿附件条、多行输入框或按住说话条、深度思考/联网搜索胶囊及自适应语音/发送动作组）。
+   */
   @Builder
   private composer() {
     Column({ space: this.compact() ? 0 : 2 }) {
@@ -8110,6 +9429,9 @@ struct NativeChat {
     return files.length - 12;
   }
 
+  /**
+   * 构建用户消息行视图：包含首屏最多 12 项附件折叠网格、原地消息编辑框、自适应宽度气泡、复制/编辑操作栏及平行分支切换器。
+   */
   @Builder
   private userMessage(message: NativeConversationMessage, index: number) {
     Column({ space: 6 }) {
@@ -8185,7 +9507,8 @@ struct NativeChat {
             .constraintSize({ maxWidth: this.viewportWidth < 440 ? 'calc(100% - 68vp)' : 'calc(100% - 88vp)' })
             .padding({ left: USER_BUBBLE_HORIZONTAL_PADDING, right: USER_BUBBLE_HORIZONTAL_PADDING, top: 10, bottom: 10 })
             .borderRadius(22)
-            .backgroundColor($r('app.color.native_chat_bubble')).copyOption(CopyOptions.LocalDevice)
+            .backgroundColor(this.blinkingJumpMessageId === message.id && this.blinkingJumpPhaseOn
+              ? 'rgba(37, 99, 235, 0.30)' : $r('app.color.native_chat_bubble')).copyOption(CopyOptions.LocalDevice)
         }
         Row({ space: 10 }) {
           Row({ space: 10 }) {
@@ -8202,6 +9525,9 @@ struct NativeChat {
       }
     }
     .width('100%').alignItems(HorizontalAlign.End).padding({ top: index === 0 ? 34 : 0, bottom: 16 })
+    .borderRadius(12)
+    .backgroundColor(this.blinkingJumpMessageId === message.id && this.blinkingJumpPhaseOn
+      ? 'rgba(37, 99, 235, 0.14)' : Color.Transparent)
     .onHover((hovered: boolean) => { this.hoverMessage(message.id, hovered); })
     .parallelGesture(TapGesture().onAction(() => { this.messageActionsId = message.id; }))
   }
@@ -8266,6 +9592,17 @@ struct NativeChat {
         $r('app.color.native_chat_bg'))
       .onClick(() => { this.toggleSources(entry, sources); })
     }
+  }
+
+  private liveCharacterBubbles(message: NativeConversationMessage): StreamingCharacterBubbles {
+    const offset = message.toolTimeline?.answerOffset ?? 0;
+    const key = message.id + ':' + message.content.length.toString() + ':' +
+      (message.citations?.length ?? 0).toString() + ':' + offset.toString();
+    if (key === this.liveBubbleCacheKey) return this.liveBubbleCache;
+    const marked = this.withCitationMarkers(message.content, message.citations ?? [], offset);
+    this.liveBubbleCache = splitStreamingCharacterBubbles(marked, true);
+    this.liveBubbleCacheKey = key;
+    return this.liveBubbleCache;
   }
 
   private withCitationMarkers(text: string, citations: NativeChatCitation[], start: number = 0): string {
@@ -8371,6 +9708,9 @@ struct NativeChat {
     return !message || !!(message.content || message.reasoning || message.thinking || message.toolTimeline?.steps.length);
   }
 
+  /**
+   * 构建角色单聊（`character_chat`）专属 IM 多气泡助手消息视图：支持流式分段气泡上屏、对方正在输入/联网搜索呼吸气泡及点击头像打开角色工坊。
+   */
   @Builder
   private characterImAssistantMessage(char: CharacterCard, liveMsg: NativeConversationMessage, settledMsg: NativeConversationMessage, index: number) {
     Row({ space: 10 }) {
@@ -8385,9 +9725,9 @@ struct NativeChat {
       })
       Column({ space: 6 }) {
         if (this.activeReplyMessage(settledMsg.id)) {
-          if (liveMsg.content.trim().length > 0) {
+          if (this.liveCharacterBubbles(liveMsg).committedBubbles.length > 0) {
             ForEach(
-              splitStreamingCharacterBubbles(liveMsg.content.slice(liveMsg.toolTimeline?.answerOffset ?? 0), true).committedBubbles,
+              this.liveCharacterBubbles(liveMsg).committedBubbles,
               (bubble: string, bIdx: number) => {
                 Column() {
                   NativeMarkdown({
@@ -8413,10 +9753,10 @@ struct NativeChat {
               (bubble: string, bIdx: number): string => `${settledMsg.id}_cb_${bIdx}_${bubble.length}`,
             )
           }
-          if ((splitStreamingCharacterBubbles(liveMsg.content.slice(liveMsg.toolTimeline?.answerOffset ?? 0), true).activeBubble ?? '').length > 0) {
+          if ((this.liveCharacterBubbles(liveMsg).activeBubble ?? '').length > 0) {
             Column() {
               NativeMarkdown({
-                content: splitStreamingCharacterBubbles(liveMsg.content.slice(liveMsg.toolTimeline?.answerOffset ?? 0), true).activeBubble ?? '',
+                content: this.liveCharacterBubbles(liveMsg).activeBubble ?? '',
                 fontScale: this.appFontScale(),
                 viewportWidth: Math.max(200, this.viewportWidth - 96),
                 hasCitations: true,
@@ -8438,7 +9778,7 @@ struct NativeChat {
             .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
             .constraintSize({ maxWidth: '88%' })
           }
-          if (splitStreamingCharacterBubbles(liveMsg.content.slice(liveMsg.toolTimeline?.answerOffset ?? 0), true).showTypingIndicator ||
+          if (this.liveCharacterBubbles(liveMsg).showTypingIndicator ||
             this.characterLiveSearchStatus(liveMsg).length > 0) {
             NativeCharacterTypingBubble({
               statusText: this.characterLiveSearchStatus(liveMsg),
@@ -8504,6 +9844,9 @@ struct NativeChat {
     .parallelGesture(TapGesture().onAction(() => { this.messageActionsId = settledMsg.id; }))
   }
 
+  /**
+   * 构建助手回复消息行总入口：在角色单聊模式下渲染 IM 多气泡视图，在常规对话与创作项目模式下渲染记忆召回胶囊、导演角色演绎卡片、思考链/工具时间线、Markdown 正文与落定操作栏。
+   */
   @Builder
   private assistantMessage(message: () => NativeConversationMessage, index: number) {
     if (this.activeCharacter()) {
@@ -8596,12 +9939,7 @@ struct NativeChat {
   }
 
   private replyBillingFor(message: NativeConversationMessage): NativeBillingEstimate | null {
-    return estimateNativeReplyBilling(
-      message,
-      this.settings,
-      this.isUsingRankAIFree(),
-      !!this.accountToken()
-    );
+    return estimateNativeReplyBilling(message);
   }
 
   private openReplyBilling(message: NativeConversationMessage): void {
@@ -8645,6 +9983,9 @@ struct NativeChat {
     };
   }
 
+  /**
+   * 构建已完成（或出错/停止）助手回复下方的网页来源胶囊、错误修复引导按钮及复制/朗读/续写/重试/计费估算/分支切换工具栏。
+   */
   @Builder
   private settledReplyControls(message: NativeConversationMessage, index: number) {
     if (message.stopReason !== 'refusal') {
@@ -8654,6 +9995,29 @@ struct NativeChat {
           onOpenLink: (target: string): void => { this.openChatLink(target); } })
       }
       this.sourcesSummary(message.id + ':summary', nativeSearchResults(message.sources ?? []))
+    }
+    // FL-32：思考期/正文产出前点击停止后，正文为空的已停止消息必须展示明确的「已停止生成」占位气泡与显式重试入口，
+    // 避免角色单聊只残留头像与空白气泡区（或普通对话只留一块无提示空白）。
+    if (message.status === 'stopped' && !this.assistantResponseText(message).trim()) {
+      Row({ space: 10 }) {
+        Text(this.label('已停止生成', 'Generation stopped'))
+          .fontSize(this.appFontSize(14)).fontColor($r('app.color.native_chat_secondary'))
+        if (this.canChangeVersion() && this.canInPlaceRetry(message)) {
+          Button(this.label('重新生成', 'Regenerate'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+            .height(28).fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_blue_text'))
+            .backgroundColor(Color.Transparent).padding({ left: 6, right: 6 })
+            .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+            .onClick(() => {
+              triggerNativeHaptic('light');
+              this.retry(message);
+            })
+        }
+      }
+      .padding({ left: 14, right: 10, top: 8, bottom: 8 })
+      .borderRadius(16)
+      .backgroundColor($r('app.color.native_chat_surface'))
+      .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
+      .accessibilityText(this.label('已停止生成', 'Generation stopped'))
     }
     if (message.status === 'error' && message.stopReason !== 'refusal' && this.replyNotice(message).text) {
       this.replyErrorNotice(message)
@@ -8716,7 +10080,7 @@ struct NativeChat {
           this.retry(message);
         },
           28, 16, $r('app.color.native_chat_action'), Color.Transparent,
-          () => this.canChangeVersion() && message.stopReason !== 'refusal')
+          () => this.canChangeVersion() && message.stopReason !== 'refusal' && !this.characterOpeningReply(message) && this.canInPlaceRetry(message))
       }
       .opacity(this.showMessageActions(message, index) ? 1 : 0)
     }
@@ -8851,6 +10215,83 @@ struct NativeChat {
     void this.saveSettings();
   }
 
+  private async ensureHistoryMergeFits(): Promise<void> {
+    const rows = this.history.sessions;
+    if (rows.length > backupMergeSessionLimit() ||
+      (rows.some((row: NativeConversation): boolean => row.unloaded === true) &&
+        !await this.storage.mergeLoadFits(this.host(), backupMergeSessionLimit(), backupMergeByteLimit()))) {
+      throw new Error(NATIVE_BACKUP_MERGE_TOO_LARGE);
+    }
+  }
+
+  /**
+   * 验证并导入外部 ZIP 对话备份包：空库时优先走 `restoreLargeToEmpty` 流式直写超大备份，非空库时校验合并容量上限、中止在途回复、水合冷会话正文后按会话 ID 执行语义增量合并。
+   */
+  private async importVerifiedArchive(context: common.UIAbilityContext, uri: string,
+    onProgress?: (sessions: number, images: number) => void): Promise<NativeBackupMergeResult> {
+    const onVerified = async (): Promise<void> => {
+      await this.ensureHistoryMergeFits();
+      this.stopVoice();
+      const active = Array.from(this.replies);
+      this.cancelAllReplies();
+      await Promise.all(active.map((reply: NativeReply): Promise<void> => reply.completion ?? Promise.resolve()));
+      await this.loadHistoryBodies();
+    };
+    if (this.history.sessions.length === 0) {
+      const restored = await this.backup.restoreLargeToEmpty(uri, context,
+        async (feed: NativeBackupFeed): Promise<NativeBackupMergeResult> => {
+          if (this.history.sessions.length > 0) throw new Error(NATIVE_BACKUP_MERGE_TOO_LARGE);
+          this.committingHistoryImport = true;
+          const result = await this.storage.restoreEmptyHistory(context, feed);
+          return { history: result.history, importedCount: result.importedCount, pendingSync: result.pendingSync };
+        }, onVerified, onProgress);
+      if (restored) return restored;
+    }
+    const sessions = await this.backup.importFromUri(uri, context, onVerified, onProgress);
+    if (!sessions || !sessions.length) {
+      throw new Error(this.label('压缩包中没有可导入的对话记录', 'No chats found in the archive'));
+    }
+    if (onProgress) {
+      this.historyImportProgress = this.label('正在写入本地数据库…', 'Writing chats to the local database…');
+    }
+    this.committingHistoryImport = true;
+    return commitChatBackup(context, this.history, sessions,
+      (state: NativeConversationState): Promise<void> => this.storage.saveConversations(context, state));
+  }
+
+  private historyMergeLimitMessage(): string {
+    return this.label('当前对话库或备份超出本机合并容量。已有对话未更改。请分批导入，或在空库设备上恢复完整备份。',
+      'The library or backup exceeds this device’s merge capacity. Existing chats are unchanged. ' +
+      'Import smaller archives or restore the complete backup on a device with an empty library.');
+  }
+
+  private historyExportError(error: Error): string {
+    if (error.message === NATIVE_BACKUP_EXPORT_CHANGED) {
+      return this.label('导出期间对话已更改，未完成导出，请重试。', 'Chats changed during export. Retry the export.');
+    }
+    if (error.message === NATIVE_BACKUP_UNREADABLE_CONVERSATION) {
+      return this.label('无法读取对话，未完成导出。请打开对应对话并重试。',
+        'Could not read the requested chats. Open them and retry the export.');
+    }
+    if (isBackupSpaceError(error)) {
+      return this.label('设备存储空间不足，请清理空间后重试。', 'Free up storage space and try again.');
+    }
+    return error.message || this.label('导出失败', 'Export failed');
+  }
+
+  private showHistoryExportCount(count: number, skipped: number): void {
+    const countText = this.label('已导出 ' + count.toString() + ' 个对话', 'Exported ' + count.toString() + ' chats');
+    if (skipped > 0) {
+      this.toast(countText + this.label('，已跳过 ' + skipped.toString() + ' 个无法读取的对话',
+        '. Skipped ' + skipped.toString() + ' unreadable chats.'));
+    } else {
+      this.toast(countText);
+    }
+  }
+
+  /**
+   * 统一入口导入历史备份或角色卡/世界书文件：支持文件选择器、首次迁移提示及外部拖入/分享 URI，自动分流工作室资产与聊天记录 ZIP 归档。
+   */
   private async importChatHistory(fromPrompt: boolean = false, importedUri?: string): Promise<boolean> {
     if (!this.loaded) return false;
     if (this.backupBusy || this.signingOut || this.migrationInProgress) {
@@ -8885,13 +10326,6 @@ struct NativeChat {
             `Reading backup. ${sessions} chats and ${images} attachments read.`) :
           this.label(`正在导入：已读取 ${sessions} 个会话`, `Reading backup. ${sessions} chats read.`);
       };
-      const onVerified = async (): Promise<void> => {
-        this.stopVoice();
-        const active = Array.from(this.replies);
-        this.cancelAllReplies();
-        await Promise.all(active.map((reply: NativeReply): Promise<void> => reply.completion ?? Promise.resolve()));
-        await this.loadHistoryBodies();
-      };
       let resolvedUri = importedUri;
       if (!resolvedUri) {
         const pickOpts = new picker.DocumentSelectOptions();
@@ -8907,19 +10341,8 @@ struct NativeChat {
       if (!importedUri && !await onSelected()) {
         return false;
       }
-      const sessions = await this.backup.importFromUri(
-        resolvedUri, context, onVerified, settingsFile ? onProgress : undefined
-      );
-      if (!sessions) return false;
-      if (settingsFile) {
-        this.historyImportProgress = this.label(`正在写入本地数据库（共 ${sessions.length} 个会话）…`,
-          `Writing ${sessions.length} chats to the local database…`);
-      }
-      this.committingHistoryImport = true;
-      const merged = await commitChatBackup(context, this.history, sessions,
-        (state: NativeConversationState): Promise<void> => this.storage.saveConversations(context, state));
-      this.history = merged.history;
-      this.conversationCache.confirm(this.history.sessions);
+      const merged = await this.importVerifiedArchive(context, resolvedUri, settingsFile ? onProgress : undefined);
+      await this.adoptHistoryImport(merged);
       if (fromPrompt) {
         this.dismissMigrationPrompt();
       }
@@ -8933,15 +10356,19 @@ struct NativeChat {
       return true;
     } catch (error) {
       const storageFull = isBackupSpaceError(error as Error);
+      const mergeLimit = (error as Error).message === NATIVE_BACKUP_MERGE_TOO_LARGE;
       const spaceMessage = this.label('设备存储空间不足，请清理空间后重试。', 'Free up storage space and try again.');
       if (settingsFile) {
         this.historyImportFailed = true;
-        this.historyImportResult = storageFull ? spaceMessage : this.label(
+        this.historyImportResult = mergeLimit ? this.historyMergeLimitMessage() :
+          error instanceof NativeHistoryPublishedError ? error.message :
+          storageFull ? spaceMessage : this.label(
           '文件导入失败，可能是文件格式错误或使用了旧版的对话导出 ZIP 文件，请前往 DeepSeek 重新导出历史对话文件后再次导入。',
           'File import failed. The file format may be invalid, or the ZIP file may use an older chat export format. ' +
           'Please export your chat history from DeepSeek again and retry the import.');
       } else {
-        this.toast(storageFull ? spaceMessage : (error as Error).message || this.label('文件导入失败', "Unable to import file"));
+        this.toast(mergeLimit ? this.historyMergeLimitMessage() :
+          storageFull ? spaceMessage : (error as Error).message || this.label('文件导入失败', "Unable to import file"));
       }
       return false;
     } finally {
@@ -8953,31 +10380,22 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 将当前本地全部可读会话（含流式部分进度）通过系统文件保存器流式打包导出为无损 v3 ZIP 归档。
+   */
   private async exportChatHistory(): Promise<void> {
     if (!this.loaded || this.backupBusy) {
       return;
     }
     this.backupBusy = true;
     try {
-      await this.loadHistoryBodies();
-      const allSessions = this.historyWithPartialReplies().sessions;
-      const skippedCorrupt = allSessions.filter((s: NativeConversation): boolean => s.unreadable === true).length;
-      if (await this.backup.exportToPicker(this.host(), allSessions, this.settings.locale)) {
-        this.toast(skippedCorrupt > 0
-          ? this.label(`已导出历史对话（已跳过 ${skippedCorrupt} 个损坏对话）`,
-              `Chat history exported (skipped ${skippedCorrupt} unreadable)`)
-          : this.label('已导出历史对话', "Chat history exported"));
+      const context = this.host();
+      const plan = prepareHistoryExport(context, this.storage, this.historyWithPartialReplies().sessions);
+      if (await this.backup.exportToPicker(context, plan.sessions, this.settings.locale, plan.loadBody, plan.checkCurrent)) {
+        this.showHistoryExportCount(plan.sessions.length, plan.skipped);
       }
     } catch (error) {
-      const detail = (error as Error).message;
-      if (detail === NATIVE_BACKUP_UNREADABLE_CONVERSATION) {
-        this.toast(this.label('部分对话无法读取。请打开这些对话重试后再导出。',
-          'Some chats could not be loaded. Open those chats and retry before exporting.'));
-      } else {
-        this.toast(isBackupSpaceError(error as Error) ?
-          this.label('设备存储空间不足，请清理空间后重试。', 'Free up storage space and try again.') :
-          detail || this.label('导出失败', "Export failed"));
-      }
+      this.toast(this.historyExportError(error as Error));
     } finally {
       this.backupBusy = false;
       this.trimConversationCache();
@@ -8985,19 +10403,8 @@ struct NativeChat {
   }
 
   private async reloadMigratedSettings(context: common.UIAbilityContext): Promise<void> {
-    this.settings = await this.settingsStore.load(context);
-    if (this.updateNotice) this.presentUpdate(this.updateNotice.update);
-    if (this.settings.signedOut) {
-      this.account = null;
-      void this.balanceStore.clear(context);
-      await saveNativeAccount(null).catch(() => {});
-    } else {
-      this.account = await loadNativeAccount();
-    }
-    if (this.account && !this.settings.apiKey &&
-      !allowsKeylessNativeApi(this.settings.baseUrl, this.settings.protocol)) {
-      this.settings.authMode = 'deepseek-account';
-    }
+    const legacyFreeUpgrade = await this.restoreChannelAccess(context);
+    if (legacyFreeUpgrade) void this.promptLegacyRankAIFreeUpgrade();
     this.applyTheme();
     this.refreshVisualModifiers();
     setNativeHapticEnabled(this.settings.hapticFeedback);
@@ -9005,6 +10412,9 @@ struct NativeChat {
     void this.refreshBalance();
   }
 
+  /**
+   * 将旧版混合 WebView 客户端的本地偏好设置、置顶状态、归档会话与 IndexedDB 文档原件一次性无损迁移至原生存储，并在提交成功后标记迁移完成。
+   */
   private async applyLegacyWebMigration(data: NativeLegacyWebData): Promise<void> {
     if (this.backupBusy || this.deletingSessions || this.migrationInProgress || this.replies.length > 0) {
       throw new Error('Legacy migration deferred while another operation is running');
@@ -9014,6 +10424,7 @@ struct NativeChat {
     const storedDocuments: NativeAttachment[] = [];
     let committed = false;
     try {
+      if (data.archivePath) await this.ensureHistoryMergeFits();
       await migrateNativeLegacyPreferences(context, data.settings, this.settingsStore);
       await this.reloadMigratedSettings(context);
       if (data.archivePath) {
@@ -9066,8 +10477,7 @@ struct NativeChat {
         const merged = await commitChatBackup(context, this.historyWithPartialReplies(), imported,
           (state: NativeConversationState): Promise<void> => this.storage.saveConversations(context, state));
         committed = true;
-        this.history = merged.history;
-        this.conversationCache.confirm(this.history.sessions);
+        await this.adoptHistoryImport(merged);
         this.committingHistoryImport = false;
         if (storedDocuments.length > 0) {
           const retainedIds = new Set<string>();
@@ -9151,6 +10561,9 @@ struct NativeChat {
     if (close) this.migrationChoiceController.close();
   }
 
+  /**
+   * 先确保本地会话完整落盘，再压栈跳转至 `pages/HistoryMigration` 页面执行 DeepSeek 网页端历史对话一键导出与导入。
+   */
   private async openHistoryMigration(intent: NativeMigrationIntent = { clearSession: false, forceReExport: false }): Promise<void> {
     if (!this.loaded || this.migrationInProgress) return;
     if (this.backupBusy || this.replies.length > 0) {
@@ -9201,6 +10614,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 解析并导入用户粘贴或外部分享传入的 DeepSeek 分享对话链接（`chat.deepseek.com/share/...`）或官方导出 ZIP 下载链接。
+   */
   private async acceptShareImport(): Promise<void> {
     if (!this.shareInput.trim() || !this.canModifyHistory()) {
       return;
@@ -9222,22 +10638,8 @@ struct NativeChat {
       });
       if (result.kind === 'archive' && result.archivePath) {
         downloadedArchivePath = result.archivePath;
-        const onVerified = async (): Promise<void> => {
-          this.stopVoice();
-          const active = Array.from(this.replies);
-          this.cancelAllReplies();
-          await Promise.all(active.map((reply: NativeReply): Promise<void> => reply.completion ?? Promise.resolve()));
-          await this.loadHistoryBodies();
-        };
-        const sessions = await this.backup.importFromUri(fileUri.getUriFromPath(downloadedArchivePath), context, onVerified);
-        if (!sessions || sessions.length === 0) {
-          throw new Error(this.label('压缩包中没有可导入的对话记录', 'No chats found in the downloaded archive'));
-        }
-        this.committingHistoryImport = true;
-        const merged = await commitChatBackup(context, this.history, sessions,
-          (state: NativeConversationState): Promise<void> => this.storage.saveConversations(context, state));
-        this.history = merged.history;
-        this.conversationCache.confirm(this.history.sessions);
+        const merged = await this.importVerifiedArchive(context, fileUri.getUriFromPath(downloadedArchivePath));
+        await this.adoptHistoryImport(merged);
         this.shareImportVisible = false;
         this.shareInput = '';
         this.settingsVisible = false;
@@ -9254,23 +10656,31 @@ struct NativeChat {
       const previous = this.history;
       const next = upsertConversation(previous, imported, true);
       this.committingHistoryImport = true;
+      let pendingSync = false;
       try {
         await this.storage.saveConversations(context, next);
+      } catch (error) {
+        if (!(error instanceof NativeHistoryPublishedError)) throw error as Error;
+        pendingSync = true;
       } finally {
         lateChanges = this.history !== previous;
       }
       this.rememberCurrentDraft();
       if (this.history.activeId !== imported.id) this.stopVoice();
       this.history = lateChanges ? upsertConversation(this.history, imported, true) : next;
-      this.conversationCache.confirm(this.history.sessions, lateChanges ? new Set<string>([imported.id]) : undefined);
       this.restoreDraft(imported.id);
+      if (pendingSync) {
+        await this.adoptHistoryImport({ history: this.history, importedCount: 1, pendingSync: true });
+      }
+      this.conversationCache.confirm(this.history.sessions, lateChanges ? new Set<string>([imported.id]) : undefined);
       this.shareImportVisible = false;
       this.shareInput = '';
       this.settingsVisible = false;
       this.scrollToLatest();
       this.toast(this.label('已导入 1 个对话', "Imported 1 chat"));
     } catch (error) {
-      this.shareImportError = (error as Error).message || this.label('该链接无法导入，请检查链接是否有效', "Unable to import this link");
+      this.shareImportError = (error as Error).message === NATIVE_BACKUP_MERGE_TOO_LARGE ?
+        this.historyMergeLimitMessage() : (error as Error).message || this.label('该链接无法导入，请检查链接是否有效', "Unable to import this link");
     } finally {
       if (downloadedArchivePath) {
         await fileIo.unlink(downloadedArchivePath).catch(() => {});
@@ -9336,24 +10746,60 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 将鸿蒙跨设备接续传入的单个活跃会话与本地同 ID 会话按分支语义轻量合并（无需全量水合磁盘冷会话库）。
+   */
+  // Transferred sessions have no archive payload. A collision can only involve their
+  // own ID, so a foreground handoff should not materialize the full on-disk library.
+  private async continuedHistory(incoming: NativeConversation): Promise<NativeConversationState> {
+    if (incoming.archiveJson !== undefined || incoming.unloaded || incoming.unreadable) {
+      throw new Error('Invalid transferred session');
+    }
+    const previous = this.history;
+    const index = previous.sessions.findIndex((row: NativeConversation): boolean => row.id === incoming.id);
+    const local = index < 0 ? undefined : previous.sessions[index];
+    const body = local?.unloaded ? await this.storage.loadConversation(this.host(), incoming.id, true) : local;
+    if (!this.canModifyHistory() || this.history !== previous ||
+      (local?.unloaded && (!body || body.id !== incoming.id || body.unreadable || body.unloaded))) {
+      throw new Error('History changed during handoff');
+    }
+    const slice: NativeConversationState = { sessions: body ? [body] : [], activeId: null };
+    const restored = mergeChatBackup(slice, [incoming]).history.sessions;
+    const sessions = previous.sessions.slice();
+    if (index < 0) {
+      sessions.push(restored[0]);
+    } else {
+      sessions[index] = restored[0];
+      if (restored.length > 1) {
+        if (sessions.some((row: NativeConversation): boolean => row.id === restored[1].id)) {
+          throw new Error('Conflicting handoff branch');
+        }
+        sessions.push(restored[1]);
+      }
+    }
+    return { sessions, activeId: incoming.id };
+  }
+
+  /**
+   * 消费来自另一台鸿蒙设备的跨端流转接续载荷：合并/激活目标会话、恢复输入框草稿与深度思考/联网搜索开关状态并落盘。
+   */
   private async consumeContinuation(): Promise<void> {
-    if (!this.loaded) return;
+    if (!this.canModifyHistory()) return;
     const restored = takePendingNativeContinuation();
     if (!restored) return;
     const context = this.host();
+    let savePending = false;
     if (restored.session) {
       try {
-        await this.loadHistoryBodies();
-        const merged = mergeChatBackup(this.history, [restored.session]);
-        const targetId = merged.history.sessions.some((s: NativeConversation): boolean => s.id === restored.session?.id)
-          ? restored.session.id : (merged.history.sessions[merged.history.sessions.length - 1]?.id ?? null);
-        this.history = selectConversation(merged.history, targetId);
+        const previous = this.history;
+        const next = await this.continuedHistory(restored.session);
+        if (previous !== this.history || !this.canModifyHistory()) throw new Error('Handoff interrupted');
+        this.history = next;
         await this.save(context, false);
-        if (!this.hasPendingHistorySave()) {
-          this.conversationCache.confirm(this.history.sessions, new Set<string>(targetId ? [targetId] : []));
-        }
+        savePending = this.hasPendingHistorySave();
       } catch {
-        // Never poison this.history with unvalidated/unsaved continuation state on failure.
+        this.toast(this.label('无法接续对话，请在原设备上重试。', 'Could not continue the chat. Retry on the other device.'));
+        return;
       }
     } else if (restored.activeSessionId && this.session(restored.activeSessionId)) {
       this.activate(restored.activeSessionId);
@@ -9371,7 +10817,8 @@ struct NativeChat {
     this.scrollToLatest();
     this.syncContinuationState();
     triggerNativeHaptic('medium');
-    this.toast(this.label('已从其他鸿蒙设备接续当前对话', 'Continued chat from your other HarmonyOS device'));
+    this.toast(savePending ? this.label('接续对话已打开，保存待确认。', 'The continued chat is open. Saving is pending.') :
+      this.label('已从其他鸿蒙设备接续当前对话', 'Continued chat from your other HarmonyOS device'));
   }
 
   private handleIncomingShareSeq(): void {
@@ -9380,28 +10827,62 @@ struct NativeChat {
     }
   }
 
+  private appendIncomingText(text: string): void {
+    if (!text.trim()) return;
+    this.draft = this.draft.trim() ? this.draft + '\n' + text.trim() : text.trim();
+    this.rememberCurrentDraft();
+    this.scheduleDraftSave();
+    this.syncContinuationState();
+  }
+
+  /**
+   * 顺序消费系统分享或隔空传送入队的 `NativeIncomingSharePayload`：纯文本直接追加至输入框草稿，含归档、分享链接或外部文件时弹出安全确认对话框。
+   */
   private async consumeIncomingShares(): Promise<void> {
-    if (!this.loaded) return;
-    const payloads = takePendingIncomingSharePayloads();
-    if (payloads.length === 0) return;
-    for (let i = 0; i < payloads.length; i++) {
-      const payload = payloads[i];
-      if (payload.archiveUri || payload.shareLinkUrl) {
+    if (!this.loaded || this.handlingIncomingChoice || this.incomingChoice) return;
+    let payload = nextIncomingShare();
+    while (payload) {
+      if (payload.archiveUri || payload.shareLinkUrl || payload.uris.length) {
         this.incomingChoice = payload;
-        for (let j = i + 1; j < payloads.length; j++) {
-          publishIncomingSharePayload(payloads[j]);
+        return;
+      }
+      this.appendIncomingText(payload.text);
+      void releaseShareInbox(payload.inbox);
+      payload = nextIncomingShare();
+    }
+  }
+
+  /**
+   * 根据用户在外部分享确认弹窗中的选择（导入历史/添加草稿附件/取消）处理暂存文件并释放隔离收件箱目录。
+   */
+  private async finishIncomingShare(action: 'import' | 'attach' | 'cancel'): Promise<void> {
+    const choice = this.incomingChoice;
+    if (!choice || this.handlingIncomingChoice) return;
+    this.handlingIncomingChoice = true;
+    this.incomingChoice = null;
+    try {
+      if (action === 'cancel') return;
+      triggerNativeHaptic('light');
+      const bundle = this.host().abilityInfo.bundleName;
+      if (action === 'import') {
+        if (choice.archiveUri) {
+          const uri = incomingFileUri(choice.archiveUri, bundle, choice.inbox);
+          if (uri) await this.importChatHistory(false, uri);
+        } else if (choice.shareLinkUrl) {
+          this.shareInput = choice.shareLinkUrl;
+          await this.acceptShareImport();
         }
         return;
       }
-      if (payload.text.trim()) {
-        this.draft = this.draft.trim() ? `${this.draft}\n${payload.text.trim()}` : payload.text.trim();
-        this.rememberCurrentDraft();
-        this.scheduleDraftSave();
-        this.syncContinuationState();
-      }
-      if (payload.uris.length > 0) {
-        await this.acceptExternalAttachmentUris(payload.uris);
-      }
+      this.appendIncomingText(choice.text);
+      const entries = choice.archiveUri ? [choice.archiveUri, ...choice.uris] : choice.uris;
+      const uris = entries.map((uri: string): string => incomingFileUri(uri, bundle, choice.inbox))
+        .filter((uri: string): boolean => !!uri);
+      if (uris.length) await this.acceptExternalAttachmentUris(uris);
+    } finally {
+      await releaseShareInbox(choice.inbox);
+      this.handlingIncomingChoice = false;
+      void this.consumeIncomingShares();
     }
   }
 
@@ -9415,14 +10896,15 @@ struct NativeChat {
       return;
     }
     const config = this.requestConfig();
-    const geminiMode = !config.accountToken && config.protocol === 'gemini';
-    const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
-    const id = this.history.activeId ?? '';
+      const geminiMode = !config.accountToken && config.protocol === 'gemini';
+      const openAIMode = !config.accountToken && (config.protocol === 'openai' || !config.protocol);
+      const standardAnthropicProxy = isStandardNativeAnthropicProxy(config);
+      const id = this.history.activeId ?? '';
     const context = this.host();
     const binding = this.settings.attachmentBinding;
     this.attachmentIntakeDraftId = id;
     try {
-      let items = await this.attachments.importUris(context, uris, this.draftItems(id).length);
+      let items = await this.attachments.importUris(context, uris, this.draftItems(id).length, config);
       if (!this.canModifyHistory() || !this.authenticated() ||
         this.settings.attachmentBinding !== binding || (id && !this.session(id))) {
         await Promise.all(items.map((file: NativeAttachment): Promise<void> => this.attachments.remove(context, file).catch(() => {})));
@@ -9451,7 +10933,10 @@ struct NativeChat {
       const drafts: NativeDraftAttachment[] = [];
       const toUpload: NativeAttachment[] = [];
       for (const item of items) {
+        if (item.local) this.newDraftFiles.add(item.id);
         const localReady = geminiMode ||
+          (standardAnthropicProxy &&
+            canInlineNativeStandardAnthropicFile(item.name, item.isImage, item.mimeType, item.size)) ||
           (openAIMode && (openAICap === 'unsupported' || (openAICap === 'unknown' && item.isImage)));
         drafts.push({ item, state: localReady ? 'ready' : 'uploading', error: '' });
         if (!localReady) {
@@ -9469,34 +10954,35 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 接收华为跨设备协同服务（如平板调用手机拍照/扫描）回传的媒体二进制缓冲区并导入当前草稿附件。
+   */
   private handleCollaborationMedia(stateCode: number, bufferType: string, buffer: ArrayBuffer): void {
     if (stateCode !== 0 || !buffer || buffer.byteLength <= 0) {
       return;
     }
-    void saveCollaborationBufferToUri(this.host(), bufferType, buffer).then(async (uri: string): Promise<void> => {
-      await this.acceptExternalAttachmentUris([uri]);
-      this.toast(this.label('已从协同设备导入图片', 'Imported image from collaborating device'));
+    void saveCollaborationBufferToUri(this.host(), bufferType, buffer).then(async (file: NativeCollaborationFile): Promise<void> => {
+      try {
+        await this.acceptExternalAttachmentUris([file.uri]);
+        this.toast(this.label('已从协同设备导入图片', 'Imported image from collaborating device'));
+      } finally {
+        await releaseShareInbox(file.path);
+      }
     }).catch(() => {
       this.toast(this.label('跨端媒体接收失败', 'Unable to receive cross-device media'));
     });
   }
 
   private async loadSessionForShare(id: string): Promise<NativeConversation | null> {
-    let target = this.session(id);
+    const target = this.session(id);
     if (!target) return null;
+    const context = this.host();
+    const plan = prepareHistoryExport(context, this.storage, [target], undefined, true);
     if (target.unloaded) {
-      try {
-        const loaded = await this.storage.loadConversation(this.host(), id);
-        this.history = upsertConversation(this.history, loaded);
-        this.conversationCache.confirm(this.history.sessions, new Set<string>([id]));
-        target = loaded;
-      } catch {
-        return null;
-      }
+      const body = await plan.loadBody(id);
+      return visibleMessages(body).length ? body : null;
     }
-    if (target.unreadable || visibleMessages(target).length === 0) {
-      return null;
-    }
+    if (!visibleMessages(target).length) return null;
     return target;
   }
 
@@ -9507,6 +10993,9 @@ struct NativeChat {
     return this.loadSessionForShare(this.history.activeId);
   }
 
+  /**
+   * 按需加载指定会话正文并拉起鸿蒙系统分享面板分享该会话归档。
+   */
   private async shareSessionById(id: string): Promise<void> {
     if (!this.loaded || this.backupBusy) return;
     this.backupBusy = true;
@@ -9518,7 +11007,7 @@ struct NativeChat {
       }
       await shareSessionWithSystemPanel(this.host(), this.backup, target, this.settings.locale);
     } catch (error) {
-      this.toast((error as Error).message || this.label('分享对话失败', 'Unable to share chat'));
+      this.toast(this.historyExportError(error as Error));
     } finally {
       this.backupBusy = false;
       this.trimConversationCache();
@@ -9536,59 +11025,38 @@ struct NativeChat {
       Column({ space: 14 }) {
         Text(this.incomingChoice.archiveUri
           ? this.label('收到对话归档文件', 'Received archive file')
-          : this.label('收到 DeepSeek 分享链接', 'Received DeepSeek share link'))
+          : this.incomingChoice.shareLinkUrl ? this.label('收到 DeepSeek 分享链接', 'Received DeepSeek share link') :
+            this.label('收到外部附件', 'Received shared files'))
           .fontSize(this.appFontSize(18)).fontWeight(FontWeight.Medium).width('100%')
           .fontColor($r('app.color.native_chat_primary'))
-        Text(this.incomingChoice.archiveUri
-          ? this.label('请选择将此文件导入为 Nuwa 历史对话，还是作为附件直接开始对话。',
-            'Choose whether to import this file into Nuwa chat history or attach it to a chat.')
+        Text(this.incomingChoice.archiveUri || this.incomingChoice.uris.length
+          ? this.label('确认添加后，文件将加入草稿，并可能立即上传到当前模型服务。仅添加你信任的文件。',
+            'Adding files to your draft may upload them to your current model service immediately. Only add files you trust.')
           : this.label('请选择直接导入这段分享对话，或把链接粘贴到输入框继续提问。',
-            'Choose whether to import this shared chat directly or paste the link into your composer.'))
+            'Import this shared chat or paste the link into your composer.'))
           .fontSize(this.appFontSize(14)).lineHeight(this.appFontSize(20)).width('100%')
           .fontColor($r('app.color.native_chat_secondary'))
         Column({ space: 10 }) {
-          Button(this.incomingChoice.archiveUri
-            ? this.label('导入历史对话', 'Import chat history')
-            : this.label('导入分享对话', 'Import shared chat'), { type: ButtonType.Capsule })
-            .width('100%').height(44).fontSize(this.appFontSize(15)).fontWeight(FontWeight.Medium)
-            .backgroundColor($r('app.color.native_chat_blue')).fontColor(Color.White)
-            .clickEffect(NATIVE_PILL_CLICK_EFFECT)
-            .onClick(() => {
-              const choice = this.incomingChoice;
-              this.incomingChoice = null;
-              if (!choice) return;
-              triggerNativeHaptic('light');
-              if (choice.archiveUri) {
-                void this.importChatHistory(false, choice.archiveUri);
-              } else if (choice.shareLinkUrl) {
-                this.shareInput = choice.shareLinkUrl;
-                void this.acceptShareImport();
-              }
-            })
-          Button(this.incomingChoice.archiveUri
-            ? this.label('作为附件对话', 'Use as chat attachment')
+          if (this.incomingChoice.archiveUri || this.incomingChoice.shareLinkUrl) {
+            Button(this.incomingChoice.archiveUri
+              ? this.label('导入历史对话', 'Import chat history')
+              : this.label('导入分享对话', 'Import shared chat'), { type: ButtonType.Capsule })
+              .width('100%').height(44).fontSize(this.appFontSize(15)).fontWeight(FontWeight.Medium)
+              .backgroundColor($r('app.color.native_chat_blue')).fontColor(Color.White)
+              .clickEffect(NATIVE_PILL_CLICK_EFFECT)
+              .onClick(() => { void this.finishIncomingShare('import'); })
+          }
+          Button(this.incomingChoice.archiveUri || this.incomingChoice.uris.length
+            ? this.label('确认添加附件', 'Add attachments')
             : this.label('粘贴到输入框', 'Paste into composer'), { type: ButtonType.Capsule })
             .width('100%').height(44).fontSize(this.appFontSize(15)).fontWeight(FontWeight.Medium)
             .backgroundColor($r('app.color.native_chat_field')).fontColor($r('app.color.native_chat_primary'))
             .clickEffect(NATIVE_PILL_CLICK_EFFECT)
-            .onClick(() => {
-              const choice = this.incomingChoice;
-              this.incomingChoice = null;
-              if (!choice) return;
-              triggerNativeHaptic('light');
-              if (choice.archiveUri) {
-                const uris = [choice.archiveUri, ...choice.uris];
-                void this.acceptExternalAttachmentUris(uris);
-              } else if (choice.text.trim()) {
-                this.draft = this.draft.trim() ? `${this.draft}\n${choice.text.trim()}` : choice.text.trim();
-                this.rememberCurrentDraft();
-                this.syncContinuationState();
-              }
-            })
+            .onClick(() => { void this.finishIncomingShare('attach'); })
           Button(this.label('取消', 'Cancel'), { buttonStyle: ButtonStyleMode.TEXTUAL })
             .width('100%').height(38).fontSize(this.appFontSize(14))
             .fontColor($r('app.color.native_chat_secondary'))
-            .onClick(() => { this.incomingChoice = null; })
+            .onClick(() => { void this.finishIncomingShare('cancel'); })
         }
         .width('100%')
       }
@@ -9666,6 +11134,9 @@ struct NativeChat {
     void this.openLink(update.appGalleryUrl ?? update.downloadUrl ?? update.releaseUrl);
   }
 
+  /**
+   * 检查客户端版本更新，持久化最近检查时间与待提示版本，并在未处于静默免打扰期或忙态弹窗时展示更新提示对话框。
+   */
   private async checkUpdate(silent: boolean = false, prompt: boolean = true): Promise<void> {
     if (this.checkingUpdate) {
       return;
@@ -9798,6 +11269,7 @@ struct NativeChat {
 
   private setLocation(location: NativeUserLocation | null): void {
     this.settings.location = location;
+    this.settings.locationReminderBinding = location ? this.settings.attachmentBinding : 'off';
     void this.saveSettings('location');
   }
 
@@ -9848,7 +11320,18 @@ struct NativeChat {
             })
         }
       }
-      Text(this.label('用于让回答参考你选择的位置。', 'Replies can use the location you select.'))
+      Row({ space: 12 }) {
+        Text(this.label('向当前渠道共享日期和所选位置', 'Share date and selected location with this provider'))
+          .layoutWeight(1).fontSize(this.appFontSize(14)).fontColor($r('app.color.native_chat_primary'))
+        Toggle({ type: ToggleType.Switch, isOn: nativeLocationReminderEnabled(this.settings) })
+          .onChange((enabled: boolean) => {
+            this.settings.locationReminderBinding = enabled ? this.settings.attachmentBinding : 'off';
+            void this.saveSettings();
+          })
+      }
+      .width('100%')
+      Text(this.label('选定位置会开启共享。仅随当前问题发送日期、语言和手选位置，不读取设备定位。',
+        'Selecting a place enables sharing. Only the current question includes date, language and selected place. No GPS.'))
         .width('100%').fontSize(this.appFontSize(12)).fontColor($r('app.color.native_chat_secondary'))
     }
     .width('100%').alignItems(HorizontalAlign.Start).padding({ top: 12, bottom: 12, left: 16, right: 16 })
@@ -9866,8 +11349,9 @@ struct NativeChat {
         () => { this.openSettings('account'); })
       Divider().color($r('app.color.native_chat_stroke'))
       this.settingsRow($r('app.media.native_settings_wallet'), () => this.label('API 余额', 'API balance'),
-        () => (this.isUsingRankAIFree() && !this.shouldShowRankAIGiftUi())
-          ? this.label('免费使用中', 'Free') : this.label('前往充值', 'Top up'),
+        () => this.isUsingRankAIFree() && !this.rcSession?.dailyQuotaMode
+          ? this.label('查看额度', 'View balance') : (this.isUsingRankAIFree() && this.rcSession?.dailyQuotaMode === 'unlimited'
+            ? this.label('免费使用中', 'Free') : this.label('前往充值', 'Top up')),
         () => {
           if (this.isUsingRankAIFree()) {
             this.switchSettingsSection('balance');
@@ -10187,7 +11671,7 @@ struct NativeChat {
             : this.label('RankChord 账号', 'RankChord Account'))
             .fontSize(this.appFontSize(14)).fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.native_chat_primary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (!this.shouldShowRankAIGiftUi()) {
+          if (this.rcSession?.dailyQuotaMode === 'unlimited') {
             Text(this.label('限时', 'Limited'))
               .fontSize(this.appFontSize(11)).fontWeight(FontWeight.Medium)
               .fontColor('#D97706').backgroundColor('#24F59E0B')
@@ -10368,8 +11852,7 @@ struct NativeChat {
               .enabled(!this.settingsVerifying)
               .onClick(() => {
                 triggerNativeHaptic('selection');
-                this.settingsProtocol = preset.protocol;
-                this.settingsBase = preset.baseUrl;
+                this.editSettingsEndpoint(preset.baseUrl, preset.protocol);
                 this.settingsModel = preset.defaultModel;
                 this.settingsError = '';
                 this.commitSettingsModel();
@@ -10398,7 +11881,7 @@ struct NativeChat {
         .enabled(!this.settingsVerifying)
         .onSelect((index: number) => {
           const next: NativeApiProtocol = index === 1 ? 'anthropic' : (index === 2 ? 'gemini' : 'openai');
-          this.settingsProtocol = next;
+          this.editSettingsEndpoint(this.settingsBase, next);
           const base = this.settingsBase.trim().toLowerCase();
           const model = this.settingsModel.trim();
           const isKnownDefaultBase = !base || base === 'https://api.deepseek.com' ||
@@ -10406,14 +11889,14 @@ struct NativeChat {
             base === 'https://generativelanguage.googleapis.com' || base === 'https://api.openai.com/v1';
           if (next === 'gemini') {
             if (isKnownDefaultBase) {
-              this.settingsBase = DEFAULT_GEMINI_BASE_URL;
+              this.editSettingsEndpoint(DEFAULT_GEMINI_BASE_URL, next);
             }
             if (!model || model === 'deepseek-chat' || model === 'deepseek-flash') {
               this.settingsModel = DEFAULT_GEMINI_MODEL;
             }
           } else {
             if (base === 'https://generativelanguage.googleapis.com') {
-              this.settingsBase = 'https://api.deepseek.com';
+              this.editSettingsEndpoint('https://api.deepseek.com', next);
             }
             if (next === 'anthropic' && isKnownDefaultBase &&
               (!model || model === 'deepseek-chat' || model.startsWith('gemini-'))) {
@@ -10440,7 +11923,7 @@ struct NativeChat {
           'e.g. https://generativelanguage.googleapis.com or custom proxy')
         : this.label('例如 https://api.deepseek.com 或 https://api.openai.com/v1',
           'e.g. https://api.deepseek.com or https://api.openai.com/v1'),
-      InputType.URL, (value: string) => { this.settingsBase = value; this.settingsError = ''; })
+      InputType.URL, (value: string) => { this.editSettingsEndpoint(value, this.settingsProtocol); })
     this.credentialField(() => this.label('模型名称', 'Model Name'), () => this.settingsModel,
       () => this.settingsProtocol === 'gemini'
         ? this.label('例如 gemini-flash-latest、gemini-pro-latest', 'e.g. gemini-flash-latest, gemini-pro-latest')
@@ -10609,6 +12092,9 @@ struct NativeChat {
     )
   }
 
+  /**
+   * 构建应用设置半模态面板根导航树（分发根菜单、账号与模型渠道、RankAI 额度明细、数据与隐私设置、版本更新日志及问题反馈子页）。
+   */
   @Builder
   private settingsPage() {
     Navigation(this.settingsNavStack) {
@@ -10624,7 +12110,10 @@ struct NativeChat {
               fontScale: this.appFontScale(),
               session: this.rcSession,
               onSessionUpdated: (next: NativeRankChordSession): void => {
-                this.rcSession = next;
+                const active = currentRankChordSession(next);
+                if (!this.signingOut && active && this.rcSession?.generation === active.generation) {
+                  this.rcSession = active;
+                }
               },
               onRefreshBalance: (): void => {
                 void this.refreshBalance(true);
@@ -10642,7 +12131,17 @@ struct NativeChat {
               fontScale: this.appFontScale(),
               historyImportProgress: this.historyImportProgress, historyImportResult: this.historyImportResult,
               historyImportFailed: this.historyImportFailed,
-              autoCompactEnabled: this.settings.autoCompactEnabled,
+              autoCompactEnabled: nativeAutomaticCompactionEnabled(this.settings),
+              showAutomaticMemory: requiresNativeAuxiliaryConsent(this.settings),
+              automaticMemoryEnabled: nativeAutomaticMemoryEnabled(this.settings),
+              onToggleAutomaticMemory: (enabled: boolean): void => {
+                this.settings.automaticMemoryBinding = enabled ? this.settings.attachmentBinding : '';
+                if (!enabled) {
+                  this.memoryExtractions.forEach((job: NativeMemoryExtraction): void => job.client.cancel());
+                  this.memoryExtractions.clear();
+                }
+                void this.saveSettings();
+              },
               activeCompactionCount: this.totalActiveCompactionCount(),
               onMigration: () => { this.chooseHistoryMigration(); },
               onShareImport: () => { this.openShareImport(); },
@@ -10652,6 +12151,8 @@ struct NativeChat {
               onDeleteAll: () => { this.deleteSessions([], 'all'); },
               onToggleAutoCompact: (enabled: boolean): void => {
                 this.settings.autoCompactEnabled = enabled;
+                this.settings.automaticCompactionBinding = enabled ? this.settings.attachmentBinding : '';
+                if (!enabled) this.compactionRunners.forEach((runner: NativeCompactionRunner): void => runner.abort());
                 void this.saveSettings();
               },
               onDisableAllCompactions: (): void => {
@@ -10730,7 +12231,7 @@ struct NativeChat {
       .width('100%').padding({ left: 14, right: 8, top: 6, bottom: 6 })
       if (this.authorizationUrl) {
         ForEach([this.authAttempt], (attempt: number) => {
-          Web({ src: this.authorizationUrl, controller: this.authBrowser }).width('100%').layoutWeight(1)
+          Web({ src: this.authorizationUrl, controller: this.authBrowser, incognitoMode: true }).width('100%').layoutWeight(1)
             .mixedMode(MixedMode.None).javaScriptAccess(true).domStorageAccess(true).fileAccess(false)
             .onLoadIntercept((event) => {
               return attempt !== this.authAttempt ||
@@ -10825,7 +12326,6 @@ struct NativeChat {
       return;
     }
     this.history = renameConversation(this.history, id, trimmed);
-    void this.searchIndex.indexSessionTitleOnly(this.host(), id, trimmed, Date.now());
     void this.save();
   }
 
@@ -11079,6 +12579,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 导出侧边栏多选模式勾选的多个会话（支持保存为本地 ZIP 归档文件或直接拉起系统分享面板）。
+   */
   private async exportSidebarSelection(): Promise<void> {
     if (this.selectedIds.length === 0 || this.backupBusy) return;
     const ids = this.selectedIds.slice();
@@ -11095,26 +12598,20 @@ struct NativeChat {
     this.backupBusy = true;
     try {
       const context = this.host();
-      const targets: NativeConversation[] = [];
-      for (const id of ids) {
-        const loaded = await this.loadSessionForShare(id);
-        if (loaded) targets.push(loaded);
-      }
-      if (targets.length === 0) {
-        this.toast(this.label('所选对话暂无可导出内容', 'Selected chats have no exportable messages'));
-        return;
-      }
+      const plan = prepareHistoryExport(context, this.storage, this.historyWithPartialReplies().sessions,
+        ids, res.index === 2);
       if (res.index === 2) {
-        await shareSessionsWithSystemPanel(context, this.backup, targets, this.settings.locale);
+        await shareSessionsWithSystemPanel(context, this.backup, plan.sessions, this.settings.locale,
+          plan.loadBody, plan.checkCurrent);
       } else {
-        const saved = await this.backup.exportToPicker(context, targets, this.settings.locale);
-        if (saved) {
-          this.toast(this.label(`已导出 ${targets.length} 个对话`, `Exported ${targets.length} chats`));
-        }
+        const saved = await this.backup.exportToPicker(context, plan.sessions, this.settings.locale,
+          plan.loadBody, plan.checkCurrent);
+        if (!saved) return;
+        this.showHistoryExportCount(plan.sessions.length, plan.skipped);
       }
       this.resetSelection();
     } catch (err) {
-      this.toast((err as Error).message || this.label('导出失败', 'Export failed'));
+      this.toast(this.historyExportError(err as Error));
     } finally {
       this.backupBusy = false;
       this.trimConversationCache();
@@ -11134,7 +12631,7 @@ struct NativeChat {
   }
 
   @Builder
-  private sidebarSectionBanner(title: string, addLabel: string, onAdd: () => void) {
+  private sidebarSectionBanner(title: string, addLabel: string, projects: boolean, onAdd: () => void) {
     Row({ space: 6 }) {
       Text(title)
         .fontSize(this.appFontSize(12.5))
@@ -11142,6 +12639,13 @@ struct NativeChat {
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.native_chat_secondary'))
         .layoutWeight(1)
+      if (projects && this.sidebarQuery && this.sidebarRows.length > 0 && this.filteredSidebarProjects().length > 0) {
+        Button((this.projectResultsCollapsed ? this.label('展开', 'Show') : this.label('收起', 'Hide')) +
+          ' (' + this.filteredSidebarProjects().length + ')', { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .fontSize(this.appFontSize(13))
+          .height(26)
+          .onClick(() => { this.projectResultsCollapsed = !this.projectResultsCollapsed; })
+      }
       if (!this.selecting) {
         Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
           Text('+').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_action'))
@@ -11168,8 +12672,8 @@ struct NativeChat {
         .onClick(() => { void this.clearCharacterChatHistory(card); })
       MenuItem(this.sidebarMenuLabel($r('app.media.native_trash'), this.label('删除角色', 'Delete character'),
         $r('app.color.native_chat_error')))
-        .onClick(() => {
-          this.saveStudioSnapshot(deleteCharacterInSnapshot(this.studioSnapshot, card.id));
+        .onClick(async () => {
+          if (!await this.saveStudioSnapshot((snapshot: CharacterStudioSnapshot) => deleteCharacterInSnapshot(snapshot, card.id))) return;
           this.toast(this.label(`已删除角色「${card.name}」`, `Deleted ${card.name}`));
         })
     }
@@ -11187,8 +12691,8 @@ struct NativeChat {
         .onClick(() => { void this.exportProjectPackage(group); })
       MenuItem(this.sidebarMenuLabel($r('app.media.native_trash'), this.label('删除项目', 'Delete project'),
         $r('app.color.native_chat_error')))
-        .onClick(() => {
-          this.saveStudioSnapshot(deleteGroupInSnapshot(this.studioSnapshot, group.id));
+        .onClick(async () => {
+          if (!await this.saveStudioSnapshot((snapshot: CharacterStudioSnapshot) => deleteGroupInSnapshot(snapshot, group.id))) return;
           this.toast(this.label(`已删除项目「${group.name}」`, `Deleted ${group.name}`));
         })
     }
@@ -11227,6 +12731,27 @@ struct NativeChat {
       this.openCharacterSession(card);
     })
     .bindContextMenu(this.characterRowMenu(card), ResponseType.LongPress)
+  }
+
+  @Builder
+  private sidebarProjectPager(id: string, count: number, size: number) {
+    Row({ space: 8 }) {
+      Button(this.label('上页', 'Prev'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+        .fontSize(this.appFontSize(13))
+        .enabled(this.projectWindowPage(id, count, size) > 0)
+        .onClick(() => this.shiftProjectWindow(id, count, size, -1))
+      Text((this.projectWindowPage(id, count, size) + 1).toString() + ' / ' + Math.ceil(count / size).toString())
+        .fontSize(this.appFontSize(12))
+        .fontColor($r('app.color.native_chat_secondary'))
+        .textAlign(TextAlign.Center)
+        .layoutWeight(1)
+      Button(this.label('下页', 'Next'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+        .fontSize(this.appFontSize(13))
+        .enabled((this.projectWindowPage(id, count, size) + 1) * size < count)
+        .onClick(() => this.shiftProjectWindow(id, count, size, 1))
+    }
+    .width('100%')
+    .padding({ left: 8, right: 8 })
   }
 
   @Builder
@@ -11272,7 +12797,7 @@ struct NativeChat {
       .bindContextMenu(this.projectRowMenu(group), ResponseType.LongPress)
 
       if (this.isProjectExpanded(group.id)) {
-        ForEach(this.projectSessions(group.id), (sess: NativeConversation) => {
+        ForEach(this.visibleProjectChapters(group.id), (sess: NativeConversation) => {
           Row({ space: 8 }) {
             Circle({ width: 5, height: 5 })
               .fill(sess.id === this.history.activeId ? $r('app.color.native_chat_blue') : $r('app.color.native_chat_action'))
@@ -11292,7 +12817,7 @@ struct NativeChat {
             ? $r('app.color.native_chat_active_session') : Color.Transparent)
           .onClick(() => {
             triggerNativeHaptic('selection');
-            this.activate(sess.id);
+            this.openProjectChapter(sess.id);
           })
           .bindContextMenu(this.sessionMenu({
             id: sess.id,
@@ -11300,6 +12825,9 @@ struct NativeChat {
             pinnedAt: sess.pinnedAt,
           }), ResponseType.LongPress)
         }, (sess: NativeConversation): string => `${sess.id}_${sess.updatedAt}`)
+        if (this.projectChapters(group.id).length > this.chapterPageSize()) {
+          this.sidebarProjectPager(group.id, this.projectChapters(group.id).length, this.chapterPageSize())
+        }
       }
     }
     .width('100%')
@@ -11375,6 +12903,16 @@ struct NativeChat {
     })
   }
 
+  private sidebarProgressText(): string {
+    if (this.sidebarPreparing) return this.label('正在加载会话…', 'Loading chats…');
+    if (this.sidebarSearching) return this.label('正在搜索会话…', 'Searching chats…');
+    if (this.sidebarSearchIncomplete) return this.label('部分会话不可读，结果不全', 'Some chats unreadable');
+    return this.label('匹配对话', 'Matching chats') + ' · ' + this.sidebarResultCount;
+  }
+
+  /**
+   * 构建响应式历史侧边栏/抽屉视图：集成全文搜索框、多选批量操作栏、角色工坊入口、创作项目折叠章节树、分页历史会话列表及底部账号资料栏。
+   */
   @Builder
   private drawer(desktop: boolean = false) {
     Column() {
@@ -11408,8 +12946,15 @@ struct NativeChat {
           List({ space: 2, scroller: this.sidebarScroller }) {
             // Section 1: Characters (角色)
             if (!this.selecting) {
+              if (this.studioReadError) {
+                ListItem() {
+                  Text(this.label('工作室读取失败 · 点此重试', 'Studio unavailable · Tap to retry'))
+                    .fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_error')).padding(10)
+                    .onClick(() => { void this.loadStudio(this.host()); })
+                }
+              }
               ListItem() {
-                this.sidebarSectionBanner(this.label('角色', 'Characters'), this.label('新建角色', 'New character'), () => {
+                this.sidebarSectionBanner(this.label('角色', 'Characters'), this.label('新建角色', 'New character'), false, () => {
                   this.openCharacterStudio('', true);
                 })
               }
@@ -11421,27 +12966,52 @@ struct NativeChat {
 
               // Section 2: Creation Projects (项目)
               ListItem() {
-                this.sidebarSectionBanner(this.label('项目', 'Projects'), this.label('新建创作项目', 'New project'), () => {
+                this.sidebarSectionBanner(this.label('项目', 'Projects'), this.label('新建创作项目', 'New project'), true, () => {
                   this.openProjectStudio('');
                 })
               }
-              ForEach(this.filteredSidebarProjects(), (group: CreationGroup) => {
-                ListItem() {
-                  this.sidebarProjectItem(group)
+              if (!this.projectResultsCollapsed) {
+                ForEach(this.visibleSidebarProjects(), (group: CreationGroup) => {
+                  ListItem() {
+                    this.sidebarProjectItem(group)
+                  }
+                }, (group: CreationGroup): string => `proj_${group.id}_${group.updatedAt}_${this.projectSessions(group.id).length}`)
+
+                if (this.filteredSidebarProjects().length > SIDEBAR_PROJECT_PAGE) {
+                  ListItem() {
+                    this.sidebarProjectPager('', this.filteredSidebarProjects().length, SIDEBAR_PROJECT_PAGE)
+                  }
                 }
-              }, (group: CreationGroup): string => `proj_${group.id}_${group.updatedAt}_${this.projectSessions(group.id).length}`)
+              }
 
               // Section 3: Plain Chats (聊天)
               ListItem() {
-                this.sidebarSectionBanner(this.label('聊天', 'Chats'), this.label('开启新对话', 'New chat'), () => {
+                this.sidebarSectionBanner(this.label('聊天', 'Chats'), this.label('开启新对话', 'New chat'), false, () => {
                   this.activate(null);
                   if (!this.wide()) this.setDrawer(false);
                 })
               }
             }
 
-            if ((this.sidebarSessions ?? []).length === 0) {
-              if (!this.sidebarQuery && this.studioSnapshot.characters.length === 0 && this.studioSnapshot.creationGroups.length === 0) {
+            // Keep the same single-line slot above clickable hits. Removing the
+            // progress item on completion shifts the next chat under a pending tap.
+            if (this.sidebarPreparing || this.sidebarSearching || (this.sidebarQuery && this.sidebarRows.length > 0)) {
+              ListItem() {
+                Text(this.sidebarProgressText())
+                  .fontSize(this.appFontSize(14)).lineHeight(this.appFontSize(20)).maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .fontColor($r('app.color.native_chat_secondary')).padding(14)
+                  .accessibilityText(this.sidebarSearchIncomplete && !this.sidebarSearching ?
+                    this.label('部分会话无法读取，搜索结果可能不完整。', 'Some chats could not be read. Results may be incomplete.') :
+                    this.sidebarProgressText())
+              }
+            } else if (this.sidebarQuery && this.sidebarSearchIncomplete) {
+              ListItem() {
+                Text(this.label('部分会话无法读取，搜索结果可能不完整。', 'Some chats could not be read. Results may be incomplete.'))
+                  .fontSize(this.appFontSize(14)).fontColor($r('app.color.native_chat_secondary')).padding(14)
+              }
+            } else if (!this.sidebarQuery && (this.sidebarSessions ?? []).length === 0) {
+              if (this.studioSnapshot.characters.length === 0 && this.studioSnapshot.creationGroups.length === 0) {
                 ListItem() {
                   Column({ space: 8 }) {
                     Text(this.label('暂无对话', "No chats yet")).fontSize(this.appFontSize(15)).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
@@ -11743,6 +13313,9 @@ struct NativeChat {
     .layoutWeight(1).width('100%').justifyContent(FlexAlign.Center)
   }
 
+  /**
+   * 构建当前会话的虚拟化消息列表（`LazyForEach`），承载前后分页器、阶段压缩时间线卡片、搜索跳转高亮闪烁及上滑新建对话橡皮筋形变。
+   */
   @Builder
   private transcriptList(id: string, floatingChrome: boolean = false) {
     List({
@@ -11796,9 +13369,9 @@ struct NativeChat {
     })
     .onAppear(() => {
       if (this.history.activeId === id) {
-        if (!this.applyPendingJumpIfReady()) {
-          this.scrollToLatest();
-        }
+        // FL-10：有待跳转目标时交给布局完成调度器消费并跳过 scrollToLatest；无目标才滚动到最新。
+        if (this.pendingJumpMessageId) this.schedulePendingJumpAfterLayout(id);
+        else this.scrollToLatest();
       }
     })
     .onScrollFrameBegin((offset: number, _state: ScrollState): OnScrollFrameBeginHandlerResult => {
@@ -11822,7 +13395,12 @@ struct NativeChat {
       if (height > 0) this.contentAreaHeightVp = height;
       if (height !== this.listViewportHeight) {
         this.listViewportHeight = height;
-        if (!this.editId && this.followLatest && this.laterCount === 0) this.scrollToLatest();
+        if (this.pendingJumpMessageId) {
+          // FL-10：List 首次布局完成后再消费搜索跳转目标，避免 initialIndex 末尾定位覆盖目标消息。
+          this.schedulePendingJumpAfterLayout(id);
+        } else if (!this.editId && this.followLatest && this.laterCount === 0) {
+          this.scrollToLatest();
+        }
       }
     })
     .translate({
@@ -12027,6 +13605,9 @@ struct NativeChat {
     }
   }
 
+  /**
+   * 构建主聊天工作区页面栈，挂载悬浮沉浸式/常规布局、持久化异常重试横幅、按住说话声波浮层及设置/计费/角色工坊/创作项目/上下文记忆各半模态面板。
+   */
   @Builder
   private chatPage() {
     Column() {
@@ -12185,32 +13766,36 @@ struct NativeChat {
     .width('100%').height('100%')
   }
 
+  /**
+   * 构建角色工坊（`NativeCharacterStudioSheet`）半模态绑定视图，桥接角色卡增删改、角色卡导入/识图、头像持久化及单聊记忆提炼回调。
+   */
   @Builder
   private characterStudioSheetPage() {
     NativeCharacterStudioSheet({
       snapshot: this.studioSnapshot,
       initialCharacterId: this.characterStudioInitialId,
       openNewEditor: this.characterStudioOpenNew,
-      canExtractFromActiveSession: this.history.activeId !== null && this.messages().length >= 2,
+      canExtractFromActiveSession: this.history.activeId !== null && this.messages().length >= 2 &&
+        this.activeBinding()?.mode === 'character_chat',
+      activeChatCharacterId: this.activeBinding()?.mode === 'character_chat'
+        ? (this.activeBinding()?.characterId ?? '') : '',
       fontScale: this.appFontScale(),
       locale: this.settings.locale,
-      onSaveCharacter: (card: CharacterCard): void => {
-        this.saveStudioSnapshot(upsertCharacterInSnapshot(this.studioSnapshot, card));
-      },
-      onDeleteCharacter: (characterId: string): void => {
-        this.saveStudioSnapshot(deleteCharacterInSnapshot(this.studioSnapshot, characterId));
-      },
-      onStartCharacterChat: (card: CharacterCard): void => {
-        this.openCharacterSession(card);
-      },
-      onSaveMemory: (memory: CharacterMemoryEntry): void => {
-        this.saveStudioSnapshot(upsertMemoryInSnapshot(this.studioSnapshot, memory));
-      },
-      onDeleteMemory: (characterId: string, memoryId: string): void => {
-        this.saveStudioSnapshot(deleteMemoryInSnapshot(this.studioSnapshot, characterId, memoryId));
-      },
+      onSaveCharacter: (card: CharacterCard, groupName: string, entries: WorldbookEntry[]): Promise<boolean> =>
+        this.saveCharacterWithLore(card, groupName, entries),
+      onDeleteCharacter: (id: string): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => deleteCharacterInSnapshot(current, id)),
+      onStartCharacterChat: (card: CharacterCard): Promise<boolean> => this.openCharacterSession(card),
+      onSaveMemory: (memory: CharacterMemoryEntry): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => upsertMemoryInSnapshot(current, memory)),
+      onDeleteMemory: (characterId: string, memoryId: string): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => deleteMemoryInSnapshot(current, characterId, memoryId)),
       onExtractMemories: (card: CharacterCard): Promise<number> => {
         return this.extractCharacterMemoriesFromSession(card);
+      },
+      onCancelCardImport: (): void => {
+        this.cardVision?.cancel();
+        this.cardVision = undefined;
       },
       onImportCharacterCardUri: (uri: string, fileName: string): Promise<ImportedCharacterDraft | undefined> => {
         return this.importCharacterCardFromUri(uri, fileName);
@@ -12218,46 +13803,18 @@ struct NativeChat {
       onSaveAvatarFromUri: (uri: string): Promise<string | undefined> => {
         return this.saveCharacterAvatarFromUri(uri);
       },
-      onSaveAvatarBytes: (bytes: Uint8Array, ext: string): string | undefined => {
-        return this.saveCharacterAvatarBytes(bytes, ext);
-      },
-      onImportEmbeddedWorldbook: (groupName: string, characterId: string, entries: WorldbookEntry[]): void => {
-        const now = Date.now();
-        const gid = generateStudioId();
-        const grp: CreationGroup = {
-          id: gid,
-          name: groupName,
-          description: '',
-          characterIds: [characterId],
-          createdAt: now,
-          updatedAt: now,
-        };
-        let next = upsertGroupInSnapshot(this.studioSnapshot, grp);
-        for (let i = 0; i < entries.length; i++) {
-          const e = entries[i];
-          next = upsertWorldbookInSnapshot(next, {
-            id: e.id,
-            groupId: gid,
-            title: e.title,
-            category: e.category,
-            content: e.content,
-            keywords: e.keywords,
-            activationMode: e.activationMode,
-            visibilityScope: e.visibilityScope,
-            allowedCharacterIds: e.allowedCharacterIds,
-            priority: e.priority,
-            enabled: e.enabled,
-            createdAt: e.createdAt,
-            updatedAt: e.updatedAt,
-          });
-        }
-        this.saveStudioSnapshot(next);
+      onSaveAvatarBytes: (bytes: Uint8Array, ext: string): Promise<string> => this.saveCharacterAvatarBytes(bytes, ext),
+      onDiscardAvatar: (path: string): void => {
+        void this.studioStorage.discardAvatar(this.host(), path).catch(() => {});
       },
       onToast: (msg: string): void => { this.toast(msg); },
       onClose: (): void => { this.characterStudioSheetVisible = false; },
     })
   }
 
+  /**
+   * 构建多角色创作项目与世界书（`NativeCreationProjectSheet`）半模态绑定视图，采用基线对账合并（`reconcileStudioProject`）保护并发编辑不丢字段。
+   */
   @Builder
   private projectStudioSheetPage() {
     NativeCreationProjectSheet({
@@ -12265,21 +13822,19 @@ struct NativeChat {
       groupId: this.projectStudioGroupId,
       fontScale: this.appFontScale(),
       locale: this.settings.locale,
-      onSaveGroup: (group: CreationGroup): void => {
-        this.saveStudioSnapshot(upsertGroupInSnapshot(this.studioSnapshot, group));
-      },
-      onDeleteGroup: (groupId: string): void => {
-        this.saveStudioSnapshot(deleteGroupInSnapshot(this.studioSnapshot, groupId));
-      },
-      onStartCreationSession: (group: CreationGroup): void => {
-        this.startNewCreationSession(group);
-      },
-      onSaveWorldbook: (entry: WorldbookEntry): void => {
-        this.saveStudioSnapshot(upsertWorldbookInSnapshot(this.studioSnapshot, entry));
-      },
-      onDeleteWorldbook: (entryId: string): void => {
-        this.saveStudioSnapshot(deleteWorldbookInSnapshot(this.studioSnapshot, entryId));
-      },
+      onSaveGroup: (group: CreationGroup, baseline?: CreationGroup): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot): CharacterStudioSnapshot | undefined => {
+          const latest = current.creationGroups.find((item: CreationGroup): boolean => item.id === group.id);
+          if (baseline && !latest) return undefined;
+          return upsertGroupInSnapshot(current, reconcileStudioProject(group, baseline, latest));
+        }),
+      onDeleteGroup: (id: string): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => deleteGroupInSnapshot(current, id)),
+      onStartCreationSession: (group: CreationGroup): Promise<boolean> => this.startNewCreationSession(group),
+      onSaveWorldbook: (entry: WorldbookEntry): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => upsertWorldbookInSnapshot(current, entry)),
+      onDeleteWorldbook: (id: string): Promise<boolean> =>
+        this.saveStudioSnapshot((current: CharacterStudioSnapshot) => deleteWorldbookInSnapshot(current, id)),
       onExportProject: (group: CreationGroup): void => {
         void this.exportProjectPackage(group);
       },
@@ -12338,7 +13893,10 @@ struct NativeChat {
       Image($r('app.media.native_drag_upload')).width(115).height(84).draggable(false)
       Text(this.label('文件拖动到此处即可上传', 'Drop files here to upload'))
         .fontSize(this.appFontSize(20)).lineHeight(28).fontColor($r('app.color.native_chat_primary')).textAlign(TextAlign.Center)
-      Text(this.label('最多 50 个，每个 64MB', 'Up to 50 files, 64 MB each'))
+      Text(usesRankAIFileLimit(this.requestConfig()) ?
+        this.label('最多 50 个，普通文件每个 50 MiB，图片 64 MiB', 'Up to 50 files, 50 MiB each, images 64 MiB') :
+        this.label('最多 50 个，普通文件每个 32 MiB，版式文档和图片 64 MiB',
+          'Up to 50 files, 32 MiB each, layout documents and images 64 MiB'))
         .fontSize(this.appFontSize(14)).lineHeight(22).fontColor($r('app.color.native_chat_caption')).textAlign(TextAlign.Center)
     }
     .width('100%').height('100%').justifyContent(FlexAlign.Center)
@@ -12363,6 +13921,9 @@ struct NativeChat {
     .hitTestBehavior(HitTestMode.None)
   }
 
+  /**
+   * `NativeChat` 根组件渲染入口：组合侧滑抽屉/桌面双栏、首次引导页（`NativeOnboarding`）、OAuth 授权页、主聊天区、网页来源面板、内嵌链接浏览器、大图预览及跨应用拖拽蒙层。
+   */
   build() {
     Stack({ alignContent: Alignment.Start }) {
       if (this.drawerProgress() > 0) {
@@ -12384,7 +13945,12 @@ struct NativeChat {
           if (this.loaded && !this.authenticated()) {
             NativeOnboarding({
               locale: this.settings.locale,
-              compact: this.compact(), busy: this.authorizing || this.signingOut, view: this.$onboardingView,
+              compact: this.compact(), busy: this.authorizing || this.signingOut || this.switchingChannel || this.backupBusy,
+              view: this.$onboardingView,
+              savedApi: savedNativeApiAvailable(this.settings),
+              savedDeepSeek: !this.settings.signedOut && !this.settings.deepSeekSignedOut && !!this.account?.token.trim(),
+              savedRankChord: !this.settings.signedOut && this.isRankChordSignedIn(),
+              onUseSaved: (mode: NativeAuthMode): void => { void this.activateSavedChannel(mode); },
               fontScale: this.fontPreferenceScale(),
               initialUrl: this.settings.baseUrl, initialModel: this.settings.model, initialProtocol: this.settings.protocol,
               onAccount: () => { void this.startAuthorization(); },
@@ -12667,7 +14233,7 @@ struct NativeChat {
       if (this.incomingChoice) {
         Stack({ alignContent: Alignment.Center }) {
           Column().width('100%').height('100%').backgroundColor('#66000000')
-            .onClick(() => { this.incomingChoice = null; })
+            .onClick(() => { void this.finishIncomingShare('cancel'); })
           this.incomingChoiceDialog()
         }
         .width('100%').height('100%')
@@ -12727,6 +14293,7 @@ struct NativeChat {
         this.drawerOpen = false;
         this.drawerDrag = 0;
       }
+      if (resized) this.updateSidebarSearchVisibility(this.drawerOpen || this.wide());
     })
     // Leave horizontal drags on scrollable message content to the child first.
     .onTouch((event: TouchEvent) => {

@@ -14,8 +14,14 @@ import android.os.PowerManager;
 import androidx.core.content.ContextCompat;
 
 /**
- * 在 AI 流式回复或上下文整理进行期间维持前台服务与短时 CPU 唤醒锁，
- * 防止切到后台或锁屏后系统冻结 WebView 进程与网络连接导致断流重试。
+ * 模块职责：Android 前台流式保活服务（Foreground Service + Partial WakeLock），
+ * 在 AI 流式回复或上下文压缩进行期间维持进程前台优先级与短时 CPU 唤醒锁，防止切后台或锁屏后 WebView 与网络连接被系统冻结断流。
+ * 调用链与依赖：上游由 {@link DeepSeekMigrationPlugin#setStreamKeepAlive} 及 {@link DeepSeekMigrationPlugin#handleOnResume}/
+ * {@link DeepSeekMigrationPlugin#handleOnDestroy} 启停；下游依赖系统 NotificationManager 与 PowerManager，点击通知跳回 {@link MainActivity}。
+ * 核心约束：
+ * 1. WakeLock 设为非引用计数（setReferenceCounted(false)）并强制设置 10 分钟硬超时（MAX_WAKELOCK_MS），杜绝异常路径永久耗电；
+ * 2. Android 10+ 声明 FOREGROUND_SERVICE_TYPE_DATA_SYNC 类型，Android 12+ 后台启动受限时静默捕获异常降级；
+ * 3. 监听系统前台服务超时（onTimeout）与最近任务划掉（onTaskRemoved），确保第一时间释放唤醒锁并移除常驻通知。
  */
 public class StreamKeepAliveService extends Service {
     private static final String CHANNEL_ID = "nuwa_stream_keepalive";
@@ -30,6 +36,7 @@ public class StreamKeepAliveService extends Service {
     private PowerManager.WakeLock wakeLock;
     private volatile boolean stopping = false;
 
+    /** 请求启动保活前台服务或续期现有实例的 CPU 唤醒锁。 */
     public static void start(Context context) {
         if (context == null) {
             return;
@@ -49,6 +56,7 @@ public class StreamKeepAliveService extends Service {
         }
     }
 
+    /** 请求停止保活前台服务并立即释放唤醒锁与常驻通知。 */
     public static void stop(Context context) {
         desiredActive = false;
         StreamKeepAliveService instance = activeInstance;
@@ -112,6 +120,7 @@ public class StreamKeepAliveService extends Service {
         super.onDestroy();
     }
 
+    /** 幂等停止辅助方法：释放 WakeLock、移除前台通知并调用 stopSelf。 */
     private void stopSelfSafely() {
         stopping = true;
         releaseWakeLock();
@@ -125,6 +134,7 @@ public class StreamKeepAliveService extends Service {
         }
     }
 
+    /** 创建低打扰（静音、无震动、无角标）的流式保活通知渠道。 */
     private void ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return;
@@ -149,6 +159,7 @@ public class StreamKeepAliveService extends Service {
         }
     }
 
+    /** 构建保活常驻通知并将当前 Service 提升至前台服务状态。 */
     @SuppressWarnings("deprecation")
     private void promoteToForeground() {
         try {
@@ -189,6 +200,7 @@ public class StreamKeepAliveService extends Service {
         }
     }
 
+    /** 线程安全地申请带 10 分钟上限的 PARTIAL_WAKE_LOCK。 */
     private void acquireWakeLock() {
         synchronized (wakeLockGuard) {
             try {
@@ -209,6 +221,7 @@ public class StreamKeepAliveService extends Service {
         }
     }
 
+    /** 线程安全地释放当前持有的 PARTIAL_WAKE_LOCK。 */
     private void releaseWakeLock() {
         synchronized (wakeLockGuard) {
             if (wakeLock != null) {

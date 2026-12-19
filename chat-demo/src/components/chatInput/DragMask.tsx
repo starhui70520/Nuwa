@@ -1,9 +1,30 @@
+/**
+ * @file DragMask.tsx
+ * @description 全局文件拖拽上传监听钩子与全屏引导遮罩组件（模块职责：监听文档级文件拖入手势，过滤备份归档包拖拽冲突，并在拖入普通附件时渲染全屏上传配额提示层）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`ChatInput.tsx` 调用 `useFileDrop` 并在激活态下挂载 `<DragMask />`。
+ * - 下游依赖：`isArchiveDrag`（区分聊天备份归档拖拽导入）、`attachments.ts`（读取不同渠道的文件数量与体积上限）与 `createPortal`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 浏览器在跨子元素移动指针时会成对派发 `dragenter` / `dragleave`，`useFileDrop` 通过对称过滤与 `depth` 引用计数消除内部抖动，并在窗口失焦、`dragend`、`drop`、`Escape` 取消或页面切后台时立即归零防遮罩残留。
+ * - 根据当前服务是否启用 RankAI 文件策略（`usesRankAIFilePolicy()`）动态切换支持的文件数量与单文件 MiB 限制文案。
+ */
+import { isArchiveDrag } from '../../services/chat/fileDrop.js'
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslate } from '../../i18n/index.js'
-import { MAX_COUNT, MAX_SIZE_MB } from '../../services/attachments.js'
+import {
+  MAX_COUNT,
+  MAX_SIZE_MB,
+  MAX_USER_DATA_SIZE_MB,
+  RANKAI_DOCUMENT_MIB,
+  RANKAI_IMAGE_MIB,
+  usesRankAIFilePolicy,
+} from '../../services/attachments.js'
 import styles from './DragMask.module.css'
 
+/** 检测拖拽事件的数据载荷中是否包含本地文件项 */
 const hasFiles = (event: DragEvent) => event.dataTransfer?.types.includes('Files') ?? false
 
 /**
@@ -14,17 +35,36 @@ export const useFileDrop = (onDrop: (files: File[]) => void) => {
   const onDropRef = useRef(onDrop)
   onDropRef.current = onDrop
   useEffect(() => {
-    // dragenter / dragleave 会在子元素间反复触发，用计数判断是否真正离开页面
+    // dragenter / dragleave 会在子元素间反复触发，用对称过滤与计数判断是否真正离开页面
     let depth = 0
+    const isAttachmentDrag = (event: DragEvent) =>
+      hasFiles(event) && !isArchiveDrag(event.dataTransfer)
+    const reset = () => {
+      depth = 0
+      setDragging(false)
+    }
     const enter = (event: DragEvent) => {
-      if (hasFiles(event)) {
-        depth++
+      if (isAttachmentDrag(event)) {
+        depth += 1
         setDragging(true)
       }
     }
     const leave = (event: DragEvent) => {
-      if (hasFiles(event) && --depth <= 0) {
-        depth = 0
+      const leftViewport =
+        event.relatedTarget === null &&
+        (event.clientX <= 0 ||
+          event.clientY <= 0 ||
+          event.clientX >= window.innerWidth ||
+          event.clientY >= window.innerHeight)
+      if (leftViewport) {
+        reset()
+        return
+      }
+      if (!isAttachmentDrag(event)) {
+        return
+      }
+      depth = Math.max(0, depth - 1)
+      if (depth === 0) {
         setDragging(false)
       }
     }
@@ -34,23 +74,43 @@ export const useFileDrop = (onDrop: (files: File[]) => void) => {
       }
     }
     const drop = (event: DragEvent) => {
-      if (!hasFiles(event)) {
+      const fileDrag = hasFiles(event)
+      reset()
+      if (!fileDrag) {
         return
       }
       event.preventDefault()
-      depth = 0
-      setDragging(false)
-      onDropRef.current(Array.from(event.dataTransfer?.files ?? []))
+      if (!isArchiveDrag(event.dataTransfer)) {
+        onDropRef.current(Array.from(event.dataTransfer?.files ?? []))
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && depth > 0) {
+        reset()
+      }
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        reset()
+      }
     }
     document.addEventListener('dragenter', enter)
     document.addEventListener('dragleave', leave)
     document.addEventListener('dragover', over)
     document.addEventListener('drop', drop)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('dragend', reset)
+    window.addEventListener('blur', reset)
+    window.addEventListener('keydown', onKeyDown, true)
     return () => {
       document.removeEventListener('dragenter', enter)
       document.removeEventListener('dragleave', leave)
       document.removeEventListener('dragover', over)
       document.removeEventListener('drop', drop)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('dragend', reset)
+      window.removeEventListener('blur', reset)
+      window.removeEventListener('keydown', onKeyDown, true)
     }
   }, [])
   return dragging
@@ -59,6 +119,7 @@ export const useFileDrop = (onDrop: (files: File[]) => void) => {
 /** 拖拽遮罩，挂到 body 上盖住整个页面 */
 export const DragMask = () => createPortal(<DragMaskContent />, document.body)
 
+/** 全屏拖拽遮罩内部内容视图（含矢量插画与文件体积配额说明） */
 const DragMaskContent = () => {
   const t = useTranslate()
   return (
@@ -67,13 +128,20 @@ const DragMaskContent = () => {
         <UploadIcon />
         <div className={styles.title}>{t('dragFileToUpload')}</div>
         <div className={styles.desc}>
-          {t('dragFileDesc', { count: MAX_COUNT, size: MAX_SIZE_MB })}
+          {t(usesRankAIFilePolicy() ? 'dragRankAIFiles' : 'dragFileDesc', {
+            count: MAX_COUNT,
+            size: MAX_SIZE_MB,
+            text: MAX_USER_DATA_SIZE_MB,
+            docs: RANKAI_DOCUMENT_MIB,
+            image: RANKAI_IMAGE_MIB,
+          })}
         </div>
       </div>
     </div>
   )
 }
 
+/** 拖拽上传遮罩中心装饰性多卡片插画 SVG */
 const UploadIcon = () => {
   return (
     <svg

@@ -18,6 +18,15 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
+/**
+ * 模块职责：RankAI 官方计费网关（`api.rankai.rankchord.com`）钱包余额、额度流水、调用明细、套餐订阅、兑换码核销、模型阶梯定价及 PDF 用量账单导出客户端。
+ * 调用链与依赖：被 `ChatViewModel` 与“余额与套餐”设置页面调用，通过外部注入的 `keyProvider(forceRefresh)` 按需获取或刷新个人托管 RankAI API Key。
+ * 核心约束：
+ * 1. 所有接口禁用 HTTP 自动重定向与底层连接自动重试（`retryOnConnectionFailure(false)`），避免对核销兑换码等非幂等写请求造成意外重放。
+ * 2. 遇到 HTTP 401 时仅执行至多 1 次 `keyProvider(true)` 强制换取新托管密钥后重试；账单时间区间统一以东八区（`GMT+8`）自然日/自然月起算并转换为 UTC ISO-8601 查询参数。
+ */
+
+/** RankAI 账户钱包总额度、冻结额度及现金/赠金/套餐分项可用额度快照。 */
 data class RankAIWallet(
     val balanceCredits: String = "0",
     val reservedCredits: String = "0",
@@ -34,6 +43,7 @@ data class RankAIWallet(
     val lifetimeConsumedCredits: String = "0",
 )
 
+/** 单条额度变动账本流水条目。 */
 data class RankAICreditJournalItem(
     val id: String,
     val kind: String,
@@ -44,6 +54,7 @@ data class RankAICreditJournalItem(
     val createdAt: String,
 )
 
+/** 模型调用统计汇总指标。 */
 data class RankAIInvocationSummary(
     val invocationCount: Int = 0,
     val succeededCount: Int = 0,
@@ -55,6 +66,7 @@ data class RankAIInvocationSummary(
     val averageDurationMs: Long = 0,
 )
 
+/** 单次模型推理调用计费明细记录。 */
 data class RankAIInvocationItem(
     val id: String,
     val logicalModel: String,
@@ -69,12 +81,14 @@ data class RankAIInvocationItem(
     val durationMs: Long,
 )
 
+/** 调用明细游标分页响应模型。 */
 data class RankAIInvocationsPage(
     val summary: RankAIInvocationSummary,
     val items: List<RankAIInvocationItem>,
     val nextCursor: String?,
 )
 
+/** 用户当前生效或历史订阅套餐详情。 */
 data class RankAISubscription(
     val id: String,
     val name: String,
@@ -89,12 +103,14 @@ data class RankAISubscription(
     val currentCycleEndsAt: String?,
 )
 
+/** 长上下文输入阶梯计价档位。 */
 data class RankAIContextTier(
     val minInputTokens: Long,
     val inputTokenCredits: String,
     val outputTokenCredits: String,
 )
 
+/** 分时段折扣计价规则（如闲时倍率）。 */
 data class RankAITimePricingRule(
     val label: String,
     val startTime: String,
@@ -103,6 +119,7 @@ data class RankAITimePricingRule(
     val dayScope: String,
 )
 
+/** 单个逻辑模型的公开费率卡片模型。 */
 data class RankAIModelPrice(
     val slug: String,
     val publicName: String,
@@ -117,27 +134,38 @@ data class RankAIModelPrice(
     val timePricingRules: List<RankAITimePricingRule>,
 )
 
+/** PDF 用量对账单导出时间范围枚举。 */
 enum class StatementRange(val key: String, val zhLabel: String, val enLabel: String) {
     DAYS_7("7d", "近 7 天", "Last 7 Days"),
     DAYS_30("30d", "近 30 天", "Last 30 Days"),
     MONTH("month", "本月", "This Month"),
 }
 
+/** RankAI 账单、订阅与钱包 REST 服务客户端。 */
 class RankAIBalanceService {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
 
-    private val pdfClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .build()
+    private val pdfClient by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
 
-    private val jsonType = "application/json; charset=utf-8".toMediaType()
+    private val jsonType by lazy { "application/json; charset=utf-8".toMediaType() }
 
+    /** 拉取用户钱包余额与赠金批次明细。 */
     suspend fun fetchWallet(keyProvider: suspend (Boolean) -> String): RankAIWallet {
         val raw = requestText("GET", "/v1/user/wallet", null, keyProvider)
         val o = JSONObject(raw)
@@ -145,10 +173,10 @@ class RankAIBalanceService {
         val lots = List(lotsArr.length()) { i ->
             lotsArr.optJSONObject(i)?.let { lo ->
                 GrantedCreditLot(
-                    id = lo.optString("id", ""),
+                    id = lo.optNullable("id").orEmpty(),
                     remainingBalance = lo.optStrAny("remaining_credits", "remaining_balance"),
-                    expiresAt = if (lo.has("expires_at") && !lo.isNull("expires_at")) lo.optString("expires_at") else null,
-                    channelScope = lo.optString("channel_scope", ""),
+                    expiresAt = lo.optNullable("expires_at"),
+                    channelScope = lo.optNullable("channel_scope").orEmpty(),
                 )
             }
         }.filterNotNull()
@@ -159,7 +187,7 @@ class RankAIBalanceService {
             cashAvailableCredits = o.optStrAny("cash_available_credits", "cash_remaining_credits"),
             giftAvailableCredits = o.optStrAny("gift_available_credits", "gift_remaining_credits"),
             packageAvailableCredits = o.optStrAny("package_available_credits"),
-            billingMode = o.optString("billing_mode", "unlimited").ifBlank { "unlimited" },
+            billingMode = o.optNullable("billing_mode")?.takeIf { it.isNotBlank() } ?: "unlimited",
             unlimited = o.optBoolean("unlimited", false),
             planAllowOverage = o.optBoolean("plan_allow_overage", false),
             giftLots = lots,
@@ -176,13 +204,15 @@ class RankAIBalanceService {
             arr.optJSONObject(i)?.let { o ->
                 val facts = o.optJSONObject("facts")
                 RankAICreditJournalItem(
-                    id = o.optString("id", "$i"),
-                    kind = o.optString("kind", ""),
+                    id = o.optNullable("id") ?: "$i",
+                    kind = o.optNullable("kind").orEmpty(),
                     deltaCredits = o.optStrAny("delta_credits"),
                     balanceAfterCredits = o.optStrAny("balance_after_credits"),
-                    reason = facts?.optString("reason", "")?.ifBlank { facts.optString("operation", "") }.orEmpty(),
-                    modelSlug = facts?.optString("model_slug", "")?.ifBlank { facts.optString("logical_model", "") }.orEmpty(),
-                    createdAt = o.optString("created_at", ""),
+                    reason = (facts?.optNullable("reason")?.takeIf { it.isNotBlank() }
+                        ?: facts?.optNullable("operation")?.takeIf { it.isNotBlank() }).orEmpty(),
+                    modelSlug = (facts?.optNullable("model_slug")?.takeIf { it.isNotBlank() }
+                        ?: facts?.optNullable("logical_model")?.takeIf { it.isNotBlank() }).orEmpty(),
+                    createdAt = o.optNullable("created_at").orEmpty(),
                 )
             }
         }.filterNotNull()
@@ -214,21 +244,22 @@ class RankAIBalanceService {
             arr.optJSONObject(i)?.let { io ->
                 val u = io.optJSONObject("usage")
                 RankAIInvocationItem(
-                    id = io.optString("id", "$i"),
-                    logicalModel = io.optString("logical_model", ""),
-                    modelDisplayName = io.optString("model_display_name", "").ifBlank { io.optString("logical_model", "") },
-                    status = io.optString("status", ""),
+                    id = io.optNullable("id") ?: "$i",
+                    logicalModel = io.optNullable("logical_model").orEmpty(),
+                    modelDisplayName = io.optNullable("model_display_name")?.takeIf { it.isNotBlank() }
+                        ?: io.optNullable("logical_model").orEmpty(),
+                    status = io.optNullable("status").orEmpty(),
                     inputTokens = u?.optLong("input_tokens", 0L) ?: 0L,
                     outputTokens = u?.optLong("output_tokens", 0L) ?: 0L,
                     cachedInputTokens = u?.optLong("cached_input_tokens", 0L) ?: 0L,
                     settledCredits = io.optStrAny("settled_credits"),
-                    errorCode = if (io.has("error_code") && !io.isNull("error_code")) io.optString("error_code") else null,
-                    startedAt = io.optString("started_at", ""),
+                    errorCode = io.optNullable("error_code"),
+                    startedAt = io.optNullable("started_at").orEmpty(),
                     durationMs = io.optLong("duration_ms", 0L),
                 )
             }
         }.filterNotNull()
-        val nextCursor = if (o.has("next_cursor") && !o.isNull("next_cursor")) o.optString("next_cursor").takeIf { it.isNotBlank() } else null
+        val nextCursor = o.optNullable("next_cursor")?.takeIf { it.isNotBlank() }
         return RankAIInvocationsPage(summary, items, nextCursor)
     }
 
@@ -238,17 +269,17 @@ class RankAIBalanceService {
         return List(arr.length()) { i ->
             arr.optJSONObject(i)?.let { o ->
                 RankAISubscription(
-                    id = o.optString("id", "$i"),
-                    name = o.optString("name", "订阅套餐"),
-                    planKind = o.optString("plan_kind", ""),
-                    quotaDisplayMode = o.optString("quota_display_mode", "explicit"),
+                    id = o.optNullable("id") ?: "$i",
+                    name = o.optNullable("name") ?: "订阅套餐",
+                    planKind = o.optNullable("plan_kind").orEmpty(),
+                    quotaDisplayMode = o.optNullable("quota_display_mode") ?: "explicit",
                     discountBps = o.optInt("discount_bps", 0),
-                    status = o.optString("status", "active"),
+                    status = o.optNullable("status") ?: "active",
                     monthlyCredits = o.optStrAny("monthly_credits"),
                     remainingCredits = o.optStrAny("remaining_credits"),
-                    startsAt = if (o.has("starts_at") && !o.isNull("starts_at")) o.optString("starts_at") else null,
-                    endsAt = if (o.has("ends_at") && !o.isNull("ends_at")) o.optString("ends_at") else null,
-                    currentCycleEndsAt = if (o.has("current_cycle_ends_at") && !o.isNull("current_cycle_ends_at")) o.optString("current_cycle_ends_at") else null,
+                    startsAt = o.optNullable("starts_at"),
+                    endsAt = o.optNullable("ends_at"),
+                    currentCycleEndsAt = o.optNullable("current_cycle_ends_at"),
                 )
             }
         }.filterNotNull()
@@ -284,19 +315,19 @@ class RankAIBalanceService {
                 val rules = List(rArr.length()) { ri ->
                     rArr.optJSONObject(ri)?.let { ro ->
                         RankAITimePricingRule(
-                            label = ro.optString("label", ""),
-                            startTime = ro.optString("start_time", ""),
-                            endTime = ro.optString("end_time", ""),
+                            label = ro.optNullable("label").orEmpty(),
+                            startTime = ro.optNullable("start_time").orEmpty(),
+                            endTime = ro.optNullable("end_time").orEmpty(),
                             multiplierBps = ro.optInt("multiplier_bps", 10000),
-                            dayScope = ro.optString("day_scope", ""),
+                            dayScope = ro.optNullable("day_scope").orEmpty(),
                         )
                     }
                 }.filterNotNull()
                 RankAIModelPrice(
-                    slug = o.optString("slug", ""),
-                    publicName = o.optString("public_name", "").ifBlank { o.optString("slug", "") },
-                    kind = o.optString("kind", ""),
-                    packageName = o.optString("package_name", ""),
+                    slug = o.optNullable("slug").orEmpty(),
+                    publicName = o.optNullable("public_name")?.takeIf { it.isNotBlank() } ?: o.optNullable("slug").orEmpty(),
+                    kind = o.optNullable("kind").orEmpty(),
+                    packageName = o.optNullable("package_name").orEmpty(),
                     inputTokenCredits = o.optStrAny("input_token_credits"),
                     cachedInputTokenCredits = o.optStrAny("cached_input_token_credits"),
                     outputTokenCredits = o.optStrAny("output_token_credits"),
@@ -309,6 +340,7 @@ class RankAIBalanceService {
         }.filterNotNull()
     }
 
+    /** 按指定时间跨度 [range] 下载官方 PDF 用量对账单，返回 `(建议文件名, PDF字节数组)`。 */
     suspend fun downloadUsageStatementPdf(
         range: StatementRange,
         keyProvider: suspend (Boolean) -> String,
@@ -379,7 +411,8 @@ class RankAIBalanceService {
                 if (!res.isSuccessful) {
                     val msg = runCatching {
                         val o = JSONObject(raw)
-                        o.optJSONObject("error")?.optString("message") ?: o.optString("message")
+                        (o.optJSONObject("error")?.opt("message") as? String)?.takeIf { it.isNotBlank() }
+                            ?: o.opt("message") as? String
                     }.getOrNull()?.takeIf { it.isNotBlank() }
                     throw IllegalStateException(msg ?: "请求失败（HTTP ${res.code}）")
                 }

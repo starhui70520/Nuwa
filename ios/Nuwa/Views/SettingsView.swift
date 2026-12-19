@@ -2,6 +2,13 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// 模块职责：实现全功能设置中心（`SettingsView`）及其七大子页面（根设置页、多渠道账号与自定义 API 管理、RankAI 额度中心、数据迁移/备份/iCloud 自动同步/上下文压缩治理、省市位置设置、在线更新日志、问题反馈与日志上报）。
+/// 调用链与依赖：由 `SessionDrawerView` 或顶栏入口以模态 Sheet 弹出；协调 `SettingsStore`、`ChatStore`、`RankAIBalanceView`、`RankChordLoginSheetView`、`RankChordProfileSheetView`、`DeepSeekAuthSheet`、`DeepSeekMigrationSheet`、`ExportActionSheetView`、`ExportPresenter`、`AppUpdateService` 与 `FeedbackReportView`。
+/// 核心约束：
+/// 1. 凭据安全与代际一致性：自定义 API 草稿通过 `ProviderKeyDraft` 与 `SettingsStore.providerGeneration` 绑定，仅在 `verifyAndSaveApiKey()` 在线验证通过且期间未发生渠道代际变化或表单篡改时才落盘切换，查看或编辑草稿绝不破坏当前生效登录态。
+/// 2. 导出面板时序与线程安全：所有从子 Sheet 触发的系统文件保存/分享面板必须走 `ExportPresenter.presentAfterSheetDismissal` 顺序弹出；静态 `ISO8601DateFormatter` / `DateFormatter` 实例统一受 `lotFormatterLock`（`NSLock`）保护。
+
+/// 自定义浮动下拉菜单的单个候选项模型。
 private struct SettingsDropdownOption: Identifiable {
     let id: String
     let label: String
@@ -9,16 +16,19 @@ private struct SettingsDropdownOption: Identifiable {
     let onSelect: () -> Void
 }
 
+/// 当前处于展开态的设置页浮动下拉菜单锚点与候选项快照。
 private struct ActiveSettingsDropdown {
     let id = UUID()
     let anchorFrame: CGRect
     let options: [SettingsDropdownOption]
 }
 
+/// 弱引用持有底层 `UIView` 以在 UIKit 坐标空间中精确换算触发器锚点矩形的容器盒。
 private final class CoordinateAnchorBox {
     weak var view: UIView?
 }
 
+/// 透明零交互的 `UIViewRepresentable` 探针，用于捕获 SwiftUI 视图在根容器中的真实屏幕坐标。
 private struct CoordinateAnchorProbe: UIViewRepresentable {
     let box: CoordinateAnchorBox
 
@@ -35,6 +45,7 @@ private struct CoordinateAnchorProbe: UIViewRepresentable {
     }
 }
 
+/// 带锚点坐标自动换算能力的下拉选择器触发按钮组件。
 private struct SettingsSelectTrigger<Label: View>: View {
     let rootAnchorBox: CoordinateAnchorBox
     let onOpen: (CGRect) -> Void
@@ -59,6 +70,7 @@ private struct SettingsSelectTrigger<Label: View>: View {
     }
 }
 
+/// 设置中心内部导航子页面路由枚举。
 enum SettingsSubpage {
     case root
     case account
@@ -69,6 +81,7 @@ enum SettingsSubpage {
     case feedback
 }
 
+/// 远程版本发布历史与更新说明条目模型。
 private struct ReleaseHistoryEntry: Identifiable {
     let id: String
     let version: String
@@ -76,10 +89,7 @@ private struct ReleaseHistoryEntry: Identifiable {
     let createdAt: String
 }
 
-/// Complete 1:1 recreation of chat-demo/src/components/settings/SettingsDialog.tsx
-/// (Account / Balance / Data + Share Link Import + DeepSeek ZIP Export + iCloud Auto Backup /
-///  Language / Appearance / Font Size / Location / Voice & Engine / Version & App Store Check /
-///  Release Notes / Feedback & Log Reporting / Docs / Sign Out).
+/// 应用全局设置中心主视图（复刻 `SettingsDialog.tsx` 的完整信息架构与原生玻璃交互）。
 struct SettingsView: View {
     @ObservedObject var settings: SettingsStore
     @ObservedObject var chatStore: ChatStore
@@ -98,11 +108,22 @@ struct SettingsView: View {
     @State private var apiProtocolDraft: ApiProtocol = .anthropic
     @State private var apiBaseUrlDraft = ""
     @State private var apiModelDraft = ""
-    @State private var apiKeyDraft = ""
+    @State private var providerKey: ProviderKeyDraft?
+    @State private var keyVerification: Task<Void, Never>?
+    private var apiKeyDraft: String {
+        providerKey?.text(api: apiProtocolDraft, baseURL: apiBaseUrlDraft, generation: settings.providerGeneration) ?? ""
+    }
+    private var apiKeyField: Binding<String> {
+        Binding(get: { apiKeyDraft }, set: {
+            providerKey = ProviderKeyDraft($0, api: apiProtocolDraft, baseURL: apiBaseUrlDraft,
+                                           generation: settings.providerGeneration)
+        })
+    }
     @State private var verifyingKey = false
     @State private var keyVerifyError: String?
 
     @State private var showDeepSeekAuth = false
+    @State private var deepSeekAuthGeneration = UUID()
     @State private var showRankChordAuth = false
     @State private var showRankChordProfile = false
     @State private var migrationOptions: MigrationLaunchOptions?
@@ -113,6 +134,7 @@ struct SettingsView: View {
     @State private var shareImportStage = ""
 
     @State private var showExportSheet = false
+    @State private var checkingCloudBackup = false
     @State private var exportBusyMode: ExportDestination?
     @State private var showStudioExportSheet = false
     @State private var studioExportBusyMode: ExportDestination?
@@ -228,7 +250,9 @@ struct SettingsView: View {
                                 switch page {
                                 case .root: rootPage
                                 case .account: accountPage
-                                case .balance: RankAIBalanceView(settings: settings, cardBg: cardBg, onToast: { chatStore.showToast($0) })
+                                case .balance: RankAIBalanceView(settings: settings, accountGeneration: settings.rankChordGeneration,
+                                                                cardBg: cardBg, onToast: { chatStore.showToast($0) })
+                                    .id(settings.rankChordGeneration)
                                 case .data: dataPage
                                 case .location: locationPage
                                 case .changelog: changelogPage
@@ -266,7 +290,9 @@ struct SettingsView: View {
             NuwaWindowStyleApplier(preference: settings.themePreference)
                 .frame(width: 0, height: 0)
         )
+        .onDisappear { keyVerification?.cancel() }
         .nuwaOnChange(of: page) { _ in
+            keyVerification?.cancel()
             activeDropdown = nil
         }
         .task {
@@ -277,8 +303,12 @@ struct SettingsView: View {
             DeepSeekAuthSheet { token, accountLabel, error in
                 showDeepSeekAuth = false
                 if let token, !token.isEmpty {
-                    settings.signInDeepSeekAccount(token: token, label: accountLabel)
-                    chatStore.showToast("已登录 DeepSeek API 账号")
+                    guard settings.providerGeneration == deepSeekAuthGeneration else { return }
+                    if settings.signInDeepSeekAccount(token: token, label: accountLabel, expected: deepSeekAuthGeneration) {
+                        chatStore.showToast("已登录 DeepSeek API 账号")
+                    } else {
+                        chatStore.showToast("无法保存登录凭据，请重试")
+                    }
                 } else if let error, !error.isEmpty {
                     chatStore.showToast(error)
                 }
@@ -299,6 +329,7 @@ struct SettingsView: View {
             DeepSeekMigrationSheet(clearSession: opts.clearSession, forceReExport: opts.forceReExport) { filePath, _ in
                 migrationOptions = nil
                 if let filePath {
+                    settings.hasUsedOneClickMigration = true
                     chatStore.importFromFilePath(filePath)
                     dismiss()
                 }
@@ -309,37 +340,13 @@ struct SettingsView: View {
             ExportActionSheetView(
                 title: L10n.t("exportHistory", locale: settings.locale),
                 subtitle: settings.locale == .enUS
-                    ? "DeepSeek / Nuwa standard ZIP backup (\(chatStore.sessions.count) chats)"
-                    : "标准 DeepSeek / Nuwa ZIP 归档（共 \(chatStore.sessions.count) 条对话）",
+                    ? "Standard ZIP (\(chatStore.sessions.count) chats). Only complete backups include original documents and summaries."
+                    : "共 \(chatStore.sessions.count) 条对话。仅完整备份包含文档原件和摘要。",
                 locale: settings.locale,
                 busyMode: exportBusyMode,
-                onSelect: { destination in
-                    guard exportBusyMode == nil else { return }
-                    exportBusyMode = destination
-                    Task {
-                        do {
-                            let fileURL = try await chatStore.exportAllSessionsZipURL()
-                            exportBusyMode = nil
-                            showExportSheet = false
-                            ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
-                                if completed {
-                                    chatStore.showToast(
-                                        settings.locale == .enUS ? "Exported chat history ZIP" : "已导出历史对话 ZIP"
-                                    )
-                                }
-                            }
-                        } catch {
-                            exportBusyMode = nil
-                            showExportSheet = false
-                            chatStore.showToast("导出失败：\(error.localizedDescription)")
-                        }
-                    }
-                },
-                onCancel: {
-                    if exportBusyMode == nil {
-                        showExportSheet = false
-                    }
-                }
+                onSelect: { destination in exportHistory(destination, includePrivateData: false) },
+                onCancel: { if exportBusyMode == nil { showExportSheet = false } },
+                onSavePrivateBackup: { exportHistory(.save, includePrivateData: true) }
             )
             .environment(\.nuwaFontScale, fontScale)
         }
@@ -403,25 +410,22 @@ struct SettingsView: View {
                 chatStore.showToast("选择文件失败：\(error.localizedDescription)")
             }
         }
-        .alert("通过 DeepSeek 链接导入", isPresented: $showShareLinkAlert) {
-            TextField("粘贴 DeepSeek 分享链接或官方数据导出 ZIP 链接", text: $shareLinkDraft)
-            Button("取消", role: .cancel) { shareLinkDraft = "" }
-            Button("导入") {
-                let raw = shareLinkDraft
-                shareLinkDraft = ""
-                Task { await runShareLinkImport(raw) }
-            }
-        } message: {
-            Text("支持直接粘贴 DeepSeek 分享链接（含完整分享文案）或官方数据导出 ZIP 下载链接。")
+        .nuwaTextPrompt(
+            "通过 DeepSeek 链接导入", isPresented: $showShareLinkAlert, text: $shareLinkDraft,
+            placeholder: "粘贴 DeepSeek 分享链接或官方数据导出 ZIP 链接",
+            message: "支持直接粘贴 DeepSeek 分享链接（含完整分享文案）或官方数据导出 ZIP 下载链接。",
+            cancel: "取消", confirm: "导入", onCancel: { shareLinkDraft = "" }
+        ) { raw in
+            shareLinkDraft = ""
+            Task { await runShareLinkImport(raw) }
         }
         .alert("删除后，所有对话都将被清空且无法找回", isPresented: $showDeleteAllConfirm) {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {
                 chatStore.deleteAllSessions()
-                chatStore.showToast("删除成功")
             }
         } message: {
-            Text("本地保存的附件及未发送的草稿也将被删除，不会清除您的 API Key。")
+            Text("对话附件、草稿、角色绑定及本次对话的角色调用记录也将删除。角色卡、长期记忆及 API Key 会保留。")
         }
         .alert(
             settings.locale == .zhCN ? "停用全部压缩记忆并还原原文？" : "Disable All Memories & Restore Original Context?",
@@ -456,6 +460,7 @@ struct SettingsView: View {
         ) {
             Button(L10n.t("cancel", locale: settings.locale), role: .cancel) {}
             Button(L10n.t("autoCompactCautionConfirmBtn", locale: settings.locale)) {
+                if !settings.isUsingRankAIFree { settings.allowExternalCompaction = true }
                 settings.autoCompactEnabled = true
                 chatStore.showToast(
                     settings.locale == .zhCN
@@ -510,20 +515,25 @@ struct SettingsView: View {
                 withAnimation(.easeInOut(duration: 0.2)) { page = .account }
             }
             .accessibilityIdentifier("nuwa.settings.row.account")
-            rowDivider
-            navRow(
-                icon: "creditcard",
-                label: L10n.t("apiBalance", locale: loc),
-                value: (settings.isUsingRankAIFree && !settings.shouldShowRankAIGiftUi)
-                    ? L10n.t("apiBalanceFree", locale: loc)
-                    : (settings.visibleBalanceText ?? L10n.t("topUp", locale: loc)),
-                valueAccent: (settings.isUsingRankAIFree && !settings.shouldShowRankAIGiftUi) || settings.visibleBalanceText != nil,
-                valueDanger: (!settings.isUsingRankAIFree || settings.shouldShowRankAIGiftUi) && settings.isBalanceLow
-            ) {
-                if settings.isUsingRankAIFree {
-                    withAnimation(.easeInOut(duration: 0.2)) { page = .balance }
-                } else {
-                    openURL(topUpURL)
+            if settings.isRankAIChannelActive || settings.isDeepSeekChannelActive || settings.visibleBalanceText != nil {
+                rowDivider
+                navRow(
+                    icon: "creditcard",
+                    label: L10n.t("apiBalance", locale: loc),
+                    value: (settings.isUsingRankAIFree && !settings.shouldShowRankAIGiftUi)
+                        ? L10n.t("apiBalanceFree", locale: loc)
+                        : (settings.visibleBalanceText ?? L10n.t("topUp", locale: loc)),
+                    valueAccent: (settings.isUsingRankAIFree && !settings.shouldShowRankAIGiftUi) || settings.visibleBalanceText != nil,
+                    valueDanger: (!settings.isUsingRankAIFree || settings.shouldShowRankAIGiftUi) && settings.isBalanceLow
+                ) {
+                    if settings.isRankAIChannelActive {
+                        withAnimation(.easeInOut(duration: 0.2)) { page = .balance }
+                    } else if settings.isDeepSeekChannelActive {
+                        openURL(topUpURL)
+                    } else {
+                        syncAccountDrafts()
+                        withAnimation(.easeInOut(duration: 0.2)) { page = .account }
+                    }
                 }
             }
             rowDivider
@@ -675,7 +685,7 @@ struct SettingsView: View {
                 }
             )
         }
-        Text("自动模式在配置 API Key 时优先云端朗读，否则无缝使用 iOS 原生语音服务")
+        Text("自动模式仅在使用 DeepSeek 官方 API Key 时启用云端语音。账号登录时使用 iOS 原生语音。")
             .font(NuwaFont.badge(fontScale))
             .foregroundStyle(Color.nuwaLabelTertiary)
             .padding(.horizontal, 12)
@@ -839,6 +849,7 @@ struct SettingsView: View {
                         Spacer()
                         if settings.dshToken.isEmpty {
                             Button {
+                                deepSeekAuthGeneration = settings.providerGeneration
                                 showDeepSeekAuth = true
                             } label: {
                                 Text("账号登录")
@@ -856,8 +867,7 @@ struct SettingsView: View {
                             HStack(spacing: 8) {
                                 if !settings.isUsingDeepSeekAccount {
                                     Button("切换使用") {
-                                        settings.authMode = .deepseekAccount
-                                        Task { await settings.refreshBalance(force: true) }
+                                        _ = settings.selectSavedChannel(.deepseekAccount)
                                     }
                                     .font(NuwaFont.captionMedium(fontScale))
                                     .foregroundStyle(Color.nuwaBrandText)
@@ -991,9 +1001,9 @@ struct SettingsView: View {
                     HStack {
                         Group {
                             if showApiKey {
-                                TextField("sk-...", text: $apiKeyDraft)
+                                TextField("sk-...", text: apiKeyField)
                             } else {
-                                SecureField("sk-...", text: $apiKeyDraft)
+                                SecureField("sk-...", text: apiKeyField)
                             }
                         }
                         .textInputAutocapitalization(.never)
@@ -1023,7 +1033,8 @@ struct SettingsView: View {
                 }
 
                 Button {
-                    Task { await verifyAndSaveApiKey() }
+                    keyVerification?.cancel()
+                    keyVerification = Task { await verifyAndSaveApiKey() }
                 } label: {
                     HStack(spacing: 8) {
                         if verifyingKey {
@@ -1048,9 +1059,10 @@ struct SettingsView: View {
 
                 if !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && settings.authMode != .apiKey {
                     Button {
-                        settings.authMode = .apiKey
-                        Task { await settings.refreshBalance(force: true) }
-                        chatStore.showToast("已切换为自定义 API Key")
+                        if settings.selectSavedChannel(.apiKey) {
+                            syncAccountDrafts()
+                            chatStore.showToast("已切换为自定义 API Key")
+                        }
                     } label: {
                         Text("切换为已保存的 API Key")
                             .font(NuwaFont.captionMedium(fontScale))
@@ -1080,6 +1092,7 @@ struct SettingsView: View {
         .padding(.top, 4)
     }
 
+    /// 渲染账号管理页顶部的 RankChord 账号状态卡（支持登录、启用个人托管密钥、编辑资料、赠金即将到期提醒及登出）。
     @ViewBuilder
     private func rankChordAccountSection(locale loc: AppLocale) -> some View {
         let signedIn = settings.isRankChordSignedIn
@@ -1159,8 +1172,15 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     if !isActive {
                         Button(L10n.t("rankaiFreeEnableButton", locale: loc)) {
-                            if settings.enableRankAIFree() {
-                                chatStore.showToast(L10n.t("rankaiFreeEnabledToast", locale: loc))
+                            let generation = settings.rankChordGeneration
+                            Task {
+                                if !settings.hasPersonalRankAIKey {
+                                    await RankChordAccountService.exchangeManagedRankAIKey(settings: settings, force: true)
+                                }
+                                guard settings.rankChordGeneration == generation else { return }
+                                chatStore.showToast(settings.enableRankAIFree()
+                                    ? L10n.t("rankaiFreeEnabledToast", locale: loc)
+                                    : (loc == .enUS ? "Unable to obtain your personal key. Please retry." : "暂未取得个人密钥，请重试"))
                             }
                         }
                         .font(NuwaFont.captionMedium(fontScale))
@@ -1182,7 +1202,7 @@ struct SettingsView: View {
                     }
 
                     Button(loc == .enUS ? "Out" : "退出") {
-                        Task { await RankChordAccountService.logout(settings: settings) }
+                        RankChordAccountService.logout(settings: settings)
                         chatStore.showToast(L10n.t("rcAccountLogoutSuccess", locale: loc))
                     }
                     .font(NuwaFont.captionMedium(fontScale))
@@ -1229,6 +1249,7 @@ struct SettingsView: View {
         return df
     }()
 
+    /// 线程安全地解析赠金批次 ISO8601 到期时间并按北京时间格式化（当日到期显示“今日 24:00”，其余显示 `MM-dd HH:mm`）。
     private func formatLotExpiry(_ iso: String?, locale: AppLocale) -> String? {
         guard let iso, !iso.isEmpty else { return nil }
         Self.lotFormatterLock.lock()
@@ -1247,6 +1268,7 @@ struct SettingsView: View {
 
     // MARK: - Subpage: 数据管理
 
+    /// 根据 `chatStore` 当前归档解析或数据库合并进度动态生成历史导入行的副标题文案。
     private var importProgressSubtitle: String {
         guard chatStore.importingHistory else {
             return "支持 DeepSeek 官方导出 ZIP 或 Nuwa JSON，按 ID 增量合并"
@@ -1330,7 +1352,9 @@ struct SettingsView: View {
                     Text(L10n.t("icloudAutoBackup", locale: loc))
                         .font(NuwaFont.rowTitleMedium(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
-                    Text("开启后每次进入应用自动将最新 ZIP 快照写入 iCloud Drive")
+                    Text(CloudBackupPolicy.configuredContainer == nil
+                         ? "此版本未配置 iCloud 云盘。可在上方导出历史对话，选择保存完整备份到文件。"
+                         : "进入应用时自动备份，每小时最多一次。标准快照不含文档原件和历史摘要。")
                         .font(NuwaFont.caption(fontScale))
                         .foregroundStyle(Color.nuwaLabelTertiary)
                 }
@@ -1338,15 +1362,30 @@ struct SettingsView: View {
                 Toggle("", isOn: Binding(
                     get: { settings.icloudAutoBackup },
                     set: { next in
-                        if next && !DeepSeekZipExporter.isIcloudAvailable() {
-                            chatStore.showToast("iCloud 暂不可用：请在系统设置登录 iCloud 并开启 iCloud 云盘")
+                        if !next {
+                            settings.icloudAutoBackup = false
+                            chatStore.cancelCloudBackup()
+                            return
                         }
-                        settings.icloudAutoBackup = next
-                        if next { chatStore.maybeAutoBackupToIcloud(settings: settings) }
+                        guard !checkingCloudBackup else { return }
+                        checkingCloudBackup = true
+                        Task { @MainActor in
+                            defer { checkingCloudBackup = false }
+                            let available = await Task.detached(priority: .utility) {
+                                DeepSeekZipExporter.isIcloudAvailable()
+                            }.value
+                            guard available else {
+                                chatStore.showToast("iCloud 容器不可用，请确认账号、云盘和此版本的授权，或保存完整备份到文件。")
+                                return
+                            }
+                            settings.icloudAutoBackup = true
+                            chatStore.maybeAutoBackupToIcloud(settings: settings)
+                        }
                     }
                 ))
                 .labelsHidden()
                 .tint(Color.nuwaBrand)
+                .disabled(checkingCloudBackup || CloudBackupPolicy.configuredContainer == nil)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -1354,13 +1393,58 @@ struct SettingsView: View {
         .padding(.top, 8)
 
         groupCard {
+            if !settings.isUsingRankAIFree {
+                Toggle(isOn: $settings.allowExternalCompaction) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(loc == .zhCN ? "允许 RankAI 整理记忆" : "Allow RankAI compaction")
+                            .font(NuwaFont.rowTitleMedium(fontScale))
+                        Text(L10n.t("contextStatusAutoCompactDesc", locale: loc))
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(16)
+                .tint(Color.nuwaBrand)
+                rowDivider
+                Toggle(isOn: $settings.allowAutomaticCharacterMemory) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(loc == .zhCN ? "自动提炼角色记忆" : "Automatic character memory")
+                            .font(NuwaFont.rowTitleMedium(fontScale))
+                        Text(loc == .zhCN
+                             ? "将近期对话和角色资料交给当前模型提炼，可能产生额外费用。切换渠道后需重新授权。"
+                             : "Send recent dialogue and character details to your selected model. Extra charges may apply. Switching providers resets permission.")
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(16)
+                .tint(Color.nuwaBrand)
+                rowDivider
+            }
+            Toggle(isOn: $settings.allowCompactionImageText) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(loc == .zhCN ? "允许压缩使用图片文字" : "Include image text in compaction")
+                        .font(NuwaFont.rowTitleMedium(fontScale))
+                    Text(loc == .zhCN
+                         ? "在本机识别历史图片文字，并将摘录发送给 RankAI 压缩，费用由平台承担。压缩不上传原图，已排除的图片不会识别。手动和自动压缩均适用，切换渠道需重新授权。"
+                         : "Recognize text on this device and send excerpts to RankAI for platform-paid compaction. Original images stay local during compaction. Excluded images are skipped. Applies to manual and automatic compaction until you change providers.")
+                        .font(NuwaFont.caption(fontScale))
+                        .foregroundStyle(Color.nuwaLabelSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(16)
+            .tint(Color.nuwaBrand)
+            rowDivider
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(loc == .zhCN ? "自动上下文压缩" : "Auto Context Compaction")
                         .font(NuwaFont.rowTitleMedium(fontScale))
                         .foregroundStyle(Color.nuwaLabelPrimary)
                     Text(
-                        settings.autoCompactEnabled
+                        settings.autoCompactEnabled && settings.mayUseSponsoredCompaction
                             ? (loc == .zhCN ? "已允许按会话自动压缩（仅开启开关的对话会触发）" : "Allowed per session when toggled on")
                             : (loc == .zhCN ? "已全局关闭，所有对话均不会自动压缩记忆" : "Disabled globally across all chats")
                     )
@@ -1369,13 +1453,12 @@ struct SettingsView: View {
                 }
                 Spacer(minLength: 8)
                 Toggle("", isOn: Binding(
-                    get: { settings.autoCompactEnabled },
+                    get: { settings.autoCompactEnabled && settings.mayUseSponsoredCompaction },
                     set: { next in
                         if next {
                             showEnableAutoCompactConfirm = true
                         } else {
                             chatStore.disableAllAutoCompact(settings: settings)
-                            chatStore.showToast(loc == .zhCN ? "已全局关闭所有对话的自动压缩" : "Auto compaction disabled for all chats")
                         }
                     }
                 ))
@@ -1615,6 +1698,7 @@ struct SettingsView: View {
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.985, showHighlightFill: true, highlightCornerRadius: 12))
     }
 
+    /// 渲染三档视觉效果模式（自动 / 流畅 / 精致）胶囊分段切换行，并在自动模式下实时提示当前生效档位。
     @ViewBuilder
     private func visualEffectSwitchRow(locale: AppLocale) -> some View {
         let activeBadge: String? = {
@@ -1673,6 +1757,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
                     .accessibilityIdentifier("nuwa.settings.visualMode.\(mode.rawValue)")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -1772,6 +1857,7 @@ struct SettingsView: View {
         }
     }
 
+    /// 在根容器顶层绘制自适应上下展开方向、带选中项自动居中定位与点击/拖拽外部关闭手势的毛玻璃下拉菜单遮罩。
     @ViewBuilder
     private func settingsDropdownOverlay(
         _ dropdown: ActiveSettingsDropdown,
@@ -1954,6 +2040,7 @@ struct SettingsView: View {
         }
     }
 
+    /// 当本地已存在会话或曾使用过一键迁移时展示的迁移策略选择遮罩（重新导出并更新 / 下载上次导出 / 切换其他账号）。
     private var migrationChooser: some View {
         let english = settings.locale == .enUS
         let content = VStack(alignment: .leading, spacing: 12) {
@@ -2047,40 +2134,69 @@ struct SettingsView: View {
         .buttonStyle(NuwaTactileButtonStyle())
     }
 
+    /// 异步打包全量历史会话为标准或含私有附件原件的 ZIP 归档，并在导出选择 Sheet 关闭后拉起系统保存或分享面板。
+    private func exportHistory(_ destination: ExportDestination, includePrivateData: Bool) {
+        guard exportBusyMode == nil else { return }
+        exportBusyMode = destination
+        Task {
+            do {
+                let fileURL = try await chatStore.exportAllSessionsZipURL(includePrivateData: includePrivateData && destination == .save)
+                exportBusyMode = nil
+                showExportSheet = false
+                ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
+                    if completed {
+                        chatStore.showToast(
+                            settings.locale == .enUS ? "Exported chat history ZIP" : "已导出历史对话 ZIP"
+                        )
+                    }
+                }
+            } catch {
+                exportBusyMode = nil
+                showExportSheet = false
+                chatStore.showToast("导出失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 配置会话清理或强制重导出参数并拉起迁移页。使用标记只在导出文件真正回来后写入。
     private func launchMigration(clearSession: Bool, forceReExport: Bool) {
         showMigrationChooser = false
-        settings.hasUsedOneClickMigration = true
         migrationOptions = MigrationLaunchOptions(clearSession: clearSession, forceReExport: forceReExport)
     }
 
+    /// 将当前已生效的 API 协议、地址、模型及密钥草稿同步到设置表单本地状态。
     private func syncAccountDrafts() {
         apiProtocolDraft = settings.apiProtocol
         apiBaseUrlDraft = settings.apiBaseUrl
         apiModelDraft = settings.apiModel
-        apiKeyDraft = settings.apiKey
+        providerKey = ProviderKeyDraft(saved: settings)
         keyVerifyError = nil
     }
 
+    /// 在线校验自定义 API Key 有效性，确认代际与表单快照一致后落盘保存并强制刷新账号余额。
     private func verifyAndSaveApiKey() async {
+        guard !Task.isCancelled else { return }
         let trimmed = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let trimmedBase = apiBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveBase = trimmedBase.isEmpty ? "https://api.deepseek.com" : trimmedBase
+        let selectedAPI = apiProtocolDraft
+        let effectiveBase = ProviderRouting.baseURL(apiBaseUrlDraft, api: selectedAPI)
         let trimmedModel = apiModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         verifyingKey = true
         keyVerifyError = nil
         defer { verifyingKey = false }
         do {
+            let expected = settings.providerGeneration
             try await AIClient.verifyApiKey(
                 apiKey: trimmed,
-                apiProtocol: apiProtocolDraft,
+                apiProtocol: selectedAPI,
                 baseUrl: effectiveBase
             )
-            settings.apiProtocol = apiProtocolDraft
-            settings.apiBaseUrl = effectiveBase
-            settings.apiModel = trimmedModel
-            settings.apiKey = trimmed
-            settings.authMode = .apiKey
+            guard !Task.isCancelled, settings.providerGeneration == expected,
+                  selectedAPI == apiProtocolDraft, trimmed == apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                  effectiveBase == ProviderRouting.baseURL(apiBaseUrlDraft, api: selectedAPI),
+                  trimmedModel == apiModelDraft.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+            try settings.installAPIKey(trimmed, api: selectedAPI, baseURL: effectiveBase, model: trimmedModel)
+            syncAccountDrafts()
             await settings.refreshBalance(force: true)
             chatStore.showToast("API Key 验证通过并已保存")
         } catch {
@@ -2088,6 +2204,7 @@ struct SettingsView: View {
         }
     }
 
+    /// 识别并异步导入粘贴的 DeepSeek 单会话分享链接或官方全量导出 ZIP 下载链接，成功后关闭设置面板。
     private func runShareLinkImport(_ raw: String) async {
         importingShareLink = true
         shareImportStage = "正在识别链接…"
@@ -2111,6 +2228,7 @@ struct SettingsView: View {
         }
     }
 
+    /// 调用 `AppUpdateService` 检查 App Store 最新版本信息并弹出结果提示框。
     private func checkUpdates() async {
         isCheckingUpdate = true
         updateErrorText = nil
@@ -2124,6 +2242,7 @@ struct SettingsView: View {
         }
     }
 
+    /// 从 `dl.rankchord.com/api/releases` 拉取并按版本号去重解析历史发布更新日志。
     private func loadChangelog() async {
         guard changelogItems.isEmpty else { return }
         changelogLoading = true
@@ -2134,7 +2253,11 @@ struct SettingsView: View {
             return
         }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, response) = try await URLSession.shared.data(from: url)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                changelogFailed = true
+                return
+            }
             if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                let list = obj["releases"] as? [[String: Any]] {
                 var seen = Set<String>()
@@ -2159,6 +2282,7 @@ struct SettingsView: View {
     }
 }
 
+/// 按条件为非主按钮胶囊附加 `nuwaPillSurface` 毛玻璃胶囊描边样式的修饰器。
 private struct OptionalGlassCapsule: ViewModifier {
     let enabled: Bool
     let tint: Color?

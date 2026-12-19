@@ -1,6 +1,20 @@
+/**
+ * @file RankAIBalancePage.tsx
+ * @description RankAI 账户钱包、套餐订阅、资金流水、调用明细与模型价目表综合管理子页面（模块职责：提供五大 Tab 视图，支持现金/赠金/冻结额度总览、每日签到领额度、对账单 PDF 导出/系统分享、兑换码激活订阅、超额转按量计费开关、游标分页调用记录及多模态模型分时/阶梯单价检索）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`SettingsDialog.tsx`（当 `page === 'balance'` 时挂载，可从设置首页或侧边栏底部余额徽标直达）。
+ * - 下游依赖：`rankaiAccount.js`（钱包/订阅/流水/调用/价格/PDF 接口）、`rankchordAccount.js`（北京时间计算与每日签到）、`shouldLoadBalanceTab`、`refreshBalance`、`openExternalUrl`、`Button` 与 `showToast`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 账号切换硬重置：外层 `RankAIBalancePage` 以 `rcGeneration` 作为内层 `BalanceContent` 的 `key`，当用户切换或重登 RankChord 账号时自动销毁全部旧缓存状态并重新拉取钱包数据。
+ * - 按需懒加载：仅首次挂载预取 `overview` 钱包数据，其余四个 Tab 通过 `shouldLoadBalanceTab` 判定在首次切入且无未决请求/错误时才发起请求；所有时间戳统一按东八区（UTC+8 北京时间）格式化以对齐服务端账期。
+ * - 无障碍语义：顶部五栏导航使用 `role="tablist"` / `role="tab"` + `aria-selected`，套餐超额计费开关使用 `role="switch"` + `aria-checked`。
+ */
+import { shouldLoadBalanceTab } from '../../services/api/balanceLoad.js'
 import clsx from 'clsx'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useTranslate } from '../../i18n/index.js'
+import { translate, useTranslate } from '../../i18n/index.js'
 import { refreshBalance } from '../../services/api/balance.js'
 import {
   exportRankAIUsageStatementPdf,
@@ -27,17 +41,21 @@ import {
 } from '../../services/api/rankchordAccount.js'
 import { openExternalUrl } from '../../services/externalLink.js'
 import { isNativeAndroid, isNativeIos } from '../../services/nativeBridge.js'
-import { isRankAIDailyGrantMode } from '../../services/settings.js'
+import { isRankAIDailyGrantMode, useSettings } from '../../services/settings.js'
 import { Button } from '../base/Button.js'
 import { IconChevronRightOutline14 } from '../base/icons.js'
 import { showToast } from '../base/toastState.js'
 import styles from './RankAIBalancePage.module.css'
 
+/** RankAI 网页控制台完整账单管理跳转地址 */
 const RANKAI_CONSOLE_URL = 'https://rankai.rankchord.com'
 
+/** 余额与套餐子页的五个功能标签页枚举 */
 type BalanceTab = 'overview' | 'subscriptions' | 'journal' | 'invocations' | 'prices'
+/** 用量对账单 PDF 导出时间跨度选项：近 7 天、近 30 天、自然月（按东八区月初起算） */
 type PdfRangeKey = '7d' | '30d' | 'month'
 
+/** 将 ISO 时间字符串转换为东八区（UTC+8）简短日期时间格式（当年省略年份） */
 const formatDateTimeShort = (iso: string | null | undefined): string => {
   if (!iso) {
     return ''
@@ -100,7 +118,14 @@ const computePdfRange = (range: PdfRangeKey): { from: string; to: string; fileNa
   }
 }
 
+/** RankAI 余额与套餐管理页顶层容器（按 `rcGeneration` 隔离不同登录会话的数据快照） */
 export const RankAIBalancePage = () => {
+  const generation = useSettings((state) => state.rcGeneration)
+  return <BalanceContent key={generation} />
+}
+
+/** RankAI 余额与套餐多标签内容主体组件 */
+const BalanceContent = () => {
   const t = useTranslate()
   const [tab, setTab] = useState<BalanceTab>('overview')
 
@@ -148,11 +173,11 @@ export const RankAIBalancePage = () => {
       setWallet(data)
       void refreshBalance({ force: true })
     } catch (error) {
-      setWalletError(formatErrorMessage(error, t('unknownError')))
+      setWalletError(formatErrorMessage(error, translate('unknownError')))
     } finally {
       setWalletLoading(false)
     }
-  }, [t])
+  }, [])
 
   const loadSubscriptions = useCallback(async () => {
     setSubsLoading(true)
@@ -161,11 +186,11 @@ export const RankAIBalancePage = () => {
       const data = await fetchRankAISubscriptions()
       setSubs(data)
     } catch (error) {
-      setSubsError(formatErrorMessage(error, t('unknownError')))
+      setSubsError(formatErrorMessage(error, translate('unknownError')))
     } finally {
       setSubsLoading(false)
     }
-  }, [t])
+  }, [])
 
   const loadJournal = useCallback(async () => {
     setJournalLoading(true)
@@ -174,11 +199,11 @@ export const RankAIBalancePage = () => {
       const data = await fetchRankAIJournal()
       setJournal(data)
     } catch (error) {
-      setJournalError(formatErrorMessage(error, t('unknownError')))
+      setJournalError(formatErrorMessage(error, translate('unknownError')))
     } finally {
       setJournalLoading(false)
     }
-  }, [t])
+  }, [])
 
   const loadInvocations = useCallback(async () => {
     setInvLoading(true)
@@ -189,11 +214,11 @@ export const RankAIBalancePage = () => {
       setInvItems(page.items)
       setInvNextCursor(page.nextCursor)
     } catch (error) {
-      setInvError(formatErrorMessage(error, t('unknownError')))
+      setInvError(formatErrorMessage(error, translate('unknownError')))
     } finally {
       setInvLoading(false)
     }
-  }, [t])
+  }, [])
 
   const loadMoreInvocations = async () => {
     if (!invNextCursor || invLoadingMore) {
@@ -206,8 +231,8 @@ export const RankAIBalancePage = () => {
       setInvNextCursor(page.nextCursor)
     } catch (error) {
       showToast({
-        key: 'apiKeyVerificationFailed',
-        params: { message: formatErrorMessage(error, t('unknownError')) },
+        key: 'rankaiInvocationsLoadFailed',
+        params: { message: formatErrorMessage(error, translate('unknownError')) },
         type: 'error',
       })
     } finally {
@@ -222,39 +247,43 @@ export const RankAIBalancePage = () => {
       const data = await fetchRankAIModelPrices()
       setPrices(data)
     } catch (error) {
-      setPricesError(formatErrorMessage(error, t('unknownError')))
+      setPricesError(formatErrorMessage(error, translate('unknownError')))
     } finally {
       setPricesLoading(false)
     }
-  }, [t])
+  }, [])
 
   useEffect(() => {
     void loadWallet()
   }, [loadWallet])
 
   useEffect(() => {
-    if (tab === 'subscriptions' && subs === null && !subsLoading) {
+    if (tab === 'subscriptions' && shouldLoadBalanceTab(subs, subsLoading, subsError)) {
       void loadSubscriptions()
-    } else if (tab === 'journal' && journal === null && !journalLoading) {
+    } else if (tab === 'journal' && shouldLoadBalanceTab(journal, journalLoading, journalError)) {
       void loadJournal()
-    } else if (tab === 'invocations' && invItems === null && !invLoading) {
+    } else if (tab === 'invocations' && shouldLoadBalanceTab(invItems, invLoading, invError)) {
       void loadInvocations()
-    } else if (tab === 'prices' && prices === null && !pricesLoading) {
+    } else if (tab === 'prices' && shouldLoadBalanceTab(prices, pricesLoading, pricesError)) {
       void loadPrices()
     }
   }, [
     tab,
     subs,
     subsLoading,
+    subsError,
     loadSubscriptions,
     journal,
     journalLoading,
+    journalError,
     loadJournal,
     invItems,
     invLoading,
+    invError,
     loadInvocations,
     prices,
     pricesLoading,
+    pricesError,
     loadPrices,
   ])
 
@@ -315,7 +344,7 @@ export const RankAIBalancePage = () => {
       void loadWallet()
     } catch (error) {
       showToast({
-        key: 'apiKeyVerificationFailed',
+        key: 'rankaiSubRedeemFailed',
         params: { message: formatErrorMessage(error, t('unknownError')) },
         type: 'error',
       })
@@ -336,7 +365,7 @@ export const RankAIBalancePage = () => {
       showToast({ key: 'rankaiSubOverageSaved' })
     } catch (error) {
       showToast({
-        key: 'apiKeyVerificationFailed',
+        key: 'rankaiSubOverageFailed',
         params: { message: formatErrorMessage(error, t('unknownError')) },
         type: 'error',
       })
@@ -603,7 +632,8 @@ export const RankAIBalancePage = () => {
                 value={redeemCode}
                 onChange={(event) => setRedeemCode(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter') {
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                    event.preventDefault()
                     void onRedeem()
                   }
                 }}
@@ -943,6 +973,9 @@ export const RankAIBalancePage = () => {
           {pricesError ? (
             <div className={styles.errorBox}>
               <span>{pricesError}</span>
+              <Button size="s" variant="outlined" disabled={pricesLoading} onClick={() => void loadPrices()}>
+                {t('rankaiRefreshButton')}
+              </Button>
             </div>
           ) : pricesLoading && prices === null ? (
             <div className={styles.emptyState}>...</div>

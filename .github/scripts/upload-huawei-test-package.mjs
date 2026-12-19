@@ -1,9 +1,24 @@
+/**
+ * @file 华为 AppGallery Connect (HarmonyOS) 测试包流式上传与邀请测试自动提审脚本。
+ *
+ * 模块职责：
+ * - 使用服务账号 JSON 签发 `PS256` JWT，向华为 Connect API 申请 OBS 预签名上传地址并以流式 HTTPS `PUT` 上传已签名 `.app` 包（最大 4 GiB）。
+ * - 将产物注册至测试区 (`distributeMode: 1`) 并轮询云端包解析状态 (`/api/publish/v3/package/compile/status`)。
+ * - 可选创建 89 天有效期的鸿蒙邀请测试版本 (`releaseType: 6, testType: 3`)、绑定外部/内部测试用户组并自动提审（亦支持对已有 `versionId` 单独提审）。
+ *
+ * 调用链与依赖：
+ * - 上游：`.github/workflows/huawei-test-upload.yml` 调用；`test_release_workflows.py` 对其行为做安全与契约校验。
+ * - 下游：访问 `https://connect-api.cloud.huawei.com` 与华为返回的 OBS 预签名 HTTPS 存储端点，输出摘要至 `GITHUB_STEP_SUMMARY`。
+ *
+ * 核心安全与可靠性约束：
+ * - 使用 `fs.openAsBlob` 流式计算 SHA-256 与传输包体，不在内存中驻留整包；使用原生 `node:https` 保留华为预签名的 `Host` 与 `x-amz-*` 请求头（`fetch` 会覆盖 `Host` 导致验签失败）。
+ * - OBS 上传遇到临时故障时每次重新申请新的 5 分钟预签名 URL；注册测试包 `POST` 不做自动重试以防超时后重复注册。
+ * - 诊断头过滤含 `token`/`auth-key`/`secret` 的键名并截断单行消息，防止泄露鉴权凭据。
+ */
 import { constants, createHash, createPrivateKey, sign } from 'node:crypto'
 import { openAsBlob } from 'node:fs'
 import { request as httpsRequest } from 'node:https'
 import { basename } from 'node:path'
-import { Readable } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
@@ -17,6 +32,7 @@ const MAX_POLLS = 60
 const INVITE_TEST_DAYS = 89
 const MAX_TEST_DESC_LENGTH = 50
 
+/** 携带可重试标记 (`retryable`) 的华为上传受控异常类。 */
 class UploadError extends Error {
   constructor(message, retryable = false) {
     super(message)
@@ -26,6 +42,9 @@ class UploadError extends Error {
 
 const encodeJson = (value) => Buffer.from(JSON.stringify(value)).toString('base64url')
 
+/**
+ * 解析 `HUAWEI_SERVICE_ACCOUNT_JSON` 服务账号密钥并签发有效期 1 小时的 `PS256` (RSA-PSS SHA-256) 华为 Connect API JWT。
+ */
 function createServiceToken(secretJson) {
   if (!secretJson) {
     throw new UploadError('Set the HUAWEI_SERVICE_ACCOUNT_JSON secret to the downloaded service account JSON.')
@@ -71,6 +90,9 @@ function safeMessage(value) {
   return value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 240)
 }
 
+/**
+ * 调用华为 Connect JSON API：统一附加 Bearer 令牌、20 秒超时、禁止重定向，并兼容校验 `ret.code` 与 `rtnCode` 两种业务返回码格式。
+ */
 async function requestApi(fetchImpl, token, label, path, query, body, { method, extraHeaders } = {}) {
   const target = new URL(path, API_ORIGIN)
   if (query && Object.keys(query).length > 0) {
@@ -145,6 +167,7 @@ async function requestApi(fetchImpl, token, label, path, query, body, { method, 
   return result
 }
 
+/** 对标记为 `retryable === true` 的临时故障按 `1s -> 3s` 退避最多执行 3 次尝试。 */
 async function retryTemporary(operation, pause) {
   for (const wait of [1000, 3000]) {
     try {
@@ -159,6 +182,7 @@ async function retryTemporary(operation, pause) {
   return operation()
 }
 
+/** 校验 `.app` 文件名与体积边界（`1 B ~ 4 GiB`），使用 `openAsBlob` 流式计算十六进制 SHA-256 摘要。 */
 async function readPackage(appPath) {
   const fileName = basename(appPath)
   if (!/\.app$/i.test(fileName) || fileName.length > 255) {
@@ -183,6 +207,7 @@ async function readPackage(appPath) {
   }
 }
 
+/** 校验华为返回的 OBS 预签名 `PUT` 地址与必填 AWS S3 兼容签名头，防止凭据被诱导发往非 HTTPS 或异常端点。 */
 function storageRequest(urlInfo, blob) {
   if (urlInfo?.method !== 'PUT' || typeof urlInfo.objectId !== 'string' || !urlInfo.objectId) {
     throw new UploadError('Huawei did not return a valid storage PUT method and object ID.')
@@ -210,25 +235,118 @@ function storageRequest(urlInfo, blob) {
   return { target, options: { method: 'PUT', headers, body: blob } }
 }
 
-async function transferStorageFile(target, { method, headers, body }) {
+/**
+ * 使用 `node:https` 流式上传 `.app` 二进制流并完整保留预签名 `Host` 头（240 秒超时）。
+ * 若 OBS 服务端提前返回 HTTP 403/4xx 并主动断连触发写流 `EPIPE` / `ECONNRESET`，优先捕获并返回早期 HTTP 状态码，避免将权限拒绝误判为网络超时重传大包；
+ * 提前收到非 200 响应时立即销毁请求释放连接，收到 200 时仍完整等待响应结束并观察后续错误，所有未等待的 Promise 拒绝均已标记处理。
+ */
+export async function transferStorageFile(target, { method, headers, body }, requestImpl = httpsRequest) {
   // Fetch replaces the Host header. The HTTPS client preserves Huawei's signed headers.
-  const request = httpsRequest(target, {
+  const request = requestImpl(target, {
     method,
     headers: Object.fromEntries(headers),
     signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
   })
+  let responseStatus = null
+  let responseError = null
+  let responseSettled = false
+  let settleResponse
   const receivedStatus = new Promise((resolve, reject) => {
-    request.once('error', reject)
+    const settle = (callback) => (value) => {
+      if (responseSettled) return
+      responseSettled = true
+      callback(value)
+    }
+    settleResponse = { resolve: settle(resolve), reject: settle(reject) }
     request.once('response', (response) => {
-      response.once('error', reject)
-      response.once('end', () => resolve(response.statusCode))
+      responseStatus = response.statusCode ?? null
+      response.once('error', (err) => {
+        responseError = err
+        if (responseStatus !== null && responseStatus !== 200) settleResponse.resolve(responseStatus)
+        else settleResponse.reject(err)
+        request.destroy?.()
+      })
+      response.once('end', () => settleResponse.resolve(responseStatus))
       response.resume()
     })
   })
-  const [status] = await Promise.all([receivedStatus, pipeline(Readable.fromWeb(body.stream()), request)])
-  return status
+  // 提前返回非 200 状态时不会再 await 此 Promise；先标记拒绝已观察，避免 Node 24 报未捕获拒绝并崩溃。
+  receivedStatus.catch(() => {})
+  let writeError = null
+  request.on('error', (err) => {
+    writeError ??= err
+    if (responseStatus === null) return
+    if (responseStatus === 200) settleResponse.reject(err)
+    else settleResponse.resolve(responseStatus)
+  })
+  try {
+    for await (const chunk of body.stream()) {
+      if (writeError || responseError || responseStatus !== null) break
+      if (!request.write(chunk)) {
+        await new Promise((resolve) => {
+          const done = () => {
+            request.off?.('drain', done)
+            request.off?.('error', done)
+            request.off?.('response', done)
+            request.off?.('close', done)
+            resolve()
+          }
+          request.once('drain', done)
+          request.once('error', done)
+          request.once('response', done)
+          request.once('close', done)
+          if (writeError || responseError || responseStatus !== null) done()
+        })
+      }
+    }
+    if (!writeError && !responseError && responseStatus === null) {
+      request.end()
+    }
+  } catch (err) {
+    writeError = writeError ?? err
+  }
+  if (responseStatus !== null) {
+    if (responseStatus !== 200) {
+      // 提前拒绝（如 403）时必须停止上传并销毁请求，防止半开连接悬挂在事件循环。
+      request.destroy?.()
+      return responseStatus
+    }
+    // 提前 200 不能绕过 receivedStatus：仍须等待响应完整结束并观察其后可能的错误。
+    try {
+      return await receivedStatus
+    } finally {
+      request.destroy?.()
+    }
+  }
+  if (writeError) {
+    const code = writeError?.code
+    if (code === 'EPIPE' || code === 'ECONNRESET' || code === 'ERR_STREAM_WRITE_AFTER_END' || code === 'ERR_STREAM_PREMATURE_CLOSE') {
+      const earlyStatus = await Promise.race([
+        receivedStatus.catch(() => null),
+        delay(250, null),
+      ])
+      request.destroy?.()
+      if (typeof earlyStatus === 'number') return earlyStatus
+    } else {
+      request.destroy?.()
+    }
+    throw writeError
+  }
+  request.once('error', (err) => settleResponse.reject(err))
+  try {
+    return await receivedStatus
+  } catch (error) {
+    request.destroy?.()
+    throw error
+  }
 }
 
+/**
+ * 执行测试包上传主事务：获取 OBS 预签名 URL -> 流式 PUT 上传 -> 注册测试区包版本 -> 轮询最多 60 次等待包解析通过。
+ *
+ * @param {string} appPath 本地已签名 `.app` 文件路径
+ * @returns {Promise<string>} 解析通过后的华为测试包 ID (`packageId`)
+ */
 export async function uploadTestPackage(appPath, {
   env = process.env,
   fetchImpl = fetch,
@@ -257,7 +375,8 @@ export async function uploadTestPackage(appPath, {
     let status
     try {
       status = await storageUpload(target, options)
-    } catch {
+    } catch (error) {
+      if (error instanceof UploadError) throw error
       throw new UploadError('Uploading the .app file could not connect or timed out.', true)
     }
     if (status !== 200) {
@@ -332,18 +451,18 @@ async function listHuaweiTestGroups(fetchImpl, token, appId, groupType) {
   return Array.isArray(result?.groups) ? result.groups : []
 }
 
-async function resolveHuaweiTestGroups(fetchImpl, token, appId, requestedFilter) {
+/** 解析目标华为测试用户组：未指定过滤名时优先使用外部组（无外部组时回退内部组）；指定过滤名时强制精确匹配全部请求组名（`matched.length === wanted.size`），禁止部分静默漏绑。 */
+export async function resolveHuaweiTestGroups(fetchImpl, token, appId, requestedFilter) {
   const externalGroups = await listHuaweiTestGroups(fetchImpl, token, appId, 0)
-  const wanted = requestedFilter
-    ? new Set(
-        requestedFilter
-          .split(',')
-          .map((name) => name.trim().toLowerCase())
-          .filter(Boolean),
-      )
-    : null
+  const requestedNames = requestedFilter
+    ? requestedFilter
+        .split(',')
+        .map((name) => name.trim())
+        .filter(Boolean)
+    : []
+  const wanted = new Set(requestedNames.map((name) => name.toLowerCase()))
 
-  if (!wanted || wanted.size === 0) {
+  if (wanted.size === 0) {
     if (externalGroups.length > 0) {
       return externalGroups
     }
@@ -360,15 +479,27 @@ async function resolveHuaweiTestGroups(fetchImpl, token, appId, requestedFilter)
     return true
   })
   const matched = allGroups.filter((g) => wanted.has(String(g?.groupName ?? '').trim().toLowerCase()))
-  if (matched.length === 0) {
+  const matchedNames = new Set(matched.map((g) => String(g?.groupName ?? '').trim().toLowerCase()))
+  const missing = []
+  const seenMissing = new Set()
+  for (const name of requestedNames) {
+    const lower = name.toLowerCase()
+    if (!matchedNames.has(lower) && !seenMissing.has(lower)) {
+      seenMissing.add(lower)
+      missing.push(name)
+    }
+  }
+  if (missing.length > 0 || matched.length !== wanted.size) {
     const available = allGroups.map((g) => g?.groupName).filter(Boolean).join(', ') || '(none)'
-    throw new UploadError(
-      `Requested Huawei test group "${requestedFilter}" was not found. Available groups: ${available}.`,
-    )
+    const reason = missing.length > 0
+      ? `Missing requested Huawei test group(s): ${missing.join(', ')}.`
+      : `Ambiguous duplicate Huawei test group match for "${requestedFilter}".`
+    throw new UploadError(`${reason} Available groups: ${available}.`)
   }
   return matched
 }
 
+/** 对已创建完成的华为邀请测试版本 (`versionId`) 直接发起提审请求。 */
 export async function submitExistingInviteTestVersion({
   appId,
   versionId,
@@ -388,6 +519,9 @@ export async function submitExistingInviteTestVersion({
   return { versionId }
 }
 
+/**
+ * 创建鸿蒙邀请测试版本、绑定已解析的 `packageId` 与测试用户组（默认有效期 89 天）并提交审核。
+ */
 export async function submitInviteTestVersion({
   appId,
   packageId,

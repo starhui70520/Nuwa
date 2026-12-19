@@ -1,3 +1,13 @@
+/**
+ * 模块职责：HarmonyOS 原生高性能流式 Markdown 富文本渲染组件，支持 120Hz DisplaySync 动态字符步进（Liquid Pacer）、增量稳定前缀分块（O(tail) 解析）、尾段渐显波（Stream Fade）、KaTeX 离屏公式图片与原生降级公式混合排版、Mermaid 图表预览切换、自适应列宽表格及桌面/平板悬停角标卡片预览。
+ * 调用链与依赖：
+ * - 上游由 `NativeMessageList.ets`（渲染助手正文、深度思考推理文本等）及各类富文本预览卡片挂载；
+ * - 下游依赖 `NativeMarkdownStructure.ets`、`NativeMarkdownMath.ets`、`NativeMathEquation.ets`、`NativeMathRenderQueue.ets`、`NativeMathPictureFiles.ets`、`NativeHighlightedCode.ets`、`NativeMermaidPreview.ets`、`NativeMessageCopyButton.ets`、`NativeMessageSelection.ets`、`NativeChatSources.ets` 与 `NativeDevicePerf.ets`。
+ * 核心约束：
+ * 1. 流式帧率与增量解析：通过 `DisplaySync`（低配机自动降频节流至 21-33Hz）按积压字数平滑推进 `visibleContent`（严格规避 UTF-16 高代理项截断），仅重解析 `stablePrefixLen` 之后的尾部活跃段落，避免万字长文每帧全量重解析。
+ * 2. 公式沙箱生命周期：无 `$` / `\(` / `\[` 定界符的普通文本零开销跳过公式扫描；单组件每次仅保持 1 个在途公式图片请求防止挤占全局渲染器，卸载时立即调用 `NativeMathPictureFiles.dispose()` 清理沙箱临时 PNG。
+ * 3. 组件稳定性：对包含 Mermaid 图表的块使用稳定的 `diagram-<kind>:<index>` 渲染键，避免流式增长期间反复销毁重建内嵌 WebView。
+ */
 import { LengthMetrics } from '@kit.ArkUI';
 import { displaySync } from '@kit.ArkGraphics2D';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -63,6 +73,9 @@ interface NativeCitationAnchor {
   height: number;
 }
 
+/**
+ * 原生流式 Markdown 富文本核心渲染组件。
+ */
 @Component
 export struct NativeMarkdown {
   @Prop @Watch('onContentChanged') content: string = '';
@@ -1017,7 +1030,11 @@ export struct NativeMarkdown {
       Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
         Column({ space: 5 }) {
           Row({ space: 6 }) {
-            NativeSourceLogo({ iconUrl: this.citationAnchor.source.siteIcon, diameter: 16 })
+            NativeSourceLogo({
+              iconUrl: this.citationAnchor.source.siteIcon,
+              pageUrl: this.citationAnchor.source.url,
+              diameter: 16,
+            })
             Text(this.citationAnchor.source.siteName).fontSize(12 * this.fontScale).fontColor($r('app.color.native_chat_secondary'))
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '62%' })
             if (this.citationAnchor.source.publishedAt) {

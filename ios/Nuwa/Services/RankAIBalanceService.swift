@@ -1,5 +1,13 @@
 import Foundation
 
+/// 模块职责：封装 RankAI 钱包余额、赠金批次、额度流水、调用明细分页、套餐订阅、兑换码核销、模型阶梯/分时定价查询及 PDF 用量账单下载服务。
+/// 调用链与依赖：上游由 `RankAIBalanceView`、`SettingsStore.refreshBalance` 等调用；下游依赖 `RankChordAccountService`（托管密钥交换、底层 HTTP 请求与错误解析）及 `SettingsStore` 账号代数校验。
+/// 核心约束：
+/// 1. 托管密钥鉴权与自愈：所有请求统一经由 `managedRequest` 携带设备托管 `rcRankaiApiKey`；遇到 HTTP 401 时自动强制重新交换一次托管密钥并重放请求。
+/// 2. 跨账号并发隔离：每次 `await` 前后均通过 `settings.requireAccount(expected)` 校验 `rankChordGeneration`，防止用户中途退出或切换账号导致旧响应污染新账号状态。
+/// 3. 日期格式化线程安全：共享北京时间 `ISO8601DateFormatter` / `DateFormatter` 实例全部由 `dateFormatLock`（`NSLock`）互斥保护。
+
+/// RankAI 赠金批次明细模型（含剩余额度、过期时间与渠道作用域）。
 struct RankAIGiftLot: Identifiable {
     let id: String
     let remainingCredits: String
@@ -8,6 +16,7 @@ struct RankAIGiftLot: Identifiable {
     let createdAt: String?
 }
 
+/// RankAI 账户钱包汇总模型（总余额、冻结额度、现金/赠金/历史可用额度、计费模式及周期消耗统计）。
 struct RankAIWallet {
     let balanceCredits: String
     let reservedCredits: String
@@ -24,6 +33,7 @@ struct RankAIWallet {
     let lifetimeConsumedCredits: String
 }
 
+/// RankAI 额度变动流水记录。
 struct RankAIJournalEntry: Identifiable {
     let id: String
     let kind: String
@@ -35,6 +45,7 @@ struct RankAIJournalEntry: Identifiable {
     let createdAt: String
 }
 
+/// 单次模型调用的 Token 分类用量（输入、输出、缓存命中输入、推理思考）。
 struct RankAIInvocationUsage {
     let inputTokens: Int
     let outputTokens: Int
@@ -42,6 +53,7 @@ struct RankAIInvocationUsage {
     let reasoningTokens: Int
 }
 
+/// 调用记录时间窗口内的聚合统计摘要。
 struct RankAIInvocationSummary {
     let invocationCount: Int
     let succeededCount: Int
@@ -53,6 +65,7 @@ struct RankAIInvocationSummary {
     let averageDurationMs: Double
 }
 
+/// 单条模型 API 调用记录明细。
 struct RankAIInvocationItem: Identifiable {
     let id: String
     let logicalModel: String
@@ -66,6 +79,7 @@ struct RankAIInvocationItem: Identifiable {
     let durationMs: Double?
 }
 
+/// 模型调用记录游标分页结果。
 struct RankAIInvocationPage {
     let from: String
     let to: String
@@ -74,6 +88,7 @@ struct RankAIInvocationPage {
     let nextCursor: String?
 }
 
+/// RankAI 订阅套餐信息模型。
 struct RankAISubscription: Identifiable {
     let id: String
     let name: String
@@ -88,6 +103,7 @@ struct RankAISubscription: Identifiable {
     let currentCycleEndsAt: String
 }
 
+/// 订阅兑换码核销结果。
 struct RankAIRedeemResult {
     let subscriptionId: String
     let replayed: Bool
@@ -95,6 +111,7 @@ struct RankAIRedeemResult {
     let currentCycleEndsAt: String
 }
 
+/// 模型按输入上下文长度划分的阶梯单价项。
 struct RankAIContextTier: Identifiable {
     let id: Int
     let minInputTokens: Int
@@ -104,6 +121,7 @@ struct RankAIContextTier: Identifiable {
     let reasoningTokenCredits: String
 }
 
+/// 模型分时段折扣/倍率计价规则。
 struct RankAITimePricingRule: Identifiable {
     let id: Int
     let label: String
@@ -113,6 +131,7 @@ struct RankAITimePricingRule: Identifiable {
     let dayScope: String
 }
 
+/// 单个逻辑模型的完整公开报价配置（含多模态单价、上下文阶梯与分时规则）。
 struct RankAIModelPrice: Identifiable {
     let id: String
     let slug: String
@@ -131,6 +150,7 @@ struct RankAIModelPrice: Identifiable {
     let timePricingRules: [RankAITimePricingRule]
 }
 
+/// RankAI 钱包、账单、订阅与模型报价网络服务及数值/时间格式化工具集。
 enum RankAIBalanceService {
     private static func strValue(_ raw: Any?, fallback: String = "") -> String {
         if let s = raw as? String { return s }
@@ -156,6 +176,7 @@ enum RankAIBalanceService {
         return fallback
     }
 
+    /// 格式化额度金额字符串：常规数值保留 2 位小数，绝对值小于 0.01 的非零微量金额保留最多 4 位有效小数并去除尾随零。
     static func formatCredits(_ raw: String?) -> String {
         guard let raw, let val = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)), val.isFinite else {
             return "0.00"
@@ -169,6 +190,7 @@ enum RankAIBalanceService {
         return String(format: "%.2f", val)
     }
 
+    /// 格式化模型单价字符串：零值显示 `"0"`，低于 0.01 显示最多 6 位有效小数，常规单价保留 2~4 位小数。
     static func formatPrice(_ raw: String?) -> String {
         guard let raw, let val = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)), val.isFinite else {
             return "0.00"
@@ -189,6 +211,7 @@ enum RankAIBalanceService {
         return s
     }
 
+    /// 将整型 Token 数缩写为带 `K` / `M` 单位的紧凑展示文本。
     static func formatCompactTokens(_ count: Int) -> String {
         if count <= 0 { return "0" }
         if count >= 1_000_000 {
@@ -239,6 +262,7 @@ enum RankAIBalanceService {
         return df
     }()
 
+    /// 将 ISO-8601 时间戳转换为北京时间（UTC+8）短日期字符串（当年省略年份显示 `MM-dd HH:mm`，跨年显示 `yyyy-MM-dd HH:mm`）。
     static func formatDateShort(_ iso: String?) -> String {
         guard let iso, !iso.isEmpty else { return "" }
         dateFormatLock.lock()
@@ -253,24 +277,15 @@ enum RankAIBalanceService {
 
     // MARK: - Managed Key Authenticated Helper
 
+    /// 确保当前已登录的 RankChord 账号持有可用的设备托管 RankAI API Key；缺失或强制刷新时自动向服务端交换获取。
+    @MainActor
     private static func ensureManagedKey(settings: SettingsStore, forceExchange: Bool = false) async throws -> String {
-        let state = await MainActor.run {
-            (
-                signedIn: settings.isRankChordSignedIn,
-                key: settings.rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
-        }
-        guard state.signedIn else {
-            throw RankChordApiError(status: 401, code: "unauthorized", message: "请先登录 RankChord 账号")
-        }
-        if !forceExchange && !state.key.isEmpty {
-            return state.key
-        }
+        let expected = settings.rankChordGeneration
+        try settings.requireAccount(expected)
+        if !forceExchange, settings.hasPersonalRankAIKey { return settings.rcRankaiApiKey }
         let ok = await RankChordAccountService.exchangeManagedRankAIKey(settings: settings, force: true)
-        let fresh = await MainActor.run { settings.rcRankaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
-        if ok && !fresh.isEmpty {
-            return fresh
-        }
+        try settings.requireAccount(expected)
+        if ok, settings.hasPersonalRankAIKey { return settings.rcRankaiApiKey }
         throw RankChordApiError(
             status: 401,
             code: "managed_key_unavailable",
@@ -278,6 +293,8 @@ enum RankAIBalanceService {
         )
     }
 
+    /// 发起携带托管 RankAI 密钥的鉴权请求；若首次返回 401 则强制刷新托管密钥并自动重试一次，全程校验账号代数未变更。
+    @MainActor
     private static func managedRequest(
         path: String,
         method: String = "GET",
@@ -286,7 +303,9 @@ enum RankAIBalanceService {
         timeout: TimeInterval = 25,
         settings: SettingsStore
     ) async throws -> Data {
+        let expected = settings.rankChordGeneration
         var key = try await ensureManagedKey(settings: settings, forceExchange: false)
+        try settings.requireAccount(expected)
         let urlString = "\(RankChordAccountService.rankAIOrigin)\(path)"
         var merged = headers
         merged["Authorization"] = "Bearer \(key)"
@@ -297,8 +316,10 @@ enum RankAIBalanceService {
             body: body,
             timeout: timeout
         )
+        try settings.requireAccount(expected)
         if status == 401 {
             key = try await ensureManagedKey(settings: settings, forceExchange: true)
+            try settings.requireAccount(expected)
             merged["Authorization"] = "Bearer \(key)"
             (status, data) = try await RankChordAccountService.rawRequest(
                 urlString: urlString,
@@ -308,6 +329,7 @@ enum RankAIBalanceService {
                 timeout: timeout
             )
         }
+        try settings.requireAccount(expected)
         guard (200...299).contains(status) else {
             throw RankChordAccountService.parseApiError(status: status, data: data)
         }
@@ -316,12 +338,16 @@ enum RankAIBalanceService {
 
     // MARK: - Endpoints
 
+    /// 拉取当前用户的 RankAI 钱包汇总与赠金批次，并同步更新 `SettingsStore` 的每日额度计费模式。
+    @MainActor
     static func fetchWallet(settings: SettingsStore) async throws -> RankAIWallet {
+        let expected = settings.rankChordGeneration
         let data = try await managedRequest(path: "/v1/user/wallet", settings: settings)
+        try settings.requireAccount(expected)
         let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         let mode = strValue(obj["billing_mode"], fallback: "unlimited").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedMode = mode.isEmpty ? "unlimited" : mode
-        await MainActor.run { settings.updateRankChordDailyQuotaMode(resolvedMode) }
+        settings.updateRankChordDailyQuotaMode(resolvedMode)
 
         var lots: [RankAIGiftLot] = []
         if let rawLots = obj["gift_lots"] as? [[String: Any]] {
@@ -355,6 +381,8 @@ enum RankAIBalanceService {
         )
     }
 
+    /// 拉取当前用户的额度收支流水记录列表。
+    @MainActor
     static func fetchJournal(settings: SettingsStore) async throws -> [RankAIJournalEntry] {
         let data = try await managedRequest(path: "/v1/user/credits/journal", settings: settings)
         let rawList: [[String: Any]]
@@ -382,6 +410,8 @@ enum RankAIBalanceService {
         }
     }
 
+    /// 按游标分页拉取模型调用记录及窗口汇总统计。
+    @MainActor
     static func fetchInvocations(
         settings: SettingsStore,
         limit: Int = 30,
@@ -443,6 +473,8 @@ enum RankAIBalanceService {
         )
     }
 
+    /// 拉取当前用户的订阅套餐列表。
+    @MainActor
     static func fetchSubscriptions(settings: SettingsStore) async throws -> [RankAISubscription] {
         let data = try await managedRequest(path: "/v1/user/subscriptions", settings: settings)
         let rawList: [[String: Any]]
@@ -472,7 +504,10 @@ enum RankAIBalanceService {
         }
     }
 
+    /// 提交套餐兑换码进行核销；若当前正使用 RankAI 免费通道则在成功后强制刷新顶栏/设置余额。
+    @MainActor
     static func redeemSubscription(code: String, settings: SettingsStore) async throws -> RankAIRedeemResult {
+        let expected = settings.rankChordGeneration
         let body = try JSONSerialization.data(withJSONObject: [
             "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
         ])
@@ -484,7 +519,9 @@ enum RankAIBalanceService {
             settings: settings
         )
         let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        await settings.refreshBalance(force: true)
+        try settings.requireAccount(expected)
+        if settings.isUsingRankAIFree { await settings.refreshBalance(force: true) }
+        try settings.requireAccount(expected)
         return RankAIRedeemResult(
             subscriptionId: strValue(obj["subscription_id"], fallback: ""),
             replayed: (obj["replayed"] as? Bool) ?? false,
@@ -493,6 +530,8 @@ enum RankAIBalanceService {
         )
     }
 
+    /// 更新套餐超额按量扣费开关（`plan_allow_overage`）。
+    @MainActor
     static func updateSubscriptionSettings(
         planAllowOverage: Bool,
         settings: SettingsStore
@@ -511,6 +550,8 @@ enum RankAIBalanceService {
         return (obj["plan_allow_overage"] as? Bool) ?? planAllowOverage
     }
 
+    /// 拉取平台公开的模型阶梯与分时计费单价目录。
+    @MainActor
     static func fetchModelPrices(settings: SettingsStore) async throws -> [RankAIModelPrice] {
         let data = try await managedRequest(path: "/v1/user/model-prices", settings: settings)
         let rawList: [[String: Any]]
@@ -567,6 +608,8 @@ enum RankAIBalanceService {
         }
     }
 
+    /// 下载指定起止时间区间的 PDF 用量对账单并原子写入临时隔离目录，返回本地文件 `URL` 供分享或保存。
+    @MainActor
     static func downloadUsageStatementPdf(
         fromISO: String,
         toISO: String,
@@ -591,6 +634,7 @@ enum RankAIBalanceService {
             throw RankChordApiError(status: 500, code: "empty_pdf", message: "未获取到有效的 PDF 用量明细单")
         }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rankai-statements", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let target = dir.appendingPathComponent(fileName)
         if FileManager.default.fileExists(atPath: target.path) {

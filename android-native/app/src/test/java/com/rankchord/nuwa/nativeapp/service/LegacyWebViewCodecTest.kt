@@ -17,8 +17,22 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * 旧版 Capacitor/WebView 配置与历史对话无损编解码器（`LegacyWebViewCodec`）及行政区划目录（`LocationCatalog`）测试套件。
+ *
+ * - 模块职责：验证 `LegacyWebViewCodec.mergeLegacySettings`（RankChord 登录态毫秒转秒、全部偏好项迁移、原生已有凭据保护、OpenAI 默认模型补齐、上拉新建开关保持）、
+ *   `convertLegacySession`（Anthropic 五类协议内容块、附件本地文件名映射、压缩摘要、多分支树、Token 用量与残留流式状态收敛），以及 `LocationCatalog` 省市县代码解析。
+ * - 调用链与依赖：服务于 `LegacyWebViewMigrator` 原地升级管线，并与 `LocationCatalog` 协同生成地理位置提醒文案。
+ * - 核心约束：
+ *   1. 旧版 WebView 存储的毫秒级 `rc-access-expires-at` 必须准确转换为原生秒级时间戳 `rcAccessExpiresAtSec`；当原生端已登录有效凭据时绝不用旧版数据覆盖。
+ *   2. 旧版会话中的 `thinking`、`server_tool_use`、`web_search_tool_result`、`web_fetch_tool_result`、`text`（含引用与单文本块零拷贝共享）及分支选择关系必须 100% 无损还原，未完结的 `"streaming"` 状态统一收敛为 `ReplyStatus.STOPPED`。
+ *   3. `LocationCatalog` 对未知 6 位区县行政代码必须优雅回退至所属省份名称，严禁在显示名或 `latest_reminder` 中泄露原始 6 位数字编码。
+ */
 class LegacyWebViewCodecTest {
 
+    /**
+     * 验证旧版 `localStorage` 全量字段（含 RankChord 令牌毫秒转秒、用户信息、托管 Key、自定义代理、语言主题字号、TTS/语音引擎、自动压缩与上海行政区划）完整合并到 `AppSettings`。
+     */
     @Test
     fun mergeLegacySettings_importsRankChordAuthMsToSecAndAllPreferences() {
         val legacyLs = mapOf(
@@ -82,6 +96,9 @@ class LegacyWebViewCodecTest {
         assertTrue(merged.migrationPromptHandled)
     }
 
+    /**
+     * 验证当原生端已存在活跃登录凭据与偏好配置时，`mergeLegacySettings` 绝不会用旧版残留的密钥或主题覆盖原生配置。
+     */
     @Test
     fun mergeLegacySettings_neverClobbersExistingNativeCredential() {
         val nativeAlreadySignedIn = AppSettings(
@@ -101,6 +118,9 @@ class LegacyWebViewCodecTest {
         assertEquals(ThemeMode.LIGHT, merged.themeMode)
     }
 
+    /**
+     * 验证旧版仅保存 `api-key` 而未显式指定模型时默认采用 OpenAI 协议与 `deepseek-chat`，从而在开启深度思考时自动映射为 `deepseek-reasoner`。
+     */
     @Test
     fun mergeLegacySettings_defaultsOpenAIModelToDeepSeekChatSoThinkingMapsToReasoner() {
         val legacyLs = mapOf(
@@ -115,6 +135,9 @@ class LegacyWebViewCodecTest {
         assertEquals("deepseek-reasoner", merged.effectiveModel(thinking = true))
     }
 
+    /**
+     * 验证 `pullUpNewChatEnabled` 默认开启，且无论用户保持开启或手动关闭，在合并旧版设置后均原样保留不被重置。
+     */
     @Test
     fun pullUpNewChatEnabled_defaultsTrueAndPreservedAcrossLegacyMerge() {
         val defaultSettings = AppSettings()
@@ -135,6 +158,9 @@ class LegacyWebViewCodecTest {
         assertFalse(mergedFromDisabled.pullUpNewChatEnabled)
     }
 
+    /**
+     * 验证包含压缩摘要、双附件映射、Anthropic 五种协议块、缓存计费 Token、思考耗时计算、错误对象以及多回复分支选择的复杂旧版会话 JSON 被无损转换为原生 `ChatSession`。
+     */
     @Test
     fun convertLegacySession_convertsAnthropicBlocksAttachmentsCompactionsBranchesAndUsageLosslessly() {
         val legacyJson = """
@@ -341,6 +367,9 @@ class LegacyWebViewCodecTest {
         assertEquals(listOf("m-u1", "m-a2"), sess.visibleMessages().map { it.id })
     }
 
+    /**
+     * 验证 `LocationCatalog` 对直辖市、主要城市、未知区县码省级回退及英文环境的显示名称解析，确保绝不向提示词泄露原始 6 位行政区划数字。
+     */
     @Test
     fun locationCatalog_resolvesMunicipalitiesMajorCitiesCountyFallbacksAndEnglishLocale() {
         val cases = listOf(

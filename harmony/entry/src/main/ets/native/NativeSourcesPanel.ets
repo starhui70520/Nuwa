@@ -1,7 +1,15 @@
+/**
+ * 模块职责：展示助手回复或搜索时间线关联的联网参考资料列表面板（`NativeSourcesPanel`），支持中英双语、字体缩放与安全外链打开。
+ * 调用链与依赖：上游由 `NativeChat` 半模态抽屉或侧边引用详情面板挂载；下游依赖 `./NativeChatSources`、`./NativeLocation` 及 `./NativeSourceLogo`。
+ * 核心约束：
+ * 1. 点击任意来源卡片前必须通过 `safeNativeSourceUrl` 校验 URL 协议合法性，严禁透传非 HTTP(S) 伪协议链接。
+ * 2. 内部 `List` 配置 `NestedScrollMode.SELF_ONLY` 与非强制弹簧边界，防止在半模态弹窗中向上滚动触发宿主面板误收起。
+ */
 import { NativeChatSource, safeNativeSourceUrl } from './NativeChatSources';
 import { NativeLocale } from './NativeLocation';
 import { NativeSourceLogo } from './NativeSourceLogo';
 
+/** 将来源发布时间字符串格式化为 `YYYY/MM/DD`；若无法解析为有效时间戳则保留原字符串。 */
 function sourceDate(value: string | null): string {
   if (!value) {
     return '';
@@ -14,6 +22,7 @@ function sourceDate(value: string | null): string {
     date.getDate().toString().padStart(2, '0');
 }
 
+/** 联网搜索参考资料卡片列表面板组件。 */
 @Component
 export struct NativeSourcesPanel {
   @Prop locale: NativeLocale = 'zh-CN';
@@ -37,7 +46,7 @@ export struct NativeSourcesPanel {
     Button({ type: ButtonType.Normal }) {
       Column({ space: 6 }) {
         Row({ space: 6 }) {
-          NativeSourceLogo({ iconUrl: source.siteIcon, diameter: 18 })
+          NativeSourceLogo({ iconUrl: source.siteIcon, pageUrl: source.url, diameter: 18 })
           if (source.siteName) {
             Text(source.siteName).fontSize(13 * this.fontScale).lineHeight(17 * this.fontScale)
               .fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_caption'))

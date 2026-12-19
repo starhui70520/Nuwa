@@ -5,6 +5,14 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// 模块职责：统一负责单会话 `.nuwa` 归档包导出、系统分享面板通信意图捐赠（“用 Nuwa 对话”/“导入到 Nuwa”）、iOS 17+ 隔空投送“碰一碰”懒加载会话桥接以及外部传入 `.zip`/`.json` 文件的分流操作弹窗。
+/// 调用链与依赖：上游由 `ChatView`、应用 URL/文档打开处理器及分享菜单调用；下游依赖 `DeepSeekZipExporter`、`NuwaShareGroup`、`AttachmentStore` 及系统 `Intents` / `LinkPresentation` / `UIActivityItemsConfiguration` 框架。
+/// 核心约束：
+/// 1. 懒加载归档生成：`ProximitySessionShareCoordinator` 仅在用户真正触发“碰一碰”或分享读取时才在后台调用 `loadSession` 并打包 `.nuwa` 临时文件，日常切换会话零磁盘开销；超过 10 分钟的临时导出目录自动回收。
+/// 2. 跨线程快照同步：`UIActivityItemsConfigurationProviding.activityItemsConfiguration` 可能在非主线程被系统查询，通过内部 `NSLock` 保护的 `SessionSnapshotBox` 提供无竞态快照读取。
+/// 3. 意图捐赠节流：默认双快捷圆标捐赠具有 600 秒冷却期（除非显式 `force: true`），避免频繁调用系统 `INInteraction.donate`。
+
+/// Nuwa 会话归档 UTI 定义、安全文件名裁剪与临时分享/接收目录管理工具。
 enum NuwaShareTypes {
     static let sessionUTI = "com.rankchord.nuwa.session"
     static let sessionExtension = "nuwa"
@@ -13,6 +21,7 @@ enum NuwaShareTypes {
         UTType(exportedAs: sessionUTI, conformingTo: .zip)
     }
 
+    /// 过滤路径非法字符与首尾点号/空白，生成长度上限 48 字符的安全文件主干名（为空时回退 `"Nuwa_Chat"`）。
     static func sanitizedFileStem(for rawTitle: String) -> String {
         let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let invalid = CharacterSet(charactersIn: "/\\:?*\"<>|\n\r\t")
@@ -64,6 +73,7 @@ enum NuwaShareTypes {
     }
 }
 
+/// 从微信、文件或 AirDrop 传入应用待用户确认用途（附加到当前对话 vs 增量导入历史）的暂存文件请求描述符。
 struct IncomingFileRequest: Identifiable, Equatable {
     enum Kind: Equatable {
         case nuwaSession
@@ -89,6 +99,7 @@ struct IncomingFileRequest: Identifiable, Equatable {
     }
 }
 
+/// 可供“碰一碰”隔空投送分享的活跃会话轻量级元数据快照。
 struct ShareableSessionDescriptor: Equatable, Sendable {
     let id: UUID
     let title: String
@@ -96,12 +107,14 @@ struct ShareableSessionDescriptor: Equatable, Sendable {
     let updatedAtTs: TimeInterval
 }
 
+/// 供系统非主线程查询 `UIActivityItemsConfiguration` 的线程安全会话快照容器。
 private final class SessionSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
     private var descriptor: ShareableSessionDescriptor?
     private var eligible = false
     private var configuration: UIActivityItemsConfiguration?
 
+    /// 更新当前窗口可隔空分享的会话描述符与懒加载闭包；当会话元数据键未变时直接复用缓存的 `UIActivityItemsConfiguration`。
     func update(descriptor: ShareableSessionDescriptor?, eligible: Bool, configuration: UIActivityItemsConfiguration?) {
         lock.lock()
         self.descriptor = eligible ? descriptor : nil
@@ -125,9 +138,7 @@ private final class SessionSnapshotBox: @unchecked Sendable {
     }
 }
 
-/// Donates two `INSendMessageIntent` communication suggestions ("用 Nuwa 对话" & "导入到 Nuwa")
-/// so iOS places both quick-action circles directly in the Share Sheet's top Share Suggestions row
-/// (same mechanism used by DeepSeek, QQ "用 QQ 查看 / 用 QQ 闪传分享", and Doubao).
+/// 向系统捐赠两条 `INSendMessageIntent` 通信建议（“用 Nuwa 对话”与“导入到 Nuwa”），使系统分享面板顶栏直接展示双快捷动作图标。
 enum ShareSuggestionDonor {
     private static var lastDefaultDonationAt: Date?
 
@@ -264,9 +275,7 @@ enum ShareSuggestionDonor {
     }
 }
 
-/// Bridges the currently active conversation to iOS 17+ proximity AirDrop ("碰一碰") via
-/// `UIWindowScene.activityItemsConfigurationSource` and `rootViewController.activityItemsConfiguration`,
-/// exporting the `.nuwa` archive lazily only when proximity transfer is actually triggered.
+/// 将当前活跃非空对话桥接至 iOS 17+ 靠近隔空投送（“碰一碰”）与系统原生分享面板的主线程协调器。
 @MainActor
 final class ProximitySessionShareCoordinator: NSObject, UIActivityItemsConfigurationProviding {
     private let snapshotBox = SessionSnapshotBox()
@@ -277,6 +286,7 @@ final class ProximitySessionShareCoordinator: NSObject, UIActivityItemsConfigura
         snapshotBox.currentConfiguration()
     }
 
+    /// 更新当前窗口可隔空分享的会话描述符与懒加载闭包；当会话元数据键未变时直接复用缓存的 `UIActivityItemsConfiguration`。
     func update(
         descriptor: ShareableSessionDescriptor?,
         eligible: Bool,
@@ -297,6 +307,7 @@ final class ProximitySessionShareCoordinator: NSObject, UIActivityItemsConfigura
         attachToActiveScenes(configuration: cachedConfiguration)
     }
 
+    /// 清空缓存的分享配置并从所有活跃 `UIWindowScene` 卸载靠近分享源（如进入空对话、设置页或未鉴权态时）。
     func purgeCachedConfiguration() {
         cachedKey = nil
         cachedConfiguration = nil
@@ -454,8 +465,7 @@ final class ProximitySessionShareCoordinator: NSObject, UIActivityItemsConfigura
     }
 }
 
-/// Native choice sheet shown when opening a `.zip` or `.json` file in Nuwa from WeChat / Files / AirDrop,
-/// offering two clear actions: "对话" (attach to chat) and "导入" (incremental protected history import).
+/// 外部打开 `.zip` 或 `.json` 文件时弹出的原生双动作选择半屏面板（“对话”解析附件 vs “导入”保护性合并历史）。
 struct IncomingFileActionSheet: View {
     let request: IncomingFileRequest
     let locale: AppLocale

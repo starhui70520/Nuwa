@@ -14,8 +14,22 @@ import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
+/**
+ * 数据持久化容错与损坏恢复测试套件（`DurabilityAndRecoveryTest`）。
+ *
+ * - 模块职责：验证旧版 WebView 会话与原生 SQLite 会话 JSON 单条损坏消息隔离、附件 `localFileName` 非破坏性回填、
+ *   含损坏条目 ZIP 的好会话抢救、缺失中央目录（尾部截断 30%）ZIP 的流式恢复、流式导出单条坏会话故障隔离与 EOCD 校验，以及创作工坊全量备份容错。
+ * - 调用链与依赖：覆盖 `LegacyWebViewCodec`、`ChatDatabase`、`DeepSeekArchiveCodec` 与 `StudioPackageCodec`。
+ * - 核心约束：
+ *   1. 会话 `messages` 或 `compactions` 数组中混入 `null`、原始数字或非法字符串时，默认容错解码仅跳过损坏元素而绝不丢弃整段历史会话，且旧版遗留的 `"streaming"` 状态自动收敛为 `ReplyStatus.STOPPED`。
+ *   2. `backfillMissingAttachments` 仅为 `localFileName == null` 的附件补齐本地文件名，绝不覆盖原生已有的有效附件引用。
+ *   3. ZIP 导入与导出均实行会话级故障隔离：单条会话损坏不影响其余完好会话，且截断丢失末尾 30%（无 EOCD 与中央目录）的归档仍能流式抢救前序完整会话。
+ */
 class DurabilityAndRecoveryTest {
 
+    /**
+     * 验证 `LegacyWebViewCodec.convertLegacySession` 自动过滤消息数组中的非 JSONObject 元素与 `null`，保留完好消息并将残留 `streaming` 状态收敛为 `STOPPED`。
+     */
     @Test
     fun convertLegacySession_isolatesNonObjectAndMalformedMessagesWithoutDroppingSession() {
         val raw = """
@@ -42,6 +56,9 @@ class DurabilityAndRecoveryTest {
         assertEquals(ReplyStatus.STOPPED, converted.messages[1].status)
     }
 
+    /**
+     * 验证 `ChatDatabase.decodeSession` 默认容错模式能安全忽略损坏的 `compactions` 元素与非对象消息项，完整恢复其余正常对话。
+     */
     @Test
     fun decodeSession_isolatesCorruptedEntriesInDbJson() {
         val raw = """
@@ -66,6 +83,9 @@ class DurabilityAndRecoveryTest {
         assertEquals("世界", decoded.messages[1].content)
     }
 
+    /**
+     * 验证 `LegacyWebViewCodec.backfillMissingAttachments` 精准修复缺失的 `localFileName` 且不覆盖已有本地文件名。
+     */
     @Test
     fun backfillMissingAttachments_recoversLocalFileNameWithoutClobberingExisting() {
         val existing = ChatSession(
@@ -102,6 +122,9 @@ class DurabilityAndRecoveryTest {
         assertEquals("existing_b.jpg", merged.messages[0].files[1].localFileName)
     }
 
+    /**
+     * 验证标准 ZIP 备份中混入语法损坏的 `corrupt-broken.json` 时，`importFromZipFileDetailed` 正常抢救其余 2 条完好会话并准确记录 `skippedSessions = 1`。
+     */
     @Test
     fun importFromZipFileDetailed_salvagesHealthySessionsWhenOneSessionCorrupt() {
         val tmpZip = File.createTempFile("nuwa-partial-corrupt-", ".zip")
@@ -152,6 +175,9 @@ class DurabilityAndRecoveryTest {
         }
     }
 
+    /**
+     * 验证被截断末尾 30%（彻底丢失中央目录与 EOCD）的备份 ZIP 仍能通过顺序本地头扫描抢救前部会话并置 `recoveredFromTruncatedZip = true`。
+     */
     @Test
     fun importFromZipFileDetailed_salvagesTruncatedZipMissingCentralDirectory() {
         val tmpZip = File.createTempFile("nuwa-truncated-", ".zip")
@@ -184,6 +210,9 @@ class DurabilityAndRecoveryTest {
         }
     }
 
+    /**
+     * 验证 `exportSessionsToZipStream` 在某条会话加载回调抛出异常时仅跳过该故障会话，产出的 ZIP 仍具备完整 EOCD 并通过 `verifyZipArchiveIntegrity` 校验。
+     */
     @Test
     fun exportSessionsToZipStream_isolatesFailingSessionAndPassesEocdIntegrity() {
         val tmpZip = File.createTempFile("nuwa-export-resilient-", ".zip")
@@ -232,6 +261,9 @@ class DurabilityAndRecoveryTest {
         }
     }
 
+    /**
+     * 验证 `StudioPackageCodec.exportAllStudioDataJson` 多企划+共享角色+记忆槽位+分组世界书全量备份往返一致，且面对空串、损坏 JSON 或无关 JSON 安全返回 `null`。
+     */
     @Test
     fun studioFullBackupCodec_roundTripsMultiProjectCharactersAndRejectsGarbage() {
         val g1 = com.rankchord.nuwa.nativeapp.model.CreationGroup(

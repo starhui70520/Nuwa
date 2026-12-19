@@ -1,7 +1,6 @@
 package com.rankchord.nuwa.nativeapp.platform;
 
 import android.annotation.SuppressLint;
-import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
@@ -20,6 +19,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -30,11 +30,15 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+
+import com.rankchord.nuwa.nativeapp.data.NuwaSecretVault;
 
 import org.json.JSONObject;
 
@@ -51,8 +55,16 @@ import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
-public class PlatformAuthActivity extends Activity {
+/**
+ * 模块职责：DeepSeek 开放平台（{@code https://platform.deepseek.com}）OAuth 2.0 + PKCE（S256）网页授权登录 Activity，完成授权码拦截、令牌换取与 AndroidKeyStore 加密回传。
+ * 调用链与依赖：由 {@link com.rankchord.nuwa.nativeapp.MainActivity} 通过 {@code StartActivityForResult} 启动；通过 {@link DeepSeekWebSession} 绑定隔离的 {@code nuwa_deepseek_oauth} WebView Profile，并通过 {@link NuwaSecretVault#encrypt} 密封获得的令牌后经 Activity Result 单次移交。
+ * 核心约束：
+ * 1. 每次初始化均使用 {@link SecureRandom} 生成全新的 256 位随机 `verifier`、`state` 与随机本地回调端口 `http://127.0.0.1:<port>/oauth/callback`（不开启任何真实本地监听端口，仅在 WebView `shouldOverrideUrlLoading` 中纯内存拦截防本机其他进程嗅探），并严格校验 `authorize_url` 前缀与回调 `state` 一致性。
+ * 2. 换取到的 `dshToken` 严禁以明文写入 SharedPreferences 共享信箱——必须立即经 {@link NuwaSecretVault#encrypt} 加密后仅通过单次 `Intent` 结果返回调用方；若用户在未完成前关闭页面，自动在 `onDestroy` 中异步发送 `auth_cancel` 作废本次授权会话。
+ */
+public class PlatformAuthActivity extends ComponentActivity {
     private static final String TAG = "DSAPP_PLATFORM_AUTH";
     private static final String CLIENT_VERSION = "0.2.2";
     public static final String AUTH_PREFS = "dsapp_platform_auth";
@@ -60,8 +72,11 @@ public class PlatformAuthActivity extends Activity {
     public static final String KEY_PENDING_TOKEN = "pending_token";
     public static final String KEY_PENDING_LABEL = "pending_label";
     private static final String PLATFORM_ORIGIN = "https://platform.deepseek.com";
+    private static final int MAX_ERROR_BODY_BYTES = 4096;
+    private static final int MAX_SUCCESS_BODY_BYTES = 256 * 1024;
 
     private WebView webView;
+    private CookieManager loginCookies;
     private TextView statusView;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private volatile boolean completed = false;
@@ -74,7 +89,7 @@ public class PlatformAuthActivity extends Activity {
 
     private boolean resolveDarkTheme() {
         SharedPreferences sp = getSharedPreferences("nuwa_native_settings_v2", MODE_PRIVATE);
-        String mode = sp.getString("nuwa.themeMode", "system");
+        String mode = sp.getString("nuwa.themePreference", "system");
         if ("dark".equals(mode)) return true;
         if ("light".equals(mode)) return false;
         int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
@@ -96,6 +111,7 @@ public class PlatformAuthActivity extends Activity {
         return new RippleDrawable(ColorStateList.valueOf(rippleColor), bg, mask);
     }
 
+    /** 初始化独立 Profile WebView（剥离 UA 中的 `; wv` 标记以兼容 Google 等第三方 OAuth 登录）、清理历史残留登录态并启动 PKCE 握手。 */
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -211,6 +227,13 @@ public class PlatformAuthActivity extends Activity {
         ));
 
         webView = new WebView(this);
+        try {
+            loginCookies = DeepSeekWebSession.attach(webView);
+        } catch (RuntimeException error) {
+            Toast.makeText(this, "无法初始化独立登录环境，请更新系统 WebView 后重试", Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         webView.setBackgroundColor(bgSurface);
         WebView.setWebContentsDebuggingEnabled(com.rankchord.nuwa.nativeapp.BuildConfig.DEBUG);
         WebSettings settings = webView.getSettings();
@@ -218,16 +241,15 @@ public class PlatformAuthActivity extends Activity {
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(false);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         // 去掉 WebView "; wv" 标记，避免 Google OAuth 等第三方登录被拦截
         String ua = settings.getUserAgentString();
         if (ua != null) {
             settings.setUserAgentString(ua.replace("; wv)", ")").replace("; wv", ""));
         }
 
-        CookieManager cookieManager = CookieManager.getInstance();
-        cookieManager.setAcceptCookie(true);
-        cookieManager.setAcceptThirdPartyCookies(webView, true);
+        loginCookies.setAcceptCookie(true);
+        loginCookies.setAcceptThirdPartyCookies(webView, true);
 
         webView.setWebChromeClient(new WebChromeClient());
         webView.setWebViewClient(new WebViewClient() {
@@ -244,7 +266,7 @@ public class PlatformAuthActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                CookieManager.getInstance().flush();
+                loginCookies.flush();
             }
         });
 
@@ -264,7 +286,24 @@ public class PlatformAuthActivity extends Activity {
 
         setContentView(root);
         ViewCompat.requestApplyInsets(root);
-        startPkceInit();
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView != null && webView.canGoBack()) {
+                    webView.goBack();
+                    return;
+                }
+                setResult(RESULT_CANCELED);
+                finish();
+            }
+        });
+        try {
+            DeepSeekWebSession.clearLogin(() -> {
+                if (!isFinishing() && !isDestroyed()) startPkceInit();
+            });
+        } catch (RuntimeException error) {
+            statusView.setText("登录环境清理失败，请关闭后重试");
+        }
     }
 
     public static String platformWireLocale() {
@@ -272,6 +311,7 @@ public class PlatformAuthActivity extends Activity {
         return lang != null && lang.toLowerCase(Locale.ROOT).startsWith("zh") ? "zh_CN" : "en_US";
     }
 
+    /** 向 DeepSeek 开放平台认证请求注入客户端平台、版本号、语言与时区偏移协议头（亦供退登接口复用）。 */
     public static void applyPlatformClientHeaders(HttpURLConnection conn) {
         int offsetSeconds = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000;
         conn.setRequestProperty("x-client-bundle-id", "");
@@ -307,47 +347,69 @@ public class PlatformAuthActivity extends Activity {
         return id;
     }
 
-    private void startPkceInit() {
-        executor.execute(() -> {
-            try {
-                verifier = randomBase64Url(32);
-                state = randomBase64Url(32);
-                String challenge = sha256Base64Url(verifier);
-                int port = 30000 + new SecureRandom().nextInt(25000);
-                redirectUri = "http://127.0.0.1:" + port + "/oauth/callback";
-
-                JSONObject reqBody = new JSONObject();
-                reqBody.put("code_challenge", challenge);
-                reqBody.put("code_challenge_method", "S256");
-                reqBody.put("state", state);
-                reqBody.put("redirect_uri", redirectUri);
-                reqBody.put("locale", platformWireLocale());
-                reqBody.put("login_source", "web");
-
-                JSONObject bizData = postPlatform("auth_init", reqBody);
-                String authUrl = bizData.getString("authorize_url");
-                authorizeId = bizData.getString("authorize_id");
-
-                if (!authUrl.startsWith(PLATFORM_ORIGIN + "/dsh/authorize")) {
-                    throw new IllegalStateException("Unexpected authorize_url");
-                }
-
-                runOnUiThread(() -> {
-                    statusView.setText("请登录并授权 Nuwa 使用你的 DeepSeek API 账号");
-                    if (webView != null) {
-                        webView.loadUrl(authUrl);
-                    }
-                });
-            } catch (Exception e) {
-                Log.e(TAG, "auth_init failed", e);
-                runOnUiThread(() -> {
-                    statusView.setText("连接开放平台失败，请检查网络后重试");
-                    Toast.makeText(this, "登录初始化失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                });
-            }
-        });
+    private boolean canScheduleWork() {
+        return !completed && !isFinishing() && !isDestroyed() && !executor.isShutdown();
     }
 
+    /** 在后台线程生成 PKCE S256 挑战码并调用 `auth_init` 获取授权页地址，校验同源前缀后驱动 WebView 加载。 */
+    private void startPkceInit() {
+        if (!canScheduleWork()) {
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                if (!canScheduleWork()) {
+                    return;
+                }
+                try {
+                    verifier = randomBase64Url(32);
+                    state = randomBase64Url(32);
+                    String challenge = sha256Base64Url(verifier);
+                    int port = 30000 + new SecureRandom().nextInt(25000);
+                    redirectUri = "http://127.0.0.1:" + port + "/oauth/callback";
+
+                    JSONObject reqBody = new JSONObject();
+                    reqBody.put("code_challenge", challenge);
+                    reqBody.put("code_challenge_method", "S256");
+                    reqBody.put("state", state);
+                    reqBody.put("redirect_uri", redirectUri);
+                    reqBody.put("locale", platformWireLocale());
+                    reqBody.put("login_source", "web");
+
+                    JSONObject bizData = postPlatform("auth_init", reqBody);
+                    String authUrl = bizData.getString("authorize_url");
+                    authorizeId = bizData.getString("authorize_id");
+
+                    if (!authUrl.startsWith(PLATFORM_ORIGIN + "/dsh/authorize")) {
+                        throw new IllegalStateException("Unexpected authorize_url");
+                    }
+
+                    runOnUiThread(() -> {
+                        if (completed || isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        statusView.setText("请登录并授权 Nuwa 使用你的 DeepSeek API 账号");
+                        if (webView != null) {
+                            webView.loadUrl(authUrl);
+                        }
+                    });
+                } catch (Exception e) {
+                    Log.e(TAG, "auth_init failed", e);
+                    runOnUiThread(() -> {
+                        if (completed || isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        statusView.setText("连接开放平台失败，请检查网络后重试");
+                        Toast.makeText(this, "登录初始化失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                    });
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Activity is shutting down; discard late PKCE initialization cleanly.
+        }
+    }
+
+    /** 拦截 WebView 重定向至随机回环回调地址的请求，核对 `state` 防 CSRF 后提取单次 `code` 进入令牌换取流程。 */
     private boolean handleIntercept(String url) {
         if (url == null || redirectUri == null) {
             return false;
@@ -375,41 +437,64 @@ public class PlatformAuthActivity extends Activity {
         return true;
     }
 
+    /** 使用授权码与 PKCE `code_verifier` 调用 `auth_exchange` 换取账号令牌，经 Keystore 加密封装后通过 `RESULT_OK` 结束页面。 */
     private void exchangeCode(String code) {
-        executor.execute(() -> {
-            try {
-                JSONObject reqBody = new JSONObject();
-                reqBody.put("code", code);
-                reqBody.put("code_verifier", verifier);
-                reqBody.put("redirect_uri", redirectUri);
-                reqBody.put("device_id", getOrCreateDeviceId());
-                reqBody.put("device_model", Build.MANUFACTURER + "-" + Build.MODEL);
-                reqBody.put("os_version", "Android " + Build.VERSION.RELEASE);
+        if (!canScheduleWork()) {
+            exchanging = false;
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                if (!canScheduleWork()) {
+                    exchanging = false;
+                    return;
+                }
+                try {
+                    JSONObject reqBody = new JSONObject();
+                    reqBody.put("code", code);
+                    reqBody.put("code_verifier", verifier);
+                    reqBody.put("redirect_uri", redirectUri);
+                    reqBody.put("device_id", getOrCreateDeviceId());
+                    reqBody.put("device_model", Build.MANUFACTURER + "-" + Build.MODEL);
+                    reqBody.put("os_version", "Android " + Build.VERSION.RELEASE);
 
-                JSONObject bizData = postPlatform("auth_exchange", reqBody);
-                String token = bizData.getString("token");
-                String label = extractLabel(bizData.optJSONObject("user"));
+                    JSONObject bizData = postPlatform("auth_exchange", reqBody);
+                    String token = bizData.getString("token");
+                    String label = extractLabel(bizData.optJSONObject("user"));
 
-                SharedPreferences prefs = getSharedPreferences(AUTH_PREFS, MODE_PRIVATE);
-                prefs.edit()
-                    .putString(KEY_PENDING_TOKEN, token)
-                    .putString(KEY_PENDING_LABEL, label)
-                    .commit();
+                    // Return a single-use result to the caller. Do not leave an unencrypted
+                    // credential in a shared mailbox that a later login might consume.
+                    String sealed = NuwaSecretVault.encrypt(token);
+                    if (sealed == null || sealed.isEmpty()) {
+                        throw new IllegalStateException("设备暂时无法安全保存登录凭据");
+                    }
+                    Intent result = new Intent()
+                        .putExtra(KEY_PENDING_TOKEN, sealed)
+                        .putExtra(KEY_PENDING_LABEL, label);
 
-                CookieManager.getInstance().flush();
-                completed = true;
-                setResult(RESULT_OK, new Intent());
-                runOnUiThread(this::finish);
-            } catch (Exception e) {
-                exchanging = false;
-                Log.e(TAG, "auth_exchange failed", e);
-                runOnUiThread(() -> {
-                    statusView.setText("换取账号令牌失败，正在刷新授权页面...");
-                    Toast.makeText(this, "登录失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                });
-                startPkceInit();
-            }
-        });
+                    loginCookies.flush();
+                    completed = true;
+                    setResult(RESULT_OK, result);
+                    runOnUiThread(this::finish);
+                } catch (Exception e) {
+                    exchanging = false;
+                    Log.e(TAG, "auth_exchange failed", e);
+                    if (!canScheduleWork()) {
+                        return;
+                    }
+                    runOnUiThread(() -> {
+                        if (completed || isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        statusView.setText("换取账号令牌失败，正在刷新授权页面...");
+                        Toast.makeText(this, "登录失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                    });
+                    startPkceInit();
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            exchanging = false;
+        }
     }
 
     private String extractLabel(JSONObject user) {
@@ -417,13 +502,16 @@ public class PlatformAuthActivity extends Activity {
             return "DeepSeek API 账号";
         }
         JSONObject idProfile = user.optJSONObject("id_profile");
-        if (idProfile != null) {
+        if (idProfile != null && !idProfile.isNull("name")) {
             String name = idProfile.optString("name", "").trim();
             if (!name.isEmpty()) {
                 return name;
             }
         }
         for (String key : new String[] { "mobile", "mobile_number", "email" }) {
+            if (user.isNull(key)) {
+                continue;
+            }
             String val = user.optString(key, "").trim();
             if (!val.isEmpty()) {
                 return val;
@@ -451,19 +539,19 @@ public class PlatformAuthActivity extends Activity {
             }
 
             int status = conn.getResponseCode();
-            InputStream stream = status >= 200 && status < 300 ? conn.getInputStream() : conn.getErrorStream();
-            String raw = readAll(stream);
             if (status < 200 || status >= 300) {
-                Log.e(TAG, "Platform " + method + " HTTP " + status + ": " + raw);
+                readBounded(conn.getErrorStream(), MAX_ERROR_BODY_BYTES);
+                Log.e(TAG, "Platform " + method + " HTTP " + status);
                 throw new RuntimeException("HTTP " + status);
             }
+            String raw = readBounded(conn.getInputStream(), MAX_SUCCESS_BODY_BYTES);
             JSONObject envelope = new JSONObject(raw);
             if (envelope.optInt("code", -1) != 0) {
                 throw new RuntimeException("code=" + envelope.optInt("code"));
             }
             JSONObject data = envelope.getJSONObject("data");
             if (data.optInt("biz_code", -1) != 0) {
-                String bizMsg = data.optString("biz_msg", "");
+                String bizMsg = data.isNull("biz_msg") ? "" : data.optString("biz_msg", "");
                 throw new RuntimeException(
                     "biz_code=" + data.optInt("biz_code") + (bizMsg.isEmpty() ? "" : " (" + bizMsg + ")")
                 );
@@ -476,47 +564,53 @@ public class PlatformAuthActivity extends Activity {
         }
     }
 
-    private String readAll(InputStream in) throws Exception {
-        if (in == null) {
+    private String readBounded(InputStream in, int maxBytes) throws Exception {
+        if (in == null || maxBytes <= 0) {
             return "";
         }
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
-        int len;
-        while ((len = in.read(buf)) != -1) {
-            out.write(buf, 0, len);
+        try (InputStream stream = in) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, 4096));
+            byte[] buf = new byte[4096];
+            int remaining = maxBytes;
+            while (remaining > 0) {
+                int len = stream.read(buf, 0, Math.min(buf.length, remaining));
+                if (len == -1) {
+                    break;
+                }
+                out.write(buf, 0, len);
+                remaining -= len;
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
         }
-        return new String(out.toByteArray(), StandardCharsets.UTF_8);
-    }
-
-    @Override
-    public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
-            return;
-        }
-        setResult(RESULT_CANCELED);
-        super.onBackPressed();
     }
 
     @Override
     protected void onDestroy() {
-        if (!completed && authorizeId != null && verifier != null) {
+        if (!completed && authorizeId != null && verifier != null && !executor.isShutdown()) {
             final String cancelId = authorizeId;
             final String cancelVerifier = verifier;
-            executor.execute(() -> {
-                try {
-                    JSONObject body = new JSONObject();
-                    body.put("authorize_id", cancelId);
-                    body.put("code_verifier", cancelVerifier);
-                    postPlatform("auth_cancel", body);
-                } catch (Exception ignored) {
-                }
-            });
+            try {
+                executor.execute(() -> {
+                    try {
+                        JSONObject body = new JSONObject();
+                        body.put("authorize_id", cancelId);
+                        body.put("code_verifier", cancelVerifier);
+                        postPlatform("auth_cancel", body);
+                    } catch (Exception ignored) {
+                    }
+                });
+            } catch (RejectedExecutionException ignored) {
+            }
         }
         executor.shutdown();
         if (webView != null) {
+            ViewParent parent = webView.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(webView);
+            }
+            webView.stopLoading();
             webView.destroy();
+            webView = null;
         }
         super.onDestroy();
     }

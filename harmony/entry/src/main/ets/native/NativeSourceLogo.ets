@@ -1,6 +1,14 @@
+/**
+ * 模块职责：渲染联网搜索引用来源的圆形站点图标（`NativeSourceLogo`）与最多 4 枚叠放缩略图标组（`NativeSourceThumbnails`），内置多级 Favicon 降级回退链。
+ * 调用链与依赖：上游由 `NativeSourcesPanel`、`NativeToolTimelinePanel` 及聊天气泡底栏引用摘要组件调用；下游依赖 `./NativeChatSources`（`safeNativeSourceUrl`）与 `./NativeIconTint`。
+ * 核心约束：
+ * 1. 所有外部图标与页面 URL 必须先经过 `safeNativeSourceUrl` 安全过滤；`http://` 图标地址优先尝试升级为 `https://`，失败后依次回退至原地址、`https://<host>/favicon.ico`、`https://favicon.im/<host>` 及本地内置矢量占位图标。
+ * 2. 图片未完成加载前保持 `opacity(0)` 并以内置链接图标垫底，杜绝破损图片闪烁；组件自身设置 `HitTestMode.None` 不抢占外层卡片点击手势。
+ */
 import { NativeChatSource, safeNativeSourceUrl } from './NativeChatSources';
 import { nativeIconTint } from './NativeIconTint';
 
+/** 具备多级 HTTPS Favicon 自动回退能力的单个引用站点圆形徽标组件。 */
 @Component
 export struct NativeSourceLogo {
   @Prop @Watch('updateIcon') iconUrl: string | null = null;
@@ -93,6 +101,7 @@ export struct NativeSourceLogo {
   }
 }
 
+/** 最多叠放展示前 4 个引用来源站点图标的紧凑胶囊缩略图组组件。 */
 @Component
 export struct NativeSourceThumbnails {
   @Prop sources: NativeChatSource[] = [];

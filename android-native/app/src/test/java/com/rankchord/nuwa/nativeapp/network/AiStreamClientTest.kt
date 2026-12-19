@@ -20,8 +20,18 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
 
+/**
+ * 多协议 AI 流式传输客户端（[AiStreamClient]）端点归一化、SSE 解析、Anthropic 历史块重组与断线重试策略单元测试套件。
+ *
+ * - **模块职责**：验证 OpenAI / Gemini / Anthropic 三大协议 URL 归一化、服务端文件 `providerScope` 密钥与主机隔离、OpenAI 联网搜索模式无环降级状态机、OpenAI SSE 服务端工具事件（`call_started`/`call_completed` 索引回退匹配与多帧 `search_results` 累加）、Anthropic 助手历史消息块构建（省略历史思考块时保留段落双换行、有签名/无签名 `read_link` 网页读取块处理、前缀续写空思考块防多余空行）、响应头前陈旧连接安全重试判定、粘连 `[DONE]` 帧解析及中途断流可续写（`canContinueReply`）状态。
+ * - **调用链与依赖**：由 JUnit4 运行；覆盖 [AiStreamClient] 及其配套解码器与消息模型属性。
+ * - **核心约束**：
+ *   1. 联网搜索降级链（`DEEPSEEK_TOOLS -> OPENAI_WEB_SEARCH_OPTIONS -> NONE`）必须单向收敛至 `NONE`，严禁出现死循环乒乓重试。
+ *   2. 仅响应头到达前的陈旧连接复位/EOF 允许自动安全重发；读超时、TLS 握手失败、DNS 失败及主动取消严禁自动重试。
+ */
 class AiStreamClientTest {
 
+    /** 验证 OpenAI 兼容端点解析支持纯域名、带 `/v1/`、智谱 `/api/paas/v4`、完整 `/v2/chat/completions` 及自定义子路径（如 `"files"`）。 */
     @Test
     fun resolveOpenAIEndpoint_handlesOriginsPathsAndFullUrls() {
         assertEquals(
@@ -46,6 +56,7 @@ class AiStreamClientTest {
         )
     }
 
+    /** 验证 Gemini 流式地址自动补齐 `/v1beta/models/<default-or-clean-model>:streamGenerateContent?alt=sse` 并剥离冗余前缀与旧后缀。 */
     @Test
     fun resolveGeminiStreamUrl_appendsV1BetaAndStripsTail() {
         assertEquals(
@@ -61,6 +72,7 @@ class AiStreamClientTest {
         )
     }
 
+    /** 验证 Anthropic 端点归一化区分官方主机、DeepSeek `/anthropic` 兼容路径以及账号模式强制锁定官方 DeepSeek 主机。 */
     @Test
     fun resolveAnthropicEndpoint_normalizesDeepSeekAndOfficialHosts() {
         assertEquals(
@@ -77,6 +89,7 @@ class AiStreamClientTest {
         )
     }
 
+    /** 验证 `providerScope` 基于协议、主机与密钥指纹生成确定性隔离域，禁止跨密钥复用服务端 `file_id`。 */
     @Test
     fun providerScope_isolatesSecretsAndHostsDeterministically() {
         val scopeA = AiStreamClient.providerScope(ApiProtocol.OPENAI, "https://rankai.rankchord.com/v1", "sk-aaa", false)
@@ -90,6 +103,7 @@ class AiStreamClientTest {
         assertFalse(AiStreamClient.isServerIdUsable("", scopeA, scopeA, isOpenAI = true))
     }
 
+    /** 验证 OpenAI 联网搜索能力按主机与模型选型，并在代理网关拒绝后单向降级直至 `OpenAISearchMode.NONE` 终止。 */
     @Test
     fun capabilityFallbacks_followHostRulesAndNeverLoop() {
         val client = AiStreamClient()
@@ -114,6 +128,7 @@ class AiStreamClientTest {
         assertEquals(OpenAISearchMode.NONE, secondFallback)
     }
 
+    /** 验证 OpenAI SSE 解析支持通过 `call.index` 关联无显式 ID 的 `call_started`/`call_completed` 工具事件，并跨多帧累积顶层 `search_results` 兜底搜索源。 */
     @Test
     fun parseOpenAISse_matchesIndexFallbackIdHonorsCallCompletedAndAccumulatesFallbackSources() {
         val client = AiStreamClient()
@@ -154,6 +169,7 @@ class AiStreamClientTest {
         assertEquals(2, synthRes[0].items.size)
     }
 
+    /** 验证常见底层网络异常（DNS 解析失败、Socket 超时、EOF 断流）映射为可读的本地化中文提示。 */
     @Test
     fun friendlyNetworkErrorMessage_mapsCommonTransportFailures() {
         assertTrue(AiStreamClient.friendlyNetworkErrorMessage(UnknownHostException("api.deepseek.com"), AppLocale.ZH_CN).contains("域名"))
@@ -161,6 +177,7 @@ class AiStreamClientTest {
         assertTrue(AiStreamClient.friendlyNetworkErrorMessage(EOFException("eof"), AppLocale.ZH_CN).contains("断开"))
     }
 
+    /** 验证人民币、美元、欧元及微小小数金额的货币符号与精度格式化。 */
     @Test
     fun formatCurrency_handlesCnyUsdAndSmallFractions() {
         assertEquals("¥12.50", AiStreamClient.formatCurrency("CNY", 12.5))
@@ -168,6 +185,7 @@ class AiStreamClientTest {
         assertEquals("€3.00", AiStreamClient.formatCurrency("EUR", 3.0))
     }
 
+    /** 验证构建 Anthropic 历史助手块时：被省略的思考块两侧文本自动补齐 `\n\n` 分隔，且带签名的 `read_link` 工具调用与网页正文结果完整保留。 */
     @Test
     fun buildAnthropicAssistantBlocks_preservesDoubleNewlineAcrossOmittedThinkingAndFullReadLinkFields() {
         val client = AiStreamClient()
@@ -224,6 +242,7 @@ class AiStreamClientTest {
         assertEquals("\n\n第三段总结", arr.getJSONObject(4).getString("text"))
     }
 
+    /** 验证前缀续写（`isPrefix = true`）忽略空白无签名思考块且不插入多余 `\n\n`；历史无签名 `read_link` 成对省略工具调用与结果并保持前后正文双换行分隔。 */
     @Test
     fun buildAnthropicAssistantBlocks_handlesEmptyPrefixThinkingAndOmitsUnsignedReadLinksCleanly() {
         val client = AiStreamClient()
@@ -282,6 +301,7 @@ class AiStreamClientTest {
         assertEquals("\n\n结论", unsignedArr.getJSONObject(1).getString("text"))
     }
 
+    /** 验证响应头前连接复位重试白名单、零内容与半截断流文案区分、无空行粘连 `data: [DONE]` 正常收尾，以及仅含部分已生成正文的错误消息开启 `canContinueReply`。 */
     @Test
     fun preHeaderSocketRetryPolicy_sseCoalescedDoneAndMidStreamErrorContinue() {
         // 1. Pre-header stale socket failures are retryable; timeouts / TLS / DNS / cancel are NEVER retried

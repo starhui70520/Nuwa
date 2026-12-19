@@ -1,6 +1,14 @@
 import SwiftUI
 import UIKit
 
+/// 模块职责：提供顶栏四色上下文窗口压力圆环触发器（`ContextStatusTriggerButton`）、三端统一的“会话设置与上下文记忆”管理面板（`ContextMemorySheetView`）以及按轮次自选导出 Markdown/ZIP 面板（`SelectiveRoundsExportSheetView`）。
+/// 调用链与依赖：上游由 `ChatView` 顶栏与弹窗层挂载；下游依赖 `ChatStore`、`SettingsStore`、`SpeechService`、`ContextCompaction`、`CompactionRejection` 与 `ExportPresenter`。
+/// 核心约束：
+/// 1. 隐私与代付二次确认：非 RankAI 免费通道首次开启会话自动压缩（`.enableAutoCompact`）或单次手动整理（`.manualDisclosure`）前必须弹窗披露数据发往平台代付端点的范围，且审批严格校验当时的 `providerGeneration` 与会话 ID 未变更。
+/// 2. 停用记忆防误删保护：存在已停用历史记忆时手动重新整理须经 `.overwriteDisabled` 确认，且“全部还原原文”仅停用而不物理删除记忆块，支持跨重启一键重新启用。
+/// 3. 创作模式实测输入口径隔离：多角色创作会话（`creationSession`）仅展示单次请求的 `latestSingleRequestInput`，不将导演与角色多次子调用合并值与单窗口上限直接混比。
+
+/// 上下文窗口占用压力四级颜色分级（绿 <50%、黄 50%~75%、橙 75%~90%、红 ≥90%）。
 enum ContextPressureLevel {
     case green
     case yellow
@@ -29,7 +37,7 @@ enum ContextPressureLevel {
     }
 }
 
-/// Compact 4-color circular ring trigger embedded in the top-right header capsule.
+/// 嵌于聊天顶栏右侧胶囊内的紧凑四色圆环上下文状态按钮（后台正在分批整理记忆时切换为匀速旋转动画，尊重系统减弱动态效果设置）。
 struct ContextStatusTriggerButton: View {
     let stats: ContextStats
     let compactProgress: CompactionProgress?
@@ -85,8 +93,7 @@ struct ContextStatusTriggerButton: View {
     }
 }
 
-/// Native sheet displaying session voice readout settings, context usage, selective rounds export,
-/// compacted memory blocks (expand / keywords / edit / restore), and manual batch compaction (1:1 unified 3-platform Session Settings).
+/// 会话设置与上下文记忆主面板：集成回复自动朗读开关、上下文 Token 估算与实测进度条、会话级自动压缩开关、零成本带记忆交接开新对话、自选轮次导出入口及已整理记忆块的查看/编辑/撤销/批量恢复。
 struct ContextMemorySheetView: View {
     @ObservedObject var chatStore: ChatStore
     @ObservedObject var settings: SettingsStore
@@ -98,6 +105,7 @@ struct ContextMemorySheetView: View {
         case restoreAll
         case overwriteDisabled
         case enableAutoCompact
+        case manualDisclosure
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -105,6 +113,8 @@ struct ContextMemorySheetView: View {
     @Environment(\.nuwaFontScale) private var fontScale
     @State private var activeConfirmAlert: SheetConfirmAlert? = nil
     @State private var showSelectiveExportSheet = false
+    @State private var pendingManual: (session: UUID, provider: UUID, purge: Bool, retry: Bool)?
+    @State private var autoProvider: UUID?
 
     private var loc: AppLocale { settings.locale }
 
@@ -130,13 +140,12 @@ struct ContextMemorySheetView: View {
             ?? ContextCompaction.inspectContextStats(
                 visibleMessages: visible,
                 compactions: session?.compactions,
-                compactionsUpdatedAt: session?.compactionsUpdatedAt
+                compactionsUpdatedAt: session?.compactionsUpdatedAt,
+                retryState: session?.compactionRetry
             )
-        let autoCompactEnabled = settings.autoCompactEnabled && session?.autoCompact == true
+        let autoCompactEnabled = settings.shouldAutoCompact(session)
         let compactProgress = resolvedSessionId.flatMap { chatStore.compactingProgress[$0] }
         let compacting = compactProgress != nil
-        let level = ContextPressureLevel(pressure: stats.pressure)
-        let tailKept = min(stats.uncompactedCount, ContextCompaction.protectedTailRounds)
 
         ZStack {
             sheetBg.ignoresSafeArea()
@@ -228,39 +237,7 @@ struct ContextMemorySheetView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                        // Overview Card
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(
-                                L10n.t("contextStatusCurrentTokens", locale: loc)
-                                    .replacingOccurrences(of: "{tokens}", with: ContextCompaction.formatTokens(stats.effectiveTokens))
-                            )
-                            .font(NuwaFont.bodyMedium(fontScale))
-                            .foregroundStyle(Color.nuwaLabelPrimary)
-
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
-                                    Capsule()
-                                        .fill(level.color)
-                                        .frame(width: max(geo.size.width * 0.04, geo.size.width * CGFloat(stats.pressure)))
-                                        .animation(.easeOut(duration: 0.25), value: stats.pressure)
-                                }
-                            }
-                            .frame(height: 7)
-
-                            Text(
-                                L10n.t("contextStatusBreakdown", locale: loc)
-                                    .replacingOccurrences(of: "{total}", with: String(stats.totalRounds))
-                                    .replacingOccurrences(of: "{compacted}", with: String(stats.compactedRounds))
-                                    .replacingOccurrences(of: "{tail}", with: String(tailKept))
-                            )
-                            .font(NuwaFont.caption(fontScale))
-                            .foregroundStyle(Color.nuwaLabelSecondary)
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        contextOverview(stats, session: session, compacting: compacting)
 
                         // Per-session auto-compact toggle card (default OFF)
                         HStack(spacing: 12) {
@@ -278,6 +255,7 @@ struct ContextMemorySheetView: View {
                                 get: { autoCompactEnabled },
                                 set: { next in
                                     if next {
+                                        autoProvider = settings.providerGeneration
                                         activeConfirmAlert = .enableAutoCompact
                                     } else {
                                         let sid = resolvedSessionId ?? chatStore.ensureActiveSessionForSettings()
@@ -331,7 +309,9 @@ struct ContextMemorySheetView: View {
                                 .disabled(handoffDisabled)
 
                                 Button {
-                                    if let sid = resolvedSessionId, chatStore.startHandoffSession(sid) {
+                                    guard let sid = resolvedSessionId else { return }
+                                    Task { @MainActor in
+                                        guard await chatStore.startHandoffSession(sid) else { return }
                                         dismiss()
                                         chatStore.showToast(L10n.t("handoffNewChatToast", locale: loc))
                                     }
@@ -561,8 +541,18 @@ struct ContextMemorySheetView: View {
                 Button(L10n.t("autoCompactCautionConfirmBtn", locale: loc)) {
                     activeConfirmAlert = nil
                     let sid = resolvedSessionId ?? chatStore.ensureActiveSessionForSettings()
+                    guard autoProvider == settings.providerGeneration else { return }
+                    if !settings.isUsingRankAIFree { settings.allowExternalCompaction = true }
                     chatStore.setSessionAutoCompact(sid, enabled: true, settings: settings)
                     chatStore.showToast(L10n.t("contextStatusAutoCompactOnToast", locale: loc))
+                }
+            } else if activeConfirmAlert == .manualDisclosure {
+                Button(loc == .enUS ? "Allow once" : "仅本次允许") {
+                    activeConfirmAlert = nil
+                    guard let pending = pendingManual, pending.provider == settings.providerGeneration,
+                          pending.session == (sessionId ?? chatStore.activeSessionId) else { return }
+                    pendingManual = nil
+                    runManualCompact(purgeDisabled: pending.purge, retryFailedOnly: pending.retry, approval: pending.provider)
                 }
             } else {
                 Button(L10n.t("compactMemoryRestoreAllConfirmBtn", locale: loc), role: .destructive) {
@@ -583,6 +573,8 @@ struct ContextMemorySheetView: View {
                 )
             } else if activeConfirmAlert == .enableAutoCompact {
                 Text(L10n.t("autoCompactCautionDesc", locale: loc))
+            } else if activeConfirmAlert == .manualDisclosure {
+                Text(L10n.t("sponsoredCompactionNotice", locale: loc))
             } else {
                 Text(
                     L10n.t("compactMemoryRestoreAllConfirmDesc", locale: loc)
@@ -604,31 +596,118 @@ struct ContextMemorySheetView: View {
         }
     }
 
+    private func contextOverview(_ stats: ContextStats, session: ChatSession?, compacting: Bool) -> some View {
+        let level = ContextPressureLevel(pressure: stats.pressure)
+        let creation = chatStore.studioStore.activeBinding(for: session?.id)?.mode == .creationSession
+        // Old director and writer calls were combined. Only a single request is comparable here.
+        let measured = creation ? stats.latestSingleRequestInput : stats.latestMeasuredInput
+        let unavailable = loc == .enUS ? "Unavailable" : "暂无"
+        let measuredText = measured.map { "\($0) tokens" } ?? unavailable
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.t("contextStatusCurrentTokens", locale: loc)
+                .replacingOccurrences(of: "{tokens}", with: ContextCompaction.formatTokens(stats.estimatedProjectedTokens)))
+                .font(NuwaFont.bodyMedium(fontScale))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
+                    Capsule()
+                        .fill(level.color)
+                        .frame(width: max(geo.size.width * 0.04, geo.size.width * CGFloat(stats.pressure)))
+                        .animation(.easeOut(duration: 0.25), value: stats.pressure)
+                }
+            }
+            .frame(height: 7)
+
+            Text(L10n.t("contextStatusMeasuredInput", locale: loc)
+                .replacingOccurrences(of: "{measured}", with: measuredText))
+                .font(NuwaFont.controlMedium(fontScale))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+            Text(L10n.t("contextStatusEstimateScope", locale: loc))
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.nuwaLabelTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(L10n.t("contextStatusBreakdown", locale: loc)
+                .replacingOccurrences(of: "{total}", with: String(stats.totalRounds))
+                .replacingOccurrences(of: "{compacted}", with: String(stats.compactedRounds))
+                .replacingOccurrences(of: "{tail}", with: String(stats.recentUncompactedCount))
+                .replacingOccurrences(of: "{earlier}", with: String(stats.uncompactedCount - stats.recentUncompactedCount)))
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !compacting, stats.retryableBlockCount > 0, let retry = session?.compactionRetry {
+                retryControls(retry, count: stats.retryableBlockCount)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func retryControls(_ retry: CompactionRetryState, count: Int) -> some View {
+        let reason = retry.rejection.flatMap(CompactionRejection.init(rawValue:))?.message(english: loc == .enUS)
+            ?? retry.statusCode.map { "HTTP \($0)" }
+            ?? (loc == .enUS ? "Unfinished" : "未完成")
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.t("compactMemoryPartial", locale: loc)
+                .replacingOccurrences(of: "{succeeded}", with: String(retry.succeeded))
+                .replacingOccurrences(of: "{total}", with: String(retry.total))
+                .replacingOccurrences(of: "{reason}", with: reason))
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                runManualCompact(purgeDisabled: false, retryFailedOnly: true)
+            } label: {
+                Text(L10n.t("compactRetryUnfinished", locale: loc)
+                    .replacingOccurrences(of: "{count}", with: String(count)))
+                    .font(NuwaFont.controlMedium(fontScale))
+                    .foregroundStyle(Color.nuwaBrand)
+            }
+            .buttonStyle(NuwaTactileButtonStyle())
+            .disabled(chatStore.isGenerating || chatStore.importingHistory)
+            .accessibilityIdentifier("nuwa.contextSheet.retryCompaction")
+        }
+    }
+
     private var confirmAlertTitle: String {
         switch activeConfirmAlert {
         case .overwriteDisabled:
             return L10n.t("compactOverwriteDisabledConfirmTitle", locale: loc)
         case .enableAutoCompact:
             return L10n.t("autoCompactCautionTitle", locale: loc)
+        case .manualDisclosure:
+            return loc == .enUS ? "Send to RankAI for compaction?" : "允许 RankAI 整理本次对话？"
         case .restoreAll, .none:
             return L10n.t("compactMemoryRestoreAllConfirmTitle", locale: loc)
         }
     }
 
-    private func runManualCompact(purgeDisabled: Bool) {
+    private func runManualCompact(purgeDisabled: Bool, retryFailedOnly: Bool = false, approval: UUID? = nil) {
         guard let sid = sessionId ?? chatStore.activeSessionId else { return }
+        let provider = settings.providerGeneration
+        if !settings.mayUseSponsoredCompaction, approval != provider {
+            pendingManual = (sid, provider, purgeDisabled, retryFailedOnly)
+            activeConfirmAlert = .manualDisclosure
+            return
+        }
         Task {
+            guard provider == settings.providerGeneration else { return }
             let outcome = await chatStore.compactSession(
                 sid,
                 source: .manual,
                 settings: settings,
-                purgeDisabled: purgeDisabled
+                purgeDisabled: purgeDisabled,
+                retryFailedOnly: retryFailedOnly,
+                manualApproval: approval
             )
             switch outcome.status {
             case .busy:
                 break
             case .success:
-                chatStore.showToast(L10n.t("compactMemorySuccess", locale: loc))
+                let key = outcome.hasAttachmentLimits ? "compactionAttachmentLimits" : "compactMemorySuccess"
+                chatStore.showToast(L10n.t(key, locale: loc))
             case .empty:
                 chatStore.showToast(L10n.t("compactMemoryEmpty", locale: loc))
             case .aborted:
@@ -671,6 +750,7 @@ struct ContextMemorySheetView: View {
     }
 }
 
+/// 会话设置面板内的单条已整理记忆折叠卡片：支持展示提取关键词胶囊、多行编辑摘要正文及单段撤销还原。
 private struct MemoryListItemCard: View {
     let span: CompactionSpan
     let locale: AppLocale
@@ -815,7 +895,7 @@ private struct MemoryListItemCard: View {
     }
 }
 
-/// iOS 15–26 safe multiline summary editor shared by ContextMemorySheetView & CompactionCardView.
+/// 兼容 iOS 15 与 iOS 16+（隐藏默认滚动底色）的多行记忆摘要文本编辑器，由 `ContextMemorySheetView` 与 `CompactionCardView` 共享。
 struct CompactionSummaryEditor: View {
     @Binding var text: String
     let background: Color
@@ -845,6 +925,7 @@ struct CompactionSummaryEditor: View {
 
 // MARK: - Selective Rounds Export Sheet (.md & .zip, 1:1 Android SelectiveRoundsExportSheet parity)
 
+/// 自选对话轮次导出面板：默认全选当前可见问答轮次，支持自由勾选并导出为 Markdown（`.md`）文档或标准归档备份包（`.zip`）。
 struct SelectiveRoundsExportSheetView: View {
     @ObservedObject var chatStore: ChatStore
     let sessionId: UUID

@@ -13,24 +13,37 @@ import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.network.AiStreamClient
+import com.rankchord.nuwa.nativeapp.network.AiStreamException
+import com.rankchord.nuwa.nativeapp.network.CharacterVisionImage
 import com.rankchord.nuwa.nativeapp.network.StreamChatParams
 import com.rankchord.nuwa.nativeapp.network.StreamEvent
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import java.util.UUID
 
+/**
+ * 模块职责：角色工作坊（Character Studio）核心对话与编排服务——涵盖 1v1 角色聊天气泡分段状态机、角色视角隔离对话接口（`invokeCharacterDialogue`）、协议无关的多角色导演 XML 调度协议、角色长期记忆自动提炼与多模态识图建卡。
+ * 调用链与依赖：被单聊/群聊会话控制器、[CastTurnRunner]、[DirectorPlan]、[DirectorReply] 及角色编辑器调用；
+ * 下游依赖 [KnowledgeDatabase]、[CharacterTurnPolicy]、[GeneratedTurnGuard]、[MemoryArrayReader]、[MemorySlotPolicy]、[CharacterCardImageCodec] 与 [AiStreamClient]。
+ * 核心约束与容错边界：
+ * 1. 协议无关导演调度：采用纯文本 `<call_character>` XML 标签协议而非特定厂商的 `tools` Schema，从而在 DeepSeek 账号、RankAI、OpenAI、Anthropic、Gemini 及 1M 长上下文模式下保持一致的多角色协同与流式实时截断（[shouldCutoverToCharacterExecution]）。
+ * 2. 信息迷雾与前缀缓存友好：静态角色设定与常驻法则置顶（Zone-1 复用 Prefix Cache），当轮动态触发的世界书与唤醒记忆包裹在 `<character_context_slice>` 注入提问前缀（Zone-4），且严格过滤掉 `DIRECTOR_ONLY` 机密及他人隐私。
+ * 3. 记忆防磨损与槽位隔离：区分不可变历史档案（`事件`/`偏好` 只增不改）与可变实时状态（强制绑定规范化 `slotKey` 覆写且禁止置顶锁死，过滤机械计数噪音槽位）。
+ */
 data class ParsedCharacterCall(
     val characterName: String,
     val injectedKnowledge: String,
     val promptToCharacter: String,
 )
 
+/** 单次隔离角色对话接口调用的返回结果（纯净台词正文、当轮知识检索命中明细与耗时）。 */
 data class CharacterDialogueOutcome(
     val replyText: String,
     val retrieval: KnowledgeRetrievalResult,
     val elapsedMs: Long,
 )
 
+/** 流式 1v1 角色聊天中仿微信/LINE 分阶段弹出的已完成气泡列表、当前流式长气泡及输入中动画指示器状态。 */
 data class StreamingCharacterBubbles(
     val committedBubbles: List<String>,
     val activeBubble: String?,
@@ -52,7 +65,9 @@ object CharacterCreationService {
         """<call_character\b([^>]*)>([\s\S]*?)</call_character>""",
         RegexOption.IGNORE_CASE,
     )
-    private val NAME_ATTR_REGEX = Regex("""name\s*=\s*["'「]([^"'」]+)["'」]""", RegexOption.IGNORE_CASE)
+    private val NAME_ATTR_REGEX = Regex(
+        """(?:^|\s)name\s*=\s*(?:"([^"]+)"|'([^']+)'|「([^」]+)」)""", RegexOption.IGNORE_CASE,
+    )
     private val KNOWLEDGE_TAG_REGEX = Regex("""<knowledge>([\s\S]*?)</knowledge>""", RegexOption.IGNORE_CASE)
     private val PROMPT_TAG_REGEX = Regex("""<prompt>([\s\S]*?)</prompt>""", RegexOption.IGNORE_CASE)
 
@@ -60,8 +75,105 @@ object CharacterCreationService {
         """(字数|字以上|字以内|字左右|动作描写|心理描写|环境描写|神态描写|括号描写|星号|旁白|小说体|小说风格|小说笔法|剧本|细腻描写|回复格式|输出格式|书信体|文言|古风长文|详细展开|写长一点|写一段剧情|演一段)""",
         RegexOption.IGNORE_CASE,
     )
-    private val NARRATION_CUE_REGEX = Regex("""(\*[^*\n]{2,60}\*|[（(][^（）()\n]{4,60}[）)])""")
+    private val NARRATION_CUE_REGEX = Regex("""\*[^*\n]{2,60}\*""")
     private val MARKDOWN_STRUCTURAL_LINE_REGEX = Regex("""^\s*(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\|.*\||---+|===+|\*\*\*+)""")
+    private val POTENTIAL_STRUCTURAL_PREFIX_REGEX = Regex("""^\s*(?:[-*+>]|#{1,6}|\d+\.?|\|)\s*$""")
+    private val BLANK_LINE_SPLIT_REGEX = Regex("""\n[ \t]*\n+""")
+
+    private data class CodeFenceSpec(val fenceChar: Char, val fenceLen: Int)
+
+    private fun matchLineStartFenceOpen(line: String): CodeFenceSpec? {
+        var idx = 0
+        while (idx < line.length && line[idx] == ' ' && idx < 4) idx += 1
+        if (idx >= 4 || idx >= line.length) return null
+        val ch = line[idx]
+        if (ch != '`' && ch != '~') return null
+        var run = 0
+        while (idx + run < line.length && line[idx + run] == ch) run += 1
+        if (run < 3) return null
+        // CommonMark: backtick fence info string cannot contain backticks on the same line.
+        if (ch == '`') {
+            for (k in (idx + run) until line.length) {
+                if (line[k] == '`') return null
+            }
+        }
+        return CodeFenceSpec(ch, run)
+    }
+
+    private fun matchLineStartFenceClose(line: String, open: CodeFenceSpec): Boolean {
+        var idx = 0
+        while (idx < line.length && line[idx] == ' ' && idx < 4) idx += 1
+        if (idx >= 4 || idx >= line.length || line[idx] != open.fenceChar) return false
+        var run = 0
+        while (idx + run < line.length && line[idx + run] == open.fenceChar) run += 1
+        if (run < open.fenceLen) return false
+        for (k in (idx + run) until line.length) {
+            if (line[k] != ' ' && line[k] != '\t') return false
+        }
+        return true
+    }
+
+    private fun findUnclosedCodeFenceOffset(normalized: String): Int {
+        var activeFence: CodeFenceSpec? = null
+        var activeFenceStart = -1
+        var lineStart = 0
+        val len = normalized.length
+        while (lineStart <= len) {
+            val nl = normalized.indexOf('\n', lineStart)
+            val lineEnd = if (nl < 0) len else nl
+            val line = normalized.substring(lineStart, lineEnd)
+            val cur = activeFence
+            if (cur == null) {
+                val opened = matchLineStartFenceOpen(line)
+                if (opened != null) {
+                    activeFence = opened
+                    activeFenceStart = lineStart
+                }
+            } else if (matchLineStartFenceClose(line, cur)) {
+                activeFence = null
+                activeFenceStart = -1
+            }
+            if (nl < 0) break
+            lineStart = nl + 1
+        }
+        return activeFenceStart
+    }
+
+    /**
+     * 仅定位围栏代码块之外的最后一个空行分隔范围（等价于 `\n[ \t]*\n+`，但忽略围栏内部空行）。
+     * 已闭合代码块内出现的空行绝不能作为段落/气泡切分点，否则会撕裂围栏并吞掉闭合 ` ``` `（FL-33）。
+     */
+    private fun lastBlankSeparatorOutsideFences(normalized: String): IntRange? {
+        var activeFence: CodeFenceSpec? = null
+        var lineStart = 0
+        var pendingRunStart = -1
+        var best: IntRange? = null
+        val len = normalized.length
+        while (lineStart <= len) {
+            val nl = normalized.indexOf('\n', lineStart)
+            val lineEnd = if (nl < 0) len else nl
+            val line = normalized.substring(lineStart, lineEnd)
+            val cur = activeFence
+            if (cur != null) {
+                if (matchLineStartFenceClose(line, cur)) activeFence = null
+                pendingRunStart = -1
+            } else {
+                val opened = matchLineStartFenceOpen(line)
+                if (opened != null) {
+                    activeFence = opened
+                    pendingRunStart = -1
+                } else if (line.isBlank() && nl >= 0) {
+                    if (pendingRunStart < 0) pendingRunStart = (lineStart - 1).coerceAtLeast(0)
+                    best = pendingRunStart..nl
+                } else {
+                    pendingRunStart = -1
+                }
+            }
+            if (nl < 0) break
+            lineStart = nl + 1
+        }
+        return best
+    }
 
     /**
      * Automatically detects whether the user's character card persona or current message explicitly
@@ -76,7 +188,6 @@ object CharacterCreationService {
         val trimmedUser = latestUserMessage.trim()
         if (trimmedUser.isEmpty()) return false
         if (EXPLICIT_STYLE_OVERRIDE_REGEX.containsMatchIn(trimmedUser)) return true
-        if (trimmedUser.length >= 120) return true
         if (NARRATION_CUE_REGEX.containsMatchIn(trimmedUser)) return true
         return false
     }
@@ -90,31 +201,33 @@ object CharacterCreationService {
         val normalized = text.replace("\r\n", "\n").replace('\r', '\n').trim()
         if (normalized.isEmpty()) return emptyList()
 
-        // First segment into top-level chunks while keeping fenced code blocks intact
+        // First segment into top-level chunks while keeping line-start fenced code blocks intact
         val rawChunks = mutableListOf<String>()
         val cur = StringBuilder()
-        var inCodeFence = false
+        var activeFence: CodeFenceSpec? = null
         val lines = normalized.split('\n')
         for (line in lines) {
             val trimmed = line.trim()
-            if (trimmed.startsWith("```")) {
-                if (!inCodeFence) {
+            if (activeFence == null) {
+                val opened = matchLineStartFenceOpen(line)
+                if (opened != null) {
                     if (cur.isNotBlank()) {
                         rawChunks.add(cur.toString().trim())
                         cur.clear()
                     }
-                    inCodeFence = true
+                    activeFence = opened
                     cur.append(line).append('\n')
-                } else {
+                    continue
+                }
+            } else {
+                if (matchLineStartFenceClose(line, activeFence)) {
                     cur.append(line)
                     rawChunks.add(cur.toString().trim())
                     cur.clear()
-                    inCodeFence = false
+                    activeFence = null
+                } else {
+                    cur.append(line).append('\n')
                 }
-                continue
-            }
-            if (inCodeFence) {
-                cur.append(line).append('\n')
                 continue
             }
             if (trimmed.isEmpty()) {
@@ -133,7 +246,8 @@ object CharacterCreationService {
 
         val bubbles = mutableListOf<String>()
         for (chunk in rawChunks) {
-            if (chunk.startsWith("```")) {
+            val firstLine = chunk.substringBefore('\n')
+            if (matchLineStartFenceOpen(firstLine) != null) {
                 bubbles.add(chunk)
                 continue
             }
@@ -178,12 +292,11 @@ object CharacterCreationService {
             )
         }
 
-        // Check for unclosed fenced code block -> stream live without holding behind typing dots
-        val fenceCount = Regex("""(?m)^\s*```""").findAll(normalized).count()
-        if (fenceCount % 2 == 1) {
-            val lastFenceIdx = normalized.lastIndexOf("```")
-            val beforeFence = if (lastFenceIdx > 0) normalized.substring(0, lastFenceIdx) else ""
-            val activeCode = normalized.substring(lastFenceIdx).trimStart()
+        // Check for unclosed line-start fenced code block (0..3 leading spaces + >=3 backticks/tildes)
+        val unclosedFenceIdx = findUnclosedCodeFenceOffset(normalized)
+        if (unclosedFenceIdx >= 0) {
+            val beforeFence = if (unclosedFenceIdx > 0) normalized.substring(0, unclosedFenceIdx) else ""
+            val activeCode = normalized.substring(unclosedFenceIdx).trimStart { it == '\n' }
             return StreamingCharacterBubbles(
                 committedBubbles = splitCharacterChatBubbles(beforeFence),
                 activeBubble = activeCode,
@@ -191,58 +304,89 @@ object CharacterCreationService {
             )
         }
 
-        // Trailing newline means the previous segment just completed -> commit it and show `...` for the next!
-        if (normalized.endsWith('\n')) {
+        // Partition finalized paragraphs before the last blank line OUTSIDE code fences from the active paragraph chunk.
+        val lastBlankRange = lastBlankSeparatorOutsideFences(normalized)
+        val baseCommitted = if (lastBlankRange != null) {
+            splitCharacterChatBubbles(normalized.substring(0, lastBlankRange.first))
+        } else {
+            emptyList()
+        }
+        val currentChunk = if (lastBlankRange != null) {
+            normalized.substring(lastBlankRange.last + 1)
+        } else {
+            normalized
+        }
+
+        // Blank line just completed a paragraph -> commit finalized bubbles and show `...` for the next
+        if (currentChunk.isBlank()) {
             return StreamingCharacterBubbles(
-                committedBubbles = splitCharacterChatBubbles(normalized),
+                committedBubbles = baseCommitted,
                 activeBubble = null,
                 showTypingIndicator = true,
             )
         }
 
-        val lastNl = normalized.lastIndexOf('\n')
-        if (lastNl < 0) {
-            val trimmed = normalized.trimStart()
-            return if (trimmed.length <= 85) {
+        val chunkLines = currentChunk.split('\n')
+        val nonEmptyLines = chunkLines.map { it.trim() }.filter { it.isNotEmpty() }
+        val chunkIsSingleMergedBubble = nonEmptyLines.any {
+            MARKDOWN_STRUCTURAL_LINE_REGEX.containsMatchIn(it) || matchLineStartFenceOpen(it) != null
+        } ||
+            nonEmptyLines.size > 5 ||
+            nonEmptyLines.any { it.length > 80 }
+
+        if (chunkIsSingleMergedBubble) {
+            // Tight Markdown list (`- A\n- B`), table, blockquote, heading, or long prose paragraph:
+            // keep the entire chunk inside one single active bubble so bubble count NEVER flickers `2 -> 1 -> 2`!
+            val activeText = currentChunk.trim()
+            return if (nonEmptyLines.size == 1 && !MARKDOWN_STRUCTURAL_LINE_REGEX.containsMatchIn(nonEmptyLines[0]) && activeText.length <= 85) {
                 StreamingCharacterBubbles(
-                    committedBubbles = emptyList(),
+                    committedBubbles = baseCommitted,
                     activeBubble = null,
                     showTypingIndicator = true,
                 )
             } else {
                 StreamingCharacterBubbles(
-                    committedBubbles = emptyList(),
-                    activeBubble = trimmed,
-                    showTypingIndicator = false,
+                    committedBubbles = baseCommitted,
+                    activeBubble = activeText.ifEmpty { null },
+                    showTypingIndicator = activeText.isEmpty(),
                 )
             }
         }
 
-        val prefix = normalized.substring(0, lastNl)
-        val tail = normalized.substring(lastNl + 1).trimStart()
-        val hasBlankLineBeforeTail = prefix.endsWith('\n') || prefix.trimEnd().length < prefix.length
-        val tailIsStructural = MARKDOWN_STRUCTURAL_LINE_REGEX.containsMatchIn(tail)
-        val committed = splitCharacterChatBubbles(prefix)
-
-        if (!hasBlankLineBeforeTail && tailIsStructural) {
-            // Structured Markdown list/table/heading spanning multiple lines: keep streaming live cleanly
+        val lastNlInChunk = currentChunk.lastIndexOf('\n')
+        if (lastNlInChunk < 0) {
             return StreamingCharacterBubbles(
-                committedBubbles = committed,
-                activeBubble = tail.ifBlank { null },
-                showTypingIndicator = tail.isBlank(),
+                committedBubbles = baseCommitted,
+                activeBubble = null,
+                showTypingIndicator = true,
             )
         }
 
-        return if (tail.length <= 85) {
+        val prefixInChunk = currentChunk.substring(0, lastNlInChunk)
+        val tailInChunk = currentChunk.substring(lastNlInChunk + 1)
+        val trimmedTail = tailInChunk.trimStart()
+
+        // Right after a single `\n` (or while only a bare `-` / `1.` / `#` marker prefix has arrived without its space/content),
+        // hold the split until the first non-whitespace content character confirms whether the next line continues a list or starts a new bubble.
+        if (trimmedTail.isEmpty() || (nonEmptyLines.size <= 2 && POTENTIAL_STRUCTURAL_PREFIX_REGEX.matches(trimmedTail))) {
+            return StreamingCharacterBubbles(
+                committedBubbles = baseCommitted,
+                activeBubble = null,
+                showTypingIndicator = true,
+            )
+        }
+
+        val committedWithPrefix = baseCommitted + splitCharacterChatBubbles(prefixInChunk)
+        return if (trimmedTail.length <= 85) {
             StreamingCharacterBubbles(
-                committedBubbles = committed,
+                committedBubbles = committedWithPrefix,
                 activeBubble = null,
                 showTypingIndicator = true,
             )
         } else {
             StreamingCharacterBubbles(
-                committedBubbles = committed,
-                activeBubble = tail,
+                committedBubbles = committedWithPrefix,
+                activeBubble = trimmedTail,
                 showTypingIndicator = false,
             )
         }
@@ -388,6 +532,7 @@ object CharacterCreationService {
         groupWorldbook: List<WorldbookEntry>,
         injectedKnowledge: String,
         promptToCharacter: String,
+        actorHistory: List<ChatMessage> = emptyList(),
         onDelta: (String) -> Unit,
     ): CharacterDialogueOutcome {
         val startMs = System.currentTimeMillis()
@@ -423,9 +568,9 @@ object CharacterCreationService {
             baseUrl = settings.effectiveBaseUrl,
             secret = settings.effectiveSecret,
             useAccount = settings.isUsingDeepSeekAccount,
-            model = settings.effectiveModel(thinking = false),
+            model = CharacterTurnPolicy.synthesisModel(settings),
             systemPrompt = sysPrompt,
-            history = emptyList(),
+            history = actorHistory,
             compactions = null,
             question = ChatMessage(role = "user", content = userContent),
             prefixReply = null,
@@ -437,7 +582,9 @@ object CharacterCreationService {
         )
 
         val buf = StringBuilder()
+        val guard = GeneratedTurnGuard()
         aiClient.streamChat(params).collect { ev ->
+            guard.accept(ev)
             when (ev) {
                 is StreamEvent.BlockStart -> {
                     if (ev.block is ReplyBlock.Text && ev.block.text.isNotEmpty()) {
@@ -454,6 +601,7 @@ object CharacterCreationService {
                 else -> Unit
             }
         }
+        guard.requireComplete(buf)
         val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         return CharacterDialogueOutcome(
             replyText = buf.toString().trim(),
@@ -464,11 +612,15 @@ object CharacterCreationService {
 
     // MARK: - 3. Creation Main Session (Director Agent) Prompt & `<call_character>` Parser
 
+    /**
+     * 组装多角色创作群聊中导演主会话（Director Agent）的系统提示词：汇总企划设定、附带可见性密级标注的常驻世界书、可调用阵容清单及 `<call_character>` XML 调度规范。
+     */
     fun buildCreationDirectorSystemPrompt(
         baseSystemPrompt: String,
         group: CreationGroup,
         cast: List<CharacterCard>,
         pinnedDirectorLore: List<WorldbookEntry>,
+        rosterForNames: List<CharacterCard> = cast,
     ): String = buildString {
         if (baseSystemPrompt.isNotBlank()) {
             append(baseSystemPrompt.trim()).append("\n\n")
@@ -484,7 +636,7 @@ object CharacterCreationService {
             for (lore in pinnedDirectorLore) {
                 val scopeTag = when (lore.visibilityScope) {
                     LoreVisibilityScope.DIRECTOR_ONLY -> "（仅导演主会话机密，角色不知情）"
-                    LoreVisibilityScope.SPECIFIC_CHARACTERS -> "（仅部分指定角色知情）"
+                    LoreVisibilityScope.SPECIFIC_CHARACTERS -> specificLoreScopeTag(lore, rosterForNames, bracket = false)
                     LoreVisibilityScope.ALL_CHARACTERS -> "（公开常识）"
                 }
                 append("- 《${lore.title}》$scopeTag：${lore.content.trim()}\n")
@@ -496,7 +648,7 @@ object CharacterCreationService {
             append("【本项目可调用的独立角色对话接口】\n")
             for (c in cast) {
                 val aliasNote = if (c.aliases.isNotEmpty()) "（别名：${c.aliases.joinToString("/")}）" else ""
-                val memNote = if (c.memories.isNotEmpty()) "｜已有记忆 ${c.memories.size} 条" else ""
+                val memNote = buildDirectorCastMemoryNote(c.memories)
                 append("- 角色名：「${c.name}」$aliasNote$memNote｜设定摘要：${c.combinedPersona.take(240)}\n")
             }
             append("\n")
@@ -517,7 +669,80 @@ object CharacterCreationService {
         }
     }
 
-    fun buildDirectorTurnKnowledgePrefix(retrieval: KnowledgeRetrievalResult): String {
+    private fun buildDirectorCastMemoryNote(memories: List<CharacterMemoryEntry>, maxBudgetChars: Int = 250): String {
+        if (memories.isEmpty()) return ""
+        val sorted = memories.sortedWith(
+            compareByDescending<CharacterMemoryEntry> { it.updatedAt }
+                .thenByDescending { it.createdAt }
+                .thenByDescending { it.id },
+        )
+        val pinnedSnippets = mutableListOf<String>()
+        val activeSlotSnippets = mutableListOf<String>()
+        val seenSlots = HashSet<String>()
+        for (m in sorted) {
+            val cleanText = m.content.replace(Regex("""\s+"""), " ").trim()
+            if (cleanText.isEmpty()) continue
+            val normSlot = MemorySlotPolicy.normalize(m.slotKey)
+            if (normSlot.isNotEmpty()) {
+                if (seenSlots.add(normSlot)) {
+                    activeSlotSnippets.add("${m.slotKey.trim()}:${cleanText.take(64)}")
+                }
+            } else if (m.isPinned) {
+                pinnedSnippets.add("[${m.category}]${cleanText.take(72)}")
+            }
+        }
+        val combined = pinnedSnippets + activeSlotSnippets
+        if (combined.isEmpty()) return "｜已有记忆 ${memories.size} 条"
+        val sb = StringBuilder()
+        for (item in combined) {
+            val sep = if (sb.isEmpty()) "" else "；"
+            if (sb.length + sep.length + item.length > maxBudgetChars) {
+                val remaining = maxBudgetChars - sb.length - sep.length
+                if (remaining >= 16) {
+                    sb.append(sep).append(item.take(remaining - 1)).append('…')
+                }
+                break
+            }
+            sb.append(sep).append(item)
+        }
+        return if (sb.isEmpty()) {
+            "｜已有记忆 ${memories.size} 条"
+        } else {
+            "｜已有记忆 ${memories.size} 条（核心记忆与实时状态：$sb）"
+        }
+    }
+
+    /**
+     * 将 `SPECIFIC_CHARACTERS` 词条的授权角色名单解析为当前项目出场阵容中的真实角色名；
+     * 授权名单为空或均不在当前阵容时显式标注「当前出场阵容均不知情」，避免导演把机密误传给未授权角色。
+     */
+    private fun specificLoreAudienceNames(lore: WorldbookEntry, roster: List<CharacterCard>): List<String> {
+        val allowed = lore.allowedCharacterIds.toHashSet()
+        if (allowed.isEmpty()) return emptyList()
+        return roster.asSequence()
+            .filter { it.id in allowed }
+            .map { it.name.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+    }
+
+    /** 渲染指定角色知情词条的密级标注：系统提示词使用中文括号，召回块使用方括号，但均明确列出生效角色名。 */
+    private fun specificLoreScopeTag(lore: WorldbookEntry, roster: List<CharacterCard>, bracket: Boolean): String {
+        val names = specificLoreAudienceNames(lore, roster)
+        val body = if (names.isEmpty()) {
+            "当前出场阵容均不知情；严禁向任何出场角色透露"
+        } else {
+            "仅限角色：${names.joinToString("、")}知情；严禁向其余角色透露"
+        }
+        return if (bracket) " [$body]" else "（$body）"
+    }
+
+    /** 将导演视角当轮动态触发/FTS 召回的世界书条目（附密级防泄密警示）格式化为 `<worldbook_recalled_context>` 前缀块。 */
+    fun buildDirectorTurnKnowledgePrefix(
+        retrieval: KnowledgeRetrievalResult,
+        rosterForNames: List<CharacterCard> = emptyList(),
+    ): String {
         val dynamicLore = retrieval.triggeredLore + retrieval.ftsRecalledLore
         if (dynamicLore.isEmpty()) return ""
         return buildString {
@@ -525,7 +750,7 @@ object CharacterCreationService {
             for (lore in dynamicLore) {
                 val scopeNote = when (lore.visibilityScope) {
                     LoreVisibilityScope.DIRECTOR_ONLY -> " [导演隐藏机密·勿直接透传给不知情角色]"
-                    LoreVisibilityScope.SPECIFIC_CHARACTERS -> " [仅特定角色知情]"
+                    LoreVisibilityScope.SPECIFIC_CHARACTERS -> specificLoreScopeTag(lore, rosterForNames, bracket = true)
                     LoreVisibilityScope.ALL_CHARACTERS -> ""
                 }
                 append("- 《${lore.title}》$scopeNote：${lore.content.trim()}\n")
@@ -535,15 +760,15 @@ object CharacterCreationService {
     }
 
     /**
-     * Resolves a character from [cast] by exact name, alias, or substring match.
+     * Resolves only an unambiguous name or alias in [cast].
      */
     fun matchCharacterInCast(rawName: String, cast: List<CharacterCard>): CharacterCard? {
         val clean = rawName.trim().removeSurrounding("「", "」").removeSurrounding("\"", "\"").trim()
         if (clean.isEmpty() || cast.isEmpty()) return null
         val lower = clean.lowercase()
-        return cast.firstOrNull { it.name.trim().lowercase() == lower }
-            ?: cast.firstOrNull { c -> c.aliases.any { it.trim().lowercase() == lower } }
-            ?: cast.firstOrNull { c -> c.name.lowercase().contains(lower) || lower.contains(c.name.lowercase()) }
+        val named = cast.filter { it.name.trim().lowercase() == lower }
+        if (named.isNotEmpty()) return named.singleOrNull()
+        return cast.singleOrNull { c -> c.aliases.any { it.trim().lowercase() == lower } }
     }
 
     /**
@@ -559,7 +784,7 @@ object CharacterCreationService {
         for (m in matches) {
             val attrs = m.groupValues[1]
             val inner = m.groupValues[2]
-            val attrName = NAME_ATTR_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val attrName = NAME_ATTR_REGEX.find(attrs)?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
             val knowledge = KNOWLEDGE_TAG_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim().orEmpty()
             val prompt = PROMPT_TAG_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()
                 ?: inner.replace(KNOWLEDGE_TAG_REGEX, "").trim()
@@ -573,7 +798,18 @@ object CharacterCreationService {
                 )
             }
         }
-        return preText to calls.take(3)
+        return preText to calls
+    }
+
+    /**
+     * 严格校验导演第一阶段输出中的所有 `<call_character>` 开闭标签成对且每个调用块均成功提取出非空角色名与情境指令；任何半截或畸形标签立即抛错中止。
+     */
+    internal fun validatedDirectorCalls(rawText: String): Pair<String, List<ParsedCharacterCall>> {
+        val result = extractCharacterCalls(rawText)
+        val opened = Regex(OPEN_TAG_PREFIX, RegexOption.IGNORE_CASE).findAll(rawText).count()
+        val closed = Regex(CLOSE_TAG, RegexOption.IGNORE_CASE).findAll(rawText).count()
+        check(opened == closed && result.second.size == opened) { "角色调用格式不完整，请重试" }
+        return result
     }
 
     /**
@@ -673,155 +909,147 @@ object CharacterCreationService {
             ${dialogueTranscript.takeLast(8_000)}
         """.trimIndent()
 
-        val rawJson = try {
-            val rankSecret = settings.rcRankaiApiKey.trim().ifEmpty { NuwaDefaults.RANKAI_FALLBACK_KEY }
-            collectSingleShotText(
-                aiClient = aiClient,
-                params = StreamChatParams(
-                    protocol = ApiProtocol.OPENAI,
-                    baseUrl = NuwaDefaults.RANKAI_BASE_URL,
-                    secret = rankSecret,
-                    useAccount = false,
-                    model = NuwaDefaults.RANKAI_MODEL,
-                    systemPrompt = systemPrompt,
-                    history = emptyList(),
-                    compactions = null,
-                    question = ChatMessage(role = "user", content = userPrompt),
-                    thinkingEnabled = false,
-                    searchEnabled = false,
-                    wantsTitle = false,
-                    omitExtendedFor1M = true,
-                    imageCap = 0,
-                )
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            if (!settings.hasActiveCredential) return emptyList()
-            collectSingleShotText(
-                aiClient = aiClient,
-                params = StreamChatParams(
-                    protocol = settings.effectiveProtocol,
-                    baseUrl = settings.effectiveBaseUrl,
-                    secret = settings.effectiveSecret,
-                    useAccount = settings.isUsingDeepSeekAccount,
-                    model = settings.effectiveModel(thinking = false),
-                    systemPrompt = systemPrompt,
-                    history = emptyList(),
-                    compactions = null,
-                    question = ChatMessage(role = "user", content = userPrompt),
-                    thinkingEnabled = false,
-                    searchEnabled = false,
-                    wantsTitle = false,
-                    omitExtendedFor1M = true,
-                    imageCap = 0,
-                )
-            )
-        }
-
-        return parseMemoryMutationsJson(
-            raw = rawJson,
-            characterId = character.id,
-            existingMemories = existingWindow,
-            sourceSessionId = sourceSessionId,
-        )
-    }
-
-    /**
-     * Tier-2 Vision fallback: uses the user's configured multimodal model to read a plain text
-     * character-sheet screenshot (when no embedded PNG `ccv3`/`chara` metadata exists) and return
-     * a structured [ImportedCharacterDraft].
-     */
-    suspend fun extractCharacterCardFromImage(
-        aiClient: AiStreamClient,
-        settings: AppSettings,
-        imageAttachment: com.rankchord.nuwa.nativeapp.model.FileAttachment,
-    ): ImportedCharacterDraft? {
-        if (!settings.hasActiveCredential) return null
-        val (systemPrompt, userPrompt) = CharacterCardImageCodec.buildVisionExtractionPrompts()
-        val raw = collectSingleShotText(
+        if (!settings.hasActiveCredential || settings.effectiveSecret.isBlank()) return emptyList()
+        val rawJson = collectSingleShotText(
             aiClient = aiClient,
             params = StreamChatParams(
                 protocol = settings.effectiveProtocol,
                 baseUrl = settings.effectiveBaseUrl,
                 secret = settings.effectiveSecret,
                 useAccount = settings.isUsingDeepSeekAccount,
-                model = settings.effectiveModel(thinking = false),
+                model = CharacterTurnPolicy.synthesisModel(settings),
                 systemPrompt = systemPrompt,
                 history = emptyList(),
                 compactions = null,
-                question = ChatMessage(
-                    role = "user",
-                    content = userPrompt,
-                    files = listOf(imageAttachment),
-                ),
+                question = ChatMessage(role = "user", content = userPrompt),
                 thinkingEnabled = false,
                 searchEnabled = false,
                 wantsTitle = false,
                 omitExtendedFor1M = true,
-                imageCap = 1,
+                imageCap = 0,
             )
         )
+
+        return parseMemoryMutationsJson(
+            raw = rawJson,
+            characterId = character.id,
+            existingMemories = existingWindow,
+            sourceSessionId = sourceSessionId,
+            memoryLookup = character.memories,
+        )
+    }
+
+    const val MAX_VISION_JPEG_BYTES = CharacterVisionImage.MAX_BYTES
+
+    /** After confirmation, send just the normalized screenshot to the selected multimodal model. */
+    suspend fun extractCharacterCardFromImage(
+        aiClient: AiStreamClient,
+        settings: AppSettings,
+        imageJpeg: ByteArray,
+    ): ImportedCharacterDraft? {
+        if (!settings.hasActiveCredential || settings.effectiveSecret.isBlank()) {
+            throw AiStreamException("当前识图渠道尚未获得授权，请检查登录或 API 配置")
+        }
+        val image = CharacterVisionImage(imageJpeg)
+        val (systemPrompt, userPrompt) = CharacterCardImageCodec.buildVisionExtractionPrompts()
+        val params = StreamChatParams(
+            protocol = settings.effectiveProtocol,
+            baseUrl = settings.effectiveBaseUrl,
+            secret = settings.effectiveSecret,
+            useAccount = settings.isUsingDeepSeekAccount,
+            model = settings.effectiveModel(thinking = false),
+            systemPrompt = systemPrompt,
+            history = emptyList(),
+            compactions = null,
+            question = ChatMessage(role = "user", content = userPrompt),
+            omitExtendedFor1M = true,
+            imageCap = 1,
+        )
+        val raw = try {
+            collectSingleShotText(aiClient, params, image)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // A provider error may echo an image, prompt or authorization header.
+            throw CharacterVisionImage.safeFailure(failure)
+        }
         return CharacterCardImageCodec.parseAiVisionCardJson(raw)
     }
 
-    private suspend fun collectSingleShotText(aiClient: AiStreamClient, params: StreamChatParams): String {
+    private suspend fun collectSingleShotText(
+        aiClient: AiStreamClient,
+        params: StreamChatParams,
+        vision: CharacterVisionImage? = null,
+    ): String {
         val sb = StringBuilder()
-        aiClient.streamChat(params).collect { ev ->
+        val guard = GeneratedTurnGuard()
+        aiClient.streamChat(params, vision).collect { ev ->
+            guard.accept(ev)
             if (ev is StreamEvent.BlockStart && ev.block is ReplyBlock.Text && ev.block.text.isNotEmpty()) {
                 sb.append(ev.block.text)
             } else if (ev is StreamEvent.TextDelta) {
                 sb.append(ev.text)
             }
         }
+        guard.requireComplete(sb)
         return sb.toString().trim()
     }
 
+    /**
+     * 解析并严格校验模型输出的记忆增改 JSON 数组（最多采纳前 5 条）：拦截机械打卡计数槽、禁止越权改写只读历史分类或用户置顶的常驻记忆、
+     * 校验索引与槽位归属一致性并执行同内容去重。
+     *
+     * @param existingMemories 提供给模型的 45 条 Prompt 窗口，仅用于解析 `replace_index`（1-based 窗口下标）。
+     * @param memoryLookup 角色全量记忆库，用于按 `slot_key` 定位窗口之外（第 46+ 条）的已有状态槽并复用其真实 ID（FL-37）。
+     */
     internal fun parseMemoryMutationsJson(
         raw: String,
         characterId: String,
         existingMemories: List<CharacterMemoryEntry>,
         sourceSessionId: String?,
+        memoryLookup: List<CharacterMemoryEntry> = existingMemories,
     ): List<CharacterMemoryEntry> {
-        val start = raw.indexOf('[')
-        val end = raw.lastIndexOf(']')
-        if (start < 0 || end <= start) return emptyList()
-        val jsonSlice = raw.substring(start, end + 1)
-        val existingContents = existingMemories.map { it.content.trim() }.toHashSet()
+        val arr = MemoryArrayReader.find(raw) ?: return emptyList()
+        val existingContents = memoryLookup.map { it.content.trim() }.toHashSet()
         return runCatching {
-            val arr = JSONArray(jsonSlice)
             val now = System.currentTimeMillis()
             val out = mutableListOf<CharacterMemoryEntry>()
             val usedIds = HashSet<String>()
             for (i in 0 until minOf(arr.length(), 5)) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val content = obj.optString("content", "").trim()
+                val content = (obj.opt("content") as? String)?.trim() ?: continue
                 if (content.length < 4) continue
-                val action = obj.optString("action", "add").trim().lowercase()
+                val action = obj.textOr("action", "add").trim().lowercase()
                 val replaceIdx = obj.optInt("replace_index", -1)
-                val rawSlot = normalizeSlotKey(obj.optString("slot_key", obj.optString("slotKey", "")))
+                val rawSlot = normalizeSlotKey(obj.textOr("slot_key").ifBlank { obj.textOr("slotKey", "") })
                 // Drop trivial mechanical loop-counter slots (e.g. "背诵进度", "汉包计数", "连胜数")
                 if (rawSlot.isNotEmpty() && MECHANICAL_COUNTER_SLOT_REGEX.containsMatchIn(rawSlot)) continue
 
-                // Match target by explicit replace_index OR matching canonical slotKey
+                // An index cannot move an unrelated record into another entry's slot.
+                if (action != "add" && action != "update") continue
                 val byIndex = if (action == "update" && replaceIdx in 1..existingMemories.size) {
                     existingMemories[replaceIdx - 1]
                 } else null
+                if (action == "update" && replaceIdx > 0 && byIndex == null) continue
                 val bySlot = if (rawSlot.isNotEmpty()) {
-                    existingMemories.firstOrNull { slotsMatch(it.slotKey, rawSlot) }
+                    MemorySlotPolicy.owner(memoryLookup, characterId, rawSlot)
                 } else null
+                if (byIndex != null && bySlot != null && byIndex.id != bySlot.id) continue
                 val targetExisting = byIndex ?: bySlot
+                if (targetExisting != null) {
+                    // 用户手动置顶的常驻核心记忆是硬保护对象：AI 不可借 update 覆写其正文、分类或解除置顶。
+                    if (targetExisting.isPinned) continue
+                    if (targetExisting.characterId != characterId || !targetExisting.isMutableStateCategory) continue
+                    if (rawSlot.isNotEmpty() && targetExisting.slotKey.isNotBlank() &&
+                        !slotsMatch(targetExisting.slotKey, rawSlot)) continue
+                }
+                if (rawSlot.isNotEmpty() && out.any { slotsMatch(it.slotKey, rawSlot) }) continue
 
-                val rawCat = obj.optString("category", "").trim()
+                val rawCat = obj.textOr("category", "").trim()
                 val category = if (rawCat in CharacterMemoryEntry.CATEGORIES) {
                     rawCat
                 } else {
                     targetExisting?.category ?: CharacterMemoryEntry.DEFAULT_CATEGORY
-                }
-
-                // Hard anti-erosion guard: block repeated overwrite of immutable 事件/偏好 entries with no slotKey!
-                if (action == "update" && targetExisting != null && !targetExisting.isMutableStateCategory && rawSlot.isEmpty()) {
-                    continue
                 }
 
                 if (targetExisting == null && content in existingContents) continue
@@ -829,7 +1057,7 @@ object CharacterCreationService {
 
                 val kwArr = obj.optJSONArray("keywords")
                 val kws = if (kwArr != null) {
-                    List(kwArr.length()) { kwArr.optString(it, "").trim() }.filter { it.length in 2..20 }.distinct()
+                    List(kwArr.length()) { kwArr.textOr(it, "").trim() }.filter { it.length in 2..20 }.distinct()
                 } else {
                     targetExisting?.keywords.orEmpty()
                 }
@@ -865,41 +1093,12 @@ object CharacterCreationService {
         }.getOrDefault(emptyList())
     }
 
-    private val TARGET_REL_SLOT_REGEX = Regex("""(?:对|与|和)([\u4e00-\u9fa5A-Za-z0-9]{1,8})(?:的)?(?:立场|关系|态度|阵营)""")
     private val MECHANICAL_COUNTER_SLOT_REGEX = Regex("""(计数|遍数|连胜数|排查进度|背诵进度|打卡次数)""")
 
-    internal fun normalizeSlotKey(raw: String): String {
-        val clean = raw.trim().replace(Regex("""[\s「」【】\[\]]+"""), "")
-        if (clean.isEmpty()) return ""
-        TARGET_REL_SLOT_REGEX.find(clean)?.let { match ->
-            val target = match.groupValues[1].trim()
-            if (target.isNotEmpty()) return "关系:对$target"
-        }
-        return when {
-            clean.contains("关系阶段") || clean.contains("恋爱阶段") || clean.contains("感情阶段") -> "当前关系阶段"
-            clean.contains("称呼") || clean.contains("昵称") || clean.contains("外号") -> "专属称呼"
-            clean.contains("居住") || clean.contains("同居") || clean.contains("异地") || clean.contains("见面状态") -> "当前居住与见面状态"
-            clean.contains("近况") || clean.contains("工作状态") || clean.contains("生活状态") -> "用户当前生活近况"
-            clean.contains("暗号") -> "当前联络暗号"
-            clean.contains("据点") || clean.contains("藏身") || clean.contains("落脚") -> "当前藏身据点"
-            clean.contains("伪装") || clean.contains("造型") || clean.contains("假发") -> "当前伪装造型"
-            clean.contains("立场") || clean.contains("阵营") -> "当前阵营立场"
-            else -> clean.take(24)
-        }
-    }
+    internal fun normalizeSlotKey(raw: String) = MemorySlotPolicy.normalize(raw)
 
-    internal fun slotsMatch(existingRaw: String, incomingRaw: String): Boolean {
-        val a = normalizeSlotKey(existingRaw)
-        val b = normalizeSlotKey(incomingRaw)
-        if (a.isEmpty() || b.isEmpty()) return false
-        if (a == b) return true
-        if (a.startsWith("关系:对") && b.startsWith("关系:对")) {
-            val ta = a.removePrefix("关系:对")
-            val tb = b.removePrefix("关系:对")
-            if (ta.length >= 2 && tb.length >= 2 && (ta.contains(tb) || tb.contains(ta))) return true
-        }
-        return false
-    }
+    internal fun slotsMatch(existingRaw: String, incomingRaw: String) =
+        MemorySlotPolicy.matches(existingRaw, incomingRaw)
 
     internal fun parseExtractedMemoriesJson(
         raw: String,

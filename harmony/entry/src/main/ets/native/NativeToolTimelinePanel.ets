@@ -1,3 +1,11 @@
+/**
+ * 模块职责：渲染 AI 深度思考与联网搜索/网页浏览工具时间线三态折叠面板，包含 120fps 增量步进思考段落（`NativeLiveThoughtParagraphs`）、独立推理模型折叠面板（`NativeStandaloneThinkingPanel`）及复合工具时间线面板（`NativeToolTimelinePanel`）。
+ * 调用链与依赖：上游由聊天气泡助手消息渲染层挂载；下游依赖 `@kit.ArkGraphics2D`（`displaySync`）、`./NativeToolTimeline`、`./NativeMarkdown`、`./NativeThinkingSparkles`、`./NativeSourceLogo`、`./NativeChatSources` 及 `./NativeDevicePerf`。
+ * 核心约束：
+ * 1. `NativeLiveThoughtParagraphs` 必须保证 UTF-16 代理对切分安全（`advanceThoughtSafeIndex`），并缓存最后一个 `\n\n` 之前的已完成段落，避免 5,000+ 字长思考在流式增长时从头全量正则重切或触发重型 Markdown AST 抖动。
+ * 2. 三态折叠逻辑（`collapsed` / `preview` / `expanded`）：流式思考阶段默认展示限高 152vp 的自动滚底渐隐预览窗（`preview`），一旦最终回答正文开始输出（`hasResponse`），在不违背用户显式展开与 `alwaysExpandThinking` 的前提下自动收起为 `collapsed`。
+ * 3. 所有 `DisplaySync` 帧回调、搜索词轮播定时器与预览滚动定时器必须在流结束或 `aboutToDisappear` 时彻底销毁，确保静止态零后台开销。
+ */
 import { displaySync } from '@kit.ArkGraphics2D';
 import { NativeChatCitation, NativeChatSource, safeNativeSourceUrl } from './NativeChatSources';
 import { isHarmonyLowPerfDevice } from './NativeDevicePerf';
@@ -18,8 +26,10 @@ const TIMELINE_RAIL_TOP = 31;
 const PREVIEW_MAX_HEIGHT = 152;
 const THOUGHT_PARAGRAPH_SPLIT_REGEX = /\n{2,}/;
 
+/** 深度思考与工具时间线面板的三态展示模式：收起、限高实时预览、完全展开。 */
 export type NativeThinkingDisplayMode = 'collapsed' | 'preview' | 'expanded';
 
+/** 在推进实时思考可见字符长度时避开 UTF-16 高代理项尾部，防止截出半个 Emoji 乱码。 */
 function advanceThoughtSafeIndex(source: string, current: number, step: number): number {
   const rawNext = Math.min(source.length, current + step);
   if (rawNext > 0 && rawNext < source.length) {
@@ -40,9 +50,9 @@ function thoughtPacingSpeed(backlog: number): number {
 }
 
 /**
- * Incremental O(1)-tail live thought paragraph renderer with 120fps smooth pacing:
- * - Caches completed paragraphs before the last `\n\n` so 5,000+ char thoughts never re-split from index 0.
- * - Uses lightweight native ArkUI `Text` paragraphs (zero full Markdown AST re-measure or vertical height oscillation).
+ * 具备 120fps 平滑追赶步进与 O(1) 尾部增量分段缓存的实时思考文本渲染组件：
+ * - 缓存最后一个 `\n\n` 之前的稳定段落，长思考流式输出无需从 0 重复切分；
+ * - 流式期使用轻量级原生 `Text` 段落渲染，避免完整 Markdown AST 反复排版引发高度震荡。
  */
 @Component
 export struct NativeLiveThoughtParagraphs {
@@ -247,7 +257,7 @@ export struct NativeLiveThoughtParagraphs {
 }
 
 /**
- * DeepSeek-style 3-state thinking disclosure for standalone reasoning models (non-toolTimeline).
+ * 面向无工具时间线独立推理模型（纯 `reasoning` 字段）的 DeepSeek 风格三态思考折叠面板组件。
  */
 @Component
 export struct NativeStandaloneThinkingPanel {
@@ -457,6 +467,7 @@ export struct NativeStandaloneThinkingPanel {
   }
 }
 
+/** 带左侧纵向连接导轨的时间线单步容器行组件。 */
 @Component
 struct NativeTimelineRow {
   @Prop last: boolean = false;
@@ -485,6 +496,9 @@ struct NativeTimelineRow {
   }
 }
 
+/**
+ * 复合思考与工具调用（联网搜索、打开页面、页内查找、阅读链接、穿插文本及角标引用）三态时间线主面板组件。
+ */
 @Component
 export struct NativeToolTimelinePanel {
   @Prop view: NativeToolTimelineView = { steps: [], answer: '', answerOffset: 0 };

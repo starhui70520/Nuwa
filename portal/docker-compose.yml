@@ -1,20 +1,39 @@
+# 模块职责：定义 Nuwa Release Portal 生产/预发容器编排拓扑，包含私有 MinIO 对象存储容器与 Portal Web/API 服务容器。
+# 调用链与依赖：由运维部署指令（docker compose up）加载，复用同目录 Dockerfile 的 object-store 与 portal 多阶段构建目标，读取宿主环境变量或 .env 配置。
+# 核心约束：
+#   1. 安全与最小权限：MinIO 以非特权 UID/GID 1000 运行且仅绑定宿主机本地回环网卡，禁止直接公网暴露对象存储控制台与 S3 端口；Portal 以非特权 node 用户运行，双容器均开启 no-new-privileges。
+#   2. 凭据强校验：ADMIN_PASSWORD、MINIO_ACCESS_KEY、MINIO_SECRET_KEY 均采用 :? 必填断言，缺失时直接阻断启动，杜绝弱默认口令上线。
+#   3. 存储隔离：Portal 通过内部容器网络访问 minio 服务名，公开下载依赖预签名 URL（配置 MINIO_PUBLIC_URL 时）或 Portal 反向流式代理。
 services:
+  # 私有对象存储服务：持久化保存安装包产物、文章配图、元数据清单、分布式租约锁对象与用户问题诊断日志
   minio:
-    image: minio/minio:latest
+    build:
+      context: .
+      target: object-store
+      args:
+        MINIO_IMAGE: ${MINIO_IMAGE:-minio/minio:latest}
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
     container_name: nuwa-minio
     command: server /data --console-address ":9001"
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     environment:
-      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-${MINIO_ACCESS_KEY:?Configure MINIO_ACCESS_KEY}}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-${MINIO_SECRET_KEY:?Configure MINIO_SECRET_KEY}}
     volumes:
       - minio_data:/data
     restart: unless-stopped
 
   portal:
-    build: .
+    build:
+      context: .
+      target: portal
+    user: node
+    security_opt:
+      - no-new-privileges:true
     container_name: nuwa-release-portal
     depends_on:
       - minio
@@ -22,14 +41,19 @@ services:
       - "3100:3100"
     environment:
       PORT: 3100
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-rankchord-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Configure ADMIN_PASSWORD}
+      CI_DEPLOY_TOKEN: ${CI_DEPLOY_TOKEN:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      REPORT_CAPACITY: ${REPORT_CAPACITY:-10000}
       STORAGE_DRIVER: minio
       MINIO_ENDPOINT: minio
       MINIO_PORT: 9000
       MINIO_USE_SSL: "false"
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?Configure MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Configure MINIO_SECRET_KEY}
       MINIO_BUCKET: ${MINIO_BUCKET:-nuwa-releases}
+      MINIO_PROXY_DOWNLOAD: ${MINIO_PROXY_DOWNLOAD:-false}
+      MINIO_PRESIGN_EXPIRY: ${MINIO_PRESIGN_EXPIRY:-3600}
       MINIO_PUBLIC_URL: ${MINIO_PUBLIC_URL:-}
     restart: unless-stopped
 

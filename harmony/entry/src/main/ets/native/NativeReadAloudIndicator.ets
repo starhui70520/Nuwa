@@ -1,3 +1,10 @@
+/**
+ * 模块职责：渲染消息底部语音朗读（TTS）按钮内的 16x16 四柱均衡器动态指示器组件（支持合成缓冲 `loading` 呼吸扫描态与播报 `playing` 贝塞尔律动态）。
+ * 调用链与依赖：上游由消息操作栏朗读按钮在加载或播放语音期间挂载；下游依赖 `@kit.AccessibilityKit` `accessibility` 感知系统“减弱动态效果”无障碍开关。
+ * 核心约束：
+ * 1. 无障碍动态减弱适配：当系统开启 `isAnimationReduceEnabledSync` 时立即停止 40ms 刷新定时器，切换为静态柱高展示以消除视觉闪烁。
+ * 2. 零事件遮挡与干净卸载：组件设为 `HitTestMode.None` 由父级按钮统一接管点击；`aboutToDisappear` 必须清理 `setInterval` 并解绑系统无障碍监听。
+ */
 import { accessibility } from '@kit.AccessibilityKit';
 
 const BARS: number[] = [0, 1, 2, 3];
@@ -14,6 +21,9 @@ const LOADING_ALPHA: number[][] = [
   [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.002, 0.006, 0.014, 0.031, 0.061, 0.109, 0.174, 0.25, 0.325, 0.38, 0.4],
 ];
 
+/**
+ * 原生消息语音朗读四柱动态状态指示器组件。
+ */
 @Component
 export struct NativeReadAloudIndicator {
   @Prop @Watch('modeChanged') mode: 'loading' | 'playing' = 'loading';

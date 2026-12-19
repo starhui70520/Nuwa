@@ -2,6 +2,13 @@ import SwiftUI
 import ImageIO
 import UIKit
 
+/// 模块职责：渲染 AI 回复生成过程中的深度思考链、联网检索步骤、网页阅读轨迹（`ReplyProcessView`），并提供安全站点图标异步解码缓存器（`NuwaFaviconDecoder` / `NuwaFaviconLoader`）及检索来源列表面板（`SearchSourcesButton` / `SearchSourcesPanel`）。
+/// 调用链与依赖：由 `ChatTimeline` 在助手消息上方及底部挂载；依赖 `ReplyPresentation`、`MarkdownMessageView`、`NuwaThinkingSparklesView`、`WebLinkPolicy` 与 `WindowsIcon`。
+/// 核心约束：
+/// 1. 三态思考展示：支持折叠（`.collapsed`）、流式固定 `144pt` 高度滚动预览窗（`.preview`，截断至末尾 1800 字符以消除长推理流带来的列表纵向抖动）与完全展开（`.expanded`）；折叠态仍保留顶层网页检索汇总入口。
+/// 2. 图标安全与抗取消：所有外部链接先经 `WebLinkPolicy` 校验且 Favicon 强制走 HTTPS、限制 `<= 512KB` 并拦截 `<`/`{` 开头的 HTML/SVG/JSON 响应；`NuwaFaviconLoader` 采用 `Task.detached` 合并在途请求并做 120s 失败负缓存，防止流式高频刷新打断下载。
+
+/// 助手回复思考过程与联网工具调用步骤展示组件。
 struct ReplyProcessView: View {
     let reply: ReplyPresentation
     let fontSize: Double
@@ -31,11 +38,7 @@ struct ReplyProcessView: View {
         }
     }
 
-    /// DeepSeek-style 3-state thinking presentation:
-    /// - `expandedOverride == true`: full thinking steps expanded (persists after completion)
-    /// - `expandedOverride == false`: fully collapsed
-    /// - `expandedOverride == nil`: live fixed-height fading preview while `reply.processing`,
-    ///   then auto-collapses smoothly once the answer begins streaming.
+    /// 三态思考面板模式：支持用户手动覆写（`expandedOverride`）、全局常驻展开（`alwaysExpandThinking`），以及默认在流式思考期显示固定高度预览窗、开始输出正文后自动收起。
     private var displayMode: DisplayMode {
         if let expandedOverride {
             return expandedOverride ? .expanded : .collapsed
@@ -133,9 +136,7 @@ struct ReplyProcessView: View {
         }
     }
 
-    /// DeepSeek-style fixed-height live thinking preview window:
-    /// locks cell height to 144pt during reasoning stream to completely eliminate vertical list jitter,
-    /// auto-scrolls smoothly to latest lines, and fades softly at both top and bottom edges.
+    /// 固定 `144pt` 高度的实时推理预览窗口，锁定单元高度以消除流式滚动跳动，支持自动滚底与上下边缘渐变遮罩。
     private var liveThinkingPreviewWindow: some View {
         let excerpt = previewThoughtExcerpt
         return Button {
@@ -241,6 +242,7 @@ struct ReplyProcessView: View {
     }
 }
 
+/// 活动状态下带扫光高光遮罩（精致档）或透明度呼吸（流畅档）的思考/检索状态标题文本。
 private struct ActivityText: View {
     let title: String
     let active: Bool
@@ -285,6 +287,7 @@ private struct ActivityText: View {
     }
 }
 
+/// 单步联网检索状态行，展示检索中轮播词、失败/无结果提示或带站点缩略图的结果汇总按钮。
 private struct SearchStepRow: View {
     let search: ReplyPresentation.Search
     let stopped: Bool
@@ -325,6 +328,7 @@ private struct SearchStepRow: View {
     }
 }
 
+/// 联网检索进行中的查询词定时轮播视图（每 2 秒平滑切换下一条检索词）。
 private struct ActiveSearchQuery: View {
     let queries: [String]
     let images: Bool
@@ -356,6 +360,7 @@ private struct ActiveSearchQuery: View {
     }
 }
 
+/// 网页打开（`.open`）、页内查找（`.find`）或链接阅读（`.read`）步骤列表视图，超 5 个链接时提供“查看全部”聚合入口。
 private struct PageStepRow: View {
     let action: ReplyPresentation.PageAction
     let pages: [ReplyPresentation.Page]
@@ -407,20 +412,22 @@ private struct PageStepRow: View {
     }
 }
 
+/// 规范化网页 URL 字符串（补全协议相对路径 `//` 与百分号编码）并通过 `WebLinkPolicy` 过滤不安全协议。
 private func webURL(_ value: String?) -> URL? {
     guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
     let normalized = raw.hasPrefix("//") ? "https:\(raw)" : raw
     let direct = URL(string: normalized) ?? normalized.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
-    guard let url = direct, let scheme = url.scheme?.lowercased(),
-          ["https", "http"].contains(scheme), url.host != nil else { return nil }
+    guard let url = direct, WebLinkPolicy.allows(url) else { return nil }
     return url
 }
 
-private enum NuwaFaviconDecoder {
+/// 网页来源 Favicon 候选地址推导与多格式安全解码工具（支持 Base64 Data URI、ImageIO 多帧优选及 `WindowsIcon` `.ico` 位图解码）。
+enum NuwaFaviconDecoder {
     private static let secondLevelTLDs: Set<String> = [
         "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "co.jp", "com.hk", "com.tw", "com.au",
     ]
 
+    /// 从子域名推导主域名（兼容 `.com.cn` / `.co.uk` 等常见二级后缀），用于构造根域 Favicon 兜底候选地址。
     static func deriveApexHost(_ host: String) -> String? {
         var clean = host.lowercased()
         if clean.hasPrefix("www.") { clean.removeFirst(4) }
@@ -432,6 +439,7 @@ private enum NuwaFaviconDecoder {
         return parts.suffix(keepCount).joined(separator: ".")
     }
 
+    /// 为单条搜索结果按优先级生成去重后的全 HTTPS Favicon 候选下载地址列表。
     static func candidateURLs(for item: WebSearchResultItem) -> [URL] {
         var out: [URL] = []
         var seen = Set<String>()
@@ -464,6 +472,7 @@ private enum NuwaFaviconDecoder {
         return out
     }
 
+    /// 解析 `data:image/...;base64,` 内联图标数据。
     static func decodeDataURI(_ raw: String?) -> UIImage? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               raw.lowercased().hasPrefix("data:image/"),
@@ -475,6 +484,7 @@ private enum NuwaFaviconDecoder {
         return decodeImage(data: data)
     }
 
+    /// 安全解码二进制图标数据（上限 512KB，快速剔除 HTML/XML/SVG/JSON 文本，并将超 64px 图像缩放到 `48x48` 以控制缓存体积）。
     static func decodeImage(data: Data) -> UIImage? {
         guard !data.isEmpty, data.count <= 512 * 1024 else { return nil }
         // Reject HTML / XML / SVG / JSON error pages immediately.
@@ -516,137 +526,22 @@ private enum NuwaFaviconDecoder {
         return UIImage(cgImage: cg)
     }
 
-    private static func readU16LE(_ bytes: [UInt8], _ offset: Int) -> Int {
-        Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
-    }
-
-    private static func readU32LE(_ bytes: [UInt8], _ offset: Int) -> Int {
-        Int(bytes[offset])
-            | (Int(bytes[offset + 1]) << 8)
-            | (Int(bytes[offset + 2]) << 16)
-            | (Int(bytes[offset + 3]) << 24)
-    }
-
-    private static func decodeWindowsICO(data: Data) -> UIImage? {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 22 else { return nil }
-        guard readU16LE(bytes, 0) == 0, readU16LE(bytes, 2) == 1 else { return nil }
-        let count = min(readU16LE(bytes, 4), 32)
-        guard count > 0 else { return nil }
-
-        var bestEntry: (isPng: Bool, w: Int, h: Int, off: Int, size: Int)?
-        var bestScore = Int.min
-        for i in 0..<count {
-            let e = 6 + i * 16
-            guard e + 16 <= bytes.count else { break }
-            let w = bytes[e] == 0 ? 256 : Int(bytes[e])
-            let h = bytes[e + 1] == 0 ? 256 : Int(bytes[e + 1])
-            let bpp = readU16LE(bytes, e + 6)
-            let size = readU32LE(bytes, e + 8)
-            let off = readU32LE(bytes, e + 12)
-            guard size > 0, off >= 6, off + size <= bytes.count else { continue }
-            let isPng = size >= 8 && bytes[off] == 0x89 && bytes[off + 1] == 0x50 && bytes[off + 2] == 0x4E && bytes[off + 3] == 0x47
-            let sizeScore = (w >= 32 && w <= 64) ? (1000 + w) : ((w >= 16 && w <= 128) ? (600 + w) : 200)
-            let score = (isPng ? 2000 : 0) + sizeScore + bpp * 4
-            if score > bestScore {
-                bestScore = score
-                bestEntry = (isPng, w, h, off, size)
-            }
+    static func decodeWindowsICO(data: Data) -> UIImage? {
+        switch WindowsIcon.decode(data) {
+        case .png(let pngData): return UIImage(data: pngData)
+        case .rgba(let width, let height, let pixels):
+            // The buffer contains straight alpha. An immutable CGImage supports it and
+            // retains the provider for the lifetime of the image.
+            guard let provider = CGDataProvider(data: pixels as CFData),
+                  let image = CGImage(
+                    width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                    bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+                  ) else { return nil }
+            return UIImage(cgImage: image)
+        case .none: return nil
         }
-        guard let entry = bestEntry else { return nil }
-        if entry.isPng {
-            let pngData = Data(bytes[entry.off..<(entry.off + entry.size)])
-            return UIImage(data: pngData)
-        }
-        let off = entry.off
-        guard entry.size >= 40, off + 40 <= bytes.count else { return nil }
-        let headerSize = readU32LE(bytes, off)
-        guard headerSize >= 40, off + headerSize <= bytes.count else { return nil }
-        let biW = readU32LE(bytes, off + 4)
-        let biH = readU32LE(bytes, off + 8)
-        let bpp = readU16LE(bytes, off + 14)
-        let comp = readU32LE(bytes, off + 16)
-        let clrUsed = readU32LE(bytes, off + 32)
-        guard comp == 0 else { return nil }
-        let w = biW > 0 ? biW : entry.w
-        let h = biH > 0 ? max(1, biH / 2) : entry.h
-        guard (1...256).contains(w), (1...256).contains(h) else { return nil }
-
-        let paletteCount = bpp <= 8 ? (clrUsed > 0 ? min(clrUsed, 1 << bpp) : (1 << bpp)) : 0
-        let paletteStart = off + headerSize
-        let xorStart = paletteStart + paletteCount * 4
-        let xorStride = ((w * bpp + 31) / 32) * 4
-        let andStart = xorStart + xorStride * h
-        let andStride = ((w + 31) / 32) * 4
-        guard xorStart + xorStride * h <= off + entry.size else { return nil }
-        let hasAnd = andStart + andStride * h <= off + entry.size
-
-        var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        var anyAlphaNonZero = false
-        for y in 0..<h {
-            let srcRow = h - 1 - y
-            let rowOff = xorStart + srcRow * xorStride
-            let andOff = andStart + srcRow * andStride
-            for x in 0..<w {
-                let masked = hasAnd ? (((Int(bytes[andOff + (x >> 3)]) >> (7 - (x & 7))) & 1) != 0) : false
-                var r: UInt8 = 0, g: UInt8 = 0, b: UInt8 = 0, a: UInt8 = 255
-                switch bpp {
-                case 32:
-                    let p = rowOff + x * 4
-                    b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = bytes[p + 3]
-                    if a != 0 { anyAlphaNonZero = true }
-                case 24:
-                    let p = rowOff + x * 3
-                    b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
-                case 8:
-                    let idx = Int(bytes[rowOff + x])
-                    if idx < paletteCount {
-                        let p = paletteStart + idx * 4
-                        b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
-                    } else { a = 0 }
-                case 4:
-                    let bv = Int(bytes[rowOff + (x >> 1)])
-                    let idx = (x & 1) == 0 ? (bv >> 4) : (bv & 0x0F)
-                    if idx < paletteCount {
-                        let p = paletteStart + idx * 4
-                        b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
-                    } else { a = 0 }
-                case 1:
-                    let bv = Int(bytes[rowOff + (x >> 3)])
-                    let idx = (bv >> (7 - (x & 7))) & 1
-                    if idx < paletteCount {
-                        let p = paletteStart + idx * 4
-                        b = bytes[p]; g = bytes[p + 1]; r = bytes[p + 2]; a = masked ? 0 : 255
-                    } else { a = 0 }
-                default:
-                    return nil
-                }
-                let dst = (y * w + x) * 4
-                rgba[dst] = r; rgba[dst + 1] = g; rgba[dst + 2] = b; rgba[dst + 3] = a
-            }
-        }
-        if bpp == 32 && !anyAlphaNonZero {
-            for y in 0..<h {
-                let srcRow = h - 1 - y
-                let andOff = andStart + srcRow * andStride
-                for x in 0..<w {
-                    let masked = hasAnd ? (((Int(bytes[andOff + (x >> 3)]) >> (7 - (x & 7))) & 1) != 0) : false
-                    rgba[(y * w + x) * 4 + 3] = masked ? 0 : 255
-                }
-            }
-        }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)
-        guard let ctx = CGContext(
-            data: &rgba,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo.rawValue
-        ), let cgImage = ctx.makeImage() else { return nil }
-        return UIImage(cgImage: cgImage)
     }
 
     private static func normalizeSize(_ image: UIImage) -> UIImage {
@@ -662,6 +557,7 @@ private enum NuwaFaviconDecoder {
     }
 }
 
+/// 主线程隔离的 Favicon 内存缓存与去重异步加载器（含 `NSCache` 3MB 容量上限、在途任务合并及 120 秒失败冷却表）。
 @MainActor
 private final class NuwaFaviconLoader {
     static let shared = NuwaFaviconLoader()
@@ -769,6 +665,7 @@ private final class NuwaFaviconLoader {
     }
 }
 
+/// 单条搜索来源的 `16x16` 圆形站点图标视图，命中缓存时同步直出，未命中时异步拉取并显示链接占位符。
 private struct SourceLogo: View {
     let item: WebSearchResultItem
     @State private var loadedKey: String = ""
@@ -811,6 +708,7 @@ private struct SourceLogo: View {
     }
 }
 
+/// 最多叠放前 4 个检索来源圆形图标的紧凑缩略图组。
 private struct SourceThumbnails: View {
     let items: [WebSearchResultItem]
     var body: some View {
@@ -822,6 +720,7 @@ private struct SourceThumbnails: View {
     }
 }
 
+/// 助手消息底部的“已阅读 X 个网页”检索来源汇总触发按钮。
 struct SearchSourcesButton: View {
     let items: [WebSearchResultItem]
     let locale: AppLocale
@@ -843,6 +742,7 @@ struct SearchSourcesButton: View {
     }
 }
 
+/// 联网搜索来源详情列表面板，支持按角标编号高亮指定引用项并在出现时自动居中滚动定位。
 struct SearchSourcesPanel: View {
     let items: [WebSearchResultItem]
     let locale: AppLocale

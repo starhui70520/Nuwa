@@ -1,3 +1,18 @@
+/**
+ * @fileoverview Markdown 代码块语法高亮（PrismJS）按需懒加载与语言别名解析器。
+ *
+ * 模块职责：
+ * - 维护常用编程语言的动态 `import()` 分包加载表与常见缩写别名（如 `ts -> typescript`、`py -> python`、`sh -> bash`）；
+ * - 通过 `after` 组合子保证有前置语法继承关系的语言包（如 `cpp -> c`、`tsx -> jsx + typescript`、`php -> markup-templating`）严格按拓扑顺序注册到全局 `Prism.languages`。
+ *
+ * 调用链与依赖：
+ * - 上游：Markdown 代码块渲染组件；
+ * - 下游：`prismjs` 核心及 `prismjs/components/prism-*.min.js` 按需异步 Chunk。
+ *
+ * 核心约束：
+ * - 查找别名与加载器一律使用 `Object.hasOwn`，防止代码块语言标签为 `constructor` / `toString` 等原型属性名时触发异常调用；
+ * - `loadHighlight` 仅接受经 `getHighlightLang` 白名单确认返回的标准语言名。
+ */
 import Prism from 'prismjs'
 
 type Loader = () => Promise<unknown>
@@ -101,10 +116,12 @@ export function getHighlightLang(infostring: string): string | null {
   return Object.hasOwn(loaders, lang) ? lang : null
 }
 
+/** 检查指定 Prism 标准语言语法包是否已加载注册到全局 `Prism.languages`。 */
 export function isHighlightLoaded(lang: string): boolean {
   return Object.hasOwn(Prism.languages, lang)
 }
 
+/** 异步按需加载指定 Prism 标准语言包及其前置依赖语言包。 */
 export function loadHighlight(lang: string): Promise<unknown> {
   return loaders[lang]()
 }

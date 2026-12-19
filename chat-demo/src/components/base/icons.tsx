@@ -1,3 +1,17 @@
+/**
+ * @file icons.tsx
+ * @description 全局矢量图标库（模块职责：集中导出全站纯函数式 SVG 图标组件，统一采用 `currentColor` 着色以跟随亮暗主题与交互态颜色）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`base`、`chatInput`、`messages`、`search`、`session`、`settings`、`sider` 等全部 UI 模块。
+ * - 下游依赖：React JSX 运行时（纯静态 SVG 节点，无外部状态或第三方图标运行时依赖）。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 组件命名约定：`Icon<语义名><Outline|Fill|...><像素尺寸>`，视觉颜色由父容器 `color` CSS 属性驱动。
+ * - 图标本身不包含无障碍文本，作为纯图标按钮使用时需由外层 `<button aria-label="...">` 或 `IconButton` 提供可访问名称。
+ */
+
+/** 勾选对号图标（16px 描边） */
 export const IconCheckOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -7,6 +21,7 @@ export const IconCheckOutline16 = () => (
   </svg>
 )
 
+/** 向下折叠箭头图标（14px） */
 export const IconChevronDownOutline14 = () => (
   <svg width={14} height={14} viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -16,6 +31,7 @@ export const IconChevronDownOutline14 = () => (
   </svg>
 )
 
+/** 向右展开箭头图标（14px） */
 export const IconChevronRightOutline14 = () => (
   <svg width={14} height={14} viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -25,6 +41,7 @@ export const IconChevronRightOutline14 = () => (
   </svg>
 )
 
+/** 紧凑关闭叉号图标（14px 填充） */
 export const IconCloseFill14 = () => (
   <svg width={14} height={14} viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -34,6 +51,7 @@ export const IconCloseFill14 = () => (
   </svg>
 )
 
+/** 通用关闭叉号图标（16px 描边） */
 export const IconCloseOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -47,6 +65,7 @@ export const IconCloseOutline16 = () => (
   </svg>
 )
 
+/** 复制到剪贴板图标（16px） */
 export const IconCopyOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -56,6 +75,7 @@ export const IconCopyOutline16 = () => (
   </svg>
 )
 
+/** 深色主题月亮图标（16px） */
 export const IconDarkOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -65,6 +85,7 @@ export const IconDarkOutline16 = () => (
   </svg>
 )
 
+/** 数据管理/存储齿轮数据库图标（16px） */
 export const IconDataOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -82,6 +103,7 @@ export const IconDataOutline16 = () => (
   </svg>
 )
 
+/** 上传/分享导出图标（14px） */
 export const IconUploadOutline14 = () => (
   <svg width={14} height={14} viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -95,6 +117,7 @@ export const IconUploadOutline14 = () => (
   </svg>
 )
 
+/** 下载/保存到本机图标（16px） */
 export const IconDownloadOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -104,6 +127,7 @@ export const IconDownloadOutline16 = () => (
   </svg>
 )
 
+/** 编辑/重命名铅笔图标（16px） */
 export const IconEditOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -113,6 +137,7 @@ export const IconEditOutline16 = () => (
   </svg>
 )
 
+/** 更多操作横向三点省略号图标（16px） */
 export const IconEllipsisOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -130,6 +155,7 @@ export const IconEllipsisOutline16 = () => (
   </svg>
 )
 
+/** 跟随系统主题显示器图标（16px） */
 export const IconFollowsystemOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path d="M12.4827 13.9839V15.2741H3.33758V13.9839H12.4827Z" fill="currentColor" />
@@ -140,6 +166,7 @@ export const IconFollowsystemOutline16 = () => (
   </svg>
 )
 
+/** 浅色主题太阳图标（16px） */
 export const IconLightOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -169,6 +196,7 @@ export const IconLightOutline16 = () => (
   </svg>
 )
 
+/** 超链接图标（14px） */
 export const IconLinkOutline14 = () => (
   <svg width={14} height={14} viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -186,6 +214,7 @@ export const IconLinkOutline14 = () => (
   </svg>
 )
 
+/** 移动端侧边栏汉堡菜单图标（20px） */
 export const IconMenuOutline20 = () => (
   <svg width={20} height={20} viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path d="M17.2027 4.90034V6.43655H2.79724V4.90034H17.2027Z" fill="currentColor" />
@@ -193,6 +222,7 @@ export const IconMenuOutline20 = () => (
   </svg>
 )
 
+/** 新建对话加号圆环气泡图标（20px） */
 export const IconNewChatOutline20 = () => (
   <svg width={20} height={20} viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -202,6 +232,7 @@ export const IconNewChatOutline20 = () => (
   </svg>
 )
 
+/** 左侧边栏展开/收起分栏图标（16px） */
 export const IconPanelLeftOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -213,6 +244,7 @@ export const IconPanelLeftOutline16 = () => (
   </svg>
 )
 
+/** 添加附件回形针图标（16px） */
 export const IconPaperclipOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -222,6 +254,7 @@ export const IconPaperclipOutline16 = () => (
   </svg>
 )
 
+/** 重新生成/刷新环形箭头图标（16px） */
 export const IconRefreshOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -231,6 +264,7 @@ export const IconRefreshOutline16 = () => (
   </svg>
 )
 
+/** 发送消息向上箭头图标（16px） */
 export const IconSendOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -254,6 +288,7 @@ export const IconSettingsOutline16 = () => (
   </svg>
 )
 
+/** 停止生成/终止朗读实心圆角方块图标（16px） */
 export const IconStopFill16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -263,6 +298,7 @@ export const IconStopFill16 = () => (
   </svg>
 )
 
+/** 深度思考原子轨道图标（14px） */
 export const IconThinkOutline14 = () => (
   <svg width={14} height={14} viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -278,6 +314,7 @@ export const IconThinkOutline14 = () => (
   </svg>
 )
 
+/** 深度思考原子轨道图标（16px） */
 export const IconThinkOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -293,6 +330,7 @@ export const IconThinkOutline16 = () => (
   </svg>
 )
 
+/** 删除垃圾桶图标（16px） */
 export const IconTrashOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -302,24 +340,19 @@ export const IconTrashOutline16 = () => (
   </svg>
 )
 
+/** 警告感叹号圆环图标（14px 视口） */
 export const IconWarningOutline16 = () => (
   <svg width={14} height={14} viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <g clipPath="url(#clip0_44547_450044)">
-      <path d="M6.30017 3.32843H7.69983V7.79657H6.30017V3.32843Z" fill="currentColor" />
-      <path d="M6.30017 9.01935H7.69983V10.6711H6.30017V9.01935Z" fill="currentColor" />
-      <path
-        d="M12.6328 6.99976C12.6328 3.88874 10.111 1.36694 7 1.36694C3.88899 1.36695 1.3672 3.88875 1.36719 6.99976C1.36719 10.1108 3.88899 12.6326 7 12.6326C10.111 12.6326 12.6328 10.1108 12.6328 6.99976ZM13.8582 6.99976C13.8582 10.7873 10.7876 13.8579 7 13.8579C3.21244 13.8579 0.141846 10.7873 0.141846 6.99976C0.141857 3.2122 3.21245 0.141612 7 0.141602C10.7876 0.141602 13.8581 3.21219 13.8582 6.99976Z"
-        fill="currentColor"
-      />
-    </g>
-    <defs>
-      <clipPath id="clip0_44547_450044">
-        <rect width={14} height={14} fill="currentColor" />
-      </clipPath>
-    </defs>
+    <path d="M6.30017 3.32843H7.69983V7.79657H6.30017V3.32843Z" fill="currentColor" />
+    <path d="M6.30017 9.01935H7.69983V10.6711H6.30017V9.01935Z" fill="currentColor" />
+    <path
+      d="M12.6328 6.99976C12.6328 3.88874 10.111 1.36694 7 1.36694C3.88899 1.36695 1.3672 3.88875 1.36719 6.99976C1.36719 10.1108 3.88899 12.6326 7 12.6326C10.111 12.6326 12.6328 10.1108 12.6328 6.99976ZM13.8582 6.99976C13.8582 10.7873 10.7876 13.8579 7 13.8579C3.21244 13.8579 0.141846 10.7873 0.141846 6.99976C0.141857 3.2122 3.21245 0.141612 7 0.141602C10.7876 0.141602 13.8581 3.21219 13.8582 6.99976Z"
+      fill="currentColor"
+    />
   </svg>
 )
 
+/** 网页阅读/文档浏览图标（16px） */
 export const IconBrowseOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path d="M11.2426 4.80473V6.10551H4.75819V4.80473H11.2426Z" fill="currentColor" />
@@ -331,6 +364,7 @@ export const IconBrowseOutline16 = () => (
   </svg>
 )
 
+/** 网页阅读失败/虚线框浏览警告图标（16px） */
 export const IconBrowseWarningOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -358,6 +392,7 @@ export const IconBrowseWarningOutline16 = () => (
   </svg>
 )
 
+/** 已复制/已选中紧凑对号图标（14px） */
 export const IconCheckedOutline14 = () => (
   <svg width={14} height={14} viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -367,6 +402,7 @@ export const IconCheckedOutline14 = () => (
   </svg>
 )
 
+/** 语言切换经纬地球图标（14px） */
 export const IconGlobeLanguageOutline14 = () => (
   <svg width={14} height={14} viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -378,6 +414,7 @@ export const IconGlobeLanguageOutline14 = () => (
   </svg>
 )
 
+/** 超链接图标（16px） */
 export const IconLinkOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -395,6 +432,7 @@ export const IconLinkOutline16 = () => (
   </svg>
 )
 
+/** 外链右上跳转箭头图标（8x14px） */
 export const IconRightUpOutline14 = () => (
   <svg width={8} height={14} viewBox="0 0 8 14" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -404,6 +442,7 @@ export const IconRightUpOutline14 = () => (
   </svg>
 )
 
+/** 联网搜索放大镜图标（16px） */
 export const IconSearchOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -417,6 +456,7 @@ export const IconSearchOutline16 = () => (
   </svg>
 )
 
+/** 联网搜索异常虚线放大镜警告图标（16px） */
 export const IconSearchWarningOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -484,6 +524,7 @@ export const IconMicFill16 = () => (
   </svg>
 )
 
+/** 朗读语音播报扬声器图标（16px） */
 export const IconPlayMediaOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -501,6 +542,7 @@ export const IconPlayMediaOutline16 = () => (
   </svg>
 )
 
+/** 图片加载裂图占位图标（20px 填充） */
 export const IconPhotoErrorFill20 = () => (
   <svg width={20} height={20} viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path
@@ -892,6 +934,7 @@ export const IconPaperclipOutline22 = () => (
   </svg>
 )
 
+/** 计费明细硬币堆叠图标（16px） */
 export const IconCoinsOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <ellipse cx="8" cy="4" rx="5.25" ry="2.1" stroke="currentColor" strokeWidth="1.35" />
@@ -908,6 +951,7 @@ export const IconCoinsOutline16 = () => (
   </svg>
 )
 
+/** 对话分支树形切换图标（16px） */
 export const IconBranchOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <circle cx="4.5" cy="3.5" r="1.75" stroke="currentColor" strokeWidth="1.4" />

@@ -29,20 +29,31 @@ import java.net.UnknownHostException
 import javax.net.ssl.SSLException
 
 /**
- * Targeted single-feature performance stress benchmarks for v0.3.1 bug fixes:
- * 1. OpenAI/RankAI SSE multi-tool search & deep-reasoning parsing throughput & zero-loop fallback
- * 2. 1,000-round novel session 32K token check (inspectContextStats + estimateTextTokens)
- * 3. Always-expand thinking: ReplyPresentation + Markdown block parsing under 500 heavy thinking rounds
- * 4. Legacy OpenAI migration & friendly network error mapping throughput
+ * 核心功能单点高并发与长上下文性能压测基准套件（`BugfixStressPerfTest`）。
+ *
+ * - 模块职责：针对流式 SSE 多工具与深度推理解析、千轮小说 32K Token 预检、长思考 Markdown LRU 缓存、
+ *   旧版 WebView 设置迁移、经典/现代双 UI 主题与 SVG 预热、角色多气泡 120Hz 流式拆分、双轨记忆门禁、
+ *   受损归档魔数嗅探抢救、DOCX 流式提取、SQLite 升级顺序、4MB PNG 角色卡流式解析及全量创作工坊备份进行吞吐量与延迟 P99 门禁验证。
+ * - 调用链与依赖：跨层覆盖 `AiStreamClient`、`ContextCompaction`、`ReplyPresentation`、`NativeMarkdownView`、
+ *   `LegacyWebViewCodec`、`ClassicWebViewIcons`、`CharacterCreationService`、`StudioPackageCodec`、
+ *   `DeepSeekArchiveCodec`、`AttachmentStore`、`KnowledgeDatabase` 与 `CharacterCardImageCodec`。
+ * - 核心约束：
+ *   1. 所有高频主线程/重组路径（如 120Hz 流式分气泡、LRU 缓存命中、主题调色板与思考展开态计算）P99 必须远低于单帧 VSync 预算（8.33ms）。
+ *   2. 大体积二进制或 XML 输入（4MB PNG IDAT、600KB DOCX XML、截断 300 会话 ZIP）必须采用有界流式扫描，严禁产生 OOM 或死循环降级。
  */
 class BugfixStressPerfTest {
 
+    /** 计算已排序纳秒耗时列表在指定分位点 `p`（0.0..1.0）处的毫秒耗时。 */
     private fun percentileMs(sortedNanos: List<Long>, p: Double): Double {
         if (sortedNanos.isEmpty()) return 0.0
         val idx = ((sortedNanos.size - 1) * p).toInt().coerceIn(0, sortedNanos.lastIndex)
         return sortedNanos[idx] / 1_000_000.0
     }
 
+    /**
+     * 压测 OpenAI/RankAI SSE 多工具搜索与深度推理帧解析（约 12.18 万帧零丢包，P99 < 60ms）
+     * 以及 20,000 次搜索模式降级状态机（最多 2 跳、零乒乓死循环）。
+     */
     @Test
     fun stress_openAISseSearchAndReasoning_120kFrames_throughputAndZeroDrop() {
         val client = AiStreamClient()
@@ -143,6 +154,9 @@ class BugfixStressPerfTest {
         assertTrue("20k fallback chains must finish under 1000ms (was ${fbMs}ms)", fbMs < 1000.0)
     }
 
+    /**
+     * 压测 1,000 轮（2,000 条消息、约 60 万字）长篇小说会话的发送前 32K Token 统计与问题估算耗时（P99 < 15ms）。
+     */
     @Test
     fun stress_32kContextAndQuestionTokenCheck_1000RoundNovel() {
         // 1,000 rounds = 2,000 messages (~600k chars total novel history)
@@ -195,6 +209,9 @@ class BugfixStressPerfTest {
         assertTrue("Pre-send 32K check p99 must stay under 15ms (was ${p99}ms)", p99 < 15.0)
     }
 
+    /**
+     * 压测「始终展开深度思考」开启时 200 条 4.2K 字重度推理消息的首屏冷解析（P99 < 15ms）与快速滑动 LRU 热缓存命中（P99 < 0.5ms）。
+     */
     @Test
     fun stress_alwaysExpandThinking_500HeavyThoughtsAndMarkdownCache() {
         val thoughtParagraph = "首先分析人物动机与上一章伏笔的衔接关系：主角此时尚未察觉幕后黑手就是礼部侍郎，但书信上的落款印泥已经暴露端倪。需要用三层递进节奏推进冲突，避免平铺直叙。"
@@ -265,6 +282,9 @@ class BugfixStressPerfTest {
         assertTrue("Warm recycle LRU cache p99 must be < 0.5ms", percentileMs(warmMdNanos, 0.99) < 0.5)
     }
 
+    /**
+     * 压测 2,000 次旧版 WebView OpenAI 渠道配置合并（默认 `deepseek-chat` 并在思考模式下映射 `deepseek-reasoner`）及友好网络异常文案转换。
+     */
     @Test
     fun stress_legacyOpenAIMigrationAndNetworkErrorMapping_2000Iterations() {
         val legacyLs = mapOf(
@@ -294,6 +314,9 @@ class BugfixStressPerfTest {
         assertTrue("2,000 migration + error mappings must complete under 1000ms (was ${elapsedMs}ms)", elapsedMs < 1000.0)
     }
 
+    /**
+     * 验证 `resolveThinkingDisplayMode` 在流式/完成、默认折叠/始终展开及用户显式覆盖下的优先级语义，并压测 100,000 次求值吞吐量。
+     */
     @Test
     fun stress_resolveThinkingDisplayMode_allStatesAnd100kEvaluations() {
         val doneMsg = ChatMessage(
@@ -359,6 +382,9 @@ class BugfixStressPerfTest {
         assertTrue("100k mode evaluations must complete under 200ms (was ${ms}ms)", ms < 200.0)
     }
 
+    /**
+     * 验证独立 `<br>` 分段、行内 `<br>` 转换行而反引号/围栏代码内原样保留、以及标准段落间距（`markdownBlockTopGapDp`），并压测 2,000 章解析与 50,000 次间距查询。
+     */
     @Test
     fun stress_markdownParagraphSpacingAndHtmlBreaks_throughputAndCorrectness() {
         val sample = """
@@ -442,6 +468,9 @@ class BugfixStressPerfTest {
         assertTrue("50k gap lookups must stay under 100ms (was ${gapMs}ms)", gapMs < 100.0)
     }
 
+    /**
+     * 验证经典 UI（v0.1.39 WebView 复刻）调色板色值、全部 SVG 矢量图标完整性、默认展开思考行为与宽松段落间距，并压测 100,000 次综合求值。
+     */
     @Test
     fun stress_classicUiMode_paletteAndModeAndSpacing_100kEvaluations() {
         // 1. Verify UiStyle round-trip parsing & AppSettings defaults
@@ -560,10 +589,9 @@ class BugfixStressPerfTest {
     }
 
     /**
-     * Targeted single-feature performance stress test for Modern <-> Classic UI style switching:
-     * 1. Prewarming all 54 ClassicWebViewIcons SVG vectors is idempotent and O(1) on repeat calls.
-     * 2. Prewarming 60 heavy messages (thinking + answer Markdown ASTs) makes subsequent main-thread
-     *    recomposition lookups hit 100% cache (< 1ms total across all 60 messages!).
+     * 压测现代 <-> 经典 UI 风格切换预热机制：
+     * 1. `ClassicWebViewIcons.prewarm()` 重复调用具备 O(1) 幂等性（1,000 次 < 5ms）；
+     * 2. 后台预热 60 条重度思考+正文 Markdown AST 后，主线程连续 20 次风格切换重组达到 100% 缓存命中（P99 < 5ms）。
      */
     @Test
     fun stress_uiStyleSwitchPrewarm_iconAnd60MsgThinkingCache() {
@@ -637,9 +665,8 @@ class BugfixStressPerfTest {
     }
 
     /**
-     * Targeted single-feature performance stress test for Character Studio Messenger (1v1 multi-bubble):
-     * Verifies `splitCharacterChatBubbles` and `splitStreamingCharacterBubbles` stay far below the
-     * 120Hz VSync frame budget (8.33ms) across 10,000 live streaming token ticks and 5,000 full parses.
+     * 压测角色工坊 1v1 多气泡拆分（`splitCharacterChatBubbles` 5,000 次全量解析 P99 < 1.0ms）
+     * 与流式逐字打字暂存（`splitStreamingCharacterBubbles` 10,000 次增量 tick P99 < 0.5ms，满足 120Hz 帧率安全）。
      */
     @Test
     fun stress_characterMultiBubbleSplitAndStreaming_10kTicks_120HzSafe() {
@@ -698,8 +725,8 @@ class BugfixStressPerfTest {
     }
 
     /**
-     * Targeted single-feature performance stress test for Dual-Track Memory Write Gate,
-     * 1v1 Live-Chat Auto-Yield prompt routing, and StudioPackageCodec JSON round-trip.
+     * 压测角色双轨记忆写入门禁（2,000 批次拦截不可变事件磨损与机械计数器槽位）、
+     * 1v1 日常活人感与自动让路（Auto-Yield）系统提示词构建（5,000 次），以及 `StudioPackageCodec` 项目包导出导入往返（200 次）。
      */
     @Test
     fun stress_characterDualTrackMemoryAndPromptAutoYield_throughput() {
@@ -883,10 +910,8 @@ class BugfixStressPerfTest {
     }
 
     /**
-     * Targeted single-feature performance stress test for NW-DQAPX8 archive magic-byte probing
-     * and truncated ZIP / JSON salvage:
-     * 1. 10,000 magic-byte file probes across ZIP/JSON/HTML/GZIP/RAR/empty files
-     * 2. 40x mid-stream truncated 300-session DeepSeek `conversations.json` ZIP salvages
+     * 压测归档文件魔数嗅探（5,000 次真实文件系统探测覆盖 ZIP/JSON/HTML/空文件）
+     * 以及中段截断的 300 会话 DeepSeek `conversations.json` ZIP 流式抢救（40 次，每次至少抢救 270 条会话，P99 < 250ms）。
      */
     @Test
     fun stress_archiveMagicProbeAndTruncatedZipSalvage_throughput() {
@@ -945,11 +970,8 @@ class BugfixStressPerfTest {
     }
 
     /**
-     * Targeted single-feature performance stress test for Compaction Rule Attachment Retention & DOCX Extraction:
-     * 1. 1,000x `projectContextItems` over a 200-round heavy RP session with 8 spans + 200 mixed files/images
-     *    (dedup hashes, rule-signal scoring, giant novel filtering, cap enforcement)
-     * 2. 200x streaming `.docx` `word/document.xml` extractions including a 600KB oversized XML payload
-     *    capped safely at 512KB / 6,000 chars with zero OOM
+     * 压测上下文压缩规则附件保留投影（200 轮 + 8 段摘要 + 200 个混合文件/图片，1,000 次投影去重与上限裁剪）
+     * 以及 600KB 超大 `.docx` `word/document.xml` 有界流式纯文本提取（512KB 字节上限与 6,000 字符截断保护，200 次零 OOM）。
      */
     @Test
     fun stress_compactionRuleAttachmentRetentionAndDocxExtraction_throughput() {
@@ -1071,8 +1093,8 @@ class BugfixStressPerfTest {
     }
 
     /**
-     * Targeted regression + perf test for KnowledgeDatabase v1/v2 -> v3 SQLite schema upgrade ordering.
-     * Guarantees no CREATE INDEX statement ever runs before ALTER TABLE adds upgraded columns (`slot_key`, etc.).
+     * 验证 `KnowledgeDatabase` v1/v2 -> v3 SQLite 升级语句顺序不变量（建表阶段零 `CREATE INDEX`，确保先 `ALTER TABLE` 补齐 `slot_key` 等新列后再建索引），
+     * 并压测 50,000 次缺失列迁移规划耗时。
      */
     @Test
     fun stress_knowledgeDbUpgradeSchemaOrdering_noPrematureIndexCrash() {
@@ -1121,11 +1143,8 @@ class BugfixStressPerfTest {
     }
 
     /**
-     * Targeted single-feature unit + performance stress test for Two-Tier Character Card Image Import:
-     * 1. Lossless PNG `tEXt` (`ccv3` preferred over `chara`), `zTXt`, `iTXt`, `.charx` ZIP, embedded `character_book`,
-     *    `extensions.depth_prompt`, and AI Vision JSON fallback parsing.
-     * 2. Performance stress: 500x streaming scans of a heavy 4MB PNG (large `IDAT` skipped in O(1) RAM!)
-     *    + 500x rich V3 JSON parses with embedded 20-entry worldbook.
+     * 验证双层角色卡图片导入（PNG `ccv3` 优先于 `chara`、内嵌 20 条世界书与 `depth_prompt`、`.charx` 压缩包立绘提取及 AI 视觉 JSON 兜底），
+     * 并压测 300 次 4MB 大尺寸 PNG 流式跳过 `IDAT` 数据块的 O(1) 内存扫描性能（P99 < 15ms）。
      */
     @Test
     fun stress_characterCardPngAndVisionImport_throughput() {
@@ -1237,6 +1256,10 @@ class BugfixStressPerfTest {
         assertTrue("4MB PNG character card scan+parse p99 must stay under 15ms (was ${p99}ms)", p99 < 15.0)
     }
 
+    /**
+     * 压测极端规模创作工坊全量备份往返（10 个企划 + 100 名角色 + 2,000 条记忆 + 500 条世界书词条）
+     * 以及注入 5 条损坏会话的 200 会话容错流式 ZIP 导出与完整性校验。
+     */
     @Test
     fun stress_fullStudioBackupAndFaultTolerantZipExport_throughputAndIntegrity() {
         // 1. Extreme Studio full backup stress: 10 projects + 100 characters x 20 memories (=2000 memories) + 500 worldbooks

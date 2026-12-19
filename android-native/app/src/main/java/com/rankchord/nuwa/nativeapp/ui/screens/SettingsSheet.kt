@@ -1,5 +1,6 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
+import com.rankchord.nuwa.nativeapp.viewmodel.MemoryAccess
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -152,6 +153,8 @@ import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.LocationCatalog
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
+import com.rankchord.nuwa.nativeapp.model.ProviderDraft
+import com.rankchord.nuwa.nativeapp.ui.components.ApiVerification
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
@@ -181,6 +184,28 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/**
+ * 模块职责：全功能 iOS 风格底部抽屉式设置中心，统一承载根设置页与六大水平推入子页面（账号与自定义 API 渠道、
+ * RankAI 额度账单、数据迁移与备份导入导出、位置上下文选择、版本更新日志、脱敏运行日志上报与问题反馈），并内置自适应毛玻璃悬浮下拉菜单系统。
+ *
+ * 状态流与事件调用链：
+ * - 上游状态：订阅 `ChatViewModel.uiState`、`creationStudioState`、`toastState` 以及 `AppLogStore.logs`。
+ * - 下游事件：偏好修改经 `viewModel.updateSettings`、`switchUiStyle`、`setGlobalAutoCompact` 与 `MemoryAccess` 路由指纹授权落盘；
+ *   凭据管理经 `ApiVerification` 单飞门控调用 `saveAndVerifyApiKey`、`switchAuthMode`、`logoutRankChordAccount` / `logoutDeepSeekAccount`；
+ *   OAuth 授权、一键迁移 WebView、SAF 文件导入导出与 PDF 账单分享通过回调委托宿主层执行。
+ *
+ * UI线程/手势阻尼/重组性能约束：
+ * - 屏幕坐标静止手势层：下拉关闭手势挂载在 `graphicsLayer { translationY }` 之外的静止 `Box`（`PointerEventPass.Initial`），
+ *   结合顶部导航区被动标记 `startedInHeader` 与 `16dp` 内部滚动棘轮（`detentLatchPx` + `NestedScrollConnection` 拦截触顶非用户惯性），
+ *   消除移动容器逆变换导致的位移减半与 `VelocityTracker` 速度坍缩。
+ * - 凭据防泄漏不变量：`AccountSettingsSubpage` 修改 Base URL 或切换协议时通过 `ProviderDraft.canCarryKeyTo` 校验主机归属，跨提供商自动清空草稿 `apiKey`。
+ * - 自适应排版与弹层定位：`SettingsDropdownHost` 基于 `localBoundingBoxOf` 与 `computeSettingsDropdownPlacement` 实现右对齐及上下空间翻转；
+ *   `SettingsVisualEffectRow` 在窄屏（`< 340.dp`）或放大字号（`fontScale > 1.15f`）下自动降级为双行堆叠以防截断。
+ */
+
+/**
+ * 设置抽屉内部导航页面枚举，驱动 `AnimatedContent` 水平推入/弹出转场与返回键栈回退。
+ */
 enum class SettingsPage {
     ROOT,
     ACCOUNT,
@@ -191,6 +216,12 @@ enum class SettingsPage {
     FEEDBACK,
 }
 
+/**
+ * 设置中心全屏抽屉式宿主视图。
+ *
+ * 自带弹簧入场/退场动画、屏幕空间 `1:1` 下拉跟手阻尼、页面间水平滑动导航、抽屉内悬浮 Toast、
+ * 一键迁移方式选择器、全局悬浮下拉菜单层以及退出登录/清空数据/分享链接导入等确认弹窗。
+ */
 @Composable
 fun SettingsScreenDialog(
     viewModel: ChatViewModel,
@@ -364,14 +395,8 @@ fun SettingsScreenDialog(
                         var anchorY = downPos.y
                         var anchorProgress = sheetDismissProgress.value
 
-                        // Re-grabbing the sheet mid-rebound catches immediately with zero jump
-                        if (!closing && sheetDismissProgress.value > 0.01f && !showMigrationChooser && dropdownHost.active == null) {
-                            sheetAnimJob?.cancel()
-                            dragCaptured = true
-                            anchorY = downPos.y
-                            anchorProgress = sheetDismissProgress.value
-                        }
-
+                        // Entrance and snap-back use the same offset as dragging. A tap must
+                        // not capture their in-flight progress or trigger dismissal on pointer up.
                         var lastChange: androidx.compose.ui.input.pointer.PointerInputChange? = null
                         while (true) {
                             val ev = awaitPointerEvent(PointerEventPass.Initial)
@@ -434,9 +459,8 @@ fun SettingsScreenDialog(
                             }
                         }
 
-                        // Always settle on release or gesture cancel so the sheet can never stall halfway
                         val cur = sheetDismissProgress.value
-                        if ((dragCaptured || cur > 0.001f) && !closing) {
+                        if (dragCaptured && !closing) {
                             lastChange?.consume()
                             val vy = screenTrack.velocityTracker.calculateVelocity().y
                             val vNorm = (vy / fullHeightPx).coerceIn(-16f, 16f)
@@ -778,6 +802,30 @@ fun SettingsScreenDialog(
                                     else viewModel.setGlobalAutoCompact(false)
                                 },
                             )
+                            if (s.hasActiveCredential && !s.isUsingRankAIFree) {
+                                SettingsRowDivider()
+                                SettingsSwitchRow(
+                                    icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
+                                    title = if (locale == AppLocale.EN_US) "Allow automatic summaries via RankAI" else "允许使用 RankAI 自动压缩",
+                                    subtitle = if (locale == AppLocale.EN_US)
+                                        "Share dialogue, previous summaries and document excerpts from this channel, including character chats. Nuwa pays for summaries."
+                                    else "允许将当前渠道的对话、前序摘要和文档摘录发给 RankAI，包含角色会话。压缩由平台付费。关闭后仍可单次确认。",
+                                    checked = MemoryAccess.allowsSummary(s),
+                                    onCheckedChange = { enabled -> viewModel.updateSettings { MemoryAccess.setSummary(it, enabled) } },
+                                )
+                            }
+                            if (s.hasActiveCredential) {
+                                SettingsRowDivider()
+                                SettingsSwitchRow(
+                                    icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
+                                    title = if (locale == AppLocale.EN_US) "Extract character memories automatically" else "自动提炼角色记忆",
+                                    subtitle = if (locale == AppLocale.EN_US)
+                                        "Send profile, memories and dialogue to this model. May consume personal balance or quota."
+                                    else "将角色信息、已有记忆和对话片段发送到当前模型，可能消耗个人余额或额度。",
+                                    checked = MemoryAccess.allowsExtraction(s),
+                                    onCheckedChange = { enabled -> viewModel.updateSettings { MemoryAccess.setExtraction(it, enabled) } },
+                                )
+                            }
                         }
 
                         // Group 3: Voice
@@ -1275,6 +1323,12 @@ fun SettingsScreenDialog(
 
 // MARK: - Subpage: Account Management
 
+/**
+ * 账号与自定义 API 渠道管理子页面。
+ *
+ * 并列管理 RankChord 平台账号、DeepSeek 开放平台账号与自定义 API（OpenAI / Anthropic / Gemini 协议），
+ * 编辑草稿在点击验证通过前不会污染当前生效路由，跨站点切换 Base URL 时自动清空草稿密钥。
+ */
 @Composable
 private fun AccountSettingsSubpage(
     viewModel: ChatViewModel,
@@ -1293,8 +1347,13 @@ private fun AccountSettingsSubpage(
     var model by remember(s.apiModel) { mutableStateOf(s.apiModel) }
     var apiKey by remember(s.apiKey) { mutableStateOf(s.apiKey) }
     var showKey by remember { mutableStateOf(false) }
-    var verifying by remember { mutableStateOf(false) }
-    var verifyError by remember { mutableStateOf<String?>(null) }
+    val verification = remember { ApiVerification() }
+    val verifying = verification.busy
+    fun editEndpoint(value: String) {
+        if (!ProviderDraft(baseUrl, model).canCarryKeyTo(value)) apiKey = ""
+        baseUrl = value
+        verification.reset()
+    }
     val dropdownHost = LocalSettingsDropdownHost.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1621,9 +1680,8 @@ private fun AccountSettingsSubpage(
                                     isSelected = baseUrl.trim().equals(preset.baseUrl, ignoreCase = true) && protocol == preset.protocol,
                                     onSelect = {
                                         protocol = preset.protocol
-                                        baseUrl = preset.baseUrl
+                                        editEndpoint(preset.baseUrl)
                                         model = preset.model
-                                        verifyError = null
                                     },
                                 )
                             },
@@ -1662,40 +1720,14 @@ private fun AccountSettingsSubpage(
                                     label = p.label(locale),
                                     isSelected = protocol == p,
                                     onSelect = {
-                                        protocol = p
-                                        val curBase = baseUrl.trim().lowercase()
-                                        val curModel = model.trim()
-                                        val isKnownOfficialBase = curBase.isEmpty() ||
-                                            curBase.contains("api.deepseek.com") ||
-                                            curBase.contains("api.openai.com") ||
-                                            curBase.contains("api.anthropic.com") ||
-                                            curBase.contains("generativelanguage.googleapis.com")
-                                        val isKnownOfficialModel = curModel.isEmpty() ||
-                                            curModel.startsWith("deepseek-", ignoreCase = true) ||
-                                            curModel.startsWith("gpt-", ignoreCase = true) ||
-                                            curModel.startsWith("claude-", ignoreCase = true) ||
-                                            curModel.startsWith("gemini-", ignoreCase = true)
-                                        when (p) {
-                                            ApiProtocol.GEMINI -> {
-                                                if (isKnownOfficialBase) baseUrl = NuwaDefaults.DEFAULT_GEMINI_BASE_URL
-                                                if (isKnownOfficialModel) model = NuwaDefaults.DEFAULT_GEMINI_MODEL
-                                            }
-                                            ApiProtocol.ANTHROPIC -> {
-                                                if (curBase.isEmpty() || curBase.contains("generativelanguage.googleapis.com") || curBase.contains("api.deepseek.com/v1")) {
-                                                    baseUrl = NuwaDefaults.DEEPSEEK_ORIGIN
-                                                }
-                                                if (curModel.isEmpty() || curModel == "deepseek-chat" || curModel.startsWith("gemini-", ignoreCase = true)) {
-                                                    model = NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
-                                                }
-                                            }
-                                            ApiProtocol.OPENAI -> {
-                                                if (curBase.isEmpty() || curBase.contains("generativelanguage.googleapis.com")) {
-                                                    baseUrl = NuwaDefaults.DEFAULT_OPENAI_BASE_URL
-                                                }
-                                                if (curModel.isEmpty() || curModel == "deepseek-flash" || curModel.startsWith("gemini-", ignoreCase = true)) {
-                                                    model = NuwaDefaults.DEFAULT_OPENAI_MODEL
-                                                }
-                                            }
+                                        if (protocol != p) {
+                                            val current = ProviderDraft(baseUrl, model)
+                                            val next = current.forProtocol(p)
+                                            if (!current.canCarryKeyTo(next.baseUrl)) apiKey = ""
+                                            protocol = p
+                                            baseUrl = next.baseUrl
+                                            model = next.model
+                                            verification.reset()
                                         }
                                     },
                                 )
@@ -1713,12 +1745,12 @@ private fun AccountSettingsSubpage(
                 }
             }
 
-            SettingsFormField("API 地址 (Base URL)", baseUrl, { baseUrl = it }, "https://api.deepseek.com")
-            SettingsFormField("模型名称", model, { model = it }, "deepseek-flash / gpt-4o / gemini-flash-latest")
+            SettingsFormField("API 地址 (Base URL)", baseUrl, ::editEndpoint, "https://api.deepseek.com")
+            SettingsFormField("模型名称", model, { model = it; verification.reset() }, "deepseek-flash / gpt-4o / gemini-flash-latest")
             SettingsFormField(
                 label = "API Key",
                 value = apiKey,
-                onValueChange = { apiKey = it; verifyError = null },
+                onValueChange = { apiKey = it; verification.reset() },
                 placeholder = "sk-...",
                 isSecret = !showKey,
                 trailing = {
@@ -1731,23 +1763,15 @@ private fun AccountSettingsSubpage(
                 },
             )
 
-            verifyError?.let { Text(it, fontSize = 12.5.sp, color = palette.error) }
+            verification.error?.let { Text(it, fontSize = 12.5.sp, color = palette.error) }
 
             PrimaryCapsuleButton(
                 label = if (verifying) "正在验证..." else "验证并保存 API Key",
                 enabled = !verifying && apiKey.trim().isNotEmpty(),
                 loading = verifying,
                 onClick = {
-                    verifying = true
-                    verifyError = null
-                    scope.launch {
-                        try {
-                            viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
-                        } catch (e: Exception) {
-                            verifyError = e.message ?: "API Key 验证失败"
-                        } finally {
-                            verifying = false
-                        }
+                    verification.start(scope) {
+                        viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
                     }
                 },
             )
@@ -1796,6 +1820,10 @@ private fun AccountSettingsSubpage(
 
 // MARK: - Subpage: Data Management
 
+/**
+ * 数据管理子页面：汇总 DeepSeek 网页一键迁移、分享链接导入、本地备份包导入导出、
+ * 角色卡与世界书全量导出、自动上下文压缩全局开关/一键还原原文以及危险区全量清空入口。
+ */
 @Composable
 private fun DataManagementSubpage(
     viewModel: ChatViewModel,
@@ -1880,7 +1908,7 @@ private fun DataManagementSubpage(
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text("自动上下文压缩", fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
                     Text(
-                        text = if (state.settings.autoCompactEnabled) "已允许按会话自动压缩（仅开启开关的对话会触发）" else "已全局关闭，所有对话均不会自动压缩记忆",
+                        text = if (state.settings.autoCompactEnabled) "已允许按会话自动压缩（仅开启开关的对话会触发）" else "已关闭普通会话自动压缩，角色会话遵循所属渠道的授权",
                         fontSize = 12.5.sp,
                         color = palette.labelTertiary,
                     )
@@ -1915,6 +1943,9 @@ private fun DataManagementSubpage(
     }
 }
 
+/**
+ * 数据管理卡片内的标准操作行组件，支持前置图标插槽、主操作胶囊态与危险红色警示态。
+ */
 @Composable
 private fun DataActionRow(
     title: String,
@@ -1974,6 +2005,9 @@ private fun DataActionRow(
 
 // MARK: - Subpage: Location Picker
 
+/**
+ * 位置上下文配置子页面：支持国家/地区及中国省市级联选择，仅在联网搜索或本地上下文提醒时随请求附带。
+ */
 @Composable
 private fun LocationSubpage(viewModel: ChatViewModel) {
     val state by viewModel.uiState.collectAsState()
@@ -2035,6 +2069,9 @@ private fun LocationSubpage(viewModel: ChatViewModel) {
 
 // MARK: - Subpage: Release Notes / Changelog
 
+/**
+ * 版本发布记录（Changelog）子页面：异步拉取 `updateService.fetchReleaseHistory()` 并提供失败重试与空态兜底。
+ */
 @Composable
 private fun ChangelogSubpage(viewModel: ChatViewModel) {
     val palette = LocalNuwaPalette.current
@@ -2048,6 +2085,8 @@ private fun ChangelogSubpage(viewModel: ChatViewModel) {
         scope.launch {
             try {
                 items = viewModel.updateService.fetchReleaseHistory()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 error = e.message ?: "加载更新日志失败"
             } finally {
@@ -2089,6 +2128,9 @@ private fun ChangelogSubpage(viewModel: ChatViewModel) {
 
 // MARK: - Subpage: Feedback & Error Logs
 
+/**
+ * 问题反馈与运行日志上报子页面：支持问题分类选择、脱敏日志预览开关、生成可供开发者检索的记录码以及官方 QQ 群深链跳转/复制兜底。
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FeedbackReportSubpage(
@@ -2254,6 +2296,8 @@ private fun FeedbackReportSubpage(
                             try {
                                 val res = viewModel.logStore.submitReport(issueType, description, contact, includeLogs, state.settings)
                                 reportCode = res.code
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 submitError = e.message ?: "提交失败"
                             } finally {
@@ -2269,6 +2313,9 @@ private fun FeedbackReportSubpage(
 
 // MARK: - Reusable Settings Chrome Helpers
 
+/**
+ * 设置分组标题文本组件。
+ */
 @Composable
 private fun SettingsGroupTitle(text: String) {
     Text(
@@ -2280,6 +2327,9 @@ private fun SettingsGroupTitle(text: String) {
     )
 }
 
+/**
+ * 圆角卡片式设置分组容器。
+ */
 @Composable
 private fun SettingsGroupCard(content: @Composable () -> Unit) {
     Column(
@@ -2292,6 +2342,9 @@ private fun SettingsGroupCard(content: @Composable () -> Unit) {
     }
 }
 
+/**
+ * 设置卡片行间细分割线，自动适配现代缩进样式与 Classic UI 通栏样式。
+ */
 @Composable
 private fun SettingsRowDivider(startPadding: Int = 50) {
     val palette = LocalNuwaPalette.current
@@ -2307,6 +2360,9 @@ private fun SettingsRowDivider(startPadding: Int = 50) {
     )
 }
 
+/**
+ * 带图标、右侧摘要值与可选右箭头的标准设置导航行。
+ */
 @Composable
 private fun SettingsNavRow(
     icon: ImageVector,
@@ -2365,6 +2421,9 @@ private fun SettingsNavRow(
     }
 }
 
+/**
+ * 悬浮下拉菜单单条选项模型。
+ */
 private data class SettingsDropdownOption(
     val id: String,
     val label: String,
@@ -2372,12 +2431,18 @@ private data class SettingsDropdownOption(
     val onSelect: () -> Unit,
 )
 
+/**
+ * 当前激活的下拉菜单实例快照，携带唯一 `id`（驱动列表滚动定位与手势重置）及相对于设置容器的锚点矩形。
+ */
 private data class ActiveSettingsDropdown(
     val id: String = java.util.UUID.randomUUID().toString(),
     val anchorRect: Rect,
     val options: List<SettingsDropdownOption>,
 )
 
+/**
+ * 设置抽屉级下拉菜单状态宿主，负责将触发行的 `LayoutCoordinates` 转换为抽屉根容器局部坐标并管理菜单开关。
+ */
 @Stable
 private class SettingsDropdownHost {
     var rootCoords: LayoutCoordinates? = null
@@ -2400,6 +2465,9 @@ private class SettingsDropdownHost {
 
 private val LocalSettingsDropdownHost = staticCompositionLocalOf<SettingsDropdownHost?> { null }
 
+/**
+ * 下拉菜单几何布局计算结果（单位 `dp`），包含菜单左上角偏移、宽高、单行高度及向下/向上展开方向。
+ */
 internal data class SettingsDropdownPlacement(
     val leftDp: Float,
     val topDp: Float,
@@ -2410,9 +2478,8 @@ internal data class SettingsDropdownPlacement(
 )
 
 /**
- * 1:1 port of iOS `SettingsView.settingsDropdownOverlay` geometry:
- * right-aligned to the trigger row/button, smartly flipping above when space below is tight,
- * and clamped cleanly within the sheet container margins.
+ * 1:1 复刻 iOS `SettingsView.settingsDropdownOverlay` 的悬浮下拉菜单几何定位算法：
+ * 与触发行右边缘对齐，当下方剩余空间不足且上方空间更充裕时自动向上翻转展开，并严格钳制在抽屉安全边距与字号缩放上限内。
  */
 internal fun computeSettingsDropdownPlacement(
     anchorTopDp: Float,
@@ -2461,6 +2528,9 @@ internal fun computeSettingsDropdownPlacement(
     )
 }
 
+/**
+ * 统一悬浮毛玻璃下拉菜单渲染层：拦截外部点击立即收起，自动将长列表预滚至当前选中项附近，并以锚点角落为缩放轴执行入场/退场动画。
+ */
 @Composable
 private fun SettingsDropdownOverlay(
     dropdown: ActiveSettingsDropdown?,
@@ -2596,6 +2666,9 @@ private fun SettingsDropdownOverlay(
     }
 }
 
+/**
+ * 接入 `LocalSettingsDropdownHost` 的通用键值下拉选择行，点击前自动收起软键盘并清除输入框焦点。
+ */
 @Composable
 private fun <T> SettingsDropdownRow(
     icon: ImageVector,
@@ -2668,6 +2741,9 @@ private fun <T> SettingsDropdownRow(
     }
 }
 
+/**
+ * 动效与视效档位（自动 / 流畅 / 视效）分段选择行，窄屏或系统大字体模式下自动折叠为上下双行布局防止标题与状态徽标截断。
+ */
 @Composable
 private fun SettingsVisualEffectRow(
     mode: VisualEffectMode,
@@ -2804,6 +2880,9 @@ private fun SettingsVisualEffectRow(
     }
 }
 
+/**
+ * 带图标、标题、可选副标题说明与品牌色 `Switch` 的通用开关设置行。
+ */
 @Composable
 private fun SettingsSwitchRow(
     icon: ImageVector,
@@ -2835,6 +2914,9 @@ private fun SettingsSwitchRow(
     }
 }
 
+/**
+ * 设置表单输入字段组件，支持密码掩码、多行文本域高度扩展及尾部动作图标插槽。
+ */
 @Composable
 private fun SettingsFormField(
     label: String,

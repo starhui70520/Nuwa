@@ -1,3 +1,14 @@
+# ==============================================================================
+# 工作流职责：HarmonyOS 原生客户端 HAP 构建、Web/Markdown 离线运行时预置与双阶段离线签名发布流水线。
+# 触发条件：
+#   - `push`：`main` 分支（涉及 `chat-demo/**`、`harmony/**` 或本工作流/版本脚本变更）及 `v*` 版本标签
+#   - `workflow_dispatch`：支持可选输入 `release_tag`（将签名 HAP 挂载至既有 GitHub Release Tag）
+# 阶段流程与密钥隔离：
+#   - `build-hap`（只读权限，零 Secrets）：安装 OHOS CLI 工具链后再固定切换 Node.js 24 -> 解析版本并校验可选目标 Tag -> 暂存 Mermaid/KaTeX/Prism/Markdown 及旧版迁移脚本 -> 调用 `build-harmony-hap.sh` 产出并校验未签名 HAP。
+#   - `publish-hap`（`contents: write`，仅在 `v*` 标签或 `main` 指定 `release_tag` 时运行）：下载未签名产物 -> 调用 `sign-harmony-hap.sh` 执行离线 ECDSA 签名、验签与内嵌 `module.json` 二次校验 -> 上传产物并附加至 GitHub Release。
+# 输入 Secrets：
+#   - `HARMONY_P12_BASE64`, `HARMONY_CER_BASE64`, `HARMONY_P7B_BASE64`, `HARMONY_KEYSTORE_PASSWORD`, `HARMONY_KEY_ALIAS`, `HARMONY_KEY_PASSWORD`
+# ==============================================================================
 name: Build HarmonyOS HAP
 
 on:
@@ -7,6 +18,10 @@ on:
       - 'chat-demo/**'
       - 'harmony/**'
       - '.github/workflows/harmony-hap.yml'
+      - '.github/scripts/resolve-release-version.mjs'
+      - '.github/scripts/build-harmony-hap.sh'
+      - '.github/scripts/sign-harmony-hap.sh'
+      - '.github/scripts/verify-harmony-hap.py'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -18,20 +33,27 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: harmony-hap-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build-hap:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      name: ${{ steps.version.outputs.name }}
+      code: ${{ steps.version.outputs.code }}
+      tag: ${{ steps.version.outputs.tag }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
@@ -62,6 +84,19 @@ jobs:
           cache: pnpm
           cache-dependency-path: chat-demo/pnpm-lock.yaml
 
+      - name: Resolve app version
+        id: version
+        shell: bash
+        env:
+          NUWA_RELEASE_TAG: ${{ inputs.release_tag || '' }}
+        run: |
+          set -euo pipefail
+          node .github/scripts/resolve-release-version.mjs
+          if [[ -n "$NUWA_RELEASE_TAG" ]]; then
+            git show-ref --verify --quiet "refs/tags/$NUWA_RELEASE_TAG" ||
+              { echo '::error::Select an existing tag matching the build version.'; exit 1; }
+          fi
+
       - name: Install dependencies and stage native Markdown runtimes
         working-directory: chat-demo
         run: |
@@ -72,26 +107,59 @@ jobs:
           node ../harmony/scripts/stage-markdown.mjs
           node ../harmony/scripts/stage-legacy-migration.mjs
 
-      - name: Resolve app version
-        id: version
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF#refs/tags/v}"
-          else
-            VER=$(node -p "require('./chat-demo/package.json').version")
-          fi
-          echo "name=${VER}" >> "$GITHUB_OUTPUT"
+      - name: Build and verify unsigned release HAP
+        env:
+          VER: ${{ steps.version.outputs.name }}
+          VER_CODE: ${{ steps.version.outputs.code }}
+        run: bash .github/scripts/build-harmony-hap.sh
 
-      - name: Build HarmonyOS HAP
-        working-directory: harmony
-        run: |
-          node scripts/prepare-offline-english.mjs
-          ohpm install --all
-          hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
+      - name: Upload unsigned HAP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nuwa-HarmonyOS-v${{ steps.version.outputs.name }}-unsigned
+          path: ${{ runner.temp }}/Nuwa-v${{ steps.version.outputs.name }}-harmony-unsigned.hap
+          if-no-files-found: error
 
-      - name: Collect and sign HAP artifact
-        shell: bash
+  publish-hap:
+    needs: build-hap
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VER: ${{ needs.build-hap.outputs.name }}
+      VER_CODE: ${{ needs.build-hap.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev jq
+
+      - name: Setup HarmonyOS CLI Tools
+        uses: ErBWs/setup-ohos@4dbb63025116eb6165ceac58a4bf47cbdc5ac721 # v2
+        with:
+          version: 26.0.0.821
+          cache: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nuwa-HarmonyOS-v${{ env.VER }}-unsigned
+          path: ${{ runner.temp }}
+
+      - name: Sign and verify release HAP
         env:
           P12_B64: ${{ secrets.HARMONY_P12_BASE64 }}
           CER_B64: ${{ secrets.HARMONY_CER_BASE64 }}
@@ -99,52 +167,19 @@ jobs:
           HARMONY_KEYSTORE_PASSWORD: ${{ secrets.HARMONY_KEYSTORE_PASSWORD }}
           HARMONY_KEY_ALIAS: ${{ secrets.HARMONY_KEY_ALIAS }}
           HARMONY_KEY_PASSWORD: ${{ secrets.HARMONY_KEY_PASSWORD }}
-        run: |
-          HAP_PATH=$(find harmony/entry/build -name "*.hap" | head -n 1)
-          if [ -z "${HAP_PATH}" ]; then
-            echo "No .hap file generated"
-            exit 1
-          fi
+        run: bash .github/scripts/sign-harmony-hap.sh
 
-          if [ -n "${P12_B64}" ] && [ -n "${CER_B64}" ] && [ -n "${P7B_B64}" ]; then
-            mkdir -p /tmp/harmony-signing
-            echo "${P12_B64}" | base64 -d > /tmp/harmony-signing/nuwa.p12
-            echo "${CER_B64}" | base64 -d > /tmp/harmony-signing/nuwa.cer
-            echo "${P7B_B64}" | base64 -d > /tmp/harmony-signing/nuwa.p7b
-
-            SIGN_TOOL=$(find "${HOS_SDK_HOME:-/}" /opt /home/runner -name "hap-sign-tool.jar" 2>/dev/null | head -n 1)
-            if [ -z "${SIGN_TOOL}" ]; then
-              echo "hap-sign-tool.jar not found"
-              exit 1
-            fi
-
-            java -jar "${SIGN_TOOL}" sign-app \
-              -mode localSign \
-              -signAlg SHA256withECDSA \
-              -keyAlias "${HARMONY_KEY_ALIAS}" \
-              -inFile "${HAP_PATH}" \
-              -outFile "Nuwa-v${{ steps.version.outputs.name }}-harmony-signed.hap" \
-              -keystoreFile /tmp/harmony-signing/nuwa.p12 \
-              -keystorePwd "${HARMONY_KEYSTORE_PASSWORD}" \
-              -keyPwd "${HARMONY_KEY_PASSWORD}" \
-              -appCertFile /tmp/harmony-signing/nuwa.cer \
-              -profileFile /tmp/harmony-signing/nuwa.p7b \
-              -signCode 1
-          else
-            cp "${HAP_PATH}" "Nuwa-v${{ steps.version.outputs.name }}-harmony-unsigned.hap"
-          fi
-
-      - name: Upload HAP Artifact
+      - name: Upload verified HAP
         uses: actions/upload-artifact@v4
         with:
-          name: Nuwa-HarmonyOS-v${{ steps.version.outputs.name }}
-          path: Nuwa-*-harmony-*.hap
+          name: Nuwa-HarmonyOS-v${{ env.VER }}
+          path: ${{ runner.temp }}/Nuwa-v${{ env.VER }}-harmony-signed.hap
           if-no-files-found: error
 
-      - name: Attach HAP to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+      - name: Attach verified HAP to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+          tag_name: ${{ needs.build-hap.outputs.tag }}
           generate_release_notes: ${{ inputs.release_tag == '' }}
-          files: Nuwa-*-harmony-*.hap
+          fail_on_unmatched_files: true
+          files: ${{ runner.temp }}/Nuwa-v${{ env.VER }}-harmony-signed.hap

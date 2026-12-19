@@ -1,3 +1,13 @@
+/**
+ * 模块职责：Web / 混合端根视图组件，统筹鉴权路由分发、桌面/移动侧边栏布局、触摸手势抽屉、全局快捷键/返回键拦截、ZIP 拖拽导入与后台守护任务。
+ * 调用链与依赖：由 `src/main.tsx` 挂载在 `ErrorBoundary` 内；下游驱动 `OnboardingScreen`、`Sider`/`MobileSider`、`SessionView`、`Welcome`、`SearchPanel`、`SettingsDialog`、`AppUpdateModal` 等视图及 `chat/store`、`backup`、`rankchordAccount`、`appUpdate` 等核心服务。
+ * 核心约束：
+ * - 未持有任何有效凭据（`!authenticated`）时仅渲染 `OnboardingScreen` 与 `Toast`，阻止会话主界面挂载；
+ * - Android 物理返回键通过 `window.__NUWA_HANDLE_BACK__` 按「顶层弹窗 -> 移动侧边栏抽屉 -> 搜索面板」优先级消费；
+ * - 移动端抽屉右滑展开/左滑收起手势须避让弹窗（`[role="dialog"]`）与内部横向可滚动容器（代码块/表格）；
+ * - 切换活跃会话（`activeId`）时必须同步关闭搜索面板、停止 TTS 朗读并收起移动端抽屉。
+ */
+import { isArchiveDrag } from '../services/chat/fileDrop.js'
 import clsx from 'clsx'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslate } from '../i18n/index.js'
@@ -41,6 +51,9 @@ import {
 import { MobileSider, Sider } from '../components/sider/Sider.js'
 import styles from './App.module.css'
 
+/**
+ * 应用顶层根组件：连接全局设置、会话仓库、移动端视觉视口适配与跨端生命周期副作用。
+ */
 export const App = () => {
   const t = useTranslate()
   const isMobile = useIsMobile()
@@ -233,8 +246,8 @@ export const App = () => {
 
   // 搜索结果面板只属于当前会话
   useEffect(closeSearchPanel, [activeId])
-  // 切换会话时停止朗读
-  useEffect(stopReadAloud, [activeId])
+  // 切换会话或退出登录（鉴权失效回落到登录页）时停止朗读，避免音频在登录页后台幽灵续播（FL-26）。
+  useEffect(stopReadAloud, [activeId, authenticated])
   // 移动端选中会话、切换布局后收起抽屉
   useEffect(closeMobileSider, [activeId, isMobile])
 
@@ -244,8 +257,12 @@ export const App = () => {
 
   useEffect(bindMigrationBridge, [])
   useEffect(() => {
+    if (ready && !importingHistory) {
+      void maybeAutoBackupToIcloud()
+    }
+  }, [ready, importingHistory])
+  useEffect(() => {
     const stopUpdateWatcher = startAppUpdateWatcher()
-    void maybeAutoBackupToIcloud()
     void syncRankChordOnActive()
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -263,8 +280,16 @@ export const App = () => {
     const isFileDrag = (event: DragEvent) =>
       Array.from(event.dataTransfer?.types ?? []).includes('Files')
 
+    const isZipFileDrag = (event: DragEvent) =>
+      isFileDrag(event) && isArchiveDrag(event.dataTransfer)
+
+    const resetDrag = () => {
+      dragDepth.current = 0
+      setZipDragging(false)
+    }
+
     const onDragEnter = (event: DragEvent) => {
-      if (!isFileDrag(event)) {
+      if (!isZipFileDrag(event)) {
         return
       }
       event.preventDefault()
@@ -279,7 +304,17 @@ export const App = () => {
     }
 
     const onDragLeave = (event: DragEvent) => {
-      if (!isFileDrag(event)) {
+      const leftViewport =
+        event.relatedTarget === null &&
+        (event.clientX <= 0 ||
+          event.clientY <= 0 ||
+          event.clientX >= window.innerWidth ||
+          event.clientY >= window.innerHeight)
+      if (leftViewport) {
+        resetDrag()
+        return
+      }
+      if (!isZipFileDrag(event)) {
         return
       }
       dragDepth.current = Math.max(0, dragDepth.current - 1)
@@ -289,11 +324,11 @@ export const App = () => {
     }
 
     const onDrop = (event: DragEvent) => {
-      if (!isFileDrag(event)) {
+      const fileDrag = isFileDrag(event)
+      resetDrag()
+      if (!fileDrag) {
         return
       }
-      dragDepth.current = 0
-      setZipDragging(false)
       const files = Array.from(event.dataTransfer?.files ?? [])
       const zip = files.find((file) => file.name.toLowerCase().endsWith('.zip'))
       if (zip) {
@@ -302,15 +337,35 @@ export const App = () => {
       }
     }
 
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && dragDepth.current > 0) {
+        resetDrag()
+      }
+    }
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        resetDrag()
+      }
+    }
+
     window.addEventListener('dragenter', onDragEnter)
     window.addEventListener('dragover', onDragOver)
     window.addEventListener('dragleave', onDragLeave)
     window.addEventListener('drop', onDrop)
+    window.addEventListener('dragend', resetDrag)
+    window.addEventListener('blur', resetDrag)
+    window.addEventListener('keydown', onKeyDown, true)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       window.removeEventListener('dragenter', onDragEnter)
       window.removeEventListener('dragover', onDragOver)
       window.removeEventListener('dragleave', onDragLeave)
       window.removeEventListener('drop', onDrop)
+      window.removeEventListener('dragend', resetDrag)
+      window.removeEventListener('blur', resetDrag)
+      window.removeEventListener('keydown', onKeyDown, true)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [])
 

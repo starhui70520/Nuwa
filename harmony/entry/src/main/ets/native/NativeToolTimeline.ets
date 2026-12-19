@@ -1,7 +1,17 @@
+/**
+ * 模块职责：将实时 Anthropic/DeepSeek SSE 内容块事件流或历史导出归档片段（`fragments`）投影为统一的思考与工具调用时间线视图模型（`NativeToolTimelineView`），并提供中断收敛与结构合法性校验。
+ * 调用链与依赖：上游由 `NativeChat` 流式回复处理器、`NativeShareImport`、`NativeChatBackup` 及历史存储反序列化校验器调用；下游依赖 `./NativeChatSources`（`safeNativeSourceUrl`）并供 `NativeToolTimelinePanel` 渲染。
+ * 核心约束：
+ * 1. 严格实施资源上限保护：单帧 SSE 事件 <= 4 MiB、单条时间线累计文本 <= 8 MiB、单个工具输入 JSON 增量 <= 24 KiB、内容块总数 <= 4096、单步查询词或结果 URL 数 <= 256。
+ * 2. 普通搜索（`search`/`image_search`）按同 `kind` 跨轮次归并到同一时间线步骤；深度搜索（`deep_search`/`deep_image_search`）仅与紧邻同类型搜索合并，以如实呈现“搜索 -> 打开网页 -> 页内查找 -> 再搜索”的交替轨迹。
+ * 3. `read_link` 步骤仅在进行中（`status === 'wip'`）暴露于时间线，一旦完成或经 `settleInterruptedNativeToolTimeline` 中断落盘即自动隐去；所有外部 URL 必须经 `safeNativeSourceUrl` 过滤。空 `input: {}` 与 `{ action:'search', queries:[] }` 都视为未完成输入，继续接收 `input_json_delta`；官方 `{ query }` 会折成搜索词。
+ */
 import { safeNativeSourceUrl } from './NativeChatSources';
 
+/** 工具调用步骤或子项的执行状态：进行中、已完成或失败。 */
 export type NativeToolStatus = 'wip' | 'done' | 'failed';
 
+/** 时间线“打开网页”或“阅读链接”步骤中的单个目标页面状态。 */
 export interface NativeTimelinePage {
   id: string;
   url: string;
@@ -9,12 +19,14 @@ export interface NativeTimelinePage {
   status: NativeToolStatus;
 }
 
+/** 时间线“页内查找”步骤中的单个匹配模式状态。 */
 export interface NativeTimelinePattern {
   id: string;
   pattern: string;
   status: NativeToolStatus;
 }
 
+/** 时间线单个可视步骤节点（涵盖 `thinking`、`text`、`search`、`open`、`find`、`read_link`）。 */
 export interface NativeToolTimelineStep {
   type: string;
   key: string;
@@ -30,6 +42,7 @@ export interface NativeToolTimelineStep {
   active?: boolean;
 }
 
+/** 投影完成的时间线完整视图：包含前置步骤序列、最终回答文本、最终回答在全文中的字符偏移及累计思考秒数。 */
 export interface NativeToolTimelineView {
   steps: NativeToolTimelineStep[];
   answer: string;
@@ -37,12 +50,14 @@ export interface NativeToolTimelineView {
   thinkingSeconds?: number;
 }
 
+/** 历史归档或分享导入片段中的单条搜索/链接结果原始结构。 */
 export interface NativeArchiveTimelineResult {
   url?: string | null;
   title?: string | null;
   signature?: string;
 }
 
+/** 历史归档或分享对话中的单个消息片段（`THINK`/`RESPONSE`/`TOOL_SEARCH`/`TOOL_OPEN`/`TOOL_FIND`/`READ_LINK`）原始结构。 */
 export interface NativeArchiveTimelineFragment {
   type: string;
   content?: string;
@@ -88,6 +103,7 @@ interface TimelineBlock {
 
 interface RawToolInput {
   action?: string;
+  query?: string;
   queries?: string[];
   url?: string;
   pattern?: string;
@@ -149,10 +165,12 @@ const MAX_INPUT_CHARS = 24_576;
 const MAX_BLOCKS = 4_096;
 const MAX_ITEMS = 256;
 
+/** 判断工具调用类型是否属于深度搜索（含深度搜图）。 */
 export function nativeDeepSearchKind(kind?: string): boolean {
   return kind === 'deep_search' || kind === 'deep_image_search';
 }
 
+/** 判断工具调用类型是否属于图像搜索（含深度搜图）。 */
 export function nativeImageSearchKind(kind?: string): boolean {
   return kind === 'image_search' || kind === 'deep_image_search';
 }
@@ -165,14 +183,33 @@ function nullableString(value?: string | null): boolean {
   return value == null || typeof value === 'string';
 }
 
+function collectedQueries(value?: RawToolInput): string[] {
+  const found: string[] = [];
+  if (typeof value?.query === 'string' && value.query.trim()) found.push(value.query.trim());
+  const queries = value?.queries;
+  if (Array.isArray(queries)) {
+    for (const query of queries) {
+      if (typeof query === 'string' && query.trim() && found.length < MAX_ITEMS) found.push(query.trim());
+    }
+  }
+  return found;
+}
+
+function placeholderToolInput(value?: RawToolInput): boolean {
+  if (!value || Array.isArray(value)) return true;
+  if (Object.keys(value).length === 0) return true;
+  return value.action === 'search' && collectedQueries(value).length === 0 && !value.url && !value.pattern;
+}
+
 function readInput(value?: RawToolInput): ToolInput | undefined {
-  if (value?.action === 'search' && Array.isArray(value.queries) &&
-    value.queries.every((query: string): boolean => typeof query === 'string')) {
+  const queries = collectedQueries(value);
+  if (queries.length > 0 && (value?.action === undefined || value.action === 'search' || typeof value?.query === 'string')) {
     return {
       action: 'search', url: '', pattern: '',
-      queries: value.queries.slice(0, MAX_ITEMS).map((query: string): string => query.slice(0, 1_600)),
+      queries: queries.map((query: string): string => query.slice(0, 1_600)),
     };
   }
+  if (value?.action === 'search') return undefined;
   if ((value?.action === 'open_page' || value?.action === 'read_link') && typeof value.url === 'string') {
     return { action: value.action, url: safeNativeSourceUrl(value.url), queries: [], pattern: '' };
   }
@@ -192,7 +229,7 @@ function readCall(block: RawBlock): ToolCall | undefined {
     return undefined;
   }
   const input = readInput(block.input);
-  if (!input && Object.keys(block.input).length !== 0) {
+  if (!input && !placeholderToolInput(block.input)) {
     return undefined;
   }
   return { id: id, kind: block.kind, input: input, pendingInput: '' };
@@ -257,7 +294,7 @@ function appendSearch(step: NativeToolTimelineStep, queries: string[], urls: str
   step.hasSuccessfulSearch = step.status === 'wip' ? succeeded : undefined;
 }
 
-/** Settle a persisted live projection after the stream is no longer available. */
+/** 在流连接已断开或重启恢复后，将残留的进行中（`wip`/`active`）时间线步骤收敛为终态并移除瞬态 `read_link` 步骤。 */
 export function settleInterruptedNativeToolTimeline(view: NativeToolTimelineView): void {
   view.steps = view.steps.filter((step: NativeToolTimelineStep): boolean => step.type !== 'read_link');
   for (const step of view.steps) {
@@ -280,6 +317,10 @@ export function settleInterruptedNativeToolTimeline(view: NativeToolTimelineView
   }
 }
 
+/**
+ * 实时 SSE 事件流工具与思考时间线累积状态机。
+ * 按 `content_block_start` / `content_block_delta` / `content_block_stop` / `message_stop` 增量组装块列表并随时生成不可变渲染快照。
+ */
 export class NativeToolTimeline {
   private readonly blocks: TimelineBlock[] = [];
   private readonly openBlocks = new Map<number, TimelineBlock>();
@@ -288,6 +329,7 @@ export class NativeToolTimeline {
   private completedAt?: number;
   private hasTimeline: boolean = false;
 
+  /** 消费单帧原始 SSE `data` JSON 字符串；若该帧改变了可观测的时间线状态则返回 `true`。 */
   apply(rawSseData: string, receivedAt: number = Date.now()): boolean {
     if (!rawSseData || rawSseData.length > MAX_FRAME_CHARS || this.completedAt !== undefined) {
       return false;
@@ -379,7 +421,9 @@ export class NativeToolTimeline {
       return !!text && this.hasTimeline;
     }
     const call = block.call;
-    if (!call || call.input || event.type !== 'input_json_delta' || typeof event.partial_json !== 'string' ||
+    const awaitingInput = !!call && (!call.input ||
+      (call.input.action === 'search' && call.input.queries.length === 0 && !call.input.url && !call.input.pattern));
+    if (!call || !awaitingInput || event.type !== 'input_json_delta' || typeof event.partial_json !== 'string' ||
       call.pendingInput.length + event.partial_json.length > MAX_INPUT_CHARS) {
       return false;
     }
@@ -399,6 +443,7 @@ export class NativeToolTimeline {
     return false;
   }
 
+  /** 将当前已累积的块与工具结果投影为供 UI 消费的时间线快照。 */
   snapshot(streaming: boolean = true, now: number = Date.now()): NativeToolTimelineView {
     return projectTimeline(this.blocks, this.results, streaming && this.completedAt === undefined,
       this.completedAt ?? now);
@@ -536,6 +581,7 @@ function appendArchiveTool(blocks: TimelineBlock[], results: Map<string, ToolRes
   }
 }
 
+/** 从历史归档或分享导入的静态片段数组重建已完成状态的工具与思考时间线视图。 */
 export function buildArchivedNativeTimeline(fragments: NativeArchiveTimelineFragment[], messageId: string = 'reply',
   refused: boolean = false): NativeToolTimelineView {
   const blocks: TimelineBlock[] = [];
@@ -644,6 +690,7 @@ function validTimelineStep(step: NativeToolTimelineStep, answerOffset: number): 
   }
 }
 
+/** 校验反序列化后的 `NativeToolTimelineView` 是否满足所有字段类型、偏移连续性、URL 安全白名单与容量边界约束。 */
 export function isValidNativeToolTimeline(value?: NativeToolTimelineView): boolean {
   if (!value || typeof value.answer !== 'string' || !Number.isSafeInteger(value.answerOffset) ||
     value.answerOffset < 0 || value.answerOffset + value.answer.length > MAX_TEXT_CHARS ||

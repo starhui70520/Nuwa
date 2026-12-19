@@ -24,10 +24,18 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * OEM device detection and speech engine ranking for Xiaomi HyperOS/MIUI,
- * OPPO/OnePlus/Realme ColorOS, vivo/iQOO OriginOS, Honor/Huawei, Meizu Flyme, and Google.
+ * 模块职责：Android 国产与主流 OEM 厂商（小米 HyperOS/MIUI、OPPO/一加/真我 ColorOS、vivo/iQOO OriginOS、
+ * 荣耀/华为 MagicOS、魅族 Flyme、三星 OneUI、原生 Google）识别及 ASR/TTS 语音引擎优先级评分与选优工具类。
+ * 调用链与依赖：上游由 {@link DeepSeekMigrationPlugin}（ASR 候选容灾切换、TTS 引擎初始化、语音引擎信息展示）、
+ * {@link FlymeLyricsMediaHelper}（Flyme 状态栏歌词检测）与 {@link InAppBrowserHelper}（OEM 浏览器选择）调用；
+ * 下游依赖 PackageManager、SpeechRecognizer、TextToSpeech 及只读系统属性反射。
+ * 核心约束：
+ * 1. 所有方法均为无状态静态纯查询/构建逻辑，反射读取 SystemProperties 失败时安全回退为空字符串；
+ * 2. ASR 候选列表末尾追加 null 代表系统默认识别器兜底（除非 __default__ 已被列入会话黑名单），确保第三方/精简 ROM 可降级；
+ * 3. 针对国产 ROM 放宽静音截断阈值（2400ms），避免用户说话停顿被厂商引擎过早切断。
  */
 final class OemSpeechHelper {
+    /** 设备厂商分类枚举，用于匹配本机原生语音服务与定制浏览器。 */
     enum Brand {
         XIAOMI,
         OPPO,
@@ -38,6 +46,7 @@ final class OemSpeechHelper {
         OTHER,
     }
 
+    /** 带评分权重的候选包装结构，用于对 ASR 组件或 TTS 引擎包名按得分降序排列。 */
     private static final class ScoredCandidate<T> {
         final T item;
         final int score;
@@ -50,6 +59,7 @@ final class OemSpeechHelper {
 
     private OemSpeechHelper() {}
 
+    /** 根据 Build.MANUFACTURER / BRAND 及 Flyme 特征检测当前设备所属 OEM 品牌。 */
     static Brand detectBrand() {
         String id = ((Build.MANUFACTURER != null ? Build.MANUFACTURER : "")
             + " "
@@ -75,12 +85,14 @@ final class OemSpeechHelper {
         return Brand.OTHER;
     }
 
+    /** 检测当前系统是否为小米澎湃 OS（HyperOS）。 */
     static boolean isHyperOs() {
         String name = getSystemProperty("ro.mi.os.version.name");
         String code = getSystemProperty("ro.mi.os.version.code");
         return !name.isEmpty() || !code.isEmpty();
     }
 
+    /** 检测当前系统是否为魅族 Flyme 系统。 */
     static boolean isFlyme() {
         String display = Build.DISPLAY != null ? Build.DISPLAY.toLowerCase(Locale.ROOT) : "";
         if (display.contains("flyme")) {
@@ -94,6 +106,7 @@ final class OemSpeechHelper {
             || !getSystemProperty("ro.meizu.product.model").isEmpty();
     }
 
+    /** 返回面向 UI 展示的系统 ROM 名称标签（如 HyperOS、ColorOS、Flyme 等）。 */
     static String getOsLabel() {
         if (isHyperOs()) {
             return "HyperOS";
@@ -119,6 +132,7 @@ final class OemSpeechHelper {
         }
     }
 
+    /** 将语音引擎包名映射为中文可读名称，未命中内置字典时回退读取系统应用名或原包名。 */
     static String describeEnginePackage(Context context, String pkg) {
         if (pkg == null || pkg.isEmpty()) {
             return "";
@@ -166,6 +180,7 @@ final class OemSpeechHelper {
         return pkg;
     }
 
+    /** 按设备品牌亲和度与中英文语种偏好计算指定语音包名的优先级分数。 */
     static int scorePackageForBrand(String pkg, Brand brand, boolean preferChinese) {
         if (pkg == null || pkg.isEmpty()) {
             return 0;
@@ -204,6 +219,10 @@ final class OemSpeechHelper {
         return 100;
     }
 
+    /**
+     * 查询并按评分降序返回当前设备可用的语音识别（RecognitionService）组件列表，
+     * 自动过滤本次会话已触发私有权限或连接异常的黑名单组件。
+     */
     static List<ComponentName> getRankedAsrCandidates(Context context, String locale, Set<String> blacklistedKeys) {
         boolean preferChinese = locale == null || !locale.toLowerCase(Locale.ROOT).startsWith("en");
         Brand brand = detectBrand();
@@ -249,6 +268,7 @@ final class OemSpeechHelper {
         return result;
     }
 
+    /** 查询并按品牌及系统应用权重降序返回可用 TTS 引擎包名列表（末尾以 null 表示默认引擎兜底）。 */
     static List<String> getRankedTtsEngines(Context context, String locale) {
         boolean preferChinese = locale == null || !locale.toLowerCase(Locale.ROOT).startsWith("en");
         Brand brand = detectBrand();
@@ -285,6 +305,7 @@ final class OemSpeechHelper {
         return result;
     }
 
+    /** 构建带语种偏好、部分结果回调及 OEM 抗截断静音超时的 RecognizerIntent。 */
     static Intent buildRecognizerIntent(Context context, String locale, Brand brand) {
         Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
@@ -308,6 +329,7 @@ final class OemSpeechHelper {
         return intent;
     }
 
+    /** 在已初始化的 TextToSpeech 实例上按语种、离线可用性、音质延迟及男女声偏好（stella/tide）挑选最佳发音人。 */
     static void selectBestVoice(TextToSpeech tts, Locale targetLocale, String tonePreference) {
         if (tts == null || targetLocale == null) {
             return;
@@ -380,6 +402,7 @@ final class OemSpeechHelper {
         }
     }
 
+    /** 通过反射安全读取 Android 系统只读属性（android.os.SystemProperties），受限时返回空串。 */
     @SuppressLint("PrivateApi")
     private static String getSystemProperty(String key) {
         try {

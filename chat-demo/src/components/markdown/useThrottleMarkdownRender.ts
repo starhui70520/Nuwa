@@ -1,3 +1,15 @@
+/**
+ * @file useThrottleMarkdownRender.ts
+ * @description 基于真实渲染耗时的自适应 Markdown 流式节流钩子（模块职责：动态测量每次 React 提交耗时，按设备性能档位成倍推迟下一次 AST 重解析窗口，防止超长回复流式渲染占满主线程）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`Markdown.tsx`（传入流式增长的 `content` 与 `loading` 开关）。
+ * - 下游依赖：`isLowPerfDevice`（`app/devicePerf.js` 低性能设备探测）与 `performance.now()` 高精度时钟。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 动态退避算法：每次 `output` 提交进 `useEffect` 后计算 `elapsed = now - startRef.current`，下次更新最早允许在 `elapsed * rate`（常规设备 2 倍，低端设备 3 倍且至少 64ms，封顶 `MAX_WAIT = 2000ms`）之后执行。
+ * - 终态零延迟：一旦流式结束（`enable === false`），绕过内部定时状态直接同步返回完整 `content`，确保最后一帧正文立即落盘呈现。
+ */
 import { useEffect, useRef, useState } from 'react'
 import { isLowPerfDevice } from '../../app/devicePerf.js'
 

@@ -3,7 +3,7 @@ package com.rankchord.nuwa.nativeapp.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteOpenHelper
+import androidx.core.database.sqlite.transaction
 import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCallStatus
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
@@ -17,29 +17,33 @@ import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.StudioPackagePayload
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
-import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.KnowledgeRetrieval
+import com.rankchord.nuwa.nativeapp.service.StudioImportPlan
+import com.rankchord.nuwa.nativeapp.service.MemorySlotPolicy
 import org.json.JSONArray
-import kotlin.math.ln
-import kotlin.math.max
 
 /**
- * Physically isolated SQLite + FTS4 lightweight local Knowledge Base & Character Studio database (`nuwa_knowledge.db`).
- *
- * Guarantees:
- * - 0% impact on legacy `nuwa_chat.db` schema or normal chat performance.
- * - Zero heavy local embedding model (0 MB APK bloat, <1 MB RAM, 4GB low-RAM safe).
- * - 3-tier <2ms hybrid retrieval pipeline:
- *     1. Zone-1 Pinned Core (Always-active Worldbook rules + Pinned Character Memories -> ~100% Prefix Cache hit)
- *     2. Deterministic Lorebook Rule Matcher + 1-hop Associative Expansion
- *     3. SQLite FTS4 Contentless Inverted Index (`knowledge_fts`) + IDF-weighted BM25 ranking
- * - Strict Information Fog (`LoreVisibilityScope`): Character Dialogue API calls never leak `DIRECTOR_ONLY`
- *   plot twists or another character's private secrets.
+ * 模块职责：创作工坊独立 SQLite WAL 数据库（`nuwa_knowledge.db`），持久化存储角色卡（`characters`）、
+ * 角色长期记忆（`character_memories`）、创作项目（`creation_groups`）、世界书词条（`worldbook_entries`）、
+ * 会话角色绑定（`session_creation_bindings`）、子角色调用轨迹（`message_character_calls`）及本地 FTS4 知识倒排索引（`knowledge_fts`）。
+ * 调用链与依赖：继承 [DurableDatabase] 防静默删库；由 [HistoryStorage] 持有单例，配合 `KnowledgeRetrieval`、
+ * `MemorySlotPolicy`、`StudioImportPlan` 与 [SearchTokenizer] 提供工坊 CRUD、乐观并发校验与毫秒级三层本地知识召回。
+ * 核心约束：
+ * 1. 数据库升级（[onUpgrade]）严格遵循“建缺失表 -> `PRAGMA table_info` 补缺失列 -> 建索引”三步序，杜绝旧库缺列时建索引崩溃。
+ * 2. 实体正文、记忆槽位归一化替换与 FTS4 派生索引更新共享同一外层事务，但 FTS4 派生写入包裹在 `runCatching` 中以确保索引异常绝不回滚用户核心创作数据。
+ * 3. AI 提炼记忆提交（[applyExtractedMemories]）与手动编辑（[saveMemoryEdit] / [saveLoreEdit]）均执行快照基线比对，发生并发变更时抛出冲突异常拒绝盲写覆盖。
+ */
+
+/** 创作工坊实体乐观并发编辑冲突异常。 */
+internal class StudioEditConflict : IllegalStateException("记录已被修改，请核对最新内容")
+
+/**
+ * 创作工坊核心知识库与本地 FTS4 检索引擎存储层。
  */
 class KnowledgeDatabase(
     context: Context,
     dbName: String = DB_NAME,
-) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION) {
-
+) : DurableDatabase(context, dbName, DB_VERSION) {
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         runCatching { db.enableWriteAheadLogging() }
@@ -49,6 +53,13 @@ class KnowledgeDatabase(
             db.rawQuery("PRAGMA temp_store = MEMORY", null).close()
             db.rawQuery("PRAGMA cache_size = -2000", null).close()
         }
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (db.isReadOnly) return
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_project_links ON session_creation_bindings(group_id, session_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_character_links ON session_creation_bindings(character_id, mode, session_id)")
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -145,14 +156,85 @@ class KnowledgeDatabase(
         }
     }
 
+    /**
+     * 空闲期有界 FTS4 墓碑回收：当 `knowledge_fts_docs` 中 `active = 0` 墓碑行数超过 `active = 1` 活跃行数且高于 [minDeadDocs]（默认 2,000）时，
+     * 在单事务内从当前有效角色记忆与启用世界书词条原地重建 `knowledge_fts` 倒排索引。
+     */
+    fun compactTombstonesIfNeeded(minDeadDocs: Long = 2_000L): Boolean {
+        val (dead, live) = runCatching {
+            readableDatabase.rawQuery(
+                "SELECT COALESCE(SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END), 0), " +
+                    "COALESCE(SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END), 0) FROM knowledge_fts_docs",
+                null,
+            ).use { c ->
+                if (c.moveToFirst()) c.getLong(0) to c.getLong(1) else 0L to 0L
+            }
+        }.getOrDefault(0L to 0L)
+        if (dead <= minDeadDocs || dead <= live) return false
+        return runCatching {
+            val db = writableDatabase
+            db.transaction(exclusive = false) {
+                db.execSQL("DELETE FROM knowledge_fts_docs")
+                db.execSQL("DROP TABLE IF EXISTS knowledge_fts")
+                db.execSQL(
+                    """
+                    CREATE VIRTUAL TABLE knowledge_fts USING fts4(
+                        tokens,
+                        content="",
+                        tokenize=simple,
+                        order=desc
+                    )
+                    """.trimIndent()
+                )
+                val memories = ArrayList<Triple<String, String, String>>()
+                db.rawQuery(
+                    "SELECT id, character_id, content, keywords_json, category, slot_key FROM character_memories",
+                    null,
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0) ?: continue
+                        val cid = c.getString(1) ?: continue
+                        val content = c.getString(2).orEmpty()
+                        val kws = decodeStringList(c.getString(3))
+                        val cat = c.getString(4)?.takeIf { it.isNotBlank() } ?: CharacterMemoryEntry.DEFAULT_CATEGORY
+                        val slot = c.getString(5).orEmpty().trim()
+                        memories.add(Triple(id, cid, "$cat $slot ${kws.joinToString(" ")}\n$content"))
+                    }
+                }
+                for ((id, cid, text) in memories) {
+                    indexEntityInTx(db, KIND_MEMORY, id, cid, text)
+                }
+                val lores = ArrayList<Triple<String, String, String>>()
+                db.rawQuery(
+                    "SELECT id, group_id, title, category, content, keywords_json FROM worldbook_entries WHERE enabled = 1",
+                    null,
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0) ?: continue
+                        val gid = c.getString(1) ?: continue
+                        val title = c.getString(2).orEmpty()
+                        val cat = c.getString(3).orEmpty()
+                        val content = c.getString(4).orEmpty()
+                        val kws = decodeStringList(c.getString(5))
+                        lores.add(Triple(id, gid, "$title $cat ${kws.joinToString(" ")}\n$content"))
+                    }
+                }
+                for ((id, gid, text) in lores) {
+                    indexEntityInTx(db, KIND_LORE, id, gid, text)
+                }
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     // MARK: - Characters & Character Memories CRUD
 
-    fun loadAllCharacters(): List<CharacterCard> {
-        val db = readableDatabase
+    private fun readMemories(db: SQLiteDatabase, characterId: String? = null): Map<String, List<CharacterMemoryEntry>> {
         val memoriesByChar = HashMap<String, MutableList<CharacterMemoryEntry>>()
+        val filter = if (characterId == null) "" else " WHERE character_id = ?"
         db.rawQuery(
-            "SELECT id, character_id, content, keywords_json, category, slot_key, is_pinned, source_session_id, created_at, updated_at FROM character_memories ORDER BY is_pinned DESC, updated_at DESC",
-            null,
+            "SELECT id, character_id, content, keywords_json, category, slot_key, is_pinned, source_session_id, created_at, updated_at FROM character_memories$filter ORDER BY is_pinned DESC, updated_at DESC",
+            characterId?.let { arrayOf(it) },
         ).use { c ->
             while (c.moveToNext()) {
                 val cid = c.getString(1) ?: continue
@@ -173,6 +255,27 @@ class KnowledgeDatabase(
             }
         }
 
+        return memoriesByChar
+    }
+
+    /** Group replies retain the portrait displayed at the time of the call. */
+    internal fun referencedAvatars(): Set<String> = readableDatabase.rawQuery(
+        "SELECT avatar_uri FROM characters WHERE avatar_uri IS NOT NULL " +
+            "UNION SELECT avatar_uri FROM message_character_calls WHERE avatar_uri IS NOT NULL",
+        null,
+    ).use { rows ->
+        buildSet {
+            while (rows.moveToNext()) {
+                val value = rows.getString(0)
+                android.net.Uri.parse(value).lastPathSegment?.let { add(it) }
+            }
+        }
+    }
+
+    /** 全量读取角色卡列表及其按置顶与更新时间倒序归组的长期记忆。 */
+    fun loadAllCharacters(): List<CharacterCard> {
+        val db = readableDatabase
+        val memoriesByChar = readMemories(db)
         val out = mutableListOf<CharacterCard>()
         db.rawQuery(
             "SELECT id, name, aliases_json, avatar_preset, avatar_uri, personality, persona, opening_greeting, created_at, updated_at FROM characters ORDER BY updated_at DESC",
@@ -200,10 +303,19 @@ class KnowledgeDatabase(
         return out
     }
 
-    fun upsertCharacter(card: CharacterCard) {
+    /** Nested operations run on the same thread and commit only with the outer transaction. */
+    internal fun <T> writeTransaction(block: KnowledgeDatabase.() -> T): T {
+        return writableDatabase.transaction(exclusive = false) {
+            this@KnowledgeDatabase.block()
+        }
+    }
+
+    /**
+     * 新增或更新角色卡；当 `preserveExistingMemories = true` 且角色已存在时仅更新人设资料列，防止表单旧快照回滚并发提炼的新记忆。
+     */
+    fun upsertCharacter(card: CharacterCard, preserveExistingMemories: Boolean = false) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             val cv = ContentValues().apply {
                 put("id", card.id)
                 put("name", card.name.trim())
@@ -216,7 +328,11 @@ class KnowledgeDatabase(
                 put("created_at", card.createdAt)
                 put("updated_at", card.updatedAt)
             }
-            db.insertWithOnConflict("characters", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            // A profile edit must not replay an old memory list over the current database.
+            if (preserveExistingMemories && db.update("characters", cv, "id = ?", arrayOf(card.id)) == 1) {
+                return@transaction
+            }
+            check(db.insertWithOnConflict("characters", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
 
             val existingMemIds = HashSet<String>()
             db.rawQuery("SELECT id FROM character_memories WHERE character_id = ?", arrayOf(card.id)).use { c ->
@@ -227,38 +343,89 @@ class KnowledgeDatabase(
                 db.delete("character_memories", "id = ?", arrayOf(removedId))
                 deactivateEntityInTx(db, KIND_MEMORY, removedId)
             }
-            for (mem in card.memories) {
+            for (mem in MemorySlotPolicy.forSnapshot(card.memories)) {
                 upsertMemoryInTx(db, mem.copy(characterId = card.id))
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        }
+    }
+
+    /** 在同一事务内校验角色快照与槽位策略无并发漂移后，批量写入大模型自动提炼的角色记忆。 */
+    fun applyExtractedMemories(snapshot: CharacterCard, changes: List<CharacterMemoryEntry>) {
+        if (changes.isEmpty()) return
+        val db = writableDatabase
+        db.transaction(exclusive = false) {
+            val current = readMemories(db, snapshot.id)[snapshot.id].orEmpty()
+            check(MemorySlotPolicy.canApplyExtractedMemories(snapshot, current, changes)) {
+                "角色记忆已变化，请重新提炼"
+            }
+            val updated = db.update("characters", ContentValues().apply { put("updated_at", System.currentTimeMillis()) },
+                "id = ? AND updated_at = ?", arrayOf(snapshot.id, snapshot.updatedAt.toString()))
+            check(updated == 1) { "角色已变化，请重新提炼" }
+            for (mem in changes) upsertMemoryInTx(db, mem)
+        }
+    }
+
+    /** Compare the exact draft base before slot normalization can replace another memory. */
+    internal fun saveMemoryEdit(memory: CharacterMemoryEntry, original: CharacterMemoryEntry?) = writeTransaction {
+        val current = readMemories(writableDatabase, memory.characterId)[memory.characterId]
+            ?.firstOrNull { it.id == memory.id }
+        if (current != original || original?.let { it.characterId != memory.characterId || it.id != memory.id } == true) {
+            throw StudioEditConflict()
+        }
+        // 带实时状态槽位的记忆由专属 activeStateMemories 通道注入；置顶会被召回层排除并按 .take(8) 淘汰，故禁止置顶（FL-36）。
+        val pinned = memory.isPinned && MemorySlotPolicy.pinAllowed(memory.slotKey)
+        if (current != null && pinned != current.isPinned &&
+            memory.copy(isPinned = current.isPinned, updatedAt = current.updatedAt) == current
+        ) {
+            // Pinning has no effect on slot replacement or full-text indexing.
+            val db = writableDatabase
+            val cv = ContentValues().apply {
+                put("is_pinned", if (pinned) 1 else 0)
+                put("updated_at", memory.updatedAt)
+            }
+            check(db.update("character_memories", cv, "id = ? AND character_id = ?",
+                arrayOf(memory.id, memory.characterId)) == 1)
+            check(db.update("characters", ContentValues().apply { put("updated_at", memory.updatedAt) },
+                "id = ?", arrayOf(memory.characterId)) == 1)
+        } else {
+            upsertCharacterMemory(if (pinned == memory.isPinned) memory else memory.copy(isPinned = false))
         }
     }
 
     fun upsertCharacterMemory(memory: CharacterMemoryEntry) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             upsertMemoryInTx(db, memory)
-            db.execSQL("UPDATE characters SET updated_at = ? WHERE id = ?", arrayOf<Any>(System.currentTimeMillis(), memory.characterId))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            check(db.update("characters", ContentValues().apply { put("updated_at", System.currentTimeMillis()) },
+                "id = ?", arrayOf(memory.characterId)) == 1) { "角色已不存在" }
         }
     }
 
     private fun upsertMemoryInTx(db: SQLiteDatabase, mem: CharacterMemoryEntry) {
+        val foreign = db.rawQuery("SELECT 1 FROM character_memories WHERE id = ? AND character_id != ?",
+            arrayOf(mem.id, mem.characterId)).use { it.moveToFirst() }
+        check(!foreign) { "记忆归属不一致" }
         val cleanCat = mem.category.trim().ifEmpty { CharacterMemoryEntry.DEFAULT_CATEGORY }
-        val cleanSlot = mem.slotKey.trim()
-        // Physical unique slot overwrite: if this mutable state carries a slotKey, purge any stale row sharing the same slot!
+        val cleanSlot = MemorySlotPolicy.normalize(mem.slotKey)
+        // Legacy aliases share one active slot. Keep their old text as an ordinary
+        // memory when collapsing aliases. Exact slot replacement retains its old semantics.
         if (cleanSlot.isNotEmpty()) {
             val staleIds = mutableListOf<String>()
+            val aliases = mutableListOf<String>()
             db.rawQuery(
-                "SELECT id FROM character_memories WHERE character_id = ? AND slot_key = ? AND id != ?",
-                arrayOf(mem.characterId, cleanSlot, mem.id),
+                "SELECT id, slot_key FROM character_memories WHERE character_id = ? AND slot_key != '' AND id != ?",
+                arrayOf(mem.characterId, mem.id),
             ).use { c ->
-                while (c.moveToNext()) c.getString(0)?.let { staleIds.add(it) }
+                while (c.moveToNext()) {
+                    val previousKey = c.getString(1)
+                    if (!MemorySlotPolicy.matches(previousKey, cleanSlot)) continue
+                    if (previousKey == mem.slotKey.trim() && previousKey == cleanSlot) staleIds.add(c.getString(0))
+                    else aliases.add(c.getString(0))
+                }
+            }
+            for (id in aliases) {
+                check(db.update("character_memories", ContentValues().apply { put("slot_key", "") },
+                    "id = ? AND character_id = ?", arrayOf(id, mem.characterId)) == 1)
             }
             for (oldId in staleIds) {
                 db.delete("character_memories", "id = ?", arrayOf(oldId))
@@ -272,12 +439,13 @@ class KnowledgeDatabase(
             put("keywords_json", encodeStringList(mem.keywords))
             put("category", cleanCat)
             put("slot_key", cleanSlot)
-            put("is_pinned", if (mem.isPinned) 1 else 0)
+            // 实时状态槽位永不以常驻置顶姿态落库，避免与置顶记忆召回通道冲突（FL-36）。
+            put("is_pinned", if (mem.isPinned && cleanSlot.isEmpty()) 1 else 0)
             put("source_session_id", mem.sourceSessionId)
             put("created_at", mem.createdAt)
             put("updated_at", mem.updatedAt)
         }
-        db.insertWithOnConflict("character_memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(db.insertWithOnConflict("character_memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
         indexEntityInTx(
             db = db,
             docKind = KIND_MEMORY,
@@ -287,33 +455,34 @@ class KnowledgeDatabase(
         )
     }
 
-    fun deleteCharacterMemory(memoryId: String) {
+    fun deleteCharacterMemory(memoryId: String, characterId: String) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
-            db.delete("character_memories", "id = ?", arrayOf(memoryId))
+        db.transaction(exclusive = false) {
+            check(db.delete("character_memories", "id = ? AND character_id = ?", arrayOf(memoryId, characterId)) == 1) {
+                "记忆已移除或角色不符"
+            }
             deactivateEntityInTx(db, KIND_MEMORY, memoryId)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
+    /** 删除角色卡，并在同一事务中停用其全部记忆 FTS 文档、移除专属私聊绑定及收敛所属项目阵容列表。 */
     fun deleteCharacter(characterId: String) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             db.rawQuery("SELECT id FROM character_memories WHERE character_id = ?", arrayOf(characterId)).use { c ->
                 while (c.moveToNext()) {
                     c.getString(0)?.let { deactivateEntityInTx(db, KIND_MEMORY, it) }
                 }
             }
             db.delete("character_memories", "character_id = ?", arrayOf(characterId))
-            db.delete("session_creation_bindings", "character_id = ?", arrayOf(characterId))
+            db.delete("session_creation_bindings", "character_id = ? AND mode = ?",
+                arrayOf(characterId, SessionRoleMode.CHARACTER_CHAT.key))
+            for (group in loadAllCreationGroups()) {
+                if (characterId in group.characterIds) {
+                    upsertCreationGroup(group.afterCardRemoval(setOf(characterId)).copy(updatedAt = System.currentTimeMillis()))
+                }
+            }
             db.delete("characters", "id = ?", arrayOf(characterId))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
@@ -350,13 +519,12 @@ class KnowledgeDatabase(
             put("created_at", group.createdAt)
             put("updated_at", group.updatedAt)
         }
-        writableDatabase.insertWithOnConflict("creation_groups", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(writableDatabase.insertWithOnConflict("creation_groups", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
     fun deleteCreationGroup(groupId: String) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
             db.rawQuery("SELECT id FROM worldbook_entries WHERE group_id = ?", arrayOf(groupId)).use { c ->
                 while (c.moveToNext()) {
                     c.getString(0)?.let { deactivateEntityInTx(db, KIND_LORE, it) }
@@ -365,17 +533,17 @@ class KnowledgeDatabase(
             db.delete("worldbook_entries", "group_id = ?", arrayOf(groupId))
             db.delete("session_creation_bindings", "group_id = ?", arrayOf(groupId))
             db.delete("creation_groups", "id = ?", arrayOf(groupId))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
-    fun loadAllWorldbookEntriesByGroup(): Map<String, List<WorldbookEntry>> {
+    fun loadAllWorldbookEntriesByGroup(): Map<String, List<WorldbookEntry>> = readLore(null)
+
+    private fun readLore(entryId: String?): Map<String, List<WorldbookEntry>> {
         val map = LinkedHashMap<String, MutableList<WorldbookEntry>>()
+        val filter = if (entryId == null) "" else " WHERE id = ?"
         readableDatabase.rawQuery(
-            "SELECT id, group_id, title, category, content, keywords_json, activation_mode, visibility_scope, allowed_character_ids_json, priority, enabled, created_at, updated_at FROM worldbook_entries ORDER BY priority DESC, updated_at DESC",
-            null,
+            "SELECT id, group_id, title, category, content, keywords_json, activation_mode, visibility_scope, allowed_character_ids_json, priority, enabled, created_at, updated_at FROM worldbook_entries$filter ORDER BY priority DESC, updated_at DESC",
+            entryId?.let { arrayOf(it) },
         ).use { c ->
             while (c.moveToNext()) {
                 val gid = c.getString(1) ?: continue
@@ -401,19 +569,30 @@ class KnowledgeDatabase(
         return map
     }
 
+    internal fun saveLoreEdit(entry: WorldbookEntry, original: WorldbookEntry?) = writeTransaction {
+        val current = readLore(entry.id).values.firstOrNull()?.firstOrNull()
+        if (current != original || (current != null && current.groupId != entry.groupId)) throw StudioEditConflict()
+        upsertWorldbookEntry(entry)
+    }
+
     fun upsertWorldbookEntry(entry: WorldbookEntry) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
+            val changed = db.update(
+                "creation_groups", ContentValues().apply { put("updated_at", System.currentTimeMillis()) },
+                "id = ?", arrayOf(entry.groupId),
+            )
+            check(changed == 1) { "项目已不存在" }
             upsertWorldbookInTx(db, entry)
-            db.execSQL("UPDATE creation_groups SET updated_at = ? WHERE id = ?", arrayOf<Any>(System.currentTimeMillis(), entry.groupId))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
     private fun upsertWorldbookInTx(db: SQLiteDatabase, entry: WorldbookEntry) {
+        val foreign = db.rawQuery(
+            "SELECT 1 FROM worldbook_entries WHERE id = ? AND group_id != ?",
+            arrayOf(entry.id, entry.groupId),
+        ).use { it.moveToFirst() }
+        check(!foreign) { "词条归属不一致" }
         val cv = ContentValues().apply {
             put("id", entry.id)
             put("group_id", entry.groupId)
@@ -429,7 +608,7 @@ class KnowledgeDatabase(
             put("created_at", entry.createdAt)
             put("updated_at", entry.updatedAt)
         }
-        db.insertWithOnConflict("worldbook_entries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(db.insertWithOnConflict("worldbook_entries", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
         if (entry.enabled) {
             indexEntityInTx(
                 db = db,
@@ -443,25 +622,30 @@ class KnowledgeDatabase(
         }
     }
 
-    fun deleteWorldbookEntry(entryId: String) {
+    fun deleteWorldbookEntry(entryId: String, groupId: String) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
-            db.delete("worldbook_entries", "id = ?", arrayOf(entryId))
+        db.transaction(exclusive = false) {
+            check(db.delete("worldbook_entries", "id = ? AND group_id = ?", arrayOf(entryId, groupId)) == 1) {
+                "词条已移除或项目不符"
+            }
             deactivateEntityInTx(db, KIND_LORE, entryId)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
     // MARK: - Session Bindings & Character Invocation Records
 
-    fun loadAllSessionBindings(): Map<String, SessionCreationBinding> {
+    fun loadAllSessionBindings(): Map<String, SessionCreationBinding> = queryBindings(null)
+
+    internal fun loadSessionBindings(ids: Collection<String>): Map<String, SessionCreationBinding> = buildMap {
+        for (slice in ids.asSequence().chunked(400)) putAll(queryBindings(slice))
+    }
+
+    private fun queryBindings(ids: List<String>?): Map<String, SessionCreationBinding> {
         val out = HashMap<String, SessionCreationBinding>()
+        val filter = if (ids == null) "" else " WHERE session_id IN (${ids.joinToString(",") { "?" }})"
         readableDatabase.rawQuery(
-            "SELECT session_id, mode, group_id, character_id, created_at FROM session_creation_bindings",
-            null,
+            "SELECT session_id, mode, group_id, character_id, created_at FROM session_creation_bindings$filter",
+            ids?.toTypedArray(),
         ).use { c ->
             while (c.moveToNext()) {
                 val sid = c.getString(0) ?: continue
@@ -485,21 +669,36 @@ class KnowledgeDatabase(
             put("character_id", binding.characterId)
             put("created_at", binding.createdAt)
         }
-        writableDatabase.insertWithOnConflict("session_creation_bindings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(writableDatabase.insertWithOnConflict("session_creation_bindings", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
+
+    /** Read on the session writer. Both scans seek their own index. The journal deduplicates overlaps. */
+    internal fun historyIdPages(characterId: String? = null): Sequence<List<String>> {
+        val db = readableDatabase
+        val bindings = "SELECT session_id FROM session_creation_bindings WHERE session_id IS NOT NULL"
+        if (characterId != null) return db.cleanupPages(
+            "$bindings AND character_id=? AND mode=?", "session_id",
+            listOf(characterId, SessionRoleMode.CHARACTER_CHAT.key),
+        )
+        return db.cleanupPages(bindings, "session_id") + db.cleanupPages(
+            "SELECT DISTINCT session_id FROM message_character_calls WHERE session_id IS NOT NULL", "session_id",
+        )
+    }
+
+    /** Compatibility helpers for callers explicitly requesting a small inventory. */
+    internal fun characterChatIds(characterId: String): Set<String> = historyIdPages(characterId).flatten().toSet()
+    fun historySessionIds(): Set<String> = historyIdPages().flatten().toSet()
 
     fun deleteSessionBindings(sessionIds: Collection<String>) {
         if (sessionIds.isEmpty()) return
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
-            for (sid in sessionIds) {
-                db.delete("session_creation_bindings", "session_id = ?", arrayOf(sid))
-                db.delete("message_character_calls", "session_id = ?", arrayOf(sid))
+        db.transaction(exclusive = false) {
+            for (batch in sessionIds.asSequence().chunked(400)) {
+                val where = "session_id IN (" + batch.joinToString(",") { "?" } + ")"
+                val args = batch.toTypedArray()
+                db.delete("session_creation_bindings", where, args)
+                db.delete("message_character_calls", where, args)
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
@@ -555,230 +754,33 @@ class KnowledgeDatabase(
             put("seq_order", record.seqOrder)
             put("created_at", record.createdAt)
         }
-        writableDatabase.insertWithOnConflict("message_character_calls", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(writableDatabase.insertWithOnConflict("message_character_calls", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
     // MARK: - 3-Tier Lightweight Local Knowledge Engine (<2ms, FTS4 + Lorebook + Information Fog)
 
-    /**
-     * Retrieves structured Worldbook & Character Memory context for either:
-     * - **Character perspective** (`forCharacter != null`): strictly filters out `DIRECTOR_ONLY` secrets and
-     *   other characters' private lore (`Information Fog`), plus retrieves the character's own memories!
-     * - **Director Main Session perspective** (`forCharacter == null`): sees all enabled Worldbook entries
-     *   (including `DIRECTOR_ONLY` plot twists) so the Main Session Agent can decide what background slice to pass!
-     */
+    /** 执行三层本地知识检索（常驻设定 + 关键词触发 + FTS4 候选召回 + 信息迷雾过滤），控制在 [maxTokenBudget] 预算内。 */
     fun retrieveKnowledge(
         queryText: String,
         recentContextText: String = "",
         groupEntries: List<WorldbookEntry> = emptyList(),
         forCharacter: CharacterCard? = null,
         maxTokenBudget: Int = 2_800,
-    ): KnowledgeRetrievalResult {
-        val combinedScanLower = "$queryText\n$recentContextText".lowercase()
-        val enabledEntries = groupEntries.filter { it.enabled }
+    ): KnowledgeRetrievalResult = KnowledgeRetrieval.retrieveKnowledge(
+        queryText, recentContextText, groupEntries, forCharacter, maxTokenBudget, ::queryFtsCandidates,
+    )
 
-        val blockedSecrets = mutableListOf<String>()
-        val allowedLore = if (forCharacter != null) {
-            enabledEntries.filter { entry ->
-                val allowed = entry.isVisibleToCharacter(forCharacter.id)
-                if (!allowed && matchesLoreTriggers(entry, combinedScanLower)) {
-                    blockedSecrets.add(entry.title)
-                }
-                allowed
-            }
-        } else {
-            enabledEntries
-        }
-
-        // Tier 1: Pinned Core (Always-active Worldbook rules + Pinned Character Memories)
-        var usedTokens = 0
-        val pinnedLore = mutableListOf<WorldbookEntry>()
-        for (entry in allowedLore.filter { it.activationMode == LoreActivationMode.ALWAYS }.sortedByDescending { it.priority }) {
-            val tok = ContextCompaction.estimateTextTokens("${entry.title}\n${entry.content}")
-            if (usedTokens + tok <= maxTokenBudget) {
-                pinnedLore.add(entry)
-                usedTokens += tok
-            }
-        }
-
-        val pinnedMemories = mutableListOf<CharacterMemoryEntry>()
-        val activeStateMemories = mutableListOf<CharacterMemoryEntry>()
-        if (forCharacter != null) {
-            for (mem in forCharacter.memories.filter { it.isPinned && it.slotKey.isBlank() }) {
-                val tok = ContextCompaction.estimateTextTokens(mem.content)
-                if (usedTokens + tok <= maxTokenBudget) {
-                    pinnedMemories.add(mem)
-                    usedTokens += tok
-                }
-            }
-            // Active unique-slot mutable states (latest safehouse, cipher, stance, disguise...) injected cleanly as mutable live state
-            for (mem in forCharacter.memories.filter { it.slotKey.isNotBlank() }.sortedByDescending { it.updatedAt }.take(8)) {
-                val tok = ContextCompaction.estimateTextTokens("${mem.slotKey} ${mem.content}")
-                if (usedTokens + tok <= maxTokenBudget) {
-                    activeStateMemories.add(mem)
-                    usedTokens += tok
-                }
-            }
-        }
-
-        val usedLoreIds = pinnedLore.map { it.id }.toHashSet()
-        val usedMemIds = (pinnedMemories.map { it.id } + activeStateMemories.map { it.id }).toHashSet()
-
-        // Tier 2: Deterministic Lorebook Trigger Matcher + 1-hop Associative Expansion
-        val triggeredLore = mutableListOf<WorldbookEntry>()
-        val keywordCandidates = allowedLore
-            .filter { it.id !in usedLoreIds && it.activationMode == LoreActivationMode.KEYWORD }
-            .sortedByDescending { it.priority }
-
-        for (entry in keywordCandidates) {
-            if (usedTokens >= maxTokenBudget - 32) break
-            if (matchesLoreTriggers(entry, combinedScanLower)) {
-                val tok = ContextCompaction.estimateTextTokens("${entry.title}\n${entry.content}")
-                if (usedTokens + tok <= maxTokenBudget) {
-                    triggeredLore.add(entry)
-                    usedLoreIds.add(entry.id)
-                    usedTokens += tok
-                }
-            }
-        }
-        // 1-hop associative expansion: if triggered entry mentions another entry's keyword/title
-        if (triggeredLore.isNotEmpty() && usedTokens < maxTokenBudget - 32) {
-            val firstHopLower = triggeredLore.joinToString("\n") { it.content }.lowercase()
-            for (entry in keywordCandidates) {
-                if (usedTokens >= maxTokenBudget - 32) break
-                if (entry.id in usedLoreIds) continue
-                if (matchesLoreTriggers(entry, firstHopLower)) {
-                    val tok = ContextCompaction.estimateTextTokens("${entry.title}\n${entry.content}")
-                    if (usedTokens + tok <= maxTokenBudget) {
-                        triggeredLore.add(entry)
-                        usedLoreIds.add(entry.id)
-                        usedTokens += tok
-                    }
-                }
-            }
-        }
-
-        // Tier 3: SQLite FTS4 Inverted Index + IDF Hybrid Retrieval (catches implicit recall without exact trigger word)
-        val ftsRecalledLore = mutableListOf<WorldbookEntry>()
-        val recalledMemories = mutableListOf<CharacterMemoryEntry>()
-        val queryTerms = extractKnowledgeTerms(queryText)
-
-        if (queryTerms.isNotEmpty() && usedTokens < maxTokenBudget) {
-            val remainingLore = allowedLore.filter {
-                it.id !in usedLoreIds &&
-                    (it.activationMode == LoreActivationMode.KEYWORD || (forCharacter == null && it.activationMode == LoreActivationMode.MANUAL_ONLY))
-            }
-            val unpinnedMems = forCharacter?.memories?.filter { it.id !in usedMemIds }.orEmpty()
-            val ftsCandidateIds = if (remainingLore.isNotEmpty() || unpinnedMems.isNotEmpty()) {
-                queryFtsCandidates(
-                    rawQueryText = queryText,
-                    groupId = if (remainingLore.isNotEmpty()) groupEntries.firstOrNull()?.groupId else null,
-                    characterId = if (unpinnedMems.isNotEmpty()) forCharacter?.id else null,
-                )
-            } else {
-                emptySet<String>() to emptySet()
-            }
-
-            // Rank remaining lore entries via IDF + FTS4 boost
-            if (remainingLore.isNotEmpty()) {
-                val rankedLore = scoreDocumentsByIdf(
-                    docs = remainingLore,
-                    terms = queryTerms,
-                    ftsBoostIds = ftsCandidateIds.first,
-                    textOf = { "${it.title} ${it.keywords.joinToString(" ")}\n${it.content}" },
-                    keywordsOf = { it.keywords + it.title },
-                    idOf = { it.id },
-                )
-                for ((entry, _) in rankedLore.take(3)) {
-                    val tok = ContextCompaction.estimateTextTokens("${entry.title}\n${entry.content}")
-                    if (usedTokens + tok <= maxTokenBudget) {
-                        ftsRecalledLore.add(entry)
-                        usedLoreIds.add(entry.id)
-                        usedTokens += tok
-                    }
-                }
-            }
-
-            // Rank character's non-pinned memories via keyword match + FTS4 + IDF
-            if (forCharacter != null && unpinnedMems.isNotEmpty()) {
-                // Direct keyword trigger first
-                for (mem in unpinnedMems) {
-                    if (mem.keywords.any { kw -> val c = kw.trim().lowercase(); c.length >= 2 && combinedScanLower.contains(c) }) {
-                        val tok = ContextCompaction.estimateTextTokens(mem.content)
-                        if (usedTokens + tok <= maxTokenBudget) {
-                            recalledMemories.add(mem)
-                            usedMemIds.add(mem.id)
-                            usedTokens += tok
-                        }
-                    }
-                }
-                val leftForIdf = unpinnedMems.filter { it.id !in usedMemIds }
-                if (leftForIdf.isNotEmpty()) {
-                    val rankedMems = scoreDocumentsByIdf(
-                        docs = leftForIdf,
-                        terms = queryTerms,
-                        ftsBoostIds = ftsCandidateIds.second,
-                        textOf = { "${it.keywords.joinToString(" ")}\n${it.content}" },
-                        keywordsOf = { it.keywords },
-                        idOf = { it.id },
-                    )
-                    for ((mem, _) in rankedMems.take(4)) {
-                        val tok = ContextCompaction.estimateTextTokens(mem.content)
-                        if (usedTokens + tok <= maxTokenBudget) {
-                            recalledMemories.add(mem)
-                            usedMemIds.add(mem.id)
-                            usedTokens += tok
-                        }
-                    }
-                }
-            }
-        }
-
-        return KnowledgeRetrievalResult(
-            pinnedLore = pinnedLore,
-            triggeredLore = triggeredLore,
-            ftsRecalledLore = ftsRecalledLore,
-            pinnedMemories = pinnedMemories,
-            activeStateMemories = activeStateMemories,
-            recalledMemories = recalledMemories,
-            blockedSecretTitles = blockedSecrets.distinct(),
-        )
-    }
-
-    private fun matchesLoreTriggers(entry: WorldbookEntry, scanLower: String): Boolean {
-        val rawTitle = entry.title
-        val titleClean = if (rawTitle.indexOfAny(TITLE_BRACKET_CHARS) >= 0) {
-            TITLE_STRIP_REGEX.replace(rawTitle, " ").trim().lowercase()
-        } else {
-            rawTitle.trim().lowercase()
-        }
-        if (titleClean.length in 2..16 && !titleClean.contains(' ') && scanLower.contains(titleClean)) {
-            return true
-        }
-        val kws = entry.keywords
-        for (i in kws.indices) {
-            val clean = kws[i].trim().lowercase()
-            if (clean.length >= 2 && scanLower.contains(clean)) {
-                return true
-            }
-        }
-        return false
-    }
-
-    /**
-     * Queries `knowledge_fts` using an OR expression over normalized bigrams/words to pre-select candidate IDs in <1ms.
-     * Returns `(loreIds, memoryIds)`.
-     */
-    private fun queryFtsCandidates(
+    /** 按项目与角色拥有者独立配额（各自最多 96 条候选）查询 `knowledge_fts` 倒排索引，防止大项目挤占角色个人记忆召回名额。 */
+    internal fun queryFtsCandidates(
         rawQueryText: String,
-        groupId: String?,
+        groupIds: Set<String>,
         characterId: String?,
     ): Pair<Set<String>, Set<String>> {
-        if (groupId == null && characterId == null) return emptySet<String>() to emptySet()
+        if (groupIds.isEmpty() && characterId == null) return emptySet<String>() to emptySet()
         val ftsTokens = LinkedHashSet<String>()
         val tokStr = SearchTokenizer.tokenizeForIndex(if (rawQueryText.length > 300) rawQueryText.take(300) else rawQueryText)
         for (piece in tokStr.split(' ')) {
-            if (piece.length >= 2 && piece !in STOP_WORDS && ftsTokens.size < 12) {
+            if (piece.length >= 2 && piece !in KnowledgeRetrieval.STOP_WORDS && ftsTokens.size < 12) {
                 ftsTokens.add(piece)
             }
         }
@@ -786,172 +788,41 @@ class KnowledgeDatabase(
         val matchExpr = ftsTokens.joinToString(" OR ")
         val loreHits = HashSet<String>()
         val memHits = HashSet<String>()
-        runCatching {
-            readableDatabase.rawQuery(
-                """
-                SELECT d.doc_kind, d.entity_id, d.owner_id
-                FROM knowledge_fts f
-                JOIN knowledge_fts_docs d ON d.doc_id = f.docid
-                WHERE f.tokens MATCH ? AND d.active = 1
-                LIMIT 96
-                """.trimIndent(),
-                arrayOf(matchExpr),
-            ).use { c ->
-                while (c.moveToNext()) {
-                    val kind = c.getString(0)
-                    val eid = c.getString(1) ?: continue
-                    val oid = c.getString(2)
-                    if (kind == KIND_LORE && oid == groupId) loreHits.add(eid)
-                    else if (kind == KIND_MEMORY && oid == characterId) memHits.add(eid)
+        // Independent budgets. A busy project or an unrelated character never consumes
+        // the candidates of another owner, including when the same card spans projects.
+        fun queryOwner(kind: String, ownerId: String, hits: MutableSet<String>) {
+            try {
+                readableDatabase.rawQuery(
+                    """
+                    SELECT d.entity_id
+                    FROM knowledge_fts f JOIN knowledge_fts_docs d ON d.doc_id = f.docid
+                    WHERE f.tokens MATCH ? AND d.active = 1 AND d.doc_kind = ? AND d.owner_id = ?
+                    ORDER BY d.doc_id DESC LIMIT 96
+                    """.trimIndent(),
+                    arrayOf(matchExpr, kind, ownerId),
+                ).use { cursor ->
+                    while (cursor.moveToNext()) cursor.getString(0)?.let(hits::add)
                 }
+            } catch (_: android.database.sqlite.SQLiteException) {
+                // The text ranker remains authoritative if FTS is rebuilding or unavailable.
             }
         }
+        for (id in groupIds) queryOwner(KIND_LORE, id, loreHits)
+        if (characterId != null) queryOwner(KIND_MEMORY, characterId, memHits)
         return loreHits to memHits
     }
 
-    private fun <T> scoreDocumentsByIdf(
-        docs: List<T>,
-        terms: List<String>,
-        ftsBoostIds: Set<String>,
-        textOf: (T) -> String,
-        keywordsOf: (T) -> List<String>,
-        idOf: (T) -> String,
-    ): List<Pair<T, Double>> {
-        if (docs.isEmpty() || terms.isEmpty()) return emptyList()
-        val totalN = docs.size
-        // When FTS4 inverted index already narrowed a large corpus (>24 docs), score ONLY FTS candidates
-        // so latency stays O(|candidates|) (~1-3ms) instead of scanning every worldbook/memory linearly!
-        val pool = if (totalN > 24 && ftsBoostIds.isNotEmpty()) {
-            val narrowed = docs.filter { idOf(it) in ftsBoostIds }
-            if (narrowed.isNotEmpty()) narrowed else docs
-        } else {
-            docs
-        }
-        val m = pool.size
-        val lowerTexts = Array(m) { idx -> textOf(pool[idx]).lowercase() }
-        val scores = DoubleArray(m)
-        val hitDocIndices = IntArray(m)
-        var anyHit = false
-
-        // Single-pass DF + TF-IDF accumulation (scans each (doc, term) pair at most ONCE!)
-        for (term in terms) {
-            var df = 0
-            for (idx in 0 until m) {
-                if (lowerTexts[idx].contains(term)) {
-                    hitDocIndices[df++] = idx
-                }
-            }
-            if (df > 0) {
-                anyHit = true
-                val idf = ln((totalN + 1.5) / (df + 0.5)) + 0.6
-                val lenMul = if (term.length >= 3) 1.6 else 1.0
-                val weight = idf * lenMul
-                for (h in 0 until df) {
-                    val idx = hitDocIndices[h]
-                    val kws = keywordsOf(pool[idx])
-                    var kwHit = false
-                    for (k in kws.indices) {
-                        if (kws[k].lowercase().contains(term)) {
-                            kwHit = true
-                            break
-                        }
-                    }
-                    scores[idx] += if (kwHit) weight * 1.65 else weight
-                }
-            }
-        }
-        if (!anyHit) return emptyList()
-
-        val minScore = if (totalN <= 6) 1.3 else 1.75
-        val scored = mutableListOf<Pair<T, Double>>()
-        for (idx in 0 until m) {
-            var s = scores[idx]
-            if (s <= 0.0) continue
-            val doc = pool[idx]
-            if (idOf(doc) in ftsBoostIds) {
-                s *= 1.2
-            }
-            if (s >= minScore) {
-                scored.add(doc to s)
-            }
-        }
-        return scored.sortedByDescending { it.second }
-    }
-
-    private fun extractKnowledgeTerms(rawQuery: String): List<String> {
-        val sample = if (rawQuery.length > 600) rawQuery.take(360) + "\n" + rawQuery.takeLast(240) else rawQuery
-        val out = LinkedHashSet<String>()
-        for (m in QUOTED_REGEX.findAll(sample)) {
-            val inner = m.groupValues[1].trim().lowercase()
-            if (inner.length in 2..16 && inner !in STOP_WORDS) out.add(inner)
-        }
-        for (m in ASCII_REGEX.findAll(sample)) {
-            if (out.size >= 36) break
-            out.add(m.value.lowercase())
-        }
-        for (m in CJK_REGEX.findAll(sample)) {
-            if (out.size >= 36) break
-            val run = m.value
-            for (len in 3 downTo 2) {
-                if (run.length < len) continue
-                for (i in 0..(run.length - len)) {
-                    if (out.size >= 36) break
-                    val sub = run.substring(i, i + len)
-                    if (sub !in STOP_WORDS) out.add(sub)
-                }
-            }
-        }
-        return out.toList()
-    }
-
+    /** 在单一事务内构建去重重映射计划并原子导入 `.nuwa.json` 工坊包（角色卡、项目组与世界书词条）。 */
     fun importStudioPackage(payload: StudioPackagePayload, overrideGroupId: String? = null) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
-            for (card in payload.characters) {
-                val cv = ContentValues().apply {
-                    put("id", card.id)
-                    put("name", card.name.trim())
-                    put("aliases_json", encodeStringList(card.aliases))
-                    put("avatar_preset", card.avatarPreset.key)
-                    put("avatar_uri", card.avatarUri)
-                    put("personality", card.personality.trim())
-                    put("persona", card.persona.trim())
-                    put("opening_greeting", card.openingGreeting.trim())
-                    put("created_at", card.createdAt)
-                    put("updated_at", card.updatedAt)
-                }
-                db.insertWithOnConflict("characters", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                for (mem in card.memories) {
-                    upsertMemoryInTx(db, mem.copy(characterId = card.id))
-                }
-            }
-            val allGroups = buildList {
-                payload.group?.let { add(it) }
-                for (g in payload.groups) {
-                    if (none { it.id == g.id }) add(g)
-                }
-            }
-            for (grp in allGroups) {
-                val finalGroup = if (overrideGroupId != null && allGroups.size == 1) grp.copy(id = overrideGroupId) else grp
-                val gcv = ContentValues().apply {
-                    put("id", finalGroup.id)
-                    put("name", finalGroup.name.trim())
-                    put("description", finalGroup.description.trim())
-                    put("character_ids_json", encodeStringList(finalGroup.characterIds.distinct()))
-                    put("created_at", finalGroup.createdAt)
-                    put("updated_at", finalGroup.updatedAt)
-                }
-                db.insertWithOnConflict("creation_groups", null, gcv, SQLiteDatabase.CONFLICT_REPLACE)
-            }
-            val singleTargetGid = if (allGroups.size <= 1) (overrideGroupId ?: allGroups.firstOrNull()?.id) else null
-            for (entry in payload.worldbook) {
-                val finalEntry = if (singleTargetGid != null) entry.copy(groupId = singleTargetGid) else entry
-                upsertWorldbookInTx(db, finalEntry)
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        db.transaction(exclusive = false) {
+            val plan = StudioImportPlan.build(
+                payload, overrideGroupId ?: payload.targetGroupId, loadAllCharacters(),
+                loadAllCreationGroups(), loadAllWorldbookEntriesByGroup().values.flatten(),
+            )
+            for (card in plan.characters) upsertCharacter(card)
+            for (group in plan.groups) upsertCreationGroup(group)
+            for (entry in plan.entries) upsertWorldbookInTx(db, entry)
         }
     }
 
@@ -1098,18 +969,6 @@ class KnowledgeDatabase(
             return sqls
         }
 
-        private val TITLE_BRACKET_CHARS = charArrayOf('【', '】', '[', ']', '《', '》', '(', ')', '（', '）')
-        private val TITLE_STRIP_REGEX = Regex("""[【】\[\]《》()（）]""")
-        private val QUOTED_REGEX = Regex("""[「『“"]([^「『“"」』”]{2,16})[」』”"]""")
-        private val ASCII_REGEX = Regex("""[A-Za-z0-9][A-Za-z0-9._-]{1,}""")
-        private val CJK_REGEX = Regex("""[\u4e00-\u9fff]{2,}""")
-
-        private val STOP_WORDS = setOf(
-            "什么", "怎么", "为什么", "不是", "没有", "可以", "这个", "那个", "一个", "我们", "你们", "他们", "她们",
-            "自己", "知道", "觉得", "现在", "时候", "因为", "所以", "但是", "如果", "就是", "还是", "已经", "一下",
-            "一点", "这样", "那样", "这里", "那里", "其实", "应该", "需要", "可能", "一定", "非常", "然后", "继续",
-        )
-
         fun encodeStringList(list: List<String>): String {
             val arr = JSONArray()
             list.map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { arr.put(it) }
@@ -1120,7 +979,7 @@ class KnowledgeDatabase(
             if (json.isNullOrBlank()) return emptyList()
             return runCatching {
                 val arr = JSONArray(json)
-                List(arr.length()) { arr.optString(it, "").trim() }.filter { it.isNotEmpty() }
+                List(arr.length()) { arr.optNullableString(it)?.trim().orEmpty() }.filter { it.isNotEmpty() }
             }.getOrDefault(emptyList())
         }
     }

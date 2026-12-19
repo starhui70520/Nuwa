@@ -1,3 +1,15 @@
+/**
+ * @file MermaidDiagram.tsx
+ * @description Mermaid 流程图/时序图流式增量渲染组件（模块职责：跟随当前亮暗主题异步编译 Mermaid 源码为 SVG 图像，并在流式生成期间通过前缀回退保持图形连续展示）。
+ *
+ * 调用链与组件层级：
+ * - 上游调用方：`CodeBlock.tsx`（当围栏代码块语言标识为 `mermaid` 且处于「图表」视图时挂载）。
+ * - 下游依赖：`renderMermaid`（`services/markdown/mermaid.js`）、`useTheme` 主题钩子与 `useTranslate`。
+ *
+ * 核心交互与无障碍/渲染状态约束：
+ * - 流式合并与前缀降级：流式阶段通过 `latestCodeRef` + 100ms 定时轮询合并高频 token，避免每次 props 变更重启 `useEffect`；若末行半截语法导致编译失败，自动裁掉未完成末行尝试渲染前置完整行，仅在流式彻底结束（`loading === false`）且仍失败时才展示错误状态（`role="status"`）。
+ * - 安全沙箱隔离：编译产出的 SVG 编码为 `data:image/svg+xml;charset=utf-8,...` 并通过 `<img src=...>` 承载，利用浏览器对 `<img>` 内嵌 SVG 的脚本执行禁令彻底隔绝 SVG XSS 风险。
+ */
 import { useTranslate } from '../../i18n/index.js'
 import { memo, useEffect, useRef, useState } from 'react'
 import { useTheme } from '../../app/theme.js'
@@ -88,5 +100,12 @@ export const MermaidDiagram = memo(function MermaidDiagram({
     )
   }
 
-  return <div className="md-mermaid-diagram" dangerouslySetInnerHTML={{ __html: result.svg }} />
+  return (
+    <div className="md-mermaid-diagram">
+      <img
+        alt={t('mermaidDiagram')}
+        src={'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(result.svg)}
+      />
+    </div>
+  )
 })

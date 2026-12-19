@@ -1,21 +1,31 @@
 import Foundation
 
+/// 模块职责：实现与 Web 端 `billing.ts` 及 Android 端 `ReplyBilling.kt` 1:1 对齐的单轮回复人民币（CNY）额度估算、峰谷时段判定与 1M 上下文占用比例计算。
+/// 调用链与依赖：上游由 `ChatTimeline`、`ReplyBillingSheetView` 及流式回复完成结算流程调用；依赖 `SettingsStore`、`MessageTokenUsage`、`ChatMessage` 与 `LockedState`。
+/// 核心约束：
+/// 1. 计费时段基准：严格固定按北京时间（UTC+8）计算，周一至周五（法定节假日除外，含调休补班日）09:00-12:00 与 14:00-18:00 为高峰原价（`.peak`），其余时段及周末/节假日享受 5 折优惠价（`.offPeak`）。
+/// 2. 输入 Token 拆分不变量：`usage.inputTokens` 表示总输入（命中缓存 + 未命中缓存），计算 `cacheMissTokens` 时必须用 `max(inputTokens, cacheHitTokens) - cacheHitTokens` 防止服务端字段异常导致负数。
+
+/// DeepSeek 官方计费峰谷时段枚举。
 enum BillingPeriod: Equatable {
     case peak
     case offPeak
 }
 
+/// 模型计费档位：`.pro`（模型名含 `"pro"`）与 `.flash`（默认轻量档）。
 enum BillingTier: Equatable {
     case flash
     case pro
 }
 
+/// 每百万（1M）Token 的人民币单价三元组（缓存命中输入、缓存未命中输入、模型输出）。
 struct TierPriceRates: Equatable {
     let cacheHit: Double
     let cacheMiss: Double
     let output: Double
 }
 
+/// 单条助手回复的完整费用明细与 1M 上下文窗口占用估算结果。
 struct ReplyBillingEstimate: Identifiable, Equatable {
     let tier: BillingTier
     let period: BillingPeriod
@@ -44,6 +54,8 @@ struct ReplyBillingEstimate: Identifiable, Equatable {
 /// Off-peak rates are 50% of peak rates.
 enum ReplyBilling {
     static let sourceRankAI = "rankai"
+    static let sourceRankAIFree = "rankai-free"
+    static let sourceRankAIBilled = "rankai-billed"
     static let sourceDeepSeek = "deepseek"
 
     private static let contextWindowTokens = 1_000_000
@@ -59,22 +71,17 @@ enum ReplyBilling {
         .pro: TierPriceRates(cacheHit: 0.15, cacheMiss: 4.5, output: 13.5),
     ]
 
-    private static let resolverLock = NSLock()
-    private static var calendarResolver: ((String) -> String?)?
+    private typealias CalendarResolver = @Sendable (String) -> String?
+    private static let calendarResolver = LockedState<CalendarResolver?> { nil }
 
     /// Optional resolver for China statutory holidays / adjusted workdays:
     /// return `"holiday"` (all-day off-peak), `"workday"` (follow weekday peak hours), or `nil` (default Mon–Fri rule).
-    static func setChinaCalendarResolver(_ resolver: ((String) -> String?)?) {
-        resolverLock.lock()
-        calendarResolver = resolver
-        resolverLock.unlock()
+    static func setChinaCalendarResolver(_ resolver: (@Sendable (String) -> String?)?) {
+        calendarResolver.withLock { $0 = resolver }
     }
 
-    private static func currentCalendarResolver() -> ((String) -> String?)? {
-        resolverLock.lock()
-        let copy = calendarResolver
-        resolverLock.unlock()
-        return copy
+    private static func currentCalendarResolver() -> CalendarResolver? {
+        calendarResolver.withLock { $0 }
     }
 
     /// Beijing time (UTC+8):
@@ -105,29 +112,36 @@ enum ReplyBilling {
         return isPeakHour ? .peak : .offPeak
     }
 
+    /// 根据模型名称识别计费档位（不区分大小写包含 `"pro"` 归为 `.pro`，其余归为 `.flash`）。
     static func resolveBillingTier(model: String?) -> BillingTier {
         let normalized = (model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return normalized.contains("pro") ? .pro : .flash
     }
 
     /// Whether current settings route through a DeepSeek-priced channel
-    /// (DeepSeek Account / DeepSeek official API / RankAI Free).
+    /// (DeepSeek Account / DeepSeek official API / RankAI).
     @MainActor
     static func isBillingSupportedSettings(_ settings: SettingsStore) -> Bool {
         if settings.isUsingDeepSeekAccount || settings.isUsingRankAIFree {
             return true
         }
-        if settings.apiProtocol == .gemini {
+        guard settings.authMode == .apiKey, settings.effectiveProtocol != .gemini else {
             return false
         }
-        let baseUrl = settings.apiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return baseUrl.isEmpty || baseUrl.contains("deepseek.com")
+        let baseUrl = settings.effectiveBaseUrl
+        return AIClient.isDeepSeekHost(baseUrl) || AIClient.isRankAIHost(baseUrl)
     }
 
+    /// 解析当前发送消息应写入的计费来源标签（`"rankai"` / `"rankai-billed"` / `"deepseek"` / 不支持计费返回 `nil`）。
     @MainActor
     static func resolveBillingSource(_ settings: SettingsStore) -> String? {
         if settings.isUsingRankAIFree {
-            return sourceRankAI
+            return settings.rcDailyQuotaMode == "strict_billing" ? sourceRankAIBilled : sourceRankAI
+        }
+        if settings.authMode == .apiKey,
+           settings.effectiveProtocol != .gemini,
+           AIClient.isRankAIHost(settings.effectiveBaseUrl) {
+            return sourceRankAIBilled
         }
         if isBillingSupportedSettings(settings) {
             return sourceDeepSeek
@@ -163,6 +177,7 @@ enum ReplyBilling {
         return (formatted.isEmpty || formatted == "-0") ? "0" : formatted
     }
 
+    /// 将整型非负 Token 数格式化为带千分位逗号的十进制文本。
     static func formatTokenCount(_ tokens: Int) -> String {
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -172,6 +187,7 @@ enum ReplyBilling {
         return formatter.string(from: NSNumber(value: max(0, tokens))) ?? "\(max(0, tokens))"
     }
 
+    /// 根据单轮 Token 用量、模型名、消息创建时间与是否免费通道计算完整的人民币费用拆分与 1M 上下文百分比。
     static func calculateReplyBilling(
         usage: MessageTokenUsage,
         model: String?,
@@ -216,14 +232,13 @@ enum ReplyBilling {
         )
     }
 
+    /// 为历史或当前助手消息生成费用估算模型；严格依据消息生成时持久化的 `message.billingSource` 判定，绝不根据当前设置追溯计费历史第三方回复。
     @MainActor
     static func estimateForMessage(_ message: ChatMessage, settings: SettingsStore) -> ReplyBillingEstimate? {
-        guard let usage = message.usage else { return nil }
-        let supported = message.billingSource == sourceRankAI
-            || message.billingSource == sourceDeepSeek
-            || isBillingSupportedSettings(settings)
+        guard let usage = message.usage, let source = message.billingSource else { return nil }
+        let isFree = source == sourceRankAI || source == sourceRankAIFree
+        let supported = isFree || source == sourceRankAIBilled || source == sourceDeepSeek
         guard supported else { return nil }
-        let isFree = message.billingSource == sourceRankAI
         let resolvedModel = message.model ?? settings.effectiveModel(thinkingEnabled: message.thinkingEnabled)
         return calculateReplyBilling(
             usage: usage,

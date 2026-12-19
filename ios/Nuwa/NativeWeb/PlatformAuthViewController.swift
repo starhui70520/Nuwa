@@ -1,3 +1,7 @@
+/// 模块职责：实现 DeepSeek 开放平台（`platform.deepseek.com`）PKCE（S256）OAuth 授权登录控制器，负责握手初始化（`auth_init`）、加载非持久化授权网页、拦截本地环回回调（`http://127.0.0.1:<port>/oauth/callback`）、用授权码换取 API 令牌（`auth_exchange`）及取消时通知服务端作废会话（`auth_cancel`）。
+/// 调用链与依赖：由 `DeepSeekAuthSheet` 挂载展示，依赖 `AuthPresentation` 协调视图就绪与 UA 清洗时序、依赖 `AppLogStore` 记录限流/错误诊断，并通过 `onResult` 将获取到的 API Token 与脱敏账号标签回传给设置层写入钥匙串。
+/// 核心约束与不变量：`WKWebView` 必须使用 `.nonPersistent()` 临时站点数据存储以隔离每次授权会话；回调拦截必须严格校验唯一 `state` 与 `code` 查询参数以及随机高端口环回地址以防 CSRF；关闭交由宿主 SwiftUI Sheet 统一驱动，`finish` 严禁在内部自行调用 `UIViewController.dismiss` 以避免过渡动画冲突导致回调丢失。
+
 import CryptoKit
 import UIKit
 import WebKit
@@ -22,9 +26,11 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
     private var exchanging = false
     private var completed = false
     private var didReportResult = false
+    private var presentation = AuthPresentation()
     private var didSendCancel = false
     private var authTask: Task<Void, Never>?
 
+    /// 解析系统当前首选语言并映射为开放平台接口要求的 `zh_CN` 或 `en_US` 协议语言标识。
     private static func wireLocale() -> String {
         let lang: String
         if #available(iOS 16.0, *) {
@@ -35,6 +41,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         return lang.lowercased().hasPrefix("zh") ? "zh_CN" : "en_US"
     }
 
+    /// 构造与 DeepSeek 开放平台 Web 客户端一致的请求头集合（版本、语言与本地时区偏移）。
     private static func clientHeaders() -> [String: String] {
         [
             "x-client-bundle-id": "",
@@ -46,6 +53,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         ]
     }
 
+    /// 使用系统密码学安全随机源（`SecRandomCopyBytes`）生成指定字节数的无填充 Base64URL 随机串（用于 PKCE `verifier` 与 `state`）。
     private static func randomBase64Url(_ byteCount: Int) -> String {
         var bytes = [UInt8](repeating: 0, count: byteCount)
         _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
@@ -55,6 +63,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
             .replacingOccurrences(of: "=", with: "")
     }
 
+    /// 计算输入字符串的 SHA-256 摘要并编码为无填充 Base64URL 字符串（PKCE S256 `code_challenge`）。
     private static func sha256Base64Url(_ input: String) -> String {
         let digest = SHA256.hash(data: Data(input.utf8))
         return Data(digest).base64EncodedString()
@@ -63,6 +72,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
             .replacingOccurrences(of: "=", with: "")
     }
 
+    /// 读取或首次生成持久化的匿名设备 UUID，用于 `auth_exchange` 绑定设备标识。
     private static func deviceId() -> String {
         if let existing = UserDefaults.standard.string(forKey: deviceIdKey), !existing.isEmpty {
             return existing
@@ -167,6 +177,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         headerWrap.addSubview(divider)
 
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.backgroundColor = bgSurface
         wv.navigationDelegate = self
@@ -230,8 +241,13 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
                     wv.customUserAgent = cleaned
                 }
             }
-            self.startPkceInit()
+            if self.presentation.ready(prepared: true) { self.startPkceInit() }
         }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if !completed, presentation.ready(appeared: true) { startPkceInit() }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -245,6 +261,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         finish(token: nil, label: nil)
     }
 
+    /// 生成全新 PKCE 密钥对与随机本地环回端口，调用 `auth_init` 获取授权页地址（校验前缀必须为 `https://platform.deepseek.com/dsh/authorize`）并在 WebView 中加载。
     private func startPkceInit() {
         let verifier = Self.randomBase64Url(32)
         let state = Self.randomBase64Url(32)
@@ -293,22 +310,64 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         }
     }
 
+    /// 判断目标 URL 是否匹配本次授权会话的环回 `redirectUri`。
+    static func matchesRedirectURI(_ url: URL, redirectUri: String?) -> Bool {
+        guard let redirect = redirectUri.flatMap(URL.init(string:)) else { return false }
+        return url.scheme?.lowercased() == redirect.scheme?.lowercased()
+            && url.host?.lowercased() == redirect.host?.lowercased()
+            && url.port == redirect.port
+            && url.path == redirect.path
+            && url.user == nil
+            && url.password == nil
+    }
+
+    /// 判断目标 URL 是否允许在授权 `WKWebView` 内加载（仅放行 `about:blank` 及标准 443 端口无内嵌凭据的 HTTPS `*.deepseek.com` 域名）。
+    static func isAllowedInAuthWebView(_ url: URL) -> Bool {
+        if url.absoluteString.lowercased() == "about:blank" {
+            return true
+        }
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased()
+        else { return false }
+        return host == "deepseek.com" || host.hasSuffix(".deepseek.com")
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        guard let urlString = navigationAction.request.url?.absoluteString,
-              let redirect = redirectUri,
-              urlString.hasPrefix(redirect) else {
-            decisionHandler(.allow)
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        guard Self.matchesRedirectURI(url, redirectUri: redirectUri) else {
+            if Self.isAllowedInAuthWebView(url) {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+                let scheme = url.scheme?.lowercased() ?? ""
+                let isTopOrNewWindow = navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == true
+                if isTopOrNewWindow && (scheme == "https" || scheme == "http") {
+                    UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                }
+            }
             return
         }
         decisionHandler(.cancel)
         if exchanging || completed {
             return
         }
-        let queryItems = URLComponents(string: urlString)?.queryItems ?? []
+        guard navigationAction.targetFrame?.isMainFrame != false else { return }
+        let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard queryItems.filter({ $0.name == "state" }).count == 1,
+              queryItems.filter({ $0.name == "code" }).count == 1 else {
+            showToast("授权回调校验失败，请重试")
+            return
+        }
         let query = Dictionary(queryItems.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, latest in latest })
         guard query["state"] == state, let code = query["code"], !code.isEmpty else {
             showToast("授权回调校验失败，请重试")
@@ -322,6 +381,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         }
     }
 
+    /// 携带授权码 `code` 与本地保存的 `code_verifier` 调用 `auth_exchange` 换取正式 API Token；失败时自动重新初始化新一轮 PKCE 会话。
     private func exchange(_ code: String) async {
         guard !completed else { return }
         do {
@@ -356,6 +416,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         }
     }
 
+    /// 按实名姓名 -> 手机号 -> 邮箱 -> 默认文案的优先级从开放平台返回的用户字典中提取展示标签。
     private func extractLabel(_ user: [String: Any]?) -> String {
         if let idProfile = user?["id_profile"] as? [String: Any],
            let name = idProfile["name"] as? String,
@@ -370,6 +431,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         return "DeepSeek API 账号"
     }
 
+    /// 调用 `platform.deepseek.com/auth-api/v0/dsh/<method>` 接口并逐层校验 HTTP 状态码（含 429 限流识别）、外层 `code == 0` 及业务层 `biz_code == 0`。
     private func postPlatform(_ method: String, body: [String: Any]) async throws -> [String: Any] {
         guard let endpointURL = URL(string: "\(Self.platformOrigin)/auth-api/v0/dsh/\(method)") else {
             throw NSError(domain: "PlatformAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效接口地址"])
@@ -412,6 +474,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         statusLabel.text = text
     }
 
+    /// 销毁正在运行的授权任务与 `WKWebView`；若授权尚未完成且已取得 `authorize_id`，在后台发起尽力而为的 `auth_cancel` 请求作废服务端待授权事务。
     func teardownResources(sendCancelIfNeeded: Bool) {
         if sendCancelIfNeeded && !completed && !didSendCancel,
            let cancelId = authorizeId, let verifier {
@@ -442,6 +505,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         }
     }
 
+    /// 处理用户下拉手势或父容器销毁触发的外部关闭，确保发送 `auth_cancel` 并恰好触发一次空结果取消回调。
     func handleExternalDismissIfNeeded() {
         let shouldNotify = !didReportResult
         didReportResult = true
@@ -453,16 +517,15 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         }
     }
 
+    /// 授权流程统一收尾出口：释放 WebKit 资源并幂等触发 `onResult` 交由 SwiftUI 宿主负责关闭 Sheet。
     private func finish(token: String?, label: String?, error: String? = nil) {
         let shouldNotify = !didReportResult
         didReportResult = true
         teardownResources(sendCancelIfNeeded: token == nil)
         let callback = onResult
         onResult = nil
-        dismiss(animated: true) {
-            if shouldNotify {
-                callback?(token, label, error)
-            }
-        }
+        // SwiftUI owns dismissal. Report exactly once even when the sheet is
+        // still appearing or another UIKit transition is already under way.
+        if shouldNotify { callback?(token, label, error) }
     }
 }

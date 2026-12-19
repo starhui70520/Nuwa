@@ -50,6 +50,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -60,17 +61,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.doOnPreDraw
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.platform.InAppBrowserHelper
 import com.rankchord.nuwa.nativeapp.platform.MigrationWebViewActivity
+import com.rankchord.nuwa.nativeapp.data.NuwaSecretVault
 import com.rankchord.nuwa.nativeapp.platform.PlatformAuthActivity
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
 import com.rankchord.nuwa.nativeapp.ui.components.AppUpdateDialog
+import com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons
 import com.rankchord.nuwa.nativeapp.ui.components.ExportActionSheet
 import com.rankchord.nuwa.nativeapp.ui.components.IncomingFileActionSheet
 import com.rankchord.nuwa.nativeapp.ui.components.SelectiveRoundsExportSheet
+import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocksCached
 import com.rankchord.nuwa.nativeapp.ui.components.trimFaviconMemoryCache
 import com.rankchord.nuwa.nativeapp.ui.components.trimMarkdownMemoryCaches
 import com.rankchord.nuwa.nativeapp.ui.screens.ChatScreen
@@ -86,16 +96,49 @@ import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaBrandLogoImage
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaNativeTheme
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
+import com.rankchord.nuwa.nativeapp.viewmodel.TimelineProjection
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
+/**
+ * 模块职责：Nuwa Android 原生客户端单 Activity 宿主入口，负责 Compose 根视图挂载、沉浸式系统栏适配、
+ * 外部文件/深链 Intent 分发、相机/相册/SAF 文档与 OAuth/迁移子 Activity 结果桥接，以及前后台生命周期持久化冲刷。
+ * 调用链与依赖：持有宿主键控的 [ChatViewModel]，向下编排 [ChatScreen]、[OnboardingScreen]、[SettingsScreenDialog]
+ * 等 Compose 界面，并通过 [PlatformAuthActivity]、[MigrationWebViewActivity]、[InAppBrowserHelper] 及 [NuwaSecretVault]
+ * 对接平台能力。
+ * 核心约束：
+ * 1. 根返回键拦截必须在 `setContent` 前注册，确保无子浮层时调用 `moveTaskToBack(true)` 而非销毁 Activity，防止长文本流式生成中断。
+ * 2. 生命周期 `onPause` 触发异步非阻塞冲刷，`onStop` 触发带超时保护的阻塞式 SQLite/WAL 落盘，抵御国产 ROM 后台强杀。
+ * 3. `onTrimMemory` 按系统内存压力分级裁剪 Markdown、缩略图、站点图标与角色头像内存缓存。
+ */
 class MainActivity : ComponentActivity() {
-    private val viewModel: ChatViewModel by viewModels()
+    /** Activity 作用域的主业务 ViewModel，注入 Markdown 与经典版图标预热回调。 */
+    private val viewModel: ChatViewModel by viewModels {
+        viewModelFactory {
+            initializer {
+                ChatViewModel(application, TimelineProjection(
+                    warmMarkdown = { parseMarkdownBlocksCached(it) },
+                    warmClassicIcons = { ClassicWebViewIcons.prewarm() },
+                ))
+            }
+        }
+    }
 
+    /**
+     * 初始化边到边窗口、根级防误退返回回调、ActivityResult 启动器集合与顶层 Compose 状态树，
+     * 并在首帧绘制后调度启动后同步任务（余额、账号状态、更新检查与历史索引回填）。
+     */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        InAppBrowserHelper.getInstance().init(applicationContext)
-        handleIncomingIntent(intent)
+        // Establish the window geometry before the first Compose measurement. Theme
+        // changes below only update system bar appearance.
+        enableEdgeToEdge()
+        // openUrl initializes Custom Tabs on demand. Browsing local history
+        // should not start or hold a separate browser service.
+        handleIncomingIntent(intent, initial = true)
 
         // Root Back handler (registered BEFORE setContent so Compose BackHandlers for drawers,
         // sheets, editors, and attachment panels take priority in LIFO order):
@@ -153,34 +196,30 @@ class MainActivity : ComponentActivity() {
             var pendingExportSheet by remember { mutableStateOf<Pair<Set<String>?, String>?>(null) }
             var pendingStudioExportSheet by remember { mutableStateOf(false) }
             var exportBusyMode by remember { mutableStateOf<String?>(null) }
-            var pendingSaveSourceFile by remember { mutableStateOf<File?>(null) }
-            var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+            var pendingSaveName by rememberSaveable { mutableStateOf<String?>(null) }
+            var pendingCameraName by rememberSaveable { mutableStateOf<String?>(null) }
 
             // Activity Result Launchers
             val deepSeekAuthLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
                 if (res.resultCode == Activity.RESULT_OK) {
-                    val p = getSharedPreferences(PlatformAuthActivity.AUTH_PREFS, Context.MODE_PRIVATE)
-                    val token = p.getString(PlatformAuthActivity.KEY_PENDING_TOKEN, "").orEmpty()
-                    val label = p.getString(PlatformAuthActivity.KEY_PENDING_LABEL, "").orEmpty()
-                    p.edit().remove(PlatformAuthActivity.KEY_PENDING_TOKEN).remove(PlatformAuthActivity.KEY_PENDING_LABEL).apply()
-                    if (token.isNotBlank()) {
-                        viewModel.completeDeepSeekPlatformLogin(token, label)
+                    val result = res.data
+                    val stored = result?.getStringExtra(PlatformAuthActivity.KEY_PENDING_TOKEN).orEmpty()
+                    val (token, plain) = NuwaSecretVault.decrypt(stored)
+                    val label = result?.getStringExtra(PlatformAuthActivity.KEY_PENDING_LABEL).orEmpty()
+                    if (token.isBlank() || plain) {
+                        viewModel.showToast("无法读取本次登录凭据，请重新登录")
+                    } else if (viewModel.completeDeepSeekPlatformLogin(token, label)) {
+                        // Clean up any interrupted handoff from a previous client version.
+                        getSharedPreferences(PlatformAuthActivity.AUTH_PREFS, Context.MODE_PRIVATE)
+                            .edit().remove(PlatformAuthActivity.KEY_PENDING_TOKEN)
+                            .remove(PlatformAuthActivity.KEY_PENDING_LABEL).apply()
                     }
                 }
             }
 
             val migrationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
                 if (res.resultCode == Activity.RESULT_OK) {
-                    val p = getSharedPreferences(MigrationWebViewActivity.PREFS_NAME, Context.MODE_PRIVATE)
-                    val path = res.data?.getStringExtra(MigrationWebViewActivity.EXTRA_FILE_PATH)
-                        ?: p.getString(MigrationWebViewActivity.KEY_PENDING_PATH, null)
-                    p.edit().remove(MigrationWebViewActivity.KEY_PENDING_PATH).remove(MigrationWebViewActivity.KEY_PENDING_NAME).apply()
-                    if (!path.isNullOrBlank()) {
-                        val file = File(path)
-                        if (file.exists()) {
-                            viewModel.importFromLocalFile(file, fromOneClickMigration = true)
-                        }
-                    }
+                    viewModel.importPendingMigration(res.data?.getStringExtra(MigrationWebViewActivity.EXTRA_FILE_PATH))
                 }
             }
 
@@ -197,20 +236,49 @@ class MainActivity : ComponentActivity() {
             }
 
             val createDocLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
-                val src = pendingSaveSourceFile
-                pendingSaveSourceFile = null
-                if (uri != null && src != null) {
-                    viewModel.copyFileToUri(src, uri) { ok ->
+                val privateBackup = pendingSaveName?.matches(Regex("""nuwa-private-[0-9a-f-]{36}\.zip""")) == true
+                val folder = File(cacheDir, if (privateBackup) "backups" else "exports")
+                val src = pendingSaveName?.let { File(folder, File(it).name) }
+                pendingSaveName = null
+                if (uri == null) {
+                    if (src != null) {
+                        lifecycleScope.launch(Dispatchers.IO) { runCatching { src.delete() } }
+                    }
+                } else if (src?.isFile == true) {
+                    viewModel.copyFileToUri(src, uri, deleteSourceAfter = true) { ok ->
                         viewModel.showToast(if (ok) "已保存到本机" else "保存失败，请重试")
                     }
+                } else {
+                    if (src != null) {
+                        lifecycleScope.launch(Dispatchers.IO) { runCatching { src.delete() } }
+                    }
+                    viewModel.showToast("导出暂存文件已失效，请重新导出")
                 }
             }
 
             val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-                val file = pendingCameraFile
-                pendingCameraFile = null
-                if (ok && file != null && file.exists()) {
+                val file = pendingCameraName?.let { File(File(cacheDir, "camera"), File(it).name) }
+                pendingCameraName = null
+                if (ok && file != null && file.isFile && file.length() > 0) {
                     viewModel.addCameraPhoto(file)
+                } else {
+                    file?.delete()
+                }
+            }
+
+            fun takeCameraPhoto() {
+                val dir = File(cacheDir, "camera")
+                var created: File? = null
+                try {
+                    check(dir.isDirectory || dir.mkdirs())
+                    val file = File.createTempFile("cap_", ".jpg", dir)
+                    created = file
+                    pendingCameraName = file.name
+                    cameraLauncher.launch(FileProvider.getUriForFile(this, "${packageName}.fileprovider", file))
+                } catch (_: Exception) {
+                    created?.delete()
+                    pendingCameraName = null
+                    viewModel.showToast("无法打开相机，请检查权限和可用空间")
                 }
             }
 
@@ -231,18 +299,34 @@ class MainActivity : ComponentActivity() {
 
             val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                 if (granted) {
-                    val dir = File(cacheDir, "camera").apply { mkdirs() }
-                    val file = File(dir, "cap_${System.currentTimeMillis()}.jpg")
-                    pendingCameraFile = file
-                    val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
-                    cameraLauncher.launch(uri)
+                    takeCameraPhoto()
                 } else {
                     viewModel.showToast("需要相机权限才能拍照")
                 }
             }
 
             fun openUrl(url: String) {
-                InAppBrowserHelper.getInstance().openUrl(this, url, dark)
+                val trimmed = url.trim()
+                if (trimmed.startsWith("mailto:", ignoreCase = true) &&
+                    trimmed.length > 7 &&
+                    !trimmed.startsWith("mailto://", ignoreCase = true)
+                ) {
+                    val mailUri = runCatching { Uri.parse("mailto:" + trimmed.substring(7)) }.getOrNull() ?: return
+                    val opened = runCatching {
+                        startActivity(Intent(Intent.ACTION_SENDTO, mailUri))
+                        true
+                    }.getOrElse {
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, mailUri))
+                            true
+                        }.getOrDefault(false)
+                    }
+                    if (!opened) {
+                        viewModel.showToast("未检测到可用的邮件应用")
+                    }
+                    return
+                }
+                InAppBrowserHelper.getInstance().openUrl(this, trimmed, dark)
             }
 
             fun launchMigration(clearSession: Boolean, forceReExport: Boolean) {
@@ -254,19 +338,47 @@ class MainActivity : ComponentActivity() {
             }
 
             fun shareTempBytes(name: String, bytes: ByteArray, mime: String) {
-                val dir = File(cacheDir, "exports").apply { mkdirs() }
-                val f = File(dir, name)
-                f.writeBytes(bytes)
-                val share = viewModel.buildShareIntentForFile(f, mime)
-                startActivity(Intent.createChooser(share, "分享 $name"))
+                val cleanName = File(name).name
+                lifecycleScope.launch {
+                    val f = try {
+                        withContext(Dispatchers.IO) {
+                            val dir = File(cacheDir, "exports").apply { mkdirs() }
+                            File(dir, cleanName).also { it.writeBytes(bytes) }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        viewModel.showToast("导出暂存文件写入失败，请检查可用空间")
+                        return@launch
+                    }
+                    val share = viewModel.buildShareIntentForFile(f, mime)
+                    startActivity(Intent.createChooser(share, "分享 $cleanName"))
+                }
             }
 
             fun saveTempBytes(name: String, bytes: ByteArray) {
-                val dir = File(cacheDir, "exports").apply { mkdirs() }
-                val f = File(dir, name)
-                f.writeBytes(bytes)
-                pendingSaveSourceFile = f
-                createDocLauncher.launch(name)
+                val cleanName = File(name).name
+                lifecycleScope.launch {
+                    val f = try {
+                        withContext(Dispatchers.IO) {
+                            val dir = File(cacheDir, "exports").apply { mkdirs() }
+                            File(dir, cleanName).also { it.writeBytes(bytes) }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        viewModel.showToast("导出暂存文件写入失败，请检查可用空间")
+                        return@launch
+                    }
+                    pendingSaveName = f.name
+                    try {
+                        createDocLauncher.launch(cleanName)
+                    } catch (_: Exception) {
+                        pendingSaveName = null
+                        withContext(Dispatchers.IO) { runCatching { f.delete() } }
+                        viewModel.showToast("无法打开系统文件保存器")
+                    }
+                }
             }
 
             NuwaNativeTheme(settings = state.settings) {
@@ -351,11 +463,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onPickCamera = {
                             if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                                val dir = File(cacheDir, "camera").apply { mkdirs() }
-                                val file = File(dir, "cap_${System.currentTimeMillis()}.jpg")
-                                pendingCameraFile = file
-                                val uri = FileProvider.getUriForFile(this@MainActivity, "${packageName}.fileprovider", file)
-                                cameraLauncher.launch(uri)
+                                takeCameraPhoto()
                             } else {
                                 cameraPermLauncher.launch(Manifest.permission.CAMERA)
                             }
@@ -368,13 +476,8 @@ class MainActivity : ComponentActivity() {
                         },
                         onStartHoldVoiceWithPermission = {
                             if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                viewModel.speechService.startRecording(
-                                    settings = viewModel.uiState.value.settings,
-                                    onTranscript = { viewModel.sendHoldVoiceTranscript(it) },
-                                    onError = { viewModel.showToast(it) },
-                                    holdToTalk = true,
-                                )
-                                true
+                                // 录音启动时在 ViewModel 内捕获来源会话草稿键；迟到转写只回写原会话草稿（FL-22）。
+                                viewModel.startHoldVoiceRecording(viewModel.uiState.value.settings)
                             } else {
                                 audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 false
@@ -502,9 +605,12 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                com.rankchord.nuwa.nativeapp.ui.screens.MemoryPermissionDialog(viewModel)
+
                 if (showSelectiveExport && state.activeSession != null && state.activeTimeline != null) {
                     val rounds = remember(state.activeTimeline) {
-                        ContextCompaction.contextRounds(state.activeTimeline!!.messages)
+                        // 选择性导出按用户原始提问/回答文本输出，不把助手开场白前缀混入用户发言。
+                        ContextCompaction.contextRounds(state.activeTimeline!!.messages, attachOpeningGreeting = false)
                     }
                     SelectiveRoundsExportSheet(
                         rounds = rounds,
@@ -525,7 +631,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 try {
                                     val (name, file) = viewModel.exportSelectedRoundsToTempFile(state.activeSession!!, picked, asMd)
-                                    pendingSaveSourceFile = file
+                                    pendingSaveName = file.name
                                     createDocLauncher.launch(name)
                                 } catch (e: Exception) {
                                     viewModel.showToast(e.message ?: "导出失败")
@@ -570,6 +676,32 @@ class MainActivity : ComponentActivity() {
                 }
 
                 pendingExportSheet?.let { (ids, title) ->
+                    fun saveZip(privateBackup: Boolean) {
+                        exportBusyMode = if (privateBackup) "backup" else "save"
+                        scope.launch {
+                            var stagedFile: File? = null
+                            var launched = false
+                            try {
+                                val (name, file) = viewModel.exportSessionsToTempZip(ids, localBackup = privateBackup)
+                                stagedFile = file
+                                pendingExportSheet = null
+                                pendingSaveName = file.name
+                                createDocLauncher.launch(name)
+                                launched = true
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                pendingSaveName = null
+                                viewModel.showToast(e.message ?: "导出失败")
+                            } finally {
+                                if (!launched && stagedFile != null) {
+                                    val orphan = stagedFile
+                                    lifecycleScope.launch(Dispatchers.IO) { runCatching { orphan.delete() } }
+                                }
+                                exportBusyMode = null
+                            }
+                        }
+                    }
                     ExportActionSheet(
                         title = title,
                         subtitle = if (ids == null) "将所有历史对话导出为标准 DeepSeek/Nuwa v3 ZIP 备份包" else "将所选对话导出为标准 ZIP 备份包",
@@ -583,6 +715,8 @@ class MainActivity : ComponentActivity() {
                                     pendingExportSheet = null
                                     val share = viewModel.buildShareIntentForFile(file, "application/zip")
                                     startActivity(Intent.createChooser(share, "分享 $name"))
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (e: Exception) {
                                     viewModel.showToast(e.message ?: "导出失败")
                                 } finally {
@@ -590,21 +724,8 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
-                        onSave = {
-                            exportBusyMode = "save"
-                            scope.launch {
-                                try {
-                                    val (name, file) = viewModel.exportSessionsToTempZip(ids)
-                                    pendingExportSheet = null
-                                    pendingSaveSourceFile = file
-                                    createDocLauncher.launch(name)
-                                } catch (e: Exception) {
-                                    viewModel.showToast(e.message ?: "导出失败")
-                                } finally {
-                                    exportBusyMode = null
-                                }
-                            }
-                        },
+                        onSave = { saveZip(false) },
+                        onLocalBackup = { saveZip(true) },
                         onDismiss = { pendingExportSheet = null },
                     )
                 }
@@ -623,6 +744,8 @@ class MainActivity : ComponentActivity() {
                                     pendingStudioExportSheet = false
                                     val share = viewModel.buildShareIntentForFile(file, "application/json")
                                     startActivity(Intent.createChooser(share, "分享 $name"))
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (e: Exception) {
                                     viewModel.showToast(e.message ?: "导出角色与世界书失败")
                                 } finally {
@@ -633,14 +756,25 @@ class MainActivity : ComponentActivity() {
                         onSave = {
                             exportBusyMode = "save"
                             scope.launch {
+                                var stagedFile: File? = null
+                                var launched = false
                                 try {
                                     val (name, file) = viewModel.exportAllStudioDataToTempJson()
+                                    stagedFile = file
                                     pendingStudioExportSheet = false
-                                    pendingSaveSourceFile = file
+                                    pendingSaveName = file.name
                                     createDocLauncher.launch(name)
+                                    launched = true
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (e: Exception) {
+                                    pendingSaveName = null
                                     viewModel.showToast(e.message ?: "导出角色与世界书失败")
                                 } finally {
+                                    if (!launched && stagedFile != null) {
+                                        val orphan = stagedFile
+                                        lifecycleScope.launch(Dispatchers.IO) { runCatching { orphan.delete() } }
+                                    }
                                     exportBusyMode = null
                                 }
                             }
@@ -652,9 +786,10 @@ class MainActivity : ComponentActivity() {
                 state.pendingIncomingFile?.let { req ->
                     IncomingFileActionSheet(
                         request = req,
-                        onAttachToChat = viewModel::acceptPendingIncomingAsChatAttachment,
-                        onImportHistory = viewModel::acceptPendingIncomingAsImport,
-                        onDismiss = viewModel::dismissPendingIncomingFile,
+                        locale = state.settings.locale,
+                        onAttachToChat = { viewModel.acceptPendingIncomingAsChatAttachment(req) },
+                        onImportHistory = { viewModel.acceptPendingIncomingAsImport(req) },
+                        onDismiss = { viewModel.dismissPendingIncomingFile(req) },
                     )
                 }
 
@@ -669,13 +804,27 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+
+        // Post past the first traversal. A pause cancels the wait for local startup,
+        // while a request already handed to the ViewModel can finish across recreation.
+        window.decorView.doOnPreDraw { root ->
+            root.post {
+                lifecycleScope.launch {
+                    lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                        viewModel.syncAfterStartup()
+                    }
+                }
+            }
+        }
     }
 
+    /** 回到前台时立即触发先前因磁盘锁或空间不足滞留的待重试会话写入。 */
     override fun onResume() {
         super.onResume()
-        viewModel.onForeground()
+        viewModel.retryPendingSaves()
     }
 
+    /** 失去焦点（锁屏、切多任务、浮窗遮挡）时立即启动异步落盘与 WAL 检查点，抢在 `onStop` 前落入闪存。 */
     override fun onPause() {
         super.onPause()
         // Kick off non-blocking persistence + WAL flush immediately on pause (screen off / recents / overlay)
@@ -683,18 +832,19 @@ class MainActivity : ComponentActivity() {
         viewModel.flushPersistenceForBackground(blocking = false)
     }
 
+    /** 完全退入后台时执行带超时上限的同步刷新，确保所有队列写入与 WAL 帧提交完毕。 */
     override fun onStop() {
         super.onStop()
         viewModel.flushPersistenceForBackground(blocking = true)
     }
 
+    /** 响应系统低内存回调，按紧急程度分级释放 UI 渲染相关的内存缓存。 */
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
-                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+            // Includes UI_HIDDEN and every background urgency.
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
                 trimMarkdownMemoryCaches(aggressive = true)
                 viewModel.attachmentStore.trimThumbnailCache(aggressive = true)
                 trimFaviconMemoryCache()
@@ -708,27 +858,31 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** SingleTop 模式下接收外部打开文件或系统分享的新 Intent。 */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingIntent(intent)
     }
 
-    private fun handleIncomingIntent(intent: Intent?) {
+    /**
+     * 安全解析外部 `ACTION_VIEW` 或 `ACTION_SEND` 传入的 URI，捕获畸形 Parcel 异常以防导出 Activity 崩溃。
+     */
+    private fun handleIncomingIntent(intent: Intent?, initial: Boolean = false) {
         if (intent == null) return
-        val uri: Uri? = when (intent.action) {
-            Intent.ACTION_VIEW -> intent.data
-            Intent.ACTION_SEND -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                }
+        val uri = try {
+            when (intent.action) {
+                Intent.ACTION_VIEW -> intent.data
+                Intent.ACTION_SEND -> androidx.core.content.IntentCompat.getParcelableExtra(
+                    intent, Intent.EXTRA_STREAM, Uri::class.java,
+                )
+                else -> null
             }
-            else -> null
+        } catch (_: RuntimeException) {
+            // Invalid or mismatched parcels cannot take down an exported Activity.
+            null
         }
         if (uri != null) {
-            viewModel.handleIncomingExternalUri(uri)
+            viewModel.handleIncomingExternalUri(uri, initial)
         }
     }
 }

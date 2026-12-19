@@ -1,9 +1,19 @@
+/**
+ * 模块职责：将底层 `NativeMarkdownAst` 语法树投影为 ArkUI 友好的扁平化块级/行内视图模型（`NativeMarkdownBlock` / `NativeMarkdownPart`），并提供 FNV-1a 稳定渲染键计算、块级 LRU 缓存及流式增量安全切分点探测。
+ * 调用链与依赖：
+ * - 上游由 `NativeMarkdown.ets` 及系统低内存清理回调（`clearNativeMarkdownBlockCache`）调用；
+ * - 下游依赖 `./markdown/NativeMarkdownAst`（JS mdast 解析桥接）、`NativeMarkdownMath.ets`（行内公式预解析）与 `@kit.ArkTS` `url`。
+ * 核心约束：
+ * 1. 链接协议过滤：`linkTarget` 仅放行无账号密码的 `http:` / `https:` 链接（无协议前缀自动补全 `https://`），拒绝 `#` 锚点、`mailto:`、`javascript:` 等非网页跳转目标（保留可读文本标签）。
+ * 2. 有界块缓存：仅缓存不含动态 `[citation:` 角标且长度 <= 24000 字符的输入，全局上限 64 条且总字符数 <= 180,000，解析异常时兜底回退为单段纯文本块。
+ */
 import { url } from '@kit.ArkTS';
 import {
   clearNativeMarkdownAstCache, NativeMarkdownAstNode, toNativeMarkdownAst,
 } from './markdown/NativeMarkdownAst';
 import { NativeMathSpan, nativeMathSpans, parseNativeMath } from './NativeMarkdownMath';
 
+/** 行内富文本渲染原子片段（承载加粗、斜体、行内代码、安全链接目标、引用角标编号及行内数学公式）。 */
 export interface NativeMarkdownPart {
   text: string;
   strong: boolean;
@@ -15,6 +25,7 @@ export interface NativeMarkdownPart {
   formula?: string;
 }
 
+/** 块级 Markdown 视图节点（涵盖段落、标题、列表/列表项、引用、表格、分割线、代码块与块级公式，附带内容哈希 `key`）。 */
 export interface NativeMarkdownBlock {
   kind: string;
   key: string;
@@ -278,14 +289,14 @@ function setCachedBlocks(key: string, blocks: NativeMarkdownBlock[], chars: numb
   }
 }
 
+/** 流式 Markdown 切分结果：前面已闭合稳定的前缀文本与末尾仍在增长的活跃片段。 */
 export interface NativeStreamingMarkdownSplit {
   stablePrefix: string;
   activeTail: string;
 }
 
 /**
- * Finds the latest safe top-level split offset (>= startOffset) outside open code fences,
- * display math blocks, and tables. Passing the previous split offset scans only O(tail) chars!
+ * 从 `startOffset` 起向后扫描流式 Markdown 文本，寻找不处于未闭合代码围栏、块级数学公式或表格行之前的最近顶层空行切分偏移量（增量传入上次偏移可保持 O(tail) 复杂度）。
  */
 export function findStreamingMarkdownSplitOffset(raw: string, startOffset: number = 0): number {
   if (!raw) return 0;
@@ -313,7 +324,9 @@ export function findStreamingMarkdownSplitOffset(raw: string, startOffset: numbe
       if (!inCode && !inDisplayMath && nextLineStart < n) {
         let ns = nextLineStart;
         while (ns < n && (raw.charCodeAt(ns) === 32 || raw.charCodeAt(ns) === 9)) ns += 1;
-        if (ns < n && raw.charCodeAt(ns) !== 124) { // '|'
+        // 缩进行可能承接上一行的列表层级；切开后会从四空格起始被重新解析成代码块，因此只在零缩进边界提交稳定前缀。
+        const indented = raw.charCodeAt(nextLineStart) === 32 || raw.charCodeAt(nextLineStart) === 9;
+        if (!indented && ns < n && raw.charCodeAt(ns) !== 124) { // '|'
           lastSafeSplit = nextLineStart;
         }
       }
@@ -372,6 +385,7 @@ export function findStreamingMarkdownSplitOffset(raw: string, startOffset: numbe
   return lastSafeSplit >= 1 && lastSafeSplit < n ? lastSafeSplit : 0;
 }
 
+/** 按安全顶层边界将流式 Markdown 拆分为稳定前缀与活跃尾部两段字符串。 */
 export function splitStreamingMarkdownPrefix(raw: string): NativeStreamingMarkdownSplit {
   if (!raw) return { stablePrefix: '', activeTail: '' };
   const split = findStreamingMarkdownSplitOffset(raw, 0);
@@ -384,6 +398,9 @@ export function splitStreamingMarkdownPrefix(raw: string): NativeStreamingMarkdo
   return { stablePrefix: '', activeTail: raw };
 }
 
+/**
+ * 将输入 Markdown 文本解析并投影为 `NativeMarkdownBlock` 数组（命中 LRU 缓存时直接复用，底层解析抛错时降级为纯文本段落）。
+ */
 export function nativeMarkdownBlocks(input: string, sourceIndices: number[] | undefined,
   disableLink: boolean): NativeMarkdownBlock[] {
   if (!input) return [];

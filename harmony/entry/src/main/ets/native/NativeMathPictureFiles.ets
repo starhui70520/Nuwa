@@ -1,3 +1,10 @@
+/**
+ * 模块职责：管理单个 `NativeMarkdown` 实例生命周期内由 KaTeX 渲染出的公式 PNG 临时文件落盘、按需单个释放与实例卸载时的整目录回收。
+ * 调用链与依赖：上游由 `NativeMarkdown.ets` 实例化并调用 `store`、`release`、`dispose`；下游依赖 `@kit.CoreFileKit`（`fileIo`）、`NativeFileSystem.ets` 与 `NativeMathRenderQueue.ets`。
+ * 核心约束：
+ * 1. 进程冷启动自清理：首次访问 `nuwa-formula-pictures` 根目录时先递归清理上次进程崩溃可能残留的旧文件，随后每个 `NativeMathPictureFiles` 实例独占一个随机 UUID 子目录。
+ * 2. 原子落盘与严格尺寸白名单：仅接受 `<= 260,000` 字符的合法 Base64 PNG Data URI 且宽高在 `2800 x 1000` 以内；先写 `.part` 再 `rename` 为 `.png`，若写入途中实例已 `dispose` 则立即物理删除不留孤儿文件。
+ */
 import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { ensureNativeDirectory } from './NativeFileSystem';
@@ -7,6 +14,7 @@ const MAX_PICTURE_DATA_URI_LENGTH = 260_000;
 const MATH_PICTURE_ROOT = 'nuwa-formula-pictures';
 const initializedRoots = new Map<string, Promise<void>>();
 
+/** 已写入本地临时目录的公式 PNG 图片文件 URI（`file://...`）及其排版宽高与基线深度元数据。 */
 export interface NativeStoredMathPicture {
   source: string;
   width: number;
@@ -36,7 +44,9 @@ function validPicture(picture: NativeMathPicture): boolean {
     Number.isFinite(picture.depth) && picture.depth >= 0 && picture.depth <= picture.height;
 }
 
-/** Owns ephemeral rendered formula PNGs for one Markdown renderer/cache lifetime. */
+/**
+ * 绑定于单个 Markdown 渲染组件生命周期的临时公式 PNG 文件托管器。
+ */
 export class NativeMathPictureFiles {
   private readonly root: string;
   private directory?: string;

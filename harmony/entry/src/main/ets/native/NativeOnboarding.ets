@@ -1,16 +1,28 @@
+/**
+ * 模块职责：实现首次启动或退出登录后的原生欢迎引导与多渠道鉴权配置页（支持 RankChord 账号登录、DeepSeek 官方账号 OAuth、DeepSeek API Key、第三方 OpenAI/Anthropic/Gemini 兼容接口及已保存凭据一键恢复）。
+ * 调用链与依赖：
+ * - 上游由聊天主页在未选择有效鉴权通道时挂载 `NativeOnboarding`，设置页亦复用 `nativeCredentialError` 格式化密钥校验错误；
+ * - 下游依赖 `NativeSettings.ets`、`NativeCredentialBoundary.ets`、`NativeApiCredential.ets`、`NativeRankChordLogin.ets`、`NativeImmersiveUI.ets` 与 `NativeLocation.ets`。
+ * 核心约束：
+ * 1. 端点变更即时擦除输入密钥：`editEndpoint` 在检测到协议或 Base URL 发生实质变化时立即清空输入框内的 `apiKey`，防止将用户刚粘贴的密钥误发往新切换的预设网关。
+ * 2. 异步验证一致性复核：`verifyNativeApiCredential` 返回后再次比对当前子视图、密钥与端点未被并发改动，通过后才触发 `onConnect` 并立即擦除组件内存中的明文 `apiKey`。
+ */
 import { LengthMetrics } from '@kit.ArkUI';
-import { NATIVE_PROVIDER_PRESETS, NativeApiProtocol, NativeProviderPreset } from './NativeSettings';
+import { NATIVE_PROVIDER_PRESETS, NativeApiProtocol, NativeAuthMode, NativeProviderPreset, personalNativeKey } from './NativeSettings';
+import { sameNativeEndpoint } from './NativeCredentialBoundary';
 import { allowsKeylessNativeApi, NativeApiCredential, verifyNativeApiCredential } from './NativeApiCredential';
 import { NATIVE_CARD_CLICK_EFFECT, triggerNativeHaptic } from './NativeImmersiveUI';
 import { NativeLocale } from './NativeLocation';
 import { NativeRankChordSession } from './NativeRankChordAccount';
 import { NativeRankChordLoginForm } from './NativeRankChordLogin';
 
+/** 欢迎引导页内部的子视图路由状态。 */
 export type NativeOnboardingView = 'home' | 'rankchord-account' | 'deepseek-key' | 'third-party';
 const DEEPSEEK_BASE = 'https://api.deepseek.com';
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com';
 const GEMINI_DEFAULT_MODEL = 'gemini-flash-latest';
 
+/** 将底层 API 凭据在线验证抛出的错误消息映射为对用户友好的双语提示文本。 */
 export function nativeCredentialError(error: Error, locale: NativeLocale): string {
   const english = locale === 'en-US';
   const message = error.message ?? '';
@@ -37,12 +49,18 @@ export function nativeCredentialError(error: Error, locale: NativeLocale): strin
   }
 }
 
+/**
+ * 原生首次启动欢迎页与多模式模型凭据接入组件。
+ */
 @Component
 export struct NativeOnboarding {
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop compact: boolean = false;
   @Prop fontScale: number = 1;
   @Prop busy: boolean = false;
+  @Prop savedApi: boolean = false;
+  @Prop savedDeepSeek: boolean = false;
+  @Prop savedRankChord: boolean = false;
   @Prop initialUrl: string = DEEPSEEK_BASE;
   @Prop initialModel: string = 'deepseek-chat';
   @Prop initialProtocol: NativeApiProtocol = 'openai';
@@ -54,6 +72,7 @@ export struct NativeOnboarding {
   @State private verifying: boolean = false;
   @State private failure: string = '';
   onAccount: () => void = () => {};
+  onUseSaved: (mode: NativeAuthMode) => void = () => {};
   onRankChordAuthenticated: (session: NativeRankChordSession, isNewUser: boolean) => Promise<void> = async () => {};
   onConnect: (credential: NativeApiCredential) => Promise<void> = async () => {};
   onHelp: () => void = () => {};
@@ -89,7 +108,17 @@ export struct NativeOnboarding {
     this.view = view;
   }
 
+  private editEndpoint(value: string, protocol: NativeApiProtocol): void {
+    if (this.verifying) return;
+    if (!sameNativeEndpoint(this.baseUrl, this.protocol, value, protocol)) this.apiKey = '';
+    this.baseUrl = value;
+    this.protocol = protocol;
+    this.failure = '';
+  }
+
   private async connect(): Promise<void> {
+    const view = this.view;
+    if (this.busy || (view !== 'third-party' && view !== 'deepseek-key')) return;
     const canUseWithoutKey = this.view === 'third-party' &&
       allowsKeylessNativeApi(this.baseUrl.trim(), this.protocol) && !!this.model.trim();
     if (this.verifying || (!this.apiKey.trim() && !canUseWithoutKey)) {
@@ -103,7 +132,10 @@ export struct NativeOnboarding {
     this.verifying = true;
     this.failure = '';
     try {
-      await verifyNativeApiCredential(credential);
+      await verifyNativeApiCredential(credential, personalNativeKey);
+      if (this.view !== view || this.busy || this.apiKey.trim() !== credential.apiKey ||
+        (view === 'third-party' && (!sameNativeEndpoint(this.baseUrl, this.protocol, credential.baseUrl, credential.protocol) ||
+          this.model.trim() !== credential.model))) return;
       await this.onConnect(credential);
       this.apiKey = '';
     } catch (error) {
@@ -175,10 +207,10 @@ export struct NativeOnboarding {
                       ? $r('app.color.native_chat_blue')
                       : $r('app.color.native_chat_stroke'),
                   })
+                  .enabled(!this.verifying)
                   .onClick(() => {
                     triggerNativeHaptic('selection');
-                    this.protocol = preset.protocol;
-                    this.baseUrl = preset.baseUrl;
+                    this.editEndpoint(preset.baseUrl, preset.protocol);
                     this.model = preset.defaultModel;
                     this.failure = '';
                   })
@@ -203,21 +235,22 @@ export struct NativeOnboarding {
             .selected(this.protocol === 'anthropic' ? 1 : (this.protocol === 'gemini' ? 2 : 0))
             .value(this.protocol === 'anthropic' ? this.text('Anthropic 兼容', 'Anthropic Compatible') :
               (this.protocol === 'gemini' ? 'Google Gemini' : this.text('OpenAI 兼容', 'OpenAI Compatible')))
+            .enabled(!this.verifying)
             .onSelect((index: number) => {
               const next: NativeApiProtocol = index === 1 ? 'anthropic' : (index === 2 ? 'gemini' : 'openai');
-              this.protocol = next;
+              this.editEndpoint(this.baseUrl, next);
               const base = this.baseUrl.trim().toLowerCase();
               const model = this.model.trim();
               if (next === 'gemini') {
                 if (!base || base.includes('api.deepseek.com')) {
-                  this.baseUrl = GEMINI_BASE;
+                  this.editEndpoint(GEMINI_BASE, next);
                 }
                 if (!model || model === 'deepseek-chat' || model === 'deepseek-flash') {
                   this.model = GEMINI_DEFAULT_MODEL;
                 }
               } else {
                 if (base.includes('generativelanguage.googleapis.com')) {
-                  this.baseUrl = DEEPSEEK_BASE;
+                  this.editEndpoint(DEEPSEEK_BASE, next);
                 }
                 if (next === 'anthropic' && (!base || base.includes('api.deepseek.com') || base.includes('generativelanguage.googleapis.com')) &&
                   (!model || model === 'deepseek-chat' || model.startsWith('gemini-'))) {
@@ -235,7 +268,7 @@ export struct NativeOnboarding {
               'e.g. https://generativelanguage.googleapis.com or custom proxy')
             : this.text('例如 https://api.deepseek.com 或 https://api.openai.com/v1',
               'e.g. https://api.deepseek.com or https://api.openai.com/v1'), InputType.URL,
-          (value: string) => { this.baseUrl = value; })
+          (value: string) => { this.editEndpoint(value, this.protocol); })
         this.field(() => this.text('模型名称', 'Model Name'), () => this.model,
           () => this.protocol === 'gemini'
             ? this.text('例如 gemini-flash-latest、gemini-pro-latest',
@@ -295,6 +328,18 @@ export struct NativeOnboarding {
           .justifyContent(FlexAlign.Center).padding({ top: this.compact ? 6 : 12, bottom: 12 })
           Column({ space: this.compact ? 8 : 12 }) {
             if (this.view === 'home') {
+              if (this.savedRankChord) {
+                this.action(() => this.text('使用已登录的 RankChord 账号', 'Use saved RankChord account'), false,
+                  () => !this.busy, () => { this.onUseSaved('rankai-free'); })
+              }
+              if (this.savedDeepSeek) {
+                this.action(() => this.text('使用已登录的 DeepSeek API 账号', 'Use saved DeepSeek API account'), false,
+                  () => !this.busy, () => { this.onUseSaved('deepseek-account'); })
+              }
+              if (this.savedApi) {
+                this.action(() => this.text('使用已保存的自配接口', 'Use saved custom API'), false,
+                  () => !this.busy, () => { this.onUseSaved('api-key'); })
+              }
               this.action(() => this.text('使用 RankChord 账号登录', 'Sign in with RankChord Account'), true,
                 () => !this.busy, () => { this.switchView('rankchord-account'); })
               this.action(() => this.text('DeepSeek API 账号登录', 'Sign in with DeepSeek API'), false, () => !this.busy, this.onAccount)

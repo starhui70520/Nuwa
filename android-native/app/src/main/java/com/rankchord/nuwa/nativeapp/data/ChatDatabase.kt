@@ -3,7 +3,7 @@ package com.rankchord.nuwa.nativeapp.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteOpenHelper
+import androidx.core.database.sqlite.transaction
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.CompactionSource
@@ -13,6 +13,7 @@ import com.rankchord.nuwa.nativeapp.model.MessageTokenUsage
 import com.rankchord.nuwa.nativeapp.model.RecalledMemory
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.model.ServerToolUseInfo
 import com.rankchord.nuwa.nativeapp.model.TextCitation
 import com.rankchord.nuwa.nativeapp.model.WebFetchResultInfo
@@ -22,19 +23,19 @@ import org.json.JSONObject
 import java.util.UUID
 
 /**
- * Production SQLite WAL persistence with lightweight `session_catalog` metadata table,
- * compact `session_search` native SQLite search index (zero JVM decode OOM across 100k+ records),
- * zero-DOM streaming JSON serialization, chunked CursorWindow-safe reading, and lazy full-session decoding.
+ * 模块职责：聊天会话主 SQLite WAL 数据库（`nuwa_native_preview.db`），承载会话完整 JSON 正文表（`sessions`）、
+ * 轻量侧边栏元数据目录表（`session_catalog`）、旧版子串搜索缓存表（`session_search`）以及零 DOM 流式 JSON 序列化器（`FastJsonWriter`）。
+ * 调用链与依赖：继承 [DurableDatabase] 以防止坏文件头被 Android 默认机制静默删库；由 [HistoryStorage] 持有单例，
+ * 在 [SessionPersistenceCoordinator] 单线程写入器上执行增删改，并内嵌挂载 [HistoryCatalog]、[SearchJournal]、[HistoryMediaIndex]、[CatalogCounts]、[SessionBindingJournal] 与 [HistoryCleanup]。
+ * 核心约束：
+ * 1. 开启 WAL 模式、`synchronous = NORMAL` 与 `busy_timeout = 8000ms`；侧边栏冷启动仅分页读取 `session_catalog`，会话正文通过 [readSessionPayload] 单快照按需延迟解码。
+ * 2. 严禁用 `hasLoadedMessages == false` 的仅元数据壳覆盖 `sessions.payload_json`（即使已有行 JSON 损坏不可读，也只允许 `UPDATE` 元数据列以保护原始正文等待恢复）。
+ * 3. 序列化超长会话（千轮小说 + 数百张附图）时使用预分配 `StringBuilder` 的 `FastJsonWriter` 并剥离已被 `blocks` 承载的冗余顶层 `content`/`reasoning`，峰值堆内存降低约 3 倍。
  */
 class ChatDatabase(
     context: Context,
     dbName: String = "nuwa_native_preview.db",
-) : SQLiteOpenHelper(
-    context.applicationContext,
-    dbName,
-    null,
-    3
-) {
+) : DurableDatabase(context, dbName, 3), HistoryWriter {
     init {
         setWriteAheadLoggingEnabled(true)
     }
@@ -45,6 +46,23 @@ class ChatDatabase(
         // Wait up to 8s on transient lock contention (e.g. concurrent search/checkpoint) instead of throwing SQLiteDatabaseLockedException.
         runCatching { db.rawQuery("PRAGMA busy_timeout = 8000", null).use { it.moveToFirst() } }
         runCatching { db.rawQuery("PRAGMA synchronous = NORMAL", null).use { it.moveToFirst() } }
+    }
+
+    internal val catalog = HistoryCatalog(this)
+    internal val searchJournal = SearchJournal(this)
+    internal val media = HistoryMediaIndex(this)
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_catalog_unpinned_time ON session_catalog(updated_at DESC, id DESC) " +
+                    "WHERE is_pinned = 0 AND pinned_at IS NOT NULL",
+            )
+            CatalogCounts.install(db)
+            SearchJournal.install(db)
+            HistoryMediaIndex.install(db)
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -100,63 +118,42 @@ class ChatDatabase(
             )
             """.trimIndent()
         )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_catalog_sort ON session_catalog (is_pinned DESC, pinned_at DESC, updated_at DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_catalog_sort ON session_catalog (is_pinned DESC, pinned_at DESC, updated_at DESC, id DESC)")
     }
 
+    /** Rebuild only missing rows. An unreadable payload remains visible for recovery or deletion. */
     private fun rebuildCatalog(db: SQLiteDatabase) {
-        val ids = mutableListOf<String>()
-        db.rawQuery("SELECT id FROM sessions", null).use { cursor ->
-            while (cursor.moveToNext()) cursor.getString(0)?.let { ids.add(it) }
-        }
-        for (id in ids) {
-            val raw = readPayloadJsonSafe(db, id) ?: continue
-            val session = runCatching { decodeSession(raw) }.getOrNull() ?: continue
-            upsertCatalogRow(db, session)
-        }
-    }
-
-    /**
-     * Reads `payload_json` safely regardless of size:
-     * - Fast path (<= 700K chars): single SQL query.
-     * - Large novel path (> 700K chars): reads in 450K-char SQLite `substr()` chunks so Android's
-     *   2MB CursorWindow limit NEVER throws `SQLiteBlobTooBigException` even on 500,000-word novels!
-     */
-    private fun readPayloadJsonSafe(db: SQLiteDatabase, id: String): String? {
-        val totalLen = db.rawQuery(
-            "SELECT length(payload_json) FROM sessions WHERE id = ? LIMIT 1",
-            arrayOf(id)
-        ).use { c ->
-            if (!c.moveToFirst() || c.isNull(0)) return null
-            c.getInt(0)
-        }
-        if (totalLen <= 0) return null
-        if (totalLen <= 700_000) {
-            return runCatching {
-                db.rawQuery("SELECT payload_json FROM sessions WHERE id = ? LIMIT 1", arrayOf(id)).use { c ->
-                    if (c.moveToFirst()) c.getString(0) else null
+        var after: String? = null
+        while (true) {
+            val last = after
+            val page = ArrayList<ChatSession>(128)
+            val condition = if (last == null) "" else "AND s.id > ?"
+            db.rawQuery(
+                "SELECT s.id, s.title, s.pinned_at, s.updated_at FROM sessions s " +
+                    "LEFT JOIN session_catalog c ON c.id = s.id WHERE c.id IS NULL $condition " +
+                    "ORDER BY s.id LIMIT 128", last?.let { arrayOf(it) },
+            ).use { rows ->
+                while (rows.moveToNext()) {
+                    val pinned = if (rows.isNull(2)) null else rows.getLong(2)
+                    page.add(ChatSession(
+                        id = rows.getString(0), title = rows.getString(1), isPinned = pinned != null,
+                        pinnedAt = pinned, createdAt = rows.getLong(3), updatedAt = rows.getLong(3),
+                        hasLoadedMessages = false,
+                    ))
                 }
-            }.getOrNull() ?: readPayloadJsonChunked(db, id, totalLen)
+            }
+            for (metadata in page) {
+                val raw = db.readSessionPayload(metadata.id)
+                val parsed = raw?.let { runCatching { decodeSession(it, strict = true) }.getOrNull() }
+                upsertCatalogRow(db, parsed?.takeIf { it.id == metadata.id } ?: metadata)
+            }
+            if (page.size < 128) return
+            after = page.last().id
         }
-        return readPayloadJsonChunked(db, id, totalLen)
     }
 
-    private fun readPayloadJsonChunked(db: SQLiteDatabase, id: String, totalLen: Int): String? {
-        val chunkSize = 400_000
-        val sb = StringBuilder(totalLen)
-        var pos = 1 // SQLite substr() is 1-indexed
-        while (pos <= totalLen) {
-            val part = db.rawQuery(
-                "SELECT substr(payload_json, ?, ?) FROM sessions WHERE id = ? LIMIT 1",
-                arrayOf(pos.toString(), chunkSize.toString(), id)
-            ).use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            } ?: break
-            sb.append(part)
-            if (part.length < chunkSize) break
-            pos += chunkSize
-        }
-        return if (sb.isNotEmpty()) sb.toString() else null
-    }
+    internal fun pendingSearchSession(id: String): ChatSession? =
+        readableDatabase.readSessionPayload(id, maxChars = 64 * 1024)?.let { decodeStoredSession(id, it) }
 
     private fun upsertCatalogRow(db: SQLiteDatabase, session: ChatSession) {
         val cv = ContentValues().apply {
@@ -168,7 +165,9 @@ class ChatDatabase(
             put("updated_at", session.updatedAt)
             if (session.autoCompact != null) put("auto_compact", if (session.autoCompact) 1 else 0) else putNull("auto_compact")
         }
-        db.insertWithOnConflict("session_catalog", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        check(db.insertWithOnConflict("session_catalog", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L) {
+            "Failed to write session catalog"
+        }
     }
 
     private fun upsertSearchRow(db: SQLiteDatabase, session: ChatSession) {
@@ -179,65 +178,118 @@ class ChatDatabase(
         db.insertWithOnConflict("session_search", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun loadCatalog(): List<ChatSession> {
+    /** 校对主表与目录表行数并在发现差异时自动对账修复，返回修复后的权威目录总行数。 */
+    internal fun prepareCatalog(): Int {
+        val counts = CatalogCounts.read(readableDatabase)
+        if (counts.sessions == counts.catalog) return counts.sessions
+        reconcileCatalog()
+        return catalog.count()
+    }
+
+    /** 检测并修复 `sessions` 与 `session_catalog` 之间的缺失行或孤儿派生行（兼容等行数双向失配场景）。 */
+    internal fun reconcileCatalog(): Boolean {
         val db = readableDatabase
-        val result = mutableListOf<ChatSession>()
-        db.rawQuery(
-            "SELECT id, title, is_pinned, pinned_at, created_at, updated_at, auto_compact FROM session_catalog ORDER BY is_pinned DESC, COALESCE(pinned_at, updated_at) DESC, updated_at DESC",
-            null
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                val isPinned = cursor.getInt(2) != 0
-                val pinnedAt = if (cursor.isNull(3)) null else cursor.getLong(3)
-                val autoCompact = if (cursor.isNull(6)) null else cursor.getInt(6) != 0
-                result.add(
-                    ChatSession(
-                        id = cursor.getString(0),
-                        title = cursor.getString(1) ?: "",
-                        createdAt = cursor.getLong(4),
-                        updatedAt = cursor.getLong(5),
-                        isPinned = isPinned,
-                        pinnedAt = pinnedAt,
-                        autoCompact = autoCompact,
-                        hasLoadedMessages = false,
-                    )
-                )
+        val missing = db.rawQuery(
+            "SELECT 1 FROM sessions s LEFT JOIN session_catalog c ON c.id = s.id WHERE c.id IS NULL LIMIT 1",
+            null,
+        ).use { it.moveToFirst() }
+        val orphan = db.rawQuery(
+            "SELECT 1 FROM session_catalog c LEFT JOIN sessions s ON s.id = c.id WHERE s.id IS NULL LIMIT 1",
+            null,
+        ).use { it.moveToFirst() }
+        if (!missing && !orphan) return false
+        val writer = writableDatabase
+        writer.transaction(exclusive = false) {
+            // Only remove stale derived rows, never session bodies.
+            if (orphan) writer.execSQL(
+                "DELETE FROM session_catalog WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = session_catalog.id)",
+            )
+            if (missing) rebuildCatalog(writer)
+        }
+        return true
+    }
+
+    /** Compatibility API for callers explicitly requesting every row. Startup uses catalog.page(). */
+    fun loadCatalog(): List<ChatSession> {
+        reconcileCatalog()
+        return buildList {
+            var page = catalog.page()
+            while (true) {
+                for (row in page.rows) add(row.toMetadataSession())
+                if (!page.hasOlder) break
+                page = catalog.page(page.rows.last(), CatalogDirection.OLDER)
             }
         }
-        if (result.isEmpty()) {
-            // Ensure catalog synced if legacy rows existed
-            val hasSessions = db.rawQuery("SELECT 1 FROM sessions LIMIT 1", null).use { it.moveToFirst() }
-            if (hasSessions) {
-                rebuildCatalog(writableDatabase)
-                return loadCatalog()
+    }
+
+    /** 按会话主键读取并严格校验解码完整 [ChatSession]（ID 不一致或 JSON 损坏时返回 `null`）。 */
+    fun loadSession(id: String): ChatSession? {
+        val raw = readableDatabase.readSessionPayload(id) ?: return null
+        return decodeStoredSession(id, raw)
+    }
+
+    private fun decodeStoredSession(id: String, raw: String): ChatSession? =
+        runCatching { decodeSession(raw, strict = true) }.getOrNull()?.takeIf { it.id == id }
+
+    /**
+     * Keep catalog order (including explicit selections) and decode one body at a time.
+     * Close each cursor before yielding so a cancelled export never leaves an open reader.
+     * An unreadable body stays metadata-only for the archive writer's skipped-row accounting.
+     */
+    internal fun exportSessions(
+        records: Sequence<ChatSession>,
+        pending: (String) -> ChatSession?,
+    ): Sequence<ChatSession> = sequence {
+        for (page in records.chunked(EXPORT_PAGE_ROWS)) {
+            val bodies = smallPayloads(page)
+            for (record in page) {
+                if (record.hasLoadedMessages) {
+                    yield(record)
+                    continue
+                }
+                val id = record.id
+                val latest = pending(id)
+                val raw = bodies.remove(id)
+                val session = when {
+                    latest != null -> latest.takeIf { it.hasLoadedMessages && it.id == id }
+                    raw != null -> decodeStoredSession(id, raw)
+                    else -> loadSession(id)
+                }
+                yield(session?.applyMetadataFrom(record) ?: record)
             }
+        }
+    }
+
+    /** Existing records are decoded only if needed. One 128-row import batch can cache at most 1 MiB. */
+    internal fun importLoader(page: List<ChatSession>): (ChatSession) -> ChatSession {
+        require(page.size <= 128)
+        val bodies = smallPayloads(page)
+        return { meta ->
+            val raw = bodies.remove(meta.id)
+            val session = if (raw != null) decodeStoredSession(meta.id, raw) else loadSession(meta.id)
+            session?.applyMetadataFrom(meta) ?: error("本地对话正文读取失败，已取消合并，原记录未改动")
+        }
+    }
+
+    /** At most 512 KiB of UTF-8 JSON per export page. Oversized rows use the original safe reader. */
+    private fun smallPayloads(page: List<ChatSession>): MutableMap<String, String> {
+        val ids = page.mapNotNull { if (it.hasLoadedMessages) null else it.id }
+        val result = HashMap<String, String>(ids.size * 2)
+        if (ids.isEmpty()) return result
+        val binds = ids.joinToString(",") { "?" }
+        readableDatabase.rawQuery(
+            "SELECT id, payload_json FROM sessions WHERE id IN ($binds) " +
+                "AND length(CAST(payload_json AS BLOB)) BETWEEN 1 AND $EXPORT_PAYLOAD_BYTES",
+            ids.toTypedArray(),
+        ).use { cursor ->
+            while (cursor.moveToNext()) result[cursor.getString(0)] = cursor.getString(1)
         }
         return result
     }
 
-    fun loadSession(id: String): ChatSession? {
-        val raw = readPayloadJsonSafe(readableDatabase, id) ?: return null
-        return runCatching { decodeSession(raw) }.getOrNull()
-    }
-
-    /** Primary-key raw JSON fetch for O(1) verified snippet extraction without full session decode. */
+    /** Primary-key lookup for verified search snippets without decoding the session graph. */
     fun readRawSessionJson(id: String): String? =
-        readPayloadJsonSafe(readableDatabase, id)
-
-    /** Lightweight `(id, updated_at)` page scan for throttled background FTS4 search index backfill. */
-    fun loadSessionTimestampsPage(limit: Int, offset: Int): List<Pair<String, Long>> {
-        val out = ArrayList<Pair<String, Long>>(limit.coerceAtLeast(1))
-        readableDatabase.rawQuery(
-            "SELECT id, updated_at FROM session_catalog ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-            arrayOf(limit.toString(), offset.toString()),
-        ).use { c ->
-            while (c.moveToNext()) {
-                val id = c.getString(0) ?: continue
-                out.add(id to c.getLong(1))
-            }
-        }
-        return out
-    }
+        readableDatabase.readSessionPayload(id)
 
     /** Ultra-fast indexed lookup of a session's `updated_at` timestamp without reading `payload_json`. */
     fun getSessionUpdatedAt(id: String): Long? {
@@ -269,7 +321,7 @@ class ChatDatabase(
         val result = ArrayList<ChatSession>(ids.size)
         val db = readableDatabase
         for (id in ids) {
-            val raw = readPayloadJsonSafe(db, id) ?: continue
+            val raw = db.readSessionPayload(id) ?: continue
             runCatching { decodeSession(raw) }.getOrNull()?.let { result.add(it) }
         }
         return result
@@ -278,7 +330,10 @@ class ChatDatabase(
     private fun hasSessionRow(db: SQLiteDatabase, id: String): Boolean =
         db.rawQuery("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", arrayOf(id)).use { it.moveToFirst() }
 
-    private fun saveSingleSessionInTx(db: SQLiteDatabase, session: ChatSession): ChatSession? {
+    private fun saveSingleSessionInTx(
+        db: SQLiteDatabase, session: ChatSession, mustBeNew: Boolean = false,
+    ): ChatSession? {
+        if (mustBeNew) require(session.hasLoadedMessages) { "导入记录缺少正文" }
         val resolved = if (session.hasLoadedMessages) {
             session
         } else {
@@ -293,11 +348,12 @@ class ChatDatabase(
                     if (session.pinnedAt != null) put("pinned_at", session.pinnedAt) else putNull("pinned_at")
                     put("updated_at", session.updatedAt)
                 }
-                db.update("sessions", metaValues, "id = ?", arrayOf(session.id))
+                check(db.update("sessions", metaValues, "id = ?", arrayOf(session.id)) == 1)
                 upsertCatalogRow(db, session)
                 return null
             } else {
-                session
+                // A delayed metadata update must never recreate a deleted conversation.
+                return null
             }
         }
         val values = ContentValues().apply {
@@ -307,58 +363,84 @@ class ChatDatabase(
             put("updated_at", resolved.updatedAt)
             put("payload_json", encodeSession(resolved))
         }
-        db.insertWithOnConflict("sessions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        if (mustBeNew) {
+            // Let the primary key enforce insert-only semantics. No per-item SELECT or overwrite
+            // of a payload whose catalog row is absent or corrupt.
+            try {
+                check(db.insertOrThrow("sessions", null, values) != -1L)
+            } catch (conflict: android.database.sqlite.SQLiteConstraintException) {
+                throw IllegalStateException("本地已有同 ID 对话，已取消导入，请重新加载后再合并", conflict)
+            }
+        } else {
+            check(db.insertWithOnConflict("sessions", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L) {
+                "Failed to write session body"
+            }
+        }
+        HistoryMediaIndex.recorded(db, resolved.durableSnapshot())
         upsertCatalogRow(db, resolved)
         return resolved
     }
 
-    fun saveSession(session: ChatSession, updateSearchIndex: Boolean = true) {
+    fun saveSession(
+        session: ChatSession, updateSearchIndex: Boolean = true, binding: SessionCreationBinding? = null,
+    ) {
+        val committed = commitSession(session, binding, forSearch = false) ?: return
+        // The legacy cache is optional. Its failure must not roll back a committed chat.
+        if (updateSearchIndex) runCatching { upsertSearchRow(writableDatabase, committed.session) }
+    }
+
+    internal data class CommittedSession(val session: ChatSession, val ticket: Long?)
+
+    /**
+     * 在单一主库事务内落盘会话正文、更新目录索引与媒体引用、可选入队新建会话的角色绑定，并原子捕获触发器生成的 [SearchJournal] 票据。
+     */
+    internal fun commitSession(
+        session: ChatSession, binding: SessionCreationBinding?, forSearch: Boolean = true,
+    ): CommittedSession? {
         val db = writableDatabase
-        val committed: ChatSession?
-        // Use WAL-friendly BEGIN IMMEDIATE (`beginTransactionNonExclusive`) so concurrent reads never lock-fail.
-        db.beginTransactionNonExclusive()
-        try {
-            committed = saveSingleSessionInTx(db, session)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-        // Decouple derived `session_search` index from primary commit so:
-        // 1) Mid-stream checkpoints skip multi-MB lowercase index rebuilds;
-        // 2) A memory spike or search-index error can NEVER roll back committed conversation data!
-        if (updateSearchIndex && committed != null) {
-            runCatching { upsertSearchRow(db, committed) }
+        return db.transaction(exclusive = false) {
+            val stored = saveSingleSessionInTx(db, session)
+            if (binding != null) {
+                check(binding.sessionId == stored?.id)
+                SessionBindingJournal.enqueue(db, binding)
+            }
+            if (stored == null) return@transaction null
+            val ticket = if (forSearch && stored.messages.none { it.isStreaming }) {
+                searchJournal.tickets(listOf(stored.id))[stored.id]
+            } else null
+            CommittedSession(stored, ticket)
         }
     }
 
-    fun saveSessionsBatch(sessions: List<ChatSession>, updateLegacySearchIndex: Boolean = true) {
+    /** 在单一事务内批量保存多个会话（支持 `mustBeNew` 主键唯一插入保护，防止导入意外覆盖未在目录出现的旧记录）。 */
+    fun saveSessionsBatch(
+        sessions: List<ChatSession>,
+        updateLegacySearchIndex: Boolean = true,
+        mustBeNew: Set<String> = emptySet(),
+    ) {
         if (sessions.isEmpty()) return
         val db = writableDatabase
-        val committed = ArrayList<ChatSession>(sessions.size)
-        db.beginTransactionNonExclusive()
-        try {
+        val committed = if (updateLegacySearchIndex) ArrayList<ChatSession>(sessions.size) else null
+        db.transaction(exclusive = false) {
             for (session in sessions) {
-                saveSingleSessionInTx(db, session)?.let { committed.add(it) }
+                if (!session.hasLoadedMessages) {
+                    check(hasSessionRow(db, session.id)) { "对话已不存在，已取消批量操作" }
+                }
+                saveSingleSessionInTx(db, session, session.id in mustBeNew)?.let { committed?.add(it) }
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
-        if (updateLegacySearchIndex && committed.isNotEmpty()) {
+        if (committed != null && committed.isNotEmpty()) {
             runCatching {
-                db.beginTransactionNonExclusive()
-                try {
+                db.transaction(exclusive = false) {
                     for (session in committed) {
                         upsertSearchRow(db, session)
                     }
-                    db.setTransactionSuccessful()
-                } finally {
-                    db.endTransaction()
                 }
             }
         }
     }
 
+    /** 主动将脏 WAL 帧检查点刷回主 `.db` 文件（`truncate = true` 时截断回收 `-wal` 体积）。 */
     fun checkpointWal(truncate: Boolean = false) {
         runCatching {
             val mode = if (truncate) "TRUNCATE" else "PASSIVE"
@@ -368,45 +450,74 @@ class ChatDatabase(
 
     fun checkpointWalPassive() = checkpointWal(truncate = false)
 
-    fun deleteSession(id: String) {
-        val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
-            db.delete("sessions", "id = ?", arrayOf(id))
-            db.delete("session_catalog", "id = ?", arrayOf(id))
-            db.delete("session_search", "id = ?", arrayOf(id))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
+    fun deleteSession(id: String) = deleteSessions(setOf(id))
+
+    /** 分页删除指定会话集合 [ids]（可选附带角色级删除意图），在同一事务内写入 [HistoryCleanup] 并精确扣减 [CatalogCounts]。 */
+    fun deleteSessions(ids: Set<String>, characterId: String? = null): Int =
+        if (ids.isEmpty() && characterId == null) 0 else
+            deletePages(ids.asSequence().chunked(CLEANUP_PAGE_SIZE), characterId, emptySet(), emptySet()).deletedCount
+
+    internal data class HistoryDeletion(val deletedCount: Int, val affectedIds: Set<String>)
+
+    /**
+     * Call on the session writer after binding recovery. The UI supplies the small set of
+     * memory owners and any unsaved first turns for this character, including failed writes.
+     */
+    internal fun deleteCharacterHistory(
+        studio: KnowledgeDatabase, characterId: String, stagedIds: Set<String>, watchedIds: Set<String>,
+    ): HistoryDeletion {
+        require(characterId.isNotBlank())
+        val pages = studio.historyIdPages(characterId) + stagedIds.asSequence().chunked(CLEANUP_PAGE_SIZE)
+        return deletePages(pages, characterId, stagedIds, watchedIds)
     }
 
-    fun deleteSessions(ids: Set<String>) {
-        if (ids.isEmpty()) return
+    private fun deletePages(
+        pages: Sequence<List<String>>, characterId: String?, stagedIds: Set<String>, watchedIds: Set<String>,
+    ): HistoryDeletion {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
-            for (id in ids) {
-                db.delete("sessions", "id = ?", arrayOf(id))
-                db.delete("session_catalog", "id = ?", arrayOf(id))
-                db.delete("session_search", "id = ?", arrayOf(id))
+        return db.transaction(exclusive = false) {
+            val before = CatalogCounts.cached(db)
+            var deleted = 0
+            var summaries = 0
+            val affected = stagedIds.toMutableSet()
+            val journal = SessionBindingJournal.TABLE
+            val hasJournal = db.hasHistoryTable(journal)
+            // A character without chats still needs a durable deletion intent.
+            HistoryCleanup.enqueue(db, emptyList(), characterId = characterId)
+            for (ids in pages) {
+                if (watchedIds.isNotEmpty()) affected.addAll(db.existingChatIds(ids.filter { it in watchedIds }))
+                val placeholders = ids.joinToString(",") { "?" }
+                val where = "id IN ($placeholders)"
+                val args = ids.toTypedArray()
+                if (hasJournal) db.delete(journal, "session_id IN ($placeholders)", args)
+                HistoryCleanup.enqueueSessionPage(db, ids)
+                deleted += db.delete("sessions", where, args)
+                summaries += db.delete("session_catalog", where, args)
+                db.delete("session_search", where, args)
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            if (deleted > 0 || summaries > 0) before?.recordDelete(db, deleted, summaries)
+            HistoryDeletion(deleted, affected)
         }
     }
 
-    fun clearAll() {
+    /** 在单一事务内清空全部历史对话并写入跨库级联清理与附件回收日志。 */
+    fun clearAll(studioSessionIds: Set<String>? = null, storedFileNames: Set<String> = emptySet()) =
+        clearHistory(studioSessionIds?.asSequence()?.chunked(CLEANUP_PAGE_SIZE), storedFileNames)
+
+    internal fun clearAll(studio: KnowledgeDatabase, storedFileNames: Set<String> = emptySet()) =
+        clearHistory(studio.historyIdPages(), storedFileNames)
+
+    private fun clearHistory(links: Sequence<List<String>>?, storedFileNames: Set<String>) {
         val db = writableDatabase
-        db.beginTransactionNonExclusive()
-        try {
+        db.transaction(exclusive = false) {
+            SessionBindingJournal.discard(db, emptyList(), all = true)
+            HistoryCleanup.enqueue(
+                db, emptyList(), storedFileNames, clear = true, includeAllChatIds = links == null,
+            )
+            links?.forEach { HistoryCleanup.enqueueSessionPage(db, it) }
             db.delete("sessions", null, null)
             db.delete("session_catalog", null, null)
             db.delete("session_search", null, null)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
@@ -416,19 +527,34 @@ class ChatDatabase(
         val db = readableDatabase
 
         // Lazily backfill any sessions not yet indexed in `session_search` (e.g. post v2 -> v3 upgrade)
-        val missingIds = mutableListOf<String>()
+        val missingRows = mutableListOf<Pair<String, String>>()
         db.rawQuery(
-            "SELECT s.id FROM sessions s LEFT JOIN session_search ss ON s.id = ss.id WHERE ss.id IS NULL LIMIT 500",
+            "SELECT s.id, s.title FROM sessions s LEFT JOIN session_search ss ON s.id = ss.id WHERE ss.id IS NULL LIMIT 500",
             null
         ).use { cursor ->
-            while (cursor.moveToNext()) cursor.getString(0)?.let { missingIds.add(it) }
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0) ?: continue
+                val title = if (cursor.isNull(1)) "" else cursor.getString(1).orEmpty()
+                missingRows.add(id to title)
+            }
         }
-        if (missingIds.isNotEmpty()) {
+        if (missingRows.isNotEmpty()) {
             val wdb = writableDatabase
-            for (id in missingIds) {
-                val raw = readPayloadJsonSafe(wdb, id) ?: continue
-                val sess = runCatching { decodeSession(raw) }.getOrNull() ?: continue
-                upsertSearchRow(wdb, sess)
+            wdb.transaction(exclusive = false) {
+                for ((id, fallbackTitle) in missingRows) {
+                    val raw = wdb.readSessionPayload(id)
+                    val sess = raw?.let { runCatching { decodeSession(it) }.getOrNull() }
+                    if (sess != null) {
+                        upsertSearchRow(wdb, sess)
+                    } else if (hasSessionRow(wdb, id)) {
+                        // Mark unreadable/corrupt rows so they never starve future LIMIT 500 backfill batches.
+                        val cv = ContentValues().apply {
+                            put("id", id)
+                            put("body_lower", fallbackTitle.lowercase())
+                        }
+                        wdb.insertWithOnConflict("session_search", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    }
+                }
             }
         }
 
@@ -457,58 +583,51 @@ class ChatDatabase(
         return matches
     }
 
-    fun disableAllCompactions(disableSpans: Boolean, excludeSessionIds: Set<String> = emptySet()): Int {
+    private fun sessionIdsByPage(db: SQLiteDatabase): Sequence<String> = sequence {
+        var after: String? = null
+        while (true) {
+            val from = after
+            val where = if (from == null) "" else "WHERE id > ?"
+            val ids = db.rawQuery("SELECT id FROM sessions $where ORDER BY id LIMIT 256", from?.let { arrayOf(it) })
+                .use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+            yieldAll(ids)
+            if (ids.size < 256) break
+            after = ids.last()
+        }
+    }
+
+    /** 批量关闭全库（排除指定会话集合外）的自动压缩开关，并可选将已生效的压缩记忆区间全部标记为停用。 */
+    fun disableAllCompactions(
+        disableSpans: Boolean, excludeSessionIds: Set<String> = emptySet(), now: Long = System.currentTimeMillis(),
+        pageExclusions: ((List<String>) -> Set<String>)? = null,
+    ): Int {
         val db = writableDatabase
-        val now = System.currentTimeMillis()
         var changed = 0
-        db.beginTransactionNonExclusive()
-        try {
-            val ids = mutableListOf<String>()
-            db.rawQuery("SELECT id FROM sessions", null).use { c ->
-                while (c.moveToNext()) c.getString(0)?.let { ids.add(it) }
+        db.transaction(exclusive = false) {
+            // The payload table is authoritative, including rows with a damaged catalog.
+            val included = sessionIdsByPage(db).chunked(256).flatMap { ids ->
+                val excluded = pageExclusions?.invoke(ids).orEmpty()
+                ids.filterNot { it in excludeSessionIds || it in excluded }
             }
-            for (id in ids) {
-                if (id in excludeSessionIds) continue
-                val session = loadSession(id) ?: continue
-                var dirty = false
-                var nextAuto = session.autoCompact
-                var nextSpans = session.compactions
-                if (nextAuto == true) {
-                    nextAuto = false
-                    dirty = true
-                }
-                if (disableSpans && !nextSpans.isNullOrEmpty()) {
-                    var anyDisabled = false
-                    nextSpans = nextSpans.map { sp ->
-                        if (sp.disabled != true) {
-                            anyDisabled = true
-                            sp.copy(disabled = true, updatedAt = now)
-                        } else sp
-                    }
-                    if (anyDisabled) dirty = true
-                }
-                if (dirty) {
-                    val updated = session.copy(
-                        autoCompact = nextAuto,
-                        compactions = nextSpans,
-                        compactionsUpdatedAt = if (disableSpans) now else session.compactionsUpdatedAt,
-                    )
+            for (id in included) {
+                val session = checkNotNull(loadSession(id)) { "有对话无法读取，本次批量操作已取消" }
+                val updated = session.withCompactionOff(disableSpans, now)
+                if (updated !== session) {
                     val values = ContentValues().apply {
                         put("payload_json", encodeSession(updated))
                     }
-                    db.update("sessions", values, "id = ?", arrayOf(id))
+                    check(db.update("sessions", values, "id = ?", arrayOf(id)) == 1)
                     upsertCatalogRow(db, updated)
                     changed += 1
                 }
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
         return changed
     }
 
     companion object {
+        private const val EXPORT_PAGE_ROWS = 64
+        private const val EXPORT_PAYLOAD_BYTES = 8 * 1024
         private const val MAX_SEARCH_BODY_CHARS = 2_000_000
 
         private fun appendLowerBounded(sb: StringBuilder, text: String, maxChars: Int) {
@@ -652,7 +771,9 @@ class ChatDatabase(
             }
         }
 
+        /** 使用零 DOM 树分配的 [FastJsonWriter] 将 [ChatSession] 序列化为紧凑持久化 JSON（自动对未决重试取 `durableSnapshot()`）。 */
         internal fun encodeSession(session: ChatSession): String {
+            if (session.retryOriginal != null) return encodeSession(session.durableSnapshot())
             var estimatedBytes = 512 + session.messages.size * 256
             for (m in session.messages) {
                 estimatedBytes += m.content.length + m.reasoning.length + m.files.size * 180
@@ -708,6 +829,15 @@ class ChatDatabase(
                 for (kw in span.keywords) w.value(kw)
                 w.endArray()
             }
+            val cleanDocTypes = span.docTypes?.entries?.filter { it.key.isNotBlank() && it.value.isNotBlank() }
+            if (!cleanDocTypes.isNullOrEmpty()) {
+                w.name("docTypes")
+                w.beginObject()
+                for ((k, v) in cleanDocTypes) {
+                    w.prop(k, v)
+                }
+                w.endObject()
+            }
             span.editedByUser?.let { w.prop("editedByUser", it) }
             span.disabled?.let { w.prop("disabled", it) }
             w.prop("source", span.source.key)
@@ -757,6 +887,8 @@ class ChatDatabase(
                 msg.usage.inputTokens?.let { w.prop("inputTokens", it) }
                 msg.usage.outputTokens?.let { w.prop("outputTokens", it) }
                 msg.usage.cachedInputTokens?.let { w.prop("cachedInputTokens", it) }
+                msg.usage.contextInputTokens?.let { w.prop("contextInputTokens", it) }
+                msg.usage.contextVersion?.let { w.prop("contextVersion", it) }
                 w.endObject()
             }
             if (msg.recalledMemory != null) {
@@ -786,6 +918,7 @@ class ChatDatabase(
                     w.prop("isImage", f.isImage)
                     w.prop("mimeType", f.mimeType)
                     f.localFileName?.let { w.prop("localFileName", it) }
+                    if (f.excludeFromMemory) w.prop("excludeFromMemory", true)
                     w.endObject()
                 }
                 w.endArray()
@@ -889,8 +1022,13 @@ class ChatDatabase(
             w.endObject()
         }
 
-        internal fun decodeSession(raw: String): ChatSession {
+        /**
+         * 将持久化 JSON 字符串反序列化为归一化消息树的 [ChatSession]；
+         * 当 `strict = true` 时拒绝任何存在单条损坏消息、重复消息 ID 或损坏压缩区间的残缺记录，防止编辑后覆盖原备份。
+         */
+        internal fun decodeSession(raw: String, strict: Boolean = false): ChatSession {
             val obj = JSONObject(raw)
+            if (strict) require(obj.optJSONArray("messages") != null && !obj.optSafeString("id").isNullOrBlank())
             val mArr = obj.optJSONArray("messages") ?: JSONArray()
             val messages = ArrayList<ChatMessage>(mArr.length())
             for (i in 0 until mArr.length()) {
@@ -904,6 +1042,12 @@ class ChatDatabase(
                 }.filterNotNull()
             } else null
 
+            if (strict) {
+                // Recovery tooling may salvage individual entries. An editable database read
+                // must never save that partial result over an unreadable original.
+                require(messages.size == mArr.length() && messages.map { it.id }.toSet().size == messages.size)
+                require(obj.isNull("compactions") || cArr != null && compactions?.size == cArr.length())
+            }
             val pinnedAt = if (obj.has("pinnedAt") && !obj.isNull("pinnedAt")) obj.optLong("pinnedAt") else null
             val isPinned = if (obj.has("isPinned")) obj.optBoolean("isPinned", pinnedAt != null) else (pinnedAt != null)
 
@@ -925,7 +1069,18 @@ class ChatDatabase(
 
         private fun decodeCompactionSpan(o: JSONObject): CompactionSpan {
             val kwArr = o.optJSONArray("keywords")
-            val keywords = if (kwArr != null) List(kwArr.length()) { kwArr.optString(it) }.filter { it.isNotBlank() } else null
+            val keywords = if (kwArr != null) List(kwArr.length()) { kwArr.optNullableString(it).orEmpty() }.filter { it.isNotBlank() } else null
+            val dtObj = o.optJSONObject("docTypes")
+            val docTypes = if (dtObj != null) {
+                val map = LinkedHashMap<String, String>()
+                val iter = dtObj.keys()
+                while (iter.hasNext()) {
+                    val k = (iter.next() as? String)?.takeIf { it.isNotBlank() } ?: continue
+                    val v = (dtObj.opt(k) as? String)?.takeIf { it.isNotBlank() } ?: continue
+                    map[k] = v
+                }
+                map.takeIf { it.isNotEmpty() }
+            } else null
             return CompactionSpan(
                 id = o.optSafeString("id") ?: UUID.randomUUID().toString(),
                 startMessageId = o.optSafeString("startMessageId") ?: "",
@@ -942,6 +1097,7 @@ class ChatDatabase(
                 model = o.optSafeString("model"),
                 createdAt = o.optLong("createdAt", System.currentTimeMillis()),
                 updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
+                docTypes = docTypes,
             )
         }
 
@@ -958,6 +1114,8 @@ class ChatDatabase(
                     inputTokens = if (usageObj.has("inputTokens") && !usageObj.isNull("inputTokens")) usageObj.optInt("inputTokens") else null,
                     outputTokens = if (usageObj.has("outputTokens") && !usageObj.isNull("outputTokens")) usageObj.optInt("outputTokens") else null,
                     cachedInputTokens = if (usageObj.has("cachedInputTokens") && !usageObj.isNull("cachedInputTokens")) usageObj.optInt("cachedInputTokens") else null,
+                    contextInputTokens = if (!usageObj.isNull("contextInputTokens")) usageObj.optInt("contextInputTokens") else null,
+                    contextVersion = if (!usageObj.isNull("contextVersion")) usageObj.optLong("contextVersion") else null,
                 )
             } else if ((m.has("inputTokens") && !m.isNull("inputTokens")) || (m.has("outputTokens") && !m.isNull("outputTokens"))) {
                 MessageTokenUsage(
@@ -972,7 +1130,7 @@ class ChatDatabase(
                 val tArr = recalledObj.optJSONArray("spanTitles") ?: JSONArray()
                 RecalledMemory(
                     roundNumbers = List(rArr.length()) { rArr.optInt(it) },
-                    spanTitles = List(tArr.length()) { tArr.optString(it) },
+                    spanTitles = List(tArr.length()) { tArr.optNullableString(it).orEmpty() },
                     blockText = recalledObj.optSafeString("blockText"),
                 )
             } else null
@@ -990,6 +1148,7 @@ class ChatDatabase(
                             isImage = fo.optBoolean("isImage", false),
                             mimeType = fo.optSafeString("mimeType") ?: "application/octet-stream",
                             localFileName = fo.optSafeString("localFileName"),
+                            excludeFromMemory = fo.optBoolean("excludeFromMemory", false),
                         )
                     }
                 }.filterNotNull()
@@ -1106,7 +1265,7 @@ class ChatDatabase(
                             name = io.optSafeString("name") ?: "",
                             kind = io.optSafeString("kind") ?: "search",
                             action = io.optSafeString("action") ?: "search",
-                            queries = List(qArr.length()) { qArr.optString(it) }.filter { it.isNotBlank() },
+                            queries = List(qArr.length()) { qArr.optNullableString(it).orEmpty() }.filter { it.isNotBlank() },
                             url = io.optSafeString("url"),
                             pattern = io.optSafeString("pattern"),
                         ),
@@ -1154,7 +1313,24 @@ class ChatDatabase(
             }
         }
 
-        private fun JSONObject.optSafeString(key: String): String? =
-            if (!has(key) || isNull(key)) null else optString(key)
+        private fun JSONObject.optSafeString(key: String): String? {
+            if (!has(key) || isNull(key)) return null
+            val raw = opt(key)
+            if (raw is JSONObject || raw is JSONArray) return null
+            return raw?.toString()
+        }
     }
+}
+
+/** One definition for the durable edit and the active conversation published after commit. */
+internal fun ChatSession.withCompactionOff(disableSpans: Boolean, now: Long): ChatSession {
+    val restore = disableSpans && compactions?.any { it.disabled != true } == true
+    if (!restore && autoCompact != true) return this
+    return copy(
+        autoCompact = if (autoCompact == true) false else autoCompact,
+        compactions = if (restore) compactions?.map {
+            if (it.disabled == true) it else it.copy(disabled = true, updatedAt = now)
+        } else compactions,
+        compactionsUpdatedAt = if (restore) now else compactionsUpdatedAt,
+    )
 }

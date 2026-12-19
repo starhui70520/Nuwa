@@ -1,7 +1,12 @@
 import SwiftUI
 
-/// Exact 1:1 vector rendition of `IconCoinsOutline16` from chat-demo (`icons.tsx:895-909`) & Android `CoinsOutlineIcon`:
-/// 16×16 viewBox stacked 3-coin cylinder outline.
+/// 模块职责：渲染单轮助手回复的 Token 计费明细半屏抽屉（`ReplyBillingSheetView`）以及三层叠放硬币线框矢量图标（`CoinsOutlineIcon`）。
+/// 调用链与依赖：由 `ChatTimeline` / `ChatView` 在点击助手消息底部硬币账单入口时以 Sheet 呈现；消费 `ReplyBilling` 产出的 `ReplyBillingEstimate` 模型与格式化工具方法。
+/// 核心约束：
+/// 1. 视觉与口径对齐：严格按输入缓存命中、输入缓存未命中、输出三段展示单价（元 / 百万 tokens）、用量与金额，并在底部用环形进度指示截至本轮的上下文窗口占用百分比。
+/// 2. 系统版本兼容：通过 `ReplyBillingSheetDetentModifier` 在 iOS 16+ 启用 `380pt` / `.medium` 半屏高度档位，iOS 15 自动降级为标准模态卡片。
+
+/// `16x16` 归一化视口的三层叠放硬币柱线框矢量图标（复刻 Web 端 `IconCoinsOutline16` 与 Android 端 `CoinsOutlineIcon`）。
 struct CoinsOutlineIcon: View {
     let tint: Color
     var size: CGFloat = 16
@@ -63,7 +68,7 @@ struct CoinsOutlineIcon: View {
     }
 }
 
-/// 1:1 native bottom sheet for `ReplyBillingDrawer` (`chat-demo/src/components/messages/ReplyBillingModal.tsx` & Android `ReplyBillingSheet.kt`).
+/// 单轮助手回复消耗额度明细半屏 Sheet，展示免费标签、峰谷时段档位、三段输入/输出费用拆解及上下文占用率。
 struct ReplyBillingSheetView: View {
     let estimate: ReplyBillingEstimate
     let locale: AppLocale
@@ -222,6 +227,7 @@ struct ReplyBillingSheetView: View {
         .modifier(ReplyBillingSheetDetentModifier())
     }
 
+    /// 渲染单段计费拆解行组（左侧分类主副标题 + 右侧单价/用量/金额三行指标）。
     private func breakdownSection(
         title: String,
         subtitle: String?,
@@ -252,6 +258,7 @@ struct ReplyBillingSheetView: View {
         .padding(.vertical, 12)
     }
 
+    /// 渲染等宽数字对齐的右对齐指标键值行。
     private func metricRow(label: String, value: String) -> some View {
         HStack(alignment: .center, spacing: 10) {
             Text(label)
@@ -266,6 +273,7 @@ struct ReplyBillingSheetView: View {
     }
 }
 
+/// 为 iOS 16+ 半屏账单面板附加固定 `380pt` 与 `.medium` 停靠档位及顶部拖拽指示条的兼容修饰器。
 private struct ReplyBillingSheetDetentModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 16.0, *) {
