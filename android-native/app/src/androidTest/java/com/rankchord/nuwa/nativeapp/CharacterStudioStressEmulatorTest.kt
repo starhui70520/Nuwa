@@ -12,6 +12,7 @@ import com.rankchord.nuwa.nativeapp.model.LoreActivationMode
 import com.rankchord.nuwa.nativeapp.model.LoreVisibilityScope
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.service.CharacterCreationService
+import com.rankchord.nuwa.nativeapp.service.MemorySlotPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -136,7 +137,9 @@ class CharacterStudioStressEmulatorTest {
         assertEquals("Immutable event/preference memories must all survive intact", 310, immutableRows.size)
         assertEquals("Mutable slot rows must physically overwrite with ZERO bloat (exactly 6)", 6, activeSlots.size)
         for (slot in slots) {
-            val row = activeSlots.first { it.slotKey == slot }
+            // The database persists canonical slot keys, so aliases such as `伪装身份`
+            // must be matched through the same normalization policy as production writes.
+            val row = activeSlots.first { MemorySlotPolicy.matches(it.slotKey, slot) }
             val roundVer = Regex("""版本v(\d+)\b""").find(row.content)?.groupValues?.get(1)?.toIntOrNull() ?: -1
             assertTrue("Slot $slot must hold latest round in 175..180 (got ${row.content})", roundVer in 175..180)
         }

@@ -41,7 +41,7 @@ import kotlin.math.roundToInt
  * 核心约束与容错边界：
  * 1. 目录隔离与防路径穿越：[localFile] 强制校验文件名无路径分隔符且 `canonicalFile.parentFile` 严格等于 `nuwa_attachments`（或导入暂存子目录）。
  * 2. 原子写入：所有附件落盘均先写同目录随机临时文件并 `fd.sync()`，校验长度一致后再 `renameTo` 发布，杜绝半截损坏文件进入会话引用。
- * 3. OOM 防护：缩略图解码由 `Semaphore(4)` 限制最多 4 路并发，对不透明 JPEG 优先使用 `RGB_565` 存入 16 MiB `LruCache`；DOCX 文本提取通过流式 UTF-8 `Reader` 增量剥离 XML 标签，支持大型带样式文档且无多字节字符截断。
+ * 3. OOM 防护：缩略图解码并发数和缓存预算按设备内存等级动态降档，低内存设备最低为 2 路与 4 MiB；对不透明 JPEG 优先使用 `RGB_565`；DOCX 文本提取通过流式 UTF-8 `Reader` 增量剥离 XML 标签，支持大型带样式文档且无多字节字符截断。
  */
 data class RecentPhotoItem(
     val id: Long,
@@ -71,12 +71,14 @@ class AttachmentStore private constructor(private val appContext: Context, priva
             return File(base, "nuwa_tmp").apply { mkdirs() }
         }
 
-    private val thumbCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
+    private val memoryBudget = AndroidResourcePolicy.memoryBudget(appContext)
+
+    private val thumbCache = object : LruCache<String, Bitmap>(memoryBudget.thumbnailCacheBytes) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
 
-    // Bound simultaneous thumbnail decodes so fast-flinging past 400+ images never triggers native OOM spikes
-    private val thumbDecodeSemaphore = Semaphore(4)
+    // Low-RAM devices use fewer native decoders so a fast fling cannot create an OOM burst.
+    private val thumbDecodeSemaphore = Semaphore(memoryBudget.thumbnailDecodeParallelism)
 
     /** 无阻塞查询内存 `LruCache` 中已缓存的缩略图（供 Compose 列表首帧同步直出，避免闪烁）。 */
     fun peekThumbnail(attachment: FileAttachment, targetPx: Int = 180): Bitmap? {
@@ -90,12 +92,12 @@ class AttachmentStore private constructor(private val appContext: Context, priva
         thumbCache.evictAll()
     }
 
-    /** 响应系统 `onTrimMemory` 压力信号，全量驱逐或收缩缩略图缓存至 4 MiB。 */
+    /** 响应系统 `onTrimMemory` 压力信号，全量驱逐或收缩缩略图缓存至预算的四分之一。 */
     fun trimThumbnailCache(aggressive: Boolean) {
         if (aggressive) {
             thumbCache.evictAll()
         } else {
-            thumbCache.trimToSize(4 * 1024 * 1024)
+            thumbCache.trimToSize((memoryBudget.thumbnailCacheBytes / 4).coerceAtLeast(1 * 1024 * 1024))
         }
     }
 

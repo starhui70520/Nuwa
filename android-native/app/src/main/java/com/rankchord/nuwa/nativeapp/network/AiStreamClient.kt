@@ -967,6 +967,10 @@ class AiStreamClient internal constructor(
             put("model", params.model)
             put("messages", msgArray)
             put("stream", true)
+            params.samplingTemperature?.let { value ->
+                require(value in 0.0..2.0) { "samplingTemperature must be between 0 and 2" }
+                put("temperature", value)
+            }
             if (includeThinking) {
                 put("thinking", JSONObject().put("type", if (params.thinkingEnabled) "enabled" else "disabled"))
             }

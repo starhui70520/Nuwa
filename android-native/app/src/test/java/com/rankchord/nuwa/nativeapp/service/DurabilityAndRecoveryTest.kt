@@ -7,6 +7,7 @@ import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -54,6 +55,24 @@ class DurabilityAndRecoveryTest {
         assertEquals("第一句完好问题", converted.messages[0].content)
         assertEquals("完整回复内容", converted.messages[1].content)
         assertEquals(ReplyStatus.STOPPED, converted.messages[1].status)
+    }
+
+    /** Strict migration decoding must defer the whole source instead of silently committing a partial session. */
+    @Test
+    fun strictLegacyMigrationRejectsMalformedChildRecords() {
+        val raw = """
+            {
+              "id": "sess-strict-corrupt",
+              "title": "需要重试的对话",
+              "messages": [
+                {"id": "m1", "role": "user", "content": "完整"},
+                "corrupted-child"
+              ]
+            }
+        """.trimIndent()
+
+        assertNull(LegacyWebViewCodec.convertLegacySession(raw, strict = true))
+        assertEquals(1, LegacyWebViewCodec.convertLegacySession(raw)?.messages?.size)
     }
 
     /**

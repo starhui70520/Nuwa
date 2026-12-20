@@ -6,6 +6,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.concurrent.CancellationException
 import java.util.zip.ZipEntry
@@ -54,6 +55,28 @@ internal object ArchiveFormat {
     internal const val MAX_SINGLE_ENTRY_BYTES = 180L * 1024L * 1024L
 
     /**
+     * 头部探测结果是一个纯文件元数据函数，但历史列表刷新会在同一批文件上重复调用它。
+     * 在 Android 的应用沙盒中，反复打开文件的成本远高于读取 512 字节，尤其在低端机上会
+     * 造成明显的滚动和导入抖动。缓存只保存很小的不可变结果，并把路径、长度和修改时间纳入
+     * 键值。空文件不入缓存，避免文件刚创建后又写入内容时命中旧的 EMPTY 结果。
+     */
+    private data class ProbeCacheKey(val path: String, val size: Long, val lastModified: Long)
+
+    private const val PROBE_CACHE_CAPACITY = 32
+    private val probeCache = object : LinkedHashMap<ProbeCacheKey, ArchiveFileProbe>(
+        PROBE_CACHE_CAPACITY, 0.75f, true,
+    ) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ProbeCacheKey, ArchiveFileProbe>?): Boolean =
+            size > PROBE_CACHE_CAPACITY
+    }
+
+    private fun cachedProbe(key: ProbeCacheKey): ArchiveFileProbe? = synchronized(probeCache) { probeCache[key] }
+
+    private fun rememberProbe(key: ProbeCacheKey, probe: ArchiveFileProbe) {
+        synchronized(probeCache) { probeCache[key] = probe }
+    }
+
+    /**
      * 对本地文件执行一次安全的头部魔数与前导区扫描，识别实际容器类型。
      */
     fun probeArchiveFile(file: File): ArchiveFileProbe {
@@ -61,7 +84,11 @@ internal object ArchiveFormat {
         // both format detection and an optional preamble scan, even if the path changes.
         val size = file.length()
         if (size <= 0L) return ArchiveFileProbe(DetectedArchiveFormat.EMPTY, 0L, "")
-        return FileInputStream(file).use { input -> probeArchiveHeader(input, size) }
+        val key = ProbeCacheKey(file.absolutePath, size, file.lastModified())
+        cachedProbe(key)?.let { return it }
+        val probe = FileInputStream(file).use { input -> probeArchiveHeader(input, size) }
+        rememberProbe(key, probe)
+        return probe
     }
 
     /**

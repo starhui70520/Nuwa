@@ -24,6 +24,9 @@ class CompactionPromptTest {
         id = name, localFileName = name, name = name, size = size, isImage = false, mimeType = "text/plain",
     )
 
+    /** 构造图片附件，验证仅文件名中的规则词不会触发规则账本门禁。 */
+    private fun imageFile(name: String) = file(name).copy(isImage = true, mimeType = "image/png")
+
     /** 构造包含单轮用户提问（可带附件）与助手简短回复的 `ContextRound`。 */
     private fun turn(text: String, files: List<FileAttachment> = emptyList(), answer: String = "已了解") =
         ContextRound(ChatMessage(role = "user", content = text, files = files),
@@ -179,4 +182,12 @@ class CompactionPromptTest {
         assertTrue(ContextCompaction.compactionSystemPrompt(CompactionScene.CREATIVE)
             .contains("不能只写“遵循此前规则”"))
     }
-}`r`n
+
+    /** 提示词层与提交守卫层对图片规则名和排除附件保持相同判定。 */
+    @Test fun excludedOrImageRuleNamesDoNotForceLedger() {
+        val excluded = prompt(listOf(turn("普通对话", listOf(file("规则.txt").copy(excludeFromMemory = true)))))
+        val image = prompt(listOf(turn("普通对话", listOf(imageFile("规则.png")))))
+        assertFalse(excluded.lineSequence().any { it.contains("硬性规则账本") })
+        assertFalse(image.lineSequence().any { it.contains("硬性规则账本") })
+    }
+}

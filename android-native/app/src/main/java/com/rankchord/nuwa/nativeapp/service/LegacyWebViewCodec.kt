@@ -118,7 +118,7 @@ object LegacyWebViewCodec {
         val nextRcRefresh = if (importRank && legacyRcRefresh != null) legacyRcRefresh else current.rcRefreshToken
         val nextRcExpires = if (importRank && legacyRcExpiresSec > 0L) legacyRcExpiresSec else current.rcAccessExpiresAtSec
         val nextRcSessionId = if (importRank && legacyRcSessionId != null) legacyRcSessionId else current.rcSessionId
-        val nextRcUser = if (importRank && legacyRcUser != null) legacyRcUser else current.rcUser
+        val nextRcUser = if (importRank) legacyRcUser else current.rcUser
         val nextRcRankaiKey = if (importRank && legacyRcRankaiKey != null) legacyRcRankaiKey else current.rcRankaiApiKey
         val nextRcRankaiKeyId = if (importRank && legacyRcRankaiKeyId != null) legacyRcRankaiKeyId else current.rcRankaiKeyId
         val nextRcQuotaMode = if (importRank && legacyRcQuotaMode != null) legacyRcQuotaMode else current.rcDailyQuotaMode
@@ -131,7 +131,7 @@ object LegacyWebViewCodec {
                 "anthropic" -> ApiProtocol.ANTHROPIC
                 "gemini" -> ApiProtocol.GEMINI
                 "openai" -> ApiProtocol.OPENAI
-                else -> if (legacyApiKey != null || legacyBaseUrl != null) ApiProtocol.OPENAI else current.apiProtocol
+                else -> ApiProtocol.OPENAI
             }
         } else current.apiProtocol
 
@@ -237,6 +237,7 @@ object LegacyWebViewCodec {
     fun convertLegacySession(
         rawJson: String,
         fileNameById: Map<String, String> = emptyMap(),
+        strict: Boolean = false,
     ): ChatSession? = runCatching {
         val obj = JSONObject(rawJson)
         val id = obj.optSafe("id")?.takeIf { it.isNotBlank() } ?: return null
@@ -257,9 +258,14 @@ object LegacyWebViewCodec {
         val compactions = if (cArr != null && cArr.length() > 0) {
             val out = ArrayList<CompactionSpan>(cArr.length())
             for (i in 0 until cArr.length()) {
-                cArr.optJSONObject(i)?.let {
-                    runCatching { decodeLegacyCompactionSpan(it, createdAt) }.getOrNull()?.let { span -> out.add(span) }
+                val spanObject = cArr.optJSONObject(i)
+                if (spanObject == null) {
+                    if (strict) return@runCatching null
+                    continue
                 }
+                val span = runCatching { decodeLegacyCompactionSpan(spanObject, createdAt) }.getOrNull()
+                if (span == null && strict) return@runCatching null
+                span?.let(out::add)
             }
             out.takeIf { it.isNotEmpty() }
         } else null
@@ -267,8 +273,14 @@ object LegacyWebViewCodec {
         val mArr = obj.optJSONArray("messages") ?: JSONArray()
         val messages = ArrayList<ChatMessage>(mArr.length())
         for (i in 0 until mArr.length()) {
-            val m = mArr.optJSONObject(i) ?: continue
-            runCatching { decodeLegacyMessage(m, fileNameById, createdAt) }.getOrNull()?.let { messages.add(it) }
+            val m = mArr.optJSONObject(i)
+            if (m == null) {
+                if (strict) return@runCatching null
+                continue
+            }
+            val message = runCatching { decodeLegacyMessage(m, fileNameById, createdAt, strict) }.getOrNull()
+            if (message == null && strict) return@runCatching null
+            message?.let(messages::add)
         }
 
         ChatSession(
@@ -315,6 +327,7 @@ object LegacyWebViewCodec {
         m: JSONObject,
         fileNameById: Map<String, String>,
         fallbackTime: Long,
+        strict: Boolean = false,
     ): ChatMessage {
         val id = m.optSafe("id")?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         val role = m.optSafe("role") ?: "user"
@@ -327,7 +340,11 @@ object LegacyWebViewCodec {
         val files = if (fArr != null && fArr.length() > 0) {
             val out = ArrayList<FileAttachment>(fArr.length())
             for (i in 0 until fArr.length()) {
-                val fo = fArr.optJSONObject(i) ?: continue
+                val fo = fArr.optJSONObject(i)
+                if (fo == null) {
+                    if (strict) throw IllegalArgumentException("Malformed legacy attachment at index $i")
+                    continue
+                }
                 val fid = fo.optSafe("id")?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
                 val name = fo.optSafe("name") ?: "file"
                 val mime = fo.optSafe("mimeType") ?: AttachmentStore.mimeFromExtension(name)
@@ -354,8 +371,14 @@ object LegacyWebViewCodec {
         val blocks = if (bArr != null && bArr.length() > 0) {
             val out = ArrayList<ReplyBlock>(bArr.length())
             for (i in 0 until bArr.length()) {
-                val bo = bArr.optJSONObject(i) ?: continue
-                decodeLegacyReplyBlock(bo)?.let { out.add(it) }
+                val bo = bArr.optJSONObject(i)
+                if (bo == null) {
+                    if (strict) throw IllegalArgumentException("Malformed legacy reply block at index $i")
+                    continue
+                }
+                val block = decodeLegacyReplyBlock(bo)
+                if (block == null && strict) throw IllegalArgumentException("Unsupported legacy reply block at index $i")
+                block?.let(out::add)
             }
             out
         } else emptyList()

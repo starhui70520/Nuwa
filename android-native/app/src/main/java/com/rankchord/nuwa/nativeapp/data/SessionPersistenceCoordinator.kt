@@ -261,9 +261,15 @@ class SessionPersistenceCoordinator(
     /**
      * Flushes all pending/failed writes and checkpoints dirty WAL frames into the main database file.
      * - `blocking = false`: used in `Activity.onPause()` to start disk commit immediately with zero UI stall.
-     * - `blocking = true`: used in `Activity.onStop()` & `ViewModel.onCleared()` to wait for commit + WAL checkpoint.
+     * - `blocking = true`: used by non-UI callers that need to wait for commit + WAL checkpoint.
+     *   UI lifecycle callers pass `waitOnCaller = false` so the main thread never parks behind disk I/O.
      */
-    fun flush(blocking: Boolean, truncateWal: Boolean = false, timeoutMs: Long = 4500L) {
+    fun flush(
+        blocking: Boolean,
+        truncateWal: Boolean = false,
+        timeoutMs: Long = 4500L,
+        waitOnCaller: Boolean = blocking,
+    ) {
         requeueRetriesIntoPending()
         val needsWork = pending.isNotEmpty() ||
             inFlight.isNotEmpty() ||
@@ -281,7 +287,7 @@ class SessionPersistenceCoordinator(
                 runCatching { checkpointWal(truncateWal) }.onFailure { walDirty.set(true) }
             }
         }
-        if (blocking && timeoutMs > 0) {
+        if (blocking && waitOnCaller && timeoutMs > 0) {
             runBlocking { withTimeoutOrNull(timeoutMs) { checkpoint.join() } }
         }
     }

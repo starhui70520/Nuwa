@@ -57,6 +57,13 @@ class ProtocolIsolationTest {
         assertTrue(request.optJSONObject("stream_options")?.optBoolean("include_usage") == true)
     }
 
+    /** 压缩调用可显式使用低温度，普通聊天参数仍不携带该字段。 */
+    @Test fun optionalSamplingTemperatureIsScopedToCall() {
+        assertFalse(body(params(ApiProtocol.OPENAI, "https://api.openai.com")).has("temperature"))
+        val request = body(params(ApiProtocol.OPENAI, "https://api.openai.com").copy(samplingTemperature = 0.15))
+        assertEquals(0.15, request.optDouble("temperature"), 0.0001)
+    }
+
     /** 验证后续 SSE chunk 中出现 `null`、非数字字符串或负数 `prompt_tokens` 时不会错误发射 0 覆盖真实输入用量，而合法的 `completion_tokens: 0` 正常保留。 */
     @Test fun subsequentNullsAndInvalidNumbersDoNotPublishZero() {
         val stream = """

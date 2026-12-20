@@ -75,4 +75,15 @@ class TimelineProjectionTest {
             pool.shutdownNow()
         }
     }
+
+    /** A same-id session replacement invalidates a background projection from the old instance. */
+    @Test fun backgroundProjectionCannotApplyAfterSessionRevisionChanges() {
+        val original = ChatSession(id = "s", messages = listOf(ChatMessage(role = "user", content = "old")))
+        val state = ChatUiState(activeSessionId = original.id, activeSession = original)
+        assertTrue(canApplyTimelineProjection(state, original))
+
+        val replacement = original.copy(messages = listOf(ChatMessage(role = "user", content = "new")))
+        assertFalse(canApplyTimelineProjection(state.copy(activeSession = replacement), original))
+        assertFalse(canApplyTimelineProjection(state.copy(activeSessionId = "other"), original))
+    }
 }

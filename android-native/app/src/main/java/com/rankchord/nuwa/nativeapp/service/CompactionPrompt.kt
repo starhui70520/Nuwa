@@ -145,10 +145,9 @@ internal object CompactionPrompt {
             "--- 第 ${start1 + idx} 轮 ---\n【用户】\n$userText\n\n【助手】\n$replyText"
         }.joinToString("\n\n")
         sections.add("【本次需要整理的对话片段（第 $start1–$end1 轮）】\n$transcript")
-        val hasExplicitRuleAttachment = target.rounds.any { round ->
-            CompactionAttachmentPolicy.hasRuleSignal(round.question.content) ||
-                round.question.files.any { file -> CompactionAttachmentPolicy.hasRuleSignal(file.name) }
-        }
+        // Keep prompt requirements identical to CompactionResponse.asSpan. Excluded files and
+        // image names alone must not force a ledger that the commit guard will not validate.
+        val hasExplicitRuleAttachment = ContextCompaction.requiresRuleLedger(target)
         if (plan.classifiable.isNotEmpty()) {
             val previousRuleKeys = linkedSetOf<String>()
             for (prev in target.previousSummaries) {

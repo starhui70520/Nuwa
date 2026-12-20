@@ -1,5 +1,7 @@
 # Nuwa 全栈端到端业务流程走查与隐患缺陷审计总报告（977 文件逐行审计终版）
 
+> 本文件是历史审计报告，`977` 是旧统计口径。当前代码范围、已验证证据和未确认风险以 [`code-map/06-current-baseline-2026-12-20.md`](./code-map/06-current-baseline-2026-12-20.md) 与 [`code-governance-audit-2026-12-20.md`](./code-governance-audit-2026-12-20.md) 为准。
+
 - **审计基线范围**：Nuwa 全仓 **`977 / 977`（100%）** 个生产源码、跨端桥接、服务端存储、桌面客户端、自动化测试与 CI/CD 脚本文件（按 17 个工程分片 `shard-01 .. shard-14` 完成逐行审查与中文标准文档注释建档，**零可执行逻辑改动**）。
 - **覆盖技术栈与子系统**：
   - **客户端五端**：Android Native（`306` 文件）· iOS Native（`146` 文件）· HarmonyOS NEXT Native（`189` 文件）· Web `chat-demo` & Capacitor 双端壳（`224` 文件）· Desktop-Qt 6 / C++20（`24` 文件）

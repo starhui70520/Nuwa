@@ -47,6 +47,8 @@ internal class SponsoredSummarizer(
             wantsTitle = false,
             omitExtendedFor1M = true,
             imageCap = 0,
+            // Keep rule ledgers stable across retries without changing normal chat sampling.
+            samplingTemperature = 0.15,
             sponsoredByteLimitExclusive = target.byteLimitExclusive,
         )
         aiClient.streamChat(params).collect { response.accept(it) }

@@ -1,6 +1,6 @@
 # Nuwa 全栈工程文档总索引中心（Engineering Documentation Hub）
 
-欢迎来到 **Nuwa** 跨平台 AI 客户端与生态系统的工程文档中心。本目录围绕全仓 **`997` 个源码、自动化测试与工程脚本/清单文件**（横跨 9 大顶层子系统、5 大客户端目标、MV3 浏览器迁移扩展、Portal 分发与诊断服务及全栈 CI/CD 云测流水线，2026-12-19 同步更新），构建了**“横向五端同构代码地图 + 纵向十大端到端业务流程 + 全链路隐患走查审计 + 30 万级历史极限压测规范”**四位一体的工程知识库。
+欢迎来到 **Nuwa** 跨平台 AI 客户端与生态系统的工程文档中心。本目录保留跨端流程和历史审计资料，同时以 [`code-map/06-current-baseline-2026-12-20.md`](./code-map/06-current-baseline-2026-12-20.md) 作为当前 Git 工作树的代码地图和审计基线。旧文档中的 `997` 文件统计属于历史口径，当前基线为 1,380 个已跟踪文件，其中 1,139 个代码或工程配置文件。
 
 ---
 
@@ -47,6 +47,7 @@ flowchart LR
 
 | 分册编号与入口 | 覆盖目录与文件规模 | 技术栈基线 | 核心内容与架构看点 |
 | :--- | :--- | :--- | :--- |
+| **[`06-current-baseline-2026-12-20.md`](./code-map/06-current-baseline-2026-12-20.md)** | 当前 Git 工作树<br>（**1,380** 个已跟踪文件，**1,139** 个代码或工程配置） | Git inventory + Android/Harmony 实测证据 | 当前文件清单、模块边界、已确认修复、静态风险与发布前代码治理门禁。此分册优先于旧版统计。 |
 | **[`00-monorepo-overview.md`](./code-map/00-monorepo-overview.md)** | **全仓 9 大顶层目录**<br>（总览 **`997`** 文件） | 五端客户端 + MV3 扩展 + Portal/MinIO + GitHub Actions/FTL/AGC | **全仓全景拓扑图**、**九大顶层目录规模与构建命令总表**、**16 大核心业务域五端（Android ↔ iOS ↔ HarmonyOS ↔ Web ↔ Desktop-Qt）精确文件路径一一对照矩阵**与跨端同步修改高危护栏 |
 | **[`01-android-native.md`](./code-map/01-android-native.md)** | `android-native/`<br>（**`310`** 文件：生产 190 + 脚本 2 + 测试 118） | Kotlin, Java, Jetpack Compose, OkHttp, SQLite WAL & Contentless FTS4, AndroidKeyStore | 6 轨 `StateFlow` 零全局重组隔离、三库独立 WAL 与双库日志最终一致、`TurnTransport` 流前零双计费降级状态机、规则文档静态原文锚定、三重隔离式 WebView 与 30 万级 `scalelab` 真机探针架构 |
 | **[`02-ios-native.md`](./code-map/02-ios-native.md)** | `ios/`<br>（**`146`** 文件：主应用/扩展 110 + 测试 36） | Swift 5.9, SwiftUI, URLSession, 原生 SQLite3 C API (WAL + FTS4), Vision OCR, Keychain | 四状态源物理拆离、单会话驻留懒加载与 `StreamCheckpoint` 崩溃恢复、App Group `NuwaShareExtension` 低内存流式交接、端侧 Apple Vision 离线图片摘录与 4GB 机型降级预算 |
@@ -77,9 +78,14 @@ flowchart LR
 
 ## 三、全链路隐患审计与 30 万级规模压测规范
 
+### 发版测试手册
+
+[`test-manual-2026-12-20.md`](./test-manual-2026-12-20.md) 是当前版本的全功能测试手册，覆盖五端客户端、浏览器扩展、Portal、CI、数据恢复、异常注入、性能、低端设备、安全和发版签字流程。新增功能或发版回归应先按该手册执行，再补充对应的自动化测试映射。
+
 | 文档入口 | 定位与适用对象 | 核心内容与使用时机 |
 | :--- | :--- | :--- |
 | **[`flow-audit-report.md`](./flow-audit-report.md)** | **全链路流程检查与隐患审计总表**<br>*（架构师 / 各端负责人 / 安全与质量评审）* | 汇总全仓 `977` 文件逐行注释与端到端流程走查中定位的真实工程隐患（按严重度分级，精确到 `file:line`、触发机制与跨端影响面），涵盖并发锁与状态竞态、边界截断、WebView/代理安全边界、资源泄漏及跨端行为不对称清单，作为后续迭代修复与回归用例补充的权威 Backlog。 |
+| **[`code-governance-audit-2026-12-20.md`](./code-governance-audit-2026-12-20.md)** | **当前代码治理与功能审计台账** | 区分已复现修复、静态风险和未完成设备验证，记录 Android/Harmony 事务边界、性能热点、压缩守卫和发布前门禁。 |
 | **[`large-history.md`](./large-history.md)** | **30 万级大规模历史记录压测回归规范**<br>*（存储/检索/UI 性能优化与发版门禁验收）* | 定义 `pairs`（30 万会话 / 60 万消息）、`archive`、`array`、`rescue` 四种标准合成数据形状及 27 万角色/项目关联专项；详述 Android `com.rankchord.nuwa.scalelab` 隔离包与 R8 外部探针、Firebase Test Lab 真机矩阵、iOS 8GB→4GB 阶梯降级（含 [`ios/NuwaUITests/ScaleHistoryUITests.swift`](../ios/NuwaUITests/ScaleHistoryUITests.swift)）、鸿蒙 HDC 规模验证（见 [`harmony/scripts/scale/README.md`](../harmony/scripts/scale/README.md)）及 Web 离线压测（见 [`chat-demo/tests/manual/README.md`](../chat-demo/tests/manual/README.md)）的执行命令与 P95 指标判据。 |
 
 ---

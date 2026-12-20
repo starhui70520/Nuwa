@@ -232,6 +232,14 @@ data class ChatUiState(
 }
 
 /**
+ * Accept a background timeline build only while the exact session instance that
+ * started it remains active. A same-id replacement is a newer revision and must
+ * invalidate the older result.
+ */
+internal fun canApplyTimelineProjection(state: ChatUiState, session: ChatSession): Boolean =
+    state.activeSessionId == session.id && state.activeSession === session
+
+/**
  * 应用全局聊天、历史存储、账号鉴权、1M 长上下文压缩与角色创作工坊编排 ViewModel。
  */
 class ChatViewModel @JvmOverloads internal constructor(
@@ -350,6 +358,7 @@ class ChatViewModel @JvmOverloads internal constructor(
     private val draftUploads = DraftUploads(viewModelScope)
     private var searchJob: Job? = null
     private var loadSessionJob: Job? = null
+    private var loadedTimelineJob: Job? = null
     private var toastJob: Job? = null
     private var activeKeepAliveCount = 0
     internal val accounts = AccountOperations({ _uiState.value.settings }, ::persistSettings)
@@ -675,7 +684,7 @@ class ChatViewModel @JvmOverloads internal constructor(
     /**
      * Activity `onPause` / `onStop` 及 ViewModel `onCleared` 生命周期崩溃安全刷盘入口：
      * 将当前正在流式生成的回复按 `STOPPED` 状态打入 SQLite 检查点（确保进程被系统回收后重启可无损续写），
-     * 并排空持久化写队列（UI 线程限时 350ms 防止 ANR，正在导入落盘期间不阻塞主线程）。
+     * 并触发持久化写队列排空。生命周期回调在主线程上只入队后台检查点，不等待 SQLite 或 fsync，避免低端机退后台时掉帧或 ANR。
      */
     fun flushPersistenceForBackground(blocking: Boolean = false) {
         // 退后台（onPause/onStop）立即取消在途录音/转写，避免回到前台后松手/迟到回调错发到其他会话（FL-22）。
@@ -702,6 +711,10 @@ class ChatViewModel @JvmOverloads internal constructor(
             blocking = blocking && _uiState.value.importProgress?.stage != "saving",
             truncateWal = false,
             timeoutMs = if (onUi) 350L else 4_500L,
+            // Activity.onStop and ViewModel.onCleared run on the main thread. The coordinator
+            // still owns the bounded background checkpoint, but the UI thread must never wait
+            // on SQLite or fsync here.
+            waitOnCaller = !onUi,
         )
     }
 
@@ -926,8 +939,6 @@ class ChatViewModel @JvmOverloads internal constructor(
         val initialSession = meta?.toMetadataSession()?.let { summary ->
             alreadyLoaded?.applyMetadataFrom(summary) ?: summary
         }
-        val nextTimeline = if (initialSession != null && initialSession.hasLoadedMessages) timelineProjection.build(initialSession) else null
-
         _drawerState.update { if (it.activeSessionId == id) it else it.copy(activeSessionId = id) }
         _creationStudioState.update { cur ->
             if (cur.pendingNewSessionBinding == null) cur else cur.copy(pendingNewSessionBinding = null)
@@ -940,11 +951,34 @@ class ChatViewModel @JvmOverloads internal constructor(
                 activeSession = initialSession,
                 activeSessionLoading = initialSession?.hasLoadedMessages != true,
                 activeSessionLoadFailed = false,
-                activeTimeline = nextTimeline,
+                activeTimeline = if (initialSession != null && initialSession.hasLoadedMessages) {
+                    // Keep a current snapshot when re-selecting the same object. A new
+                    // session is projected off the main thread below.
+                    it.activeTimeline?.takeIf { timeline ->
+                        timeline.sessionId == id && it.activeSession === initialSession
+                    }
+                } else null,
                 pendingJumpMessageId = targetMessageId,
                 pendingJumpQuery = if (targetMessageId != null) effectiveQuery else null,
                 pendingJumpToken = if (targetMessageId != null) it.pendingJumpToken + 1L else it.pendingJumpToken,
             )
+        }
+
+        loadedTimelineJob?.cancel()
+        if (initialSession != null && initialSession.hasLoadedMessages) {
+            val sessionForProjection = initialSession
+            loadedTimelineJob = viewModelScope.launch(Dispatchers.Default) {
+                val timeline = timelineProjection.build(sessionForProjection)
+                withContext(Dispatchers.Main) {
+                    if (canApplyTimelineProjection(_uiState.value, sessionForProjection)) {
+                        _uiState.update { current ->
+                            if (canApplyTimelineProjection(current, sessionForProjection)) {
+                                current.copy(activeTimeline = timeline)
+                            } else current
+                        }
+                    }
+                }
+            }
         }
 
         loadSessionJob?.cancel()
@@ -4289,11 +4323,9 @@ class ChatViewModel @JvmOverloads internal constructor(
         }
         val isTargetActive = makeActive || _uiState.value.activeSessionId == updated.id
         // Title/metadata updates do not change the visible message branch, context statistics,
-        // or compaction anchors. Rebuilding the full projection here walks the entire history
-        // on the caller thread and made automatic title generation compete with list scrolling.
-        val timeline = if (updated.hasLoadedMessages && isTargetActive && !metadataOnly) {
-            timelineProjection.build(updated)
-        } else null
+        // or compaction anchors. Timeline construction walks the entire history, so keep the
+        // previous snapshot visible and build the replacement off the caller thread below.
+        val shouldBuildTimeline = updated.hasLoadedMessages && isTargetActive && !metadataOnly
 
         val summary = updated.toSummary()
         val previous = catalogById[updated.id]
@@ -4339,8 +4371,24 @@ class ChatViewModel @JvmOverloads internal constructor(
                 sessionCount = permanentCount,
                 activeSessionId = if (makeActive) updated.id else cur.activeSessionId,
                 activeSession = if (updateActiveNow) updated else cur.activeSession,
-                activeTimeline = timeline ?: cur.activeTimeline,
+                activeTimeline = cur.activeTimeline,
             )
+        }
+        if (shouldBuildTimeline) {
+            val sessionForProjection = updated
+            loadedTimelineJob?.cancel()
+            loadedTimelineJob = viewModelScope.launch(Dispatchers.Default) {
+                val timeline = timelineProjection.build(sessionForProjection)
+                withContext(Dispatchers.Main) {
+                    if (canApplyTimelineProjection(_uiState.value, sessionForProjection)) {
+                        _uiState.update { current ->
+                            if (canApplyTimelineProjection(current, sessionForProjection)) {
+                                current.copy(activeTimeline = timeline)
+                            } else current
+                        }
+                    }
+                }
+            }
         }
         val nextSeq = scheduleSessionPersist(if (metadataOnly) summary.toMetadataSession() else updated)
         val group = binding?.groupId

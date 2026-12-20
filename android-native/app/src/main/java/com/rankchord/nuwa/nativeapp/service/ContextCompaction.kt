@@ -530,12 +530,28 @@ object ContextCompaction {
         attachmentTextResolver: ((FileAttachment) -> String?)? = null,
     ): String = CompactionPrompt.user(scene, target, attachmentTextResolver)
 
+    /**
+     * Rule-bearing targets need a durable ledger in the persisted summary. The check is
+     * based on explicit user text or a named rule attachment, so ordinary conversations
+     * keep the existing compact format.
+     */
+    internal fun requiresRuleLedger(target: CompactionTarget): Boolean = target.rounds.any { round ->
+        CompactionAttachmentPolicy.hasRuleSignal(round.question.content) ||
+            round.question.files.any { file ->
+                !file.isImage && !file.excludeFromMemory && CompactionAttachmentPolicy.hasRuleSignal(file.name)
+            }
+    }
+
+    internal fun hasRuleLedger(summary: String): Boolean =
+        HARD_RULE_LEDGER_HEADING.containsMatchIn(summary)
+
     private val DOC_TYPE_VALUE = Regex(
         """^(?:rule_or_persona|reference|one_off|rule_replace:[^\s"']{1,200})$"""
     )
     private val CONTEXT_MEMORY_CLOSE = Regex("""</\s*context_memory\s*>""", RegexOption.IGNORE_CASE)
     private val DOC_CLASSIFY_EXCLUDED_EXTS = setOf("xlsx", "xls", "csv", "tsv", "jsonl", "log")
     private val ORAL_RULE_HEADING = Regex("""^###\s+0\.""")
+    private val HARD_RULE_LEDGER_HEADING = Regex("""(?m)^###\s*0\.\s*硬性规则账本\s*$""")
     private val MARKDOWN_HEADING = Regex("""^###\s+""")
     private val ORAL_RULE_BULLET = Regex("""^(?:[-*•]\s+|\d+[.)、]\s+)""")
 

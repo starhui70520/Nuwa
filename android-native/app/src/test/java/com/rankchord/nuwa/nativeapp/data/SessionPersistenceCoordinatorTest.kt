@@ -68,6 +68,29 @@ class SessionPersistenceCoordinatorTest {
         }
     }
 
+    /** 验证生命周期调用方可启动检查点而不等待慢速 SQLite 写入，避免主线程退后台时被磁盘拖住。 */
+    @Test
+    fun backgroundFlushCanSkipCallerWaitWhileWriterIsBusy() {
+        val writer = Dispatchers.IO.limitedParallelism(1)
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val coord = SessionPersistenceCoordinator(writer, { _, _ ->
+            started.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+        }, {})
+        try {
+            coord.enqueueCommit(makeSession("background-flush", 1))
+            assertTrue(started.await(3, TimeUnit.SECONDS))
+            val startedAt = System.nanoTime()
+            coord.flush(blocking = true, waitOnCaller = false, timeoutMs = 1L)
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+            assertTrue("UI lifecycle flush should return immediately, elapsed=${elapsedMs}ms", elapsedMs < 250L)
+            assertTrue(coord.hasPendingOrFailedWrites())
+        } finally {
+            release.countDown()
+        }
+    }
+
     /** 验证 `confirmStored` 仅对实际落盘成功的指定会话返回 `true`，对未知、写盘失败或随后被标记删除的会话均返回 `false`。 */
     @Test fun confirmationIsScopedAndNeverAcknowledgesDeletedOrFailedSessions() = runBlocking {
         val fail = AtomicBoolean(true)

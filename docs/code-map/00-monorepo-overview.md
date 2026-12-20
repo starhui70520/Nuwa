@@ -1,5 +1,7 @@
 # Nuwa 全仓全景架构总览与五端同构对照矩阵（Monorepo Overview & Cross-Platform Parity Matrix）
 
+> 当前统计和审计状态以 [`06-current-baseline-2026-12-20.md`](./06-current-baseline-2026-12-20.md) 为准。本文件保留跨端矩阵与历史架构说明，其中的 `997` 文件数字是 2026-12-19 以前的历史统计，不能替代当前 Git 基线。
+
 - **全仓覆盖规模**：**`997 / 997` 个源码、自动化测试与工程脚本文件（横跨 9 大顶层子系统，100% 纳入代码地图与回归验证基线，2026-12-19 同步更新）**
 - **五大客户端目标（5 Client Targets）**：
   1. **Android Native（`android-native/`，`310` 文件）**：Kotlin + Java + Jetpack Compose + OkHttp + 三库独立 SQLite WAL / Contentless FTS4（JVM `77` 套件 `438` 用例全绿）

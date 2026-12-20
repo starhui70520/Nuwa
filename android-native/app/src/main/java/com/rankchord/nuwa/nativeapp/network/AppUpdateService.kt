@@ -2,8 +2,10 @@ package com.rankchord.nuwa.nativeapp.network
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import androidx.core.content.FileProvider
 import com.rankchord.nuwa.nativeapp.BuildConfig
+import com.rankchord.nuwa.nativeapp.service.AndroidResourcePolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -109,6 +111,13 @@ class AppUpdateService(private val appContext: Context) {
     /** 下载经清单预审通过的 APK，校验字节数与 SHA-256 通过后通过 `FileProvider` 调起系统安装界面。 */
     suspend fun downloadAndInstallApk(apkUrl: String, version: String, onProgress: (Float) -> Unit) =
         withContext(Dispatchers.IO) {
+            if (AndroidResourcePolicy.requiresUnknownSourcesPermission(
+                    Build.VERSION.SDK_INT,
+                    appContext.packageManager.canRequestPackageInstalls(),
+                )
+            ) {
+                throw AppUpdateInstallPermissionRequired()
+            }
             val expected = approvedPackage?.takeIf { it.matches(apkUrl, version) }
                 ?: throw IllegalStateException("更新信息已变更，请重新检查更新")
             val req = Request.Builder().url(expected.url).header("Accept-Encoding", "identity").get().build()
@@ -171,3 +180,8 @@ class AppUpdateService(private val appContext: Context) {
         fun compareVersions(a: String, b: String): Int = AndroidReleaseVersion.compare(a, b)
     }
 }
+
+/** 系统尚未允许当前应用安装门户下载的 APK。 */
+class AppUpdateInstallPermissionRequired : IllegalStateException(
+    "请在系统设置中允许 Nuwa 安装未知来源应用后重试",
+)

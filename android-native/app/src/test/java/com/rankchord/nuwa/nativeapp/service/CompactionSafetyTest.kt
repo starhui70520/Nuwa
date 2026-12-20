@@ -82,6 +82,27 @@ class CompactionSafetyTest {
     private fun summary(t: CompactionTarget, len: Int = 1538) =
         response("摘".repeat(len)).asSpan(t, CompactionSource.MANUAL, "synthetic")
 
+    /** 带明确规则的目标若缺少账本必须拒绝，完整账本才可生成摘要区间。 */
+    @Test fun ruleBearingSummaryRequiresHardRuleLedger() {
+        val target = CompactionTarget(
+            startRoundIndex = 0,
+            endRoundIndex = 0,
+            rounds = listOf(
+                ContextRound(
+                    ChatMessage(id = "rule-u", role = "user", content = "请严格遵守格式规则"),
+                    ChatMessage(id = "rule-a", role = "assistant", content = "已记录"),
+                ),
+            ),
+            scene = CompactionScene.CREATIVE,
+            title = "规则段",
+            originalTokensEstimate = 100,
+            previousSummaries = emptyList(),
+        )
+        assertTrue(runCatching { response("普通摘要").asSpan(target, CompactionSource.MANUAL, "test") }.isFailure)
+        val ledger = "### 0. 硬性规则账本\n- 规则：严格遵守格式，适用于后续回复"
+        assertEquals(ledger, response(ledger).asSpan(target, CompactionSource.MANUAL, "test").summary)
+    }
+
     /**
      * 验证 408/429/500/504 等瞬态错误即使消息体包含 `context_length_exceeded` 也只触发暂停而非二分拆分，仅 400/413/422 的明确体积拒绝才识别为 `isSizeError`。
      */

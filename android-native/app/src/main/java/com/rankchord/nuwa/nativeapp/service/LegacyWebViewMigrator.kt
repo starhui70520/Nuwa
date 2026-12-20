@@ -128,11 +128,22 @@ object LegacyWebViewMigrator {
         context.getSharedPreferences("nuwa_legacy_session_retries", Context.MODE_PRIVATE), source,
     )
 
-    // The native strict decoder rejects duplicate message IDs. Never commit an unreadable replacement.
-    private fun candidate(raw: String, files: Map<String, String>): ChatSession? {
-        val converted = LegacyWebViewCodec.convertLegacySession(raw, files) ?: return null
+    private data class CandidateResult(val session: ChatSession?, val retryable: Boolean)
+
+    // The native strict decoder rejects malformed child records. Duplicate IDs
+    // are a permanent source error and must not be replayed forever.
+    private fun candidate(raw: String, files: Map<String, String>): CandidateResult {
+        // Migration must be lossless. A malformed child record makes the whole
+        // candidate retryable so a partial conversation is never committed as
+        // if it were complete.
+        val converted = LegacyWebViewCodec.convertLegacySession(raw, files, strict = true)
+            ?: return CandidateResult(null, retryable = true)
         val ids = hashSetOf<String>()
-        return converted.takeIf { it.messages.all { message -> ids.add(message.id) } }
+        return if (converted.messages.all { message -> ids.add(message.id) }) {
+            CandidateResult(converted, retryable = false)
+        } else {
+            CandidateResult(null, retryable = false)
+        }
     }
 
     /** Keep the existence check, strict decode, freshness check and write in one WAL transaction. */
@@ -480,13 +491,14 @@ object LegacyWebViewMigrator {
                 override val entries: Set<Map.Entry<String, String>> get() = emptySet()
                 override fun get(key: String): String? = resolveKnownFileName(key)
             }
-            val converted = candidate(rawJson, lookup)
-            if (converted == null) {
+            val candidate = candidate(rawJson, lookup)
+            if (candidate.session == null) {
+                if (candidate.retryable) retries.defer(key)
                 sessionsFailed.incrementAndGet()
             } else {
                 try {
                     job?.ensureActive()
-                    if (mergeLegacySession(db, converted, retries, key)) sessionsMigrated.incrementAndGet()
+                    if (mergeLegacySession(db, candidate.session, retries, key)) sessionsMigrated.incrementAndGet()
                     if (incompleteFiles) {
                         // Retry attachment backfill without resurrecting a chat deleted after this import.
                         retries.requireExisting(key)
@@ -878,14 +890,25 @@ object LegacyWebViewMigrator {
                 try {
                     if (!Files.readAttributes(path, BasicFileAttributes::class.java).isRegularFile) continue
                     val rawJson = readGzipUtf8(path.toFile(), job)
-                    val converted = if (rawJson.isNullOrBlank()) null else candidate(rawJson, lookup)
+                    val candidate = if (rawJson.isNullOrBlank()) {
+                        CandidateResult(null, retryable = false)
+                    } else {
+                        candidate(rawJson, lookup)
+                    }
                     job.ensureActive()
-                    if (converted == null) {
+                    if (candidate.session == null) {
                         corruptSkipped++
+                        if (candidate.retryable) {
+                            // Keep a structurally damaged but readable source
+                            // retryable. Permanently unreadable gzip files and
+                            // duplicate-ID records remain quarantined instead.
+                            retries.defer(name)
+                            deferred++
+                        }
                         val reason = if (rawJson.isNullOrBlank()) "ZipException" else "JSONException"
                         logStore.record(AppLogLevel.WARN, "legacyMigration.vault", reason)
                     } else {
-                        if (mergeLegacySession(db, converted, retries, name)) rescued++
+                        if (mergeLegacySession(db, candidate.session, retries, name)) rescued++
                         retries.resolved(name)
                     }
                 } catch (e: CancellationException) {

@@ -419,7 +419,11 @@ class KnowledgeDatabase(
                 while (c.moveToNext()) {
                     val previousKey = c.getString(1)
                     if (!MemorySlotPolicy.matches(previousKey, cleanSlot)) continue
-                    if (previousKey == mem.slotKey.trim() && previousKey == cleanSlot) staleIds.add(c.getString(0))
+                    // Compare the stored canonical key with the new canonical key. The incoming
+                    // model is allowed to use an alias such as `伪装身份`, while the database
+                    // stores `当前伪装造型`. Comparing against the raw input would incorrectly
+                    // demote every later replacement to an ordinary memory and leak old rows.
+                    if (previousKey == cleanSlot) staleIds.add(c.getString(0))
                     else aliases.add(c.getString(0))
                 }
             }

@@ -267,6 +267,19 @@ class ArchiveMergeSafetyTest {
         assertEquals(DetectedArchiveFormat.JSON, DeepSeekArchiveCodec.probeArchiveFile(file).format)
     }
 
+    /** 头部探测缓存必须在文件长度变化后失效，避免复用旧格式结果。 */
+    @Test
+    fun probeCacheInvalidatesWhenFileLengthChanges() {
+        val file = temp.newFile()
+        file.writeText("{}")
+        assertEquals(DetectedArchiveFormat.JSON, DeepSeekArchiveCodec.probeArchiveFile(file).format)
+
+        file.writeBytes(byteArrayOf(0x50, 0x4b, 0x03, 0x04))
+        val probe = DeepSeekArchiveCodec.probeArchiveFile(file)
+        assertEquals(DetectedArchiveFormat.ZIP, probe.format)
+        assertEquals(4L, probe.sizeBytes)
+    }
+
     /**
      * 验证导入 ZIP 时若单个会话内存在原始消息 ID 冲突（数值 `id` 与字符串 `message_id` 碰撞），仅隔离跳过该损坏会话，其余会话正常导入并通过严格模式编解码。
      */

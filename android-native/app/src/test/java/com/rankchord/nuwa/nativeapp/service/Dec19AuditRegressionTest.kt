@@ -527,7 +527,10 @@ class Dec19AuditRegressionTest {
                     else -> ""
                 }
                 CompactionResponse().apply {
-                    accept(StreamEvent.TextDelta(0, "${docTypesPrefix}第 ${target.startRoundIndex + 1}-${target.endRoundIndex + 1} 轮简明摘要。"))
+                    val ledger = if (docTypesPrefix.isNotEmpty()) {
+                        "### 0. 硬性规则账本\n- 保留规则文档中的明确约束。\n"
+                    } else ""
+                    accept(StreamEvent.TextDelta(0, "${docTypesPrefix}${ledger}第 ${target.startRoundIndex + 1}-${target.endRoundIndex + 1} 轮简明摘要。"))
                     accept(StreamEvent.Meta(stopReason = "end_turn"))
                 }
             },

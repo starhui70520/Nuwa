@@ -63,6 +63,9 @@ internal class CompactionResponse {
         check(parsed.summary.isNotBlank() && !parsed.summary.startsWith("<!-- KEYWORDS:", ignoreCase = true)) {
             "未收到摘要正文，已保留原文"
         }
+        check(!ContextCompaction.requiresRuleLedger(target) || ContextCompaction.hasRuleLedger(parsed.summary)) {
+            "规则摘要缺少硬性规则账本，已保留原文"
+        }
         return CompactionSpan(
             startMessageId = target.rounds.first().question.id,
             endMessageId = target.rounds.last().reply.id,

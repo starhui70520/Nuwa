@@ -36,6 +36,8 @@ data class StreamChatParams(
     val openAIIncludeThinkingOverride: Boolean? = null,
     val openAIFileStyleOverride: OpenAIFileStyle? = null,
     val openAIForceInlineFallback: Boolean = false,
+    /** Optional OpenAI-compatible sampling temperature for deterministic callers. */
+    val samplingTemperature: Double? = null,
     // Non-null only for sponsored summaries. Includes the JSON envelope and escaped text.
     val sponsoredByteLimitExclusive: Long? = null,
     val onAttachmentsBuilt: ((RequestAttachments) -> Unit)? = null,
