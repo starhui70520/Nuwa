@@ -1061,7 +1061,8 @@ const rewriteCompactionDocTypes = (
 export const mergeStaging = async (
   pageSize = 1,
   signal?: AbortSignal,
-  previous: readonly SessionSummary[] = []
+  previous: readonly SessionSummary[] = [],
+  onProgress?: (progress: { done: number; total: number }) => void
 ): Promise<{
   importedCount: number
   changedSessionIds: string[]
@@ -1077,6 +1078,7 @@ export const mergeStaging = async (
   const db = await getDB()
   const bytesMatch = await compareOriginals(db, signal)
   signal?.throwIfAborted()
+  const totalStaged = await db.count('sessionsStaging')
   const tx = db.transaction(
     ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
     'readwrite'
@@ -1191,6 +1193,7 @@ export const mergeStaging = async (
   const mergeSessions = async () => {
     const staged = tx.objectStore('sessionsStaging')
     const batch = Number.isInteger(pageSize) && pageSize > 0 ? Math.min(pageSize, 192) : 1
+    let mergedRows = 0
     let range: IDBKeyRange | undefined
     for (;;) {
       const page = await staged.getAll(range, batch)
@@ -1220,6 +1223,8 @@ export const mergeStaging = async (
           await mergeOne(row)
         }
       }
+      mergedRows += page.length
+      onProgress?.({ done: mergedRows, total: totalStaged })
       if (page.length < batch) {
         break
       }

@@ -95,7 +95,7 @@ internal class HistoryVisibilityProbe(activity: Activity, private val report: (S
 
     /** 启动一次新的受控 UI 动作观测，并排入 750ms 慢响应语义树检查定时器。 */
     fun start(action: String, ordinal: Int) {
-        check(action in setOf("Open", "Expand", "Next", "Previous", "Latest"))
+        check(action in setOf("Open", "Expand", "ContinuousScroll", "Next", "Previous", "Latest"))
         check(current == null)
         current = Sample(action, SystemClock.elapsedRealtime(), ordinal)
         // Probe the Compose tree once if the accessibility wait lasts over 750 ms.

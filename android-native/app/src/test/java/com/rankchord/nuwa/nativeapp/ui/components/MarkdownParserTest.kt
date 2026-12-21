@@ -70,6 +70,29 @@ class MarkdownParserTest {
         )
     }
 
+    @Test
+    fun parseInlineParts_supportsSafeStyleTags_andKeepsUnsafeTagsLiteral() {
+        val parts = parseInlineParts("<u>下划线</u> <mark>重点</mark> <sup>2</sup> <strong>粗体</strong> <script>alert(1)</script>")
+        assertTrue(parts.contains(InlinePart.Styled("u", "下划线")))
+        assertTrue(parts.contains(InlinePart.Styled("mark", "重点")))
+        assertTrue(parts.contains(InlinePart.Styled("sup", "2")))
+        assertTrue(parts.contains(InlinePart.Styled("strong", "粗体")))
+        assertTrue(parts.any { it is InlinePart.Plain && it.text.contains("<script>alert(1)</script>") })
+    }
+
+    @Test
+    fun parseMarkdownBlocks_recognizesMermaidFence_withoutTreatingItAsPlainParagraph() {
+        val blocks = parseMarkdownBlocks("""
+            ```mermaid
+            flowchart TD
+              A[输入] --> B{解析}
+              B --> C[输出]
+            ```
+        """.trimIndent())
+        assertEquals(1, blocks.size)
+        assertEquals(NuwaMdBlock.Code("mermaid", "flowchart TD\n  A[输入] --> B{解析}\n  B --> C[输出]"), blocks.single())
+    }
+
     /**
      * 验证二级标题、引用块、无序/有序列表、GFM 表格、多行数学公式块的解析，以及 `LatexFormatter.toReadableMath` 希腊字母与运算符美化。
      */
@@ -102,6 +125,17 @@ class MarkdownParserTest {
         assertTrue(formatted.contains("β"))
         assertTrue(formatted.contains("≤"))
         assertTrue(formatted.contains("∞"))
+
+        val nested = LatexFormatter.toReadableMath("""\frac{P(B \mid A)}{P(A)} + \sqrt{x^2}""")
+        assertTrue(nested.contains("P(B ∣ A)"))
+        assertTrue(nested.contains(" / "))
+        assertTrue(nested.contains("√"))
+        assertTrue(nested.contains("ˣ²") || nested.contains("x²"))
+
+        val display = LatexFormatter.toReadableMath("""\int_0^1 x^2 \mathrm{d}x = \frac{1}{3}, \sum_{i=1}^{n} i = \frac{n(n+1)}{2}""")
+        assertTrue(display.contains("∫₀¹"))
+        assertTrue(display.contains("∑ᵢ₌₁ⁿ"))
+        assertTrue(display.contains("(1) / (3)"))
     }
 
     /**

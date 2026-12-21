@@ -33,12 +33,29 @@ internal class HistoryImportWriter(
 ) {
     /**
      * 在单一 SQLite 写事务内流式消费 [source]，按内存阈值分批与既有历史合并落盘，并在提交前原子发布导入图片文件。
+     * [onProgress] 只在批次完成后回调，进度表示已完成数据库处理的会话数，事务仍保持整体原子提交。
      */
     fun <T> write(
         source: HistoryImportSource,
         active: ChatSession?,
         residentIds: Set<String>,
         checkCurrent: () -> Unit,
+        prepareResult: (ImportedHistory) -> T,
+    ): T = write(
+        source,
+        active,
+        residentIds,
+        checkCurrent,
+        onProgress = { _, _ -> },
+        prepareResult = prepareResult,
+    )
+
+    fun <T> write(
+        source: HistoryImportSource,
+        active: ChatSession?,
+        residentIds: Set<String>,
+        checkCurrent: () -> Unit,
+        onProgress: (consumed: Int, total: Int) -> Unit,
         prepareResult: (ImportedHistory) -> T,
     ): T {
         checkCurrent()
@@ -86,6 +103,9 @@ internal class HistoryImportWriter(
             pending.clear()
             messages = 0
             characters = 0
+            // Keep the import atomic while exposing a truthful batch heartbeat.
+            // Reporting once per batch avoids flooding the main thread.
+            onProgress(consumed, source.count)
         }
 
         return try {
@@ -102,6 +122,7 @@ internal class HistoryImportWriter(
                 }
                 check(consumed > 0 && consumed == source.count) { "备份记录数量不符，已取消导入" }
                 flush()
+                onProgress(consumed, source.count)
                 val visible = residentIds + listOfNotNull(active?.id, total.focusSessionId)
                 val summaries = store.catalog.find(visible).associateBy { it.id }
                 val result = prepareResult(ImportedHistory(total, updatedActive, summaries, allChangedIds))

@@ -77,8 +77,27 @@ internal class ProjectHistoryController(
                 val result = fetch(group, anchor, dir)
                 if (requests[group] !== coroutineContext[Job] || group !in windows) return@launch
                 val page = result.page
-                val rows = page.rows.map { latest(it.id) ?: it }
-                val window = ProjectHistoryWindow(rows, page.hasNewer, page.hasOlder)
+                val incoming = page.rows.map { latest(it.id) ?: it }
+                val rows = if (dir == CatalogDirection.FIRST || old.rows.isEmpty()) {
+                    incoming
+                } else {
+                    val merged = (old.rows + incoming)
+                        .associateBy { it.id }
+                        .values
+                        .sortedWith(order)
+                    when {
+                        dir == CatalogDirection.OLDER && merged.size > ProjectHistoryWindow.MAX_RESIDENT_ROWS ->
+                            merged.takeLast(ProjectHistoryWindow.MAX_RESIDENT_ROWS)
+                        dir == CatalogDirection.NEWER && merged.size > ProjectHistoryWindow.MAX_RESIDENT_ROWS ->
+                            merged.take(ProjectHistoryWindow.MAX_RESIDENT_ROWS)
+                        else -> merged
+                    }
+                }
+                val window = ProjectHistoryWindow(
+                    rows = rows,
+                    newer = if (dir == CatalogDirection.OLDER) old.newer || page.hasNewer else page.hasNewer,
+                    older = if (dir == CatalogDirection.NEWER) old.older || page.hasOlder else page.hasOlder,
+                )
                 studio.update { cur ->
                     cur.copy(
                         projectWindows = cur.projectWindows + (group to window),

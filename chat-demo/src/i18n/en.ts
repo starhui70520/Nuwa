@@ -465,6 +465,7 @@ export const en = {
   compactRejectedTruncated: 'Summary did not finish. Original messages kept.',
   compactRejectedEmpty: 'Empty summary after cleanup. Original messages kept.',
   compactRejectedNoGain: 'The formatted summary was no shorter. Original messages kept.',
+  compactRejectedFormat: 'The summary format check failed. Original messages were kept.',
   compactRejectedChanged: 'The branch or memory changed. Current content was kept.',
   contextStatusGaps: '{count} turns before the latest summary are still in full',
   contextStatusBreakdown: '{total} turns · {compacted} compacted · {tail} kept in full',

@@ -889,6 +889,8 @@ data class ImportProgress(
     val stage: String, // "reading" | "saving" | "importing"
     val sessionCount: Int = 0,
     val attachmentCount: Int = 0,
+    /** 已完成写入的会话数，仅在 [stage] == "saving" 时有意义。 */
+    val completedSessionCount: Int = 0,
 )
 
 /** 外部应用通过 `ACTION_VIEW` / `ACTION_SEND` 传入的文件待确认请求模型。 */

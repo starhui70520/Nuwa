@@ -25,6 +25,22 @@ const validText = (value: unknown, limit: number): value is string =>
 
 const VALID_DOC_TYPE_RE = /^(?:rule_or_persona|reference|one_off|rule_replace:[^\s"']{1,200})$/
 
+const readFormatFingerprint = (raw: unknown) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined
+  }
+  const input = raw as Record<string, unknown>
+  const result = {
+    ...(input.heading === true ? { heading: true } : {}),
+    ...(input.list === true ? { list: true } : {}),
+    ...(input.table === true ? { table: true } : {}),
+    ...(input.fencedCode === true ? { fencedCode: true } : {}),
+    ...(input.mermaid === true ? { mermaid: true } : {}),
+    ...(input.latex === true ? { latex: true } : {}),
+  }
+  return Object.keys(result).length > 0 ? result : undefined
+}
+
 const readDocTypes = (raw: unknown): Record<string, string> | undefined => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return undefined
@@ -75,6 +91,7 @@ export const readArchiveMemory = (source: Record<string, unknown>) => {
         ? m.keywords.filter((word): word is string => validText(word, 128)).slice(0, 128)
         : []
       const docTypes = readDocTypes(m.docTypes)
+      const formatFingerprint = readFormatFingerprint(m.formatFingerprint)
       result.push({
         id: m.id,
         title: m.title,
@@ -89,6 +106,7 @@ export const readArchiveMemory = (source: Record<string, unknown>) => {
         source: m.source === 'auto' ? 'auto' : 'manual',
         ...(keywords.length ? { keywords } : {}),
         ...(docTypes ? { docTypes } : {}),
+        ...(formatFingerprint ? { formatFingerprint } : {}),
         ...(m.disabled === true ? { disabled: true } : {}),
         ...(m.editedByUser === true ? { editedByUser: true } : {}),
       })
@@ -207,6 +225,9 @@ export const archiveMemory = (session: Session, ids: ReadonlyMap<string, number>
         source: m.source,
         ...(m.keywords?.length ? { keywords: m.keywords } : {}),
         ...(m.docTypes && Object.keys(m.docTypes).length > 0 ? { docTypes: m.docTypes } : {}),
+        ...(m.formatFingerprint && Object.values(m.formatFingerprint).some(Boolean)
+          ? { formatFingerprint: m.formatFingerprint }
+          : {}),
         ...(m.editedByUser ? { editedByUser: true } : {}),
         ...(m.disabled ? { disabled: true } : {}),
       },

@@ -445,6 +445,7 @@ export const zh = {
   compactRejectedTruncated: '摘要未正常完成，已保留原文',
   compactRejectedEmpty: '摘要清理后为空，已保留原文',
   compactRejectedNoGain: '计入摘要包装后未缩短，已保留原文',
+  compactRejectedFormat: '摘要格式校验未通过，已保留原文',
   compactRejectedChanged: '对话分支或记忆已更改，未覆盖新内容',
   contextStatusGaps: '已整理区间内仍有 {count} 轮保留原文',
   contextStatusBreakdown: '共 {total} 轮 · 已整理 {compacted} 轮 · 保留原文 {tail} 轮',

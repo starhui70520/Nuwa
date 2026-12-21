@@ -72,6 +72,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -86,7 +88,6 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.DpOffset
@@ -122,7 +123,7 @@ import com.rankchord.nuwa.nativeapp.viewmodel.HistoryPaging
  * - 三段式导航结构：
  *   1. 角色区（Characters）：展示独立单聊角色卡（默认折叠展示前 3 位），长按弹出角色配置/角色中心/级联删除菜单；
  *   2. 项目区（Projects）：可折叠创作分组目录（最多并发维持 `ProjectHistoryWindow.MAX_EXPANDED` 个展开窗口并各自独立双向分页），支持新建导演会话与管理世界书；
- *   3. 聊天区（Chats / Search Results）：普通历史对话列表（默认折叠展示前 5 条，展开后支持双向数据库分页）、FTS 全文搜索关键词高亮片段预览及跨分页批量多选（置顶/导出/删除）。
+ *   3. 聊天区（Chats / Search Results）：普通历史对话列表（连续滚动并按需双向数据库分页）、FTS 全文搜索关键词高亮片段预览及跨分页批量多选（置顶/导出/删除）。
  *
  * UI线程、手势与重组性能约束：
  * - 列表顶部边缘分隔线与底部羽化遮罩读取的滚动偏移封装在 `derivedStateOf` 内并下沉至 [DrawerListEdges]，确保快速滑动列表时外层抽屉零重组。
@@ -134,6 +135,7 @@ private val SessionRowShape = RoundedCornerShape(16.dp)
 private val ActionButtonShape = RoundedCornerShape(10.dp)
 private val AccountRowShape = RoundedCornerShape(14.dp)
 private val MultiSelectGlyphShape = RoundedCornerShape(8.dp)
+private const val HISTORY_PREFETCH_DISTANCE = 24
 
 /** 侧边栏主视图组件：承载全局搜索框、角色/项目/普通会话三级列表、多选操作栏与底部个人账户栏。 */
 @Composable
@@ -184,9 +186,6 @@ fun SessionDrawer(
     // Keep selection metadata when its rows have scrolled out of the database page.
     var selected by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     val selectedIds = selected.keys
-    LaunchedEffect(paging.positionVersion) {
-        if (paging.positionVersion > 0L) listState.scrollToItem(0)
-    }
     var menuSessionId by remember { mutableStateOf<String?>(null) }
     var menuCharacterId by remember { mutableStateOf<String?>(null) }
     var menuGroupId by remember { mutableStateOf<String?>(null) }
@@ -195,7 +194,6 @@ fun SessionDrawer(
     var deleteConfirmCharacter by remember { mutableStateOf<CharacterCard?>(null) }
     var deleteConfirmGroup by remember { mutableStateOf<CreationGroup?>(null) }
     var charactersExpanded by remember { mutableStateOf(false) }
-    var chatsExpanded by remember { mutableStateOf(false) }
     var expandedGroupIds by remember { mutableStateOf(studioState.projectWindows.keys.toSet()) }
     val untitledLabel = remember(locale) { L10n.t("untitledChat", locale) }
 
@@ -212,6 +210,72 @@ fun SessionDrawer(
 
     val trimmedQuery = searchQuery.trim()
     val isSearchMode = trimmedQuery.isNotEmpty()
+
+    // Keep database keyset pagination behind the familiar continuous scroll. One
+    // page is requested per user drag/fling, so an already-visible sentinel cannot
+    // cascade into an unbounded chain of reads while a page is being appended.
+    val currentPaging = rememberUpdatedState(paging)
+    val currentStudioState = rememberUpdatedState(studioState)
+    val currentOnPage = rememberUpdatedState(onPage)
+    val currentOnProjectPage = rememberUpdatedState(onProjectPage)
+    LaunchedEffect(listState, isSearchMode) {
+        var armed = true
+        var previousFirstIndex = -1
+        snapshotFlow {
+            val info = listState.layoutInfo
+            Triple(
+                listState.isScrollInProgress,
+                info.visibleItemsInfo.firstOrNull()?.index to info.visibleItemsInfo.lastOrNull()?.index,
+                currentPaging.value to currentStudioState.value.projectWindows,
+            )
+        }.collect { (scrolling, indices, payload) ->
+            val firstIndex = indices.first ?: return@collect
+            val lastIndex = indices.second ?: firstIndex
+            val direction = if (previousFirstIndex < 0) 0 else firstIndex.compareTo(previousFirstIndex)
+            previousFirstIndex = firstIndex
+            val state = payload
+            if (!scrolling) {
+                armed = true
+                return@collect
+            }
+            if (!armed || isSearchMode) return@collect
+            if (!isSearchMode && !state.first.loading) {
+                when {
+                    direction > 0 && state.first.older &&
+                        lastIndex >= (listState.layoutInfo.totalItemsCount - HISTORY_PREFETCH_DISTANCE).coerceAtLeast(0) -> {
+                        armed = false
+                        currentOnPage.value(true)
+                        return@collect
+                    }
+                    direction < 0 && state.first.newer && firstIndex <= HISTORY_PREFETCH_DISTANCE -> {
+                        armed = false
+                        currentOnPage.value(false)
+                        return@collect
+                    }
+                }
+            }
+            val visibleItems = listState.layoutInfo.visibleItemsInfo
+            val project = state.second.entries.firstOrNull { (id, window) ->
+                if (direction == 0) return@firstOrNull false
+                if (window.loading) return@firstOrNull false
+                val start = if (direction < 0) 0 else (window.rows.size - HISTORY_PREFETCH_DISTANCE).coerceAtLeast(0)
+                val end = if (direction < 0) minOf(window.rows.size, HISTORY_PREFETCH_DISTANCE) else window.rows.size
+                val shouldLoad = if (direction < 0) window.newer else window.older
+                if (!shouldLoad) return@firstOrNull false
+                val prefix = "proj_${id}_s_"
+                visibleItems.any { info ->
+                    val key = info.key as? String ?: return@any false
+                    if (!key.startsWith(prefix)) return@any false
+                    val sessionId = key.removePrefix(prefix)
+                    (start until end).any { index -> window.rows[index].id == sessionId }
+                }
+            } ?: return@collect
+            armed = false
+            val id = project.key
+            val window = project.value
+            currentOnProjectPage.value(id, direction < 0 && window.newer)
+        }
+    }
 
     val allSummaries = remember(snapshot.version, snapshot.rows) {
         snapshot.rows.mapNotNull { (it as? DrawerRow.Session)?.summary }
@@ -247,14 +311,7 @@ fun SessionDrawer(
         }
     }
 
-    val maxCollapsedChats = 5
-    val visibleChats = remember(ordinarySummaries, chatsExpanded, isSearchMode, multiSelectMode) {
-        if (chatsExpanded || isSearchMode || multiSelectMode || ordinarySummaries.size <= maxCollapsedChats) {
-            ordinarySummaries
-        } else {
-            ordinarySummaries.take(maxCollapsedChats)
-        }
-    }
+    val visibleChats = remember(ordinarySummaries) { ordinarySummaries }
 
     val exitMultiSelect: () -> Unit = {
         multiSelectMode = false
@@ -436,9 +493,23 @@ fun SessionDrawer(
 
                             if (isOpen && !isSearchMode) {
                                 val window = studioState.projectWindows[group.id]
-                                if (window == null || window.loading || window.failed || window.older || window.newer) {
-                                    item(key = "proj_${group.id}_nav", contentType = "project_nav") {
-                                        ProjectNavigation(window, locale) { onProjectPage(group.id, it) }
+                                if (window == null || window.loading || window.failed) {
+                                    item(key = "proj_${group.id}_load_state", contentType = "project_nav") {
+                                        HistoryLoadSentinel(
+                                            locale = locale,
+                                            loading = window?.loading != false,
+                                            failed = window?.failed == true,
+                                            onRetry = { onProjectPage(group.id, null) },
+                                        )
+                                    }
+                                } else if (window.newer) {
+                                    item(key = "proj_${group.id}_load_newer__", contentType = "project_nav") {
+                                        HistoryLoadSentinel(
+                                            locale = locale,
+                                            loading = window.loading,
+                                            failed = window.failed,
+                                            onRetry = { onProjectPage(group.id, false) },
+                                        )
                                     }
                                 }
                                 items(
@@ -472,9 +543,14 @@ fun SessionDrawer(
                                     )
                                 }
 
-                                if (window != null && (window.older || window.newer)) {
-                                    item(key = "proj_${group.id}_bottom", contentType = "project_nav") {
-                                        ProjectNavigation(window, locale) { onProjectPage(group.id, it) }
+                                if (window != null && window.older) {
+                                    item(key = "proj_${group.id}_load_older__", contentType = "project_nav") {
+                                        HistoryLoadSentinel(
+                                            locale = locale,
+                                            loading = window.loading,
+                                            failed = window.failed,
+                                            onRetry = { onProjectPage(group.id, true) },
+                                        )
                                     }
                                 }
                                 item(key = "proj_${group.id}_actions", contentType = "flat_proj_actions") {
@@ -523,11 +599,15 @@ fun SessionDrawer(
                         )
                     }
 
-                    val showPaging = !isSearchMode && (paging.newer || paging.older) &&
-                        (paging.newer || chatsExpanded || multiSelectMode || ordinarySummaries.size <= maxCollapsedChats)
-                    if (showPaging) {
-                        item(key = "__chats_pages_top__", contentType = "history_nav") {
-                            HistoryNavigation(paging, locale, onPage)
+                    val showScrollHistory = !isSearchMode
+                    if (showScrollHistory && paging.newer) {
+                        item(key = "__chats_load_newer__", contentType = "history_nav") {
+                            HistoryLoadSentinel(
+                                locale = locale,
+                                loading = paging.loading,
+                                failed = false,
+                                onRetry = { onPage(false) },
+                            )
                         }
                     }
                     if (visibleChats.isEmpty()) {
@@ -604,24 +684,15 @@ fun SessionDrawer(
                             )
                         }
 
-                        if (!isSearchMode && !multiSelectMode && ordinarySummaries.size > maxCollapsedChats) {
-                            item(key = "__chats_expand_toggle__", contentType = "flat_expand_btn") {
-                                Text(
-                                    text = if (chatsExpanded) "收起" else "展开",
-                                    fontSize = 14.sp,
-                                    color = palette.labelTertiary,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable { chatsExpanded = !chatsExpanded }
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                )
-                            }
-                        }
                     }
-                    if (showPaging && visibleChats.size > maxCollapsedChats) {
-                        item(key = "__chats_pages_bottom__", contentType = "history_nav") {
-                            HistoryNavigation(paging, locale, onPage)
+                    if (showScrollHistory && paging.older) {
+                        item(key = "__chats_load_older__", contentType = "history_nav") {
+                            HistoryLoadSentinel(
+                                locale = locale,
+                                loading = paging.loading,
+                                failed = false,
+                                onRetry = { onPage(true) },
+                            )
                         }
                     }
                     }
@@ -1117,49 +1188,35 @@ private fun DrawerDeleteDialog(
     )
 }
 
+/** Invisible edge marker for continuous history loading, with a compact retry affordance on failure. */
 @Composable
-private fun ProjectNavigation(window: ProjectHistoryWindow?, locale: AppLocale, onPage: (Boolean?) -> Unit) {
-    val english = locale == AppLocale.EN_US
-    if (window == null || window.failed || (window.loading && window.rows.isEmpty())) {
-        val failed = window?.failed == true
-        Text(
-            text = if (failed) {
-                if (english) "Retry loading project chats" else "点此重新加载项目对话"
-            } else if (english) "Loading chats…" else "正在加载项目对话…",
-            fontSize = 13.sp,
-            color = LocalNuwaPalette.current.labelSecondary,
-            modifier = Modifier.clickable(enabled = failed) { onPage(null) }
-                .padding(horizontal = 30.dp, vertical = 8.dp),
-        )
-    } else {
-        HistoryNavigation(HistoryPaging(newer = window.newer, older = window.older, loading = window.loading), locale, onPage)
-    }
-}
-
-@Composable
-private fun HistoryNavigation(paging: HistoryPaging, locale: AppLocale, onPage: (Boolean?) -> Unit) {
+private fun HistoryLoadSentinel(
+    locale: AppLocale,
+    loading: Boolean,
+    failed: Boolean,
+    onRetry: () -> Unit,
+) {
     val palette = LocalNuwaPalette.current
     val english = locale == AppLocale.EN_US
-    Row(modifier = Modifier.fillMaxWidth()) {
-        @Composable
-        fun Link(label: String, older: Boolean?) {
-            Text(
-                text = label,
-                fontSize = 14.sp,
-                color = if (paging.loading) palette.labelTertiary else palette.brandText,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(enabled = !paging.loading) { onPage(older) }
-                    .padding(vertical = 14.dp),
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(if (failed || loading) 30.dp else 2.dp)
+            .then(if (failed) Modifier.clickable(onClick = onRetry) else Modifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            failed -> Text(
+                text = if (english) "Tap to retry loading history" else "点此重试加载历史记录",
+                fontSize = 12.sp,
+                color = palette.brandText,
+            )
+            loading -> CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 1.5.dp,
+                color = palette.labelTertiary,
             )
         }
-        if (paging.newer) {
-            Link(if (english) "Latest" else "返回最新", null)
-            Link(if (english) "Previous" else "上一页", false)
-        }
-        if (paging.older) Link(if (english) "Next" else "下一页", true)
     }
 }
 

@@ -58,9 +58,16 @@ internal object ArchiveFormat {
      * 头部探测结果是一个纯文件元数据函数，但历史列表刷新会在同一批文件上重复调用它。
      * 在 Android 的应用沙盒中，反复打开文件的成本远高于读取 512 字节，尤其在低端机上会
      * 造成明显的滚动和导入抖动。缓存只保存很小的不可变结果，并把路径、长度和修改时间纳入
-     * 键值。空文件不入缓存，避免文件刚创建后又写入内容时命中旧的 EMPTY 结果。
+     * 键值。小型可变文件额外绑定前 8 字节，规避粗粒度时间戳下的同长度重写误命中。空文件不入缓存，
+     * 避免文件刚创建后又写入内容时命中旧的 EMPTY 结果。
      */
-    private data class ProbeCacheKey(val path: String, val size: Long, val lastModified: Long)
+    private data class ProbeCacheKey(
+        val path: String,
+        val size: Long,
+        val lastModified: Long,
+        /** First eight bytes, retained so a same-size rewrite cannot reuse a stale format result. */
+        val prefixSignature: Long,
+    )
 
     private const val PROBE_CACHE_CAPACITY = 32
     private val probeCache = object : LinkedHashMap<ProbeCacheKey, ArchiveFileProbe>(
@@ -76,6 +83,16 @@ internal object ArchiveFormat {
         synchronized(probeCache) { probeCache[key] = probe }
     }
 
+    /** Reused readers for the bounded content-fingerprint path. */
+    private data class PrefixReader(
+        val size: Long,
+        val lastModified: Long,
+        val input: FileInputStream,
+    )
+
+    private const val PREFIX_READER_CAPACITY = 32
+    private val prefixReaders = LinkedHashMap<String, PrefixReader>(PREFIX_READER_CAPACITY, 0.75f, true)
+
     /**
      * 对本地文件执行一次安全的头部魔数与前导区扫描，识别实际容器类型。
      */
@@ -84,12 +101,51 @@ internal object ArchiveFormat {
         // both format detection and an optional preamble scan, even if the path changes.
         val size = file.length()
         if (size <= 0L) return ArchiveFileProbe(DetectedArchiveFormat.EMPTY, 0L, "")
-        val key = ProbeCacheKey(file.absolutePath, size, file.lastModified())
+        // File timestamps can have coarse resolution on Android filesystems. Reuse a bounded
+        // reader per path so every probe still validates the first eight bytes without reopening
+        // the file on the history-row hot path.
+        val prefixSignature = readPrefixSignature(file, size, file.lastModified())
+        val key = ProbeCacheKey(file.absolutePath, size, file.lastModified(), prefixSignature)
         cachedProbe(key)?.let { return it }
         val probe = FileInputStream(file).use { input -> probeArchiveHeader(input, size) }
         rememberProbe(key, probe)
         return probe
     }
+
+    /** Read a tiny content fingerprint before consulting the metadata cache.
+     * File timestamps can have coarse resolution on Android filesystems, so path, size, and
+     * modification time alone can return a stale ZIP result after a same-size rewrite to JSON.
+     */
+    private fun readPrefixSignature(file: File, size: Long, lastModified: Long): Long = synchronized(prefixReaders) {
+        val path = file.absolutePath
+        val cached = prefixReaders[path]
+        val reader = if (cached == null || cached.size != size || cached.lastModified != lastModified) {
+            cached?.input?.close()
+            FileInputStream(file).also { input ->
+                prefixReaders[path] = PrefixReader(size, lastModified, input)
+                while (prefixReaders.size > PREFIX_READER_CAPACITY) {
+                    val eldestPath = prefixReaders.entries.first().key
+                    prefixReaders.remove(eldestPath)?.input?.close()
+                }
+            }
+        } else {
+            cached.input
+        }
+        reader.channel.position(0L)
+        val bytes = ByteArray(8)
+        var read = 0
+        while (read < bytes.size) {
+            val n = reader.read(bytes, read, bytes.size - read)
+            if (n <= 0) break
+            read += n
+        }
+        var signature = read.toLong() shl 56
+        for (index in 0 until read) {
+            signature = signature or ((bytes[index].toLong() and 0xFFL) shl ((7 - index) * 8))
+        }
+        return signature
+    }
+
 
     /**
      * 按「二进制魔数 -> 去 BOM 文本首字符签名 -> 前 1 MiB 内嵌 PK 本地头扫描」三级流水线判定文件格式。

@@ -94,7 +94,7 @@ class ProjectHistoryControllerTest {
         yield()
         assertEquals(1, failures)
         assertFalse(state.value.projectWindows.getValue("1").failed)
-        assertEquals("next", windows.rows.single().id)
+        assertEquals(listOf("row", "next"), windows.rows.map { it.id })
     }
 
     /**

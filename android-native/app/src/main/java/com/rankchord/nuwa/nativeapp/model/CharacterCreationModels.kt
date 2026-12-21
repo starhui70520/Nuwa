@@ -271,6 +271,8 @@ data class ProjectHistoryWindow(
 ) {
     companion object {
         const val MAX_EXPANDED = 4
+        /** Keep several pages resident for continuous scrolling without retaining an entire project archive. */
+        const val MAX_RESIDENT_ROWS = 256
     }
 }
 

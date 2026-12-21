@@ -13,8 +13,10 @@ import { conversation, memory } from './fixtures.mjs'
 
 const {
   estimateWrappedSummary,
+  detectCompactionFormatFingerprint,
   generateCompactionSpan,
   inspectContextStats,
+  missingCompactionFormatTokens,
   refreshCompactionEstimates,
   retryCompactionTargets,
   selectBatchCompactionTargets,
@@ -79,14 +81,14 @@ test('legacy summary estimates, history projection, raw gaps and last measured i
   const updated = refreshCompactionEstimates(session)
   assert.deepEqual(updated.compactions[0], {
     ...session.compactions[0],
-    summaryTokensEstimate: 650,
+    summaryTokensEstimate: 800,
   })
   assert.equal(refreshCompactionEstimates(updated), updated)
   const current = inspectContextStats(session.messages, session.compactions, 1000)
   assert.equal(current.lastRequestInput, 500000)
   assert.equal(current.uncompactedCount, 175)
   assert.equal(current.uncoveredEarlier, 50)
-  assert.equal(current.estimatedProjectedTokens, current.uncompactedTokens + 652)
+  assert.equal(current.estimatedProjectedTokens, current.uncompactedTokens + 802)
   assert.ok(current.estimatedProjectedTokens < before.estimatedProjectedTokens)
   assert.equal(current.effectiveTokens, current.estimatedProjectedTokens)
   reply.requestContext = { revision: current.revision }
@@ -138,6 +140,42 @@ test('only complete, nonempty summaries reducing the full wrapped cost are accep
   assert.ok(result.summaryTokensEstimate < tiny.originalTokensEstimate)
   assert.ok(estimateWrappedSummary(result, tiny) >= tiny.originalTokensEstimate)
   await assert.rejects(generateCompactionSpan(tiny, 'manual', signal), { reason: 'noGain' })
+})
+
+test('format fingerprint rejects a summary that explains syntax instead of preserving it', async () => {
+  const fingerprint = detectCompactionFormatFingerprint([
+    '## 标题',
+    '- 列表项',
+    '| A | B |',
+    '|---|---|',
+    '```mermaid',
+    'flowchart TD',
+    'A --> B',
+    '```',
+    '$x^2$',
+  ].join('\n'))
+  assert.deepEqual(fingerprint, {
+    heading: true,
+    list: true,
+    table: true,
+    fencedCode: true,
+    mermaid: true,
+    latex: true,
+  })
+  assert.deepEqual(missingCompactionFormatTokens('包含标题、列表、表格、Mermaid 和公式。', fingerprint), [
+    'heading',
+    'list',
+    'table',
+    'fencedCode',
+    'mermaid',
+    'latex',
+  ])
+
+  const source = conversation('format-reject', 20, { text: '普通正文' })
+  source.messages[0].content = '## 原始标题\n- 原始列表\n```mermaid\nflowchart TD\nA --> B\n```\n$x$'
+  const target = selectBatchCompactionTargets(source.messages)[0]
+  mockReplies(() => response('模型把格式改写成说明'))
+  await assert.rejects(generateCompactionSpan(target, 'manual', signal), { reason: 'format' })
 })
 
 /** 验证批处理部分失败时未成功区间保留完整原文，且后续显式重试仅针对缺口区间发起请求。 */

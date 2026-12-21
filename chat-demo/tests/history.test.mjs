@@ -144,6 +144,21 @@ test('W2 archive renumbering preserves active and disabled memories, including c
   assert.equal(projection.filter((item) => item.type === 'round').length, 11)
 })
 
+/** 合并阶段按暂存批次报告真实进度，避免大归档写库时界面长期停在静态文案。 */
+test('history merge reports bounded progress for each staging batch', async () => {
+  await db.addStagingSession(roundTrip(conversation('progress-a', 1)))
+  await db.addStagingSession(roundTrip(conversation('progress-b', 1)))
+  await db.addStagingSession(roundTrip(conversation('progress-c', 1)))
+  const events = []
+  const result = await db.mergeStaging(1, undefined, [], (progress) => events.push(progress))
+  assert.equal(result.importedCount, 3)
+  assert.deepEqual(events.map(({ done, total }) => [done, total]), [
+    [1, 3],
+    [2, 3],
+    [3, 3],
+  ])
+})
+
 /** 验证含重复或歧义兄弟节点的分支历史无法线性扩展时安全退化为独立分叉（`fork`）。 */
 test('W2 ambiguous sibling paths are kept as separate branches', () => {
   const local = conversation('ambiguous', 1)

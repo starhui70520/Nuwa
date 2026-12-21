@@ -1868,7 +1868,11 @@ private fun BoxScope.ChatHeaderArea(
             val ip = importProgress
             val bannerText = when {
                 !shareImportStage.isNullOrBlank() -> shareImportStage
-                ip?.stage == "saving" -> "正在写入本地数据库（共 ${ip.sessionCount} 个会话）..."
+                ip?.stage == "saving" -> if (ip.sessionCount > 0) {
+                    "正在写入本地数据库（已写入 ${ip.completedSessionCount} / ${ip.sessionCount} 个会话）..."
+                } else {
+                    "正在写入本地数据库..."
+                }
                 ip != null && ip.sessionCount > 0 -> "正在导入：已读取 ${ip.sessionCount} 个会话，${ip.attachmentCount} 个附件..."
                 else -> "正在导入并合并历史对话，请稍候..."
             }

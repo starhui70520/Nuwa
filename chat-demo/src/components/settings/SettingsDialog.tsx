@@ -1969,7 +1969,7 @@ const ImportHistory = ({
 
   const progressDesc = importingHistory
     ? importProgress?.phase === 'merging'
-      ? `正在写入本地数据库（共 ${importProgress.sessions} 个会话）…`
+      ? `正在写入本地数据库（已处理 ${importProgress.mergedSessions ?? 0} / ${importProgress.sessions} 个会话）…`
       : importProgress && importProgress.sessions > 0
         ? `正在导入：已读取 ${importProgress.sessions} 个会话${
             importProgress.images > 0 ? `，${importProgress.images} 个附件` : ''

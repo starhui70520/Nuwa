@@ -79,6 +79,7 @@ const describeCompactionError = (error: unknown): { status?: number; message: st
       truncated: 'compactRejectedTruncated',
       empty: 'compactRejectedEmpty',
       noGain: 'compactRejectedNoGain',
+      format: 'compactRejectedFormat',
       changed: 'compactRejectedChanged',
       request: 'compactMemoryFailed',
       cancelled: 'compactMemoryAborted',

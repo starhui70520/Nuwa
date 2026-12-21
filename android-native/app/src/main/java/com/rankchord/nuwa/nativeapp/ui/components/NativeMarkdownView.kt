@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -91,6 +92,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -153,8 +155,12 @@ internal sealed class InlinePart {
     data class Strike(val text: String) : InlinePart()
     data class Link(val label: String, val url: String) : InlinePart()
     data class Math(val formula: String) : InlinePart()
+    /** Safe, attribute-free inline HTML styles supported by the web renderer. */
+    data class Styled(val tag: String, val text: String) : InlinePart()
     data class Citation(val index: Int) : InlinePart()
 }
+
+private val SAFE_INLINE_STYLE_TAGS = setOf("u", "ins", "mark", "b", "strong", "i", "em", "s", "del", "sup", "sub")
 
 internal fun splitMarkdownSegments(raw: String): List<MdSegment> {
     if (raw.isEmpty()) return emptyList()
@@ -1010,6 +1016,22 @@ internal fun parseInlineParts(text: String): List<InlinePart> {
         }
         // HTML inline line break <br> / <br/> (outside backtick code spans)
         if (c == '<') {
+            // Safe, attribute-free inline styles. Unknown tags and tags with attributes
+            // remain literal text, while the allowlist is rendered as native spans.
+            val openingEnd = text.indexOf('>', i + 1)
+            if (openingEnd > i + 1) {
+                val tag = text.substring(i + 1, openingEnd).trim().lowercase()
+                if (tag in SAFE_INLINE_STYLE_TAGS && tag.none { it.isWhitespace() }) {
+                    val closing = "</$tag>"
+                    val closeStart = text.indexOf(closing, openingEnd + 1, ignoreCase = true)
+                    if (closeStart > openingEnd + 1) {
+                        flushPlain()
+                        out.add(InlinePart.Styled(tag, text.substring(openingEnd + 1, closeStart)))
+                        i = closeStart + closing.length
+                        continue
+                    }
+                }
+            }
             val brLen = matchInlineBrLength(text, i)
             if (brLen > 0) {
                 plain.append('\n')
@@ -1054,6 +1076,7 @@ object LatexFormatter {
         "supset" to "⊃", "supseteq" to "⊇", "in" to "∈", "notin" to "∉", "cup" to "∪", "cap" to "∩",
         "emptyset" to "∅", "forall" to "∀", "exists" to "∃", "nabla" to "∇", "partial" to "∂",
         "sum" to "∑", "prod" to "∏", "int" to "∫", "iint" to "∬", "oint" to "∮",
+        "mid" to "∣", "vert" to "∣", "lvert" to "∣", "rvert" to "∣", "nmid" to "∤",
         "rightarrow" to "→", "to" to "→", "leftarrow" to "←", "leftrightarrow" to "↔",
         "Rightarrow" to "⇒", "Leftarrow" to "⇐", "Leftrightarrow" to "⇔", "iff" to "⇔", "mapsto" to "↦",
         "quad" to "  ", "qquad" to "    ", "," to " ", ";" to " ", " " to " ",
@@ -1085,6 +1108,52 @@ object LatexFormatter {
     private val SUP_SINGLE_REGEX = Regex("""\^([0-9n+-])""")
     private val SUB_BRACE_REGEX = Regex("""_\{([^{}]+)\}""")
     private val SUB_SINGLE_REGEX = Regex("""_([0-9ainx+-])""")
+
+    private fun consumeBraceGroup(input: String, start: Int): Pair<String, Int>? {
+        if (start >= input.length || input[start] != '{') return null
+        var depth = 0
+        for (index in start until input.length) {
+            when (input[index]) {
+                '{' -> depth += 1
+                '}' -> {
+                    depth -= 1
+                    if (depth == 0) return input.substring(start + 1, index) to (index + 1)
+                }
+            }
+        }
+        return null
+    }
+
+    /** Replaces nested brace commands without relying on a flat regex. */
+    private fun replaceBraceCommand(input: String, command: String, arity: Int, replacement: (List<String>) -> String): String {
+        var cursor = 0
+        val result = StringBuilder(input.length)
+        while (cursor < input.length) {
+            val marker = "\\$command"
+            val markerAt = input.indexOf(marker, cursor)
+            if (markerAt < 0) {
+                result.append(input.substring(cursor))
+                break
+            }
+            result.append(input.substring(cursor, markerAt))
+            var position = markerAt + marker.length
+            val args = mutableListOf<String>()
+            repeat(arity) {
+                while (position < input.length && input[position].isWhitespace()) position += 1
+                val group = consumeBraceGroup(input, position) ?: return@repeat
+                args += group.first
+                position = group.second
+            }
+            if (args.size != arity) {
+                result.append(marker)
+                cursor = markerAt + marker.length
+            } else {
+                result.append(replacement(args))
+                cursor = position
+            }
+        }
+        return result.toString()
+    }
 
     data class ColorboxCard(
         val accentHex: String?,
@@ -1149,6 +1218,17 @@ object LatexFormatter {
                 .replace("&", "  ")
                 .replace("\\left", "")
                 .replace("\\right", "")
+
+            // Handle nested fractions and roots before the legacy flat regex pass.
+            // This keeps expressions such as `\\frac{P(B\\mid A)}{P(A)}` intact.
+            repeat(4) {
+                val previous = s
+                s = replaceBraceCommand(s, "dfrac", 2) { args -> "(${args[0]}) / (${args[1]})" }
+                s = replaceBraceCommand(s, "tfrac", 2) { args -> "(${args[0]}) / (${args[1]})" }
+                s = replaceBraceCommand(s, "frac", 2) { args -> "(${args[0]}) / (${args[1]})" }
+                s = replaceBraceCommand(s, "sqrt", 1) { args -> "√(${args[0]})" }
+                if (s == previous) return@repeat
+            }
 
             // Iteratively unwrap nested \text{...}, \textbf{...}, \mathrm{...}, \colorbox{c}{...}, \textcolor{c}{...}
             if (s.contains('{')) {
@@ -1630,12 +1710,16 @@ fun RenderNuwaMdBlock(
         }
 
         is NuwaMdBlock.Code -> {
-            CodeBlockCard(
-                language = block.language,
-                code = block.code,
-                codeFontSizeSp = baseTextSizeSp * 0.8125f,
-                selectable = selectable,
-            )
+            if (block.language.trim().lowercase() in setOf("mermaid", "mmd")) {
+                MermaidDiagramCard(block.code, selectable = selectable)
+            } else {
+                CodeBlockCard(
+                    language = block.language,
+                    code = block.code,
+                    codeFontSizeSp = baseTextSizeSp * 0.8125f,
+                    selectable = selectable,
+                )
+            }
         }
 
         is NuwaMdBlock.MathBlock -> {
@@ -1823,6 +1907,275 @@ internal fun InlineMarkdownText(
             }
         }
         if (selectable) SelectionContainer { textNode() } else textNode()
+    }
+}
+
+@Composable
+private fun MermaidDiagramCard(code: String, selectable: Boolean = false) {
+    val palette = LocalNuwaPalette.current
+    val model = remember(code) { parseMermaidFlowchart(code) }
+    val fallback: @Composable () -> Unit = {
+        CodeBlockCard(language = "mermaid", code = code, codeFontSizeSp = 13f, selectable = selectable)
+    }
+    if (model == null || model.nodes.isEmpty() || model.edges.isEmpty()) {
+        fallback()
+        return
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.codeBlockFill)
+            .border(0.9.dp, palette.controlBorder, RoundedCornerShape(14.dp)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.codeBannerFill)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "mermaid · ${if (model.direction == MermaidDirection.HORIZONTAL) "LR" else "TD"}",
+                fontSize = 12.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = palette.labelSecondary,
+            )
+            Text(
+                text = "原生图表",
+                fontSize = 12.sp,
+                color = palette.brandText,
+            )
+        }
+        AndroidView(
+            factory = { MermaidDiagramView(it) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 150.dp),
+            update = { view ->
+                view.setDiagram(
+                    model = model,
+                    background = palette.codeBlockFill.toArgb(),
+                    nodeFill = palette.controlFill.toArgb(),
+                    nodeBorder = palette.brandText.toArgb(),
+                    textColor = palette.labelPrimary.toArgb(),
+                    edgeColor = palette.labelSecondary.toArgb(),
+                )
+            },
+        )
+    }
+}
+
+private enum class MermaidDirection { VERTICAL, HORIZONTAL }
+
+private enum class MermaidNodeShape { RECTANGLE, ROUND, DIAMOND, OVAL }
+
+private data class MermaidNode(val id: String, var label: String, var shape: MermaidNodeShape)
+
+private data class MermaidEdge(val from: String, val to: String, val label: String?)
+
+private data class MermaidFlowchart(
+    val direction: MermaidDirection,
+    val nodes: List<MermaidNode>,
+    val edges: List<MermaidEdge>,
+)
+
+private val MERMAID_NODE_TOKEN_REGEX = Regex("""([A-Za-z][\w-]*)\s*(\[[^\]]*\]|\{[^}]*\}|\(\([^)]*\)\)|\([^)]*\))""")
+private val MERMAID_EDGE_REGEX = Regex(
+    """([A-Za-z][\w-]*)(?:\s*(\[[^\]]*\]|\{[^}]*\}|\(\([^)]*\)\)|\([^)]*\)))?\s*(?:-+>|-+|=+>)\s*(?:\|([^|]*)\|\s*)?([A-Za-z][\w-]*)(?:\s*(\[[^\]]*\]|\{[^}]*\}|\(\([^)]*\)\)|\([^)]*\)))?""",
+)
+private fun parseMermaidFlowchart(source: String): MermaidFlowchart? {
+    val lines = source.replace("\r\n", "\n").replace('\r', '\n').lines()
+    val header = lines.firstOrNull { it.trim().isNotEmpty() }?.trim() ?: return null
+    val direction = Regex("""^(?:flowchart|graph)\s+(LR|RL|TD|TB|BT)\b""", RegexOption.IGNORE_CASE)
+        .find(header)?.groupValues?.getOrNull(1)?.uppercase()
+        ?.let { if (it == "LR" || it == "RL") MermaidDirection.HORIZONTAL else MermaidDirection.VERTICAL }
+        ?: return null
+    val nodes = linkedMapOf<String, MermaidNode>()
+    val edges = linkedSetOf<MermaidEdge>()
+
+    fun readNode(id: String, token: String?) {
+        val cleanId = id.trim()
+        if (cleanId.isEmpty()) return
+        val existing = nodes[cleanId]
+        if (token.isNullOrBlank()) {
+            if (existing == null) nodes[cleanId] = MermaidNode(cleanId, cleanId, MermaidNodeShape.ROUND)
+            return
+        }
+        val shape = when {
+            token.startsWith("{") -> MermaidNodeShape.DIAMOND
+            token.startsWith("((") -> MermaidNodeShape.OVAL
+            token.startsWith("(") -> MermaidNodeShape.ROUND
+            else -> MermaidNodeShape.RECTANGLE
+        }
+        val label = token
+            .removePrefix("[[").removeSuffix("]]" )
+            .removePrefix("[").removeSuffix("]")
+            .removePrefix("{").removeSuffix("}")
+            .removePrefix("((").removeSuffix("))")
+            .removePrefix("(").removeSuffix(")")
+            .trim()
+        nodes[cleanId] = MermaidNode(cleanId, label.ifBlank { cleanId }, shape)
+    }
+
+    for (line in lines.drop(1)) {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("%%")) continue
+        MERMAID_NODE_TOKEN_REGEX.findAll(trimmed).forEach { match ->
+            readNode(match.groupValues[1], match.groupValues[2])
+        }
+        MERMAID_EDGE_REGEX.findAll(trimmed).forEach { match ->
+            val from = match.groupValues[1]
+            val to = match.groupValues[4]
+            readNode(from, match.groupValues.getOrNull(2))
+            readNode(to, match.groupValues.getOrNull(5))
+            edges += MermaidEdge(from, to, match.groupValues.getOrNull(3)?.trim()?.ifBlank { null })
+        }
+    }
+    if (nodes.isEmpty() || edges.isEmpty()) return null
+    return MermaidFlowchart(direction, nodes.values.toList(), edges.toList())
+}
+
+private class MermaidDiagramView(context: Context) : View(context) {
+    private var model: MermaidFlowchart? = null
+    private var backgroundColor = 0
+    private var nodeFill = 0
+    private var nodeBorder = 0
+    private var textColor = 0
+    private var edgeColor = 0
+    private val density = resources.displayMetrics.density
+    private val nodePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val nodeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.6f * density }
+    private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.6f * density }
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 14f * density; typeface = Typeface.DEFAULT }
+    private val edgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 11f * density; typeface = Typeface.DEFAULT }
+
+    fun setDiagram(
+        model: MermaidFlowchart,
+        background: Int,
+        nodeFill: Int,
+        nodeBorder: Int,
+        textColor: Int,
+        edgeColor: Int,
+    ) {
+        this.model = model
+        this.backgroundColor = background
+        this.nodeFill = nodeFill
+        this.nodeBorder = nodeBorder
+        this.textColor = textColor
+        this.edgeColor = edgeColor
+        requestLayout()
+        invalidate()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec).takeIf { it > 0 } ?: (360 * density).roundToInt()
+        val rows = layoutNodes(width.toFloat()).values.maxOfOrNull { it.second / (76f * density) }?.roundToInt() ?: 0
+        val height = maxOf((150 * density).roundToInt(), ((rows + 1) * 76 * density).roundToInt())
+        setMeasuredDimension(width, resolveSize(height, heightMeasureSpec))
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawColor(backgroundColor)
+        val current = model ?: return
+        val positions = layoutNodes(width.toFloat())
+        edgePaint.color = edgeColor
+        nodePaint.color = nodeFill
+        nodeBorderPaint.color = nodeBorder
+        val nodeRects = positions.mapValues { (id, pos) ->
+            val node = current.nodes.first { it.id == id }
+            val width = nodeWidth(node)
+            val height = 42f * density
+            RectF(pos.first - width / 2f, pos.second, pos.first + width / 2f, pos.second + height)
+        }
+        current.edges.forEach { edge ->
+            val from = nodeRects[edge.from] ?: return@forEach
+            val to = nodeRects[edge.to] ?: return@forEach
+            if (current.direction == MermaidDirection.HORIZONTAL) {
+                val start = Offset(from.right, from.centerY())
+                val end = Offset(to.left, to.centerY())
+                canvas.drawLine(start.x, start.y, end.x, end.y, edgePaint)
+                drawArrow(canvas, end.x, end.y, 0f, if (end.x >= start.x) 1f else -1f)
+                edge.label?.let { drawEdgeLabel(canvas, it, (start.x + end.x) / 2f, start.y - 8f * density) }
+            } else {
+                val start = Offset(from.centerX(), from.bottom)
+                val end = Offset(to.centerX(), to.top)
+                canvas.drawLine(start.x, start.y, end.x, end.y, edgePaint)
+                drawArrow(canvas, end.x, end.y, if (end.y >= start.y) 1f else -1f, 0f)
+                edge.label?.let { drawEdgeLabel(canvas, it, (start.x + end.x) / 2f, (start.y + end.y) / 2f) }
+            }
+        }
+        textPaint.color = textColor
+        current.nodes.forEach { node ->
+            val rect = nodeRects[node.id] ?: return@forEach
+            drawNode(canvas, node, rect)
+        }
+    }
+
+    private fun layoutNodes(canvasWidth: Float): Map<String, Pair<Float, Float>> {
+        val current = model ?: return emptyMap()
+        val levels = current.nodes.associate { it.id to 0 }.toMutableMap()
+        repeat(current.nodes.size) {
+            current.edges.forEach { edge -> levels[edge.to] = maxOf(levels[edge.to] ?: 0, (levels[edge.from] ?: 0) + 1) }
+        }
+        val grouped = current.nodes.groupBy { levels[it.id] ?: 0 }
+        val result = linkedMapOf<String, Pair<Float, Float>>()
+        grouped.toSortedMap().forEach { (level, nodes) ->
+            nodes.forEachIndexed { index, node ->
+                val slot = (index + 1).toFloat() / (nodes.size + 1).toFloat()
+                val x = if (current.direction == MermaidDirection.HORIZONTAL) {
+                    (24f + level * 170f) * density
+                } else {
+                    canvasWidth * slot
+                }
+                val y = if (current.direction == MermaidDirection.HORIZONTAL) {
+                    canvasHeightFor(current) * slot
+                } else {
+                    (20f + level * 76f) * density
+                }
+                result[node.id] = x to y
+            }
+        }
+        return result
+    }
+
+    private fun canvasHeightFor(current: MermaidFlowchart): Float = maxOf(150f * density, current.nodes.size * 54f * density)
+
+    private fun nodeWidth(node: MermaidNode): Float = minOf(230f * density, maxOf(76f * density, textPaint.measureText(node.label) + 28f * density))
+
+    private fun drawNode(canvas: Canvas, node: MermaidNode, rect: RectF) {
+        when (node.shape) {
+            MermaidNodeShape.DIAMOND -> {
+                val path = Path().apply { moveTo(rect.centerX(), rect.top); lineTo(rect.right, rect.centerY()); lineTo(rect.centerX(), rect.bottom); lineTo(rect.left, rect.centerY()); close() }
+                canvas.drawPath(path, nodePaint)
+                canvas.drawPath(path, nodeBorderPaint)
+            }
+            MermaidNodeShape.OVAL -> { canvas.drawOval(rect, nodePaint); canvas.drawOval(rect, nodeBorderPaint) }
+            MermaidNodeShape.ROUND -> { canvas.drawRoundRect(rect, 20f * density, 20f * density, nodePaint); canvas.drawRoundRect(rect, 20f * density, 20f * density, nodeBorderPaint) }
+            MermaidNodeShape.RECTANGLE -> { canvas.drawRoundRect(rect, 6f * density, 6f * density, nodePaint); canvas.drawRoundRect(rect, 6f * density, 6f * density, nodeBorderPaint) }
+        }
+        val fm = textPaint.fontMetrics
+        val baseline = rect.centerY() - (fm.ascent + fm.descent) / 2f
+        canvas.drawText(node.label, rect.centerX() - textPaint.measureText(node.label) / 2f, baseline, textPaint)
+    }
+
+    private fun drawEdgeLabel(canvas: Canvas, label: String, x: Float, y: Float) {
+        edgeTextPaint.color = edgeColor
+        canvas.drawText(label, x - edgeTextPaint.measureText(label) / 2f, y, edgeTextPaint)
+    }
+
+    private fun drawArrow(canvas: Canvas, x: Float, y: Float, vertical: Float, horizontal: Float) {
+        val size = 7f * density
+        val path = Path()
+        if (vertical != 0f) {
+            path.moveTo(x, y); path.lineTo(x - size, y - vertical * size); path.lineTo(x + size, y - vertical * size)
+        } else {
+            path.moveTo(x, y); path.lineTo(x - horizontal * size, y - size); path.lineTo(x - horizontal * size, y + size)
+        }
+        path.close(); nodePaint.color = edgeColor; canvas.drawPath(path, nodePaint); nodePaint.color = nodeFill
     }
 }
 
@@ -2374,6 +2727,42 @@ private fun appendTextWithNestedCitationsToSpanned(
     }
 }
 
+private fun applySafeInlineStyleSpan(
+    target: SpannableStringBuilder,
+    start: Int,
+    end: Int,
+    tag: String,
+    palette: NuwaPalette,
+) {
+    if (start >= end) return
+    when (tag) {
+        "u", "ins" -> target.setSpan(UnderlineSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        "b", "strong" -> target.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        "i", "em" -> target.setSpan(StyleSpan(Typeface.ITALIC), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        "s", "del" -> target.setSpan(StrikethroughSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        "mark" -> target.setSpan(BackgroundColorSpan(palette.toggleActiveFill.toArgb()), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        "sup" -> {
+            target.setSpan(SuperscriptSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            target.setSpan(RelativeSizeSpan(0.75f), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        "sub" -> {
+            target.setSpan(SubscriptSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            target.setSpan(RelativeSizeSpan(0.75f), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+}
+
+private fun safeInlineStyle(tag: String, palette: NuwaPalette): SpanStyle = when (tag) {
+    "u", "ins" -> SpanStyle(textDecoration = TextDecoration.Underline)
+    "b", "strong" -> SpanStyle(fontWeight = FontWeight.Bold)
+    "i", "em" -> SpanStyle(fontStyle = FontStyle.Italic)
+    "s", "del" -> SpanStyle(textDecoration = TextDecoration.LineThrough)
+    "mark" -> SpanStyle(background = palette.toggleActiveFill)
+    "sup" -> SpanStyle(fontSize = 0.75.em, baselineShift = BaselineShift.Superscript)
+    "sub" -> SpanStyle(fontSize = 0.75.em, baselineShift = BaselineShift.Subscript)
+    else -> SpanStyle()
+}
+
 private fun buildInlineSpanned(
     raw: String,
     palette: NuwaPalette,
@@ -2409,6 +2798,10 @@ private fun buildInlineSpanned(
                 sb.append(LatexFormatter.toReadableMath(part.formula))
                 sb.setSpan(TypefaceSpan("serif"), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.setSpan(StyleSpan(Typeface.ITALIC), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            is InlinePart.Styled -> {
+                sb.append(part.text)
+                applySafeInlineStyleSpan(sb, start, sb.length, part.tag, palette)
             }
             is InlinePart.BoldItalic -> appendTextWithNestedCitationsToSpanned(
                 sb, part.text, { listOf(StyleSpan(Typeface.BOLD_ITALIC)) }, validCitationCount, citeBg, citeBorder, citeText, density, classicUi,
@@ -2512,6 +2905,10 @@ private fun buildInlineAnnotatedWithCitations(
                 is InlinePart.Math -> {
                     append(LatexFormatter.toReadableMath(part.formula))
                     addStyle(SpanStyle(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic), start, length)
+                }
+                is InlinePart.Styled -> {
+                    append(part.text)
+                    addStyle(safeInlineStyle(part.tag, palette), start, length)
                 }
                 is InlinePart.BoldItalic -> appendStyledWithNestedCitations(
                     part.text,

@@ -636,6 +636,18 @@ public class MigrationWebViewActivity extends ComponentActivity {
         finish();
     }
 
+    /**
+     * The manifest keeps this Activity alive across display/configuration changes so an
+     * in-flight WebView export is not cancelled by a transient rotation. Re-apply the
+     * window insets and ask WebView to relayout after the new bounds arrive.
+     */
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (webView != null) webView.requestLayout();
+        ViewCompat.requestApplyInsets(getWindow().getDecorView());
+    }
+
     /** 销毁时置位完成屏障、取消在途传输、清空主线程回调与单线程执行器，并彻底剥离销毁 WebView 防止内存泄漏。 */
     @Override
     protected void onDestroy() {

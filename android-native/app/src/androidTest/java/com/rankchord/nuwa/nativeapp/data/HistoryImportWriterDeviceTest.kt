@@ -64,6 +64,25 @@ class HistoryImportWriterDeviceTest {
     private fun write(source: HistoryImportSource, active: ChatSession? = null, check: () -> Unit = {}) =
         writer.write(source, active, setOf("local"), check) { it }
 
+    /** 保存阶段按事务批次报告真实进度，不要求拆分 SQLite 原子事务。 */
+    @Test
+    fun reportsCommittedBatchProgressWithoutBreakingAtomicWriter() {
+        val events = mutableListOf<Pair<Int, Int>>()
+        val source = HistoryImportSource.of((1..270).map { row("progress-$it") })
+        writer.write(
+            source,
+            null,
+            emptySet(),
+            checkCurrent = {},
+            onProgress = { done, total -> events += done to total },
+        ) { it }
+
+        assertTrue(events.size >= 3)
+        assertEquals(270 to 270, events.last())
+        assertTrue(events.all { (done, total) -> done in 0..total && total == 270 })
+        assertTrue(events.zipWithNext().all { (a, b) -> b.first >= a.first })
+    }
+
     /** 断言导入失败回滚后目录计数为 0、无待处理搜索票据、数据库完整且无任何暂存图片或临时 ZIP 目录残留。 */
     private fun verifyEmpty() {
         assertEquals(0, store.catalog.count())

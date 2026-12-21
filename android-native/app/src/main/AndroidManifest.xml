@@ -79,7 +79,7 @@
 
         <activity
             android:name=".platform.MigrationWebViewActivity"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|uiMode"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
             android:exported="false"
             android:theme="@style/Theme.NuwaNative"
             android:windowSoftInputMode="adjustResize" />

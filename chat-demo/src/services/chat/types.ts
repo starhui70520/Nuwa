@@ -149,6 +149,19 @@ export type Message = UserMessage | AssistantMessage
 export type CompactionSource = 'auto' | 'manual'
 
 /**
+ * 由压缩前原文计算的格式指纹。只记录确实出现在输入中的格式，
+ * 用于拒绝把代码围栏、表格或公式改写成自然语言说明的摘要。
+ */
+export type CompactionFormatFingerprint = {
+  heading?: boolean
+  list?: boolean
+  table?: boolean
+  fencedCode?: boolean
+  mermaid?: boolean
+  latex?: boolean
+}
+
+/**
  * 非破坏性剧情记忆压缩块（借鉴 DeepSeek Harness 的 surfaceOp 区间替换思想）：
  * 本地消息树保持完整，仅在组装 API 请求时将 [startMessageId..endMessageId] 投影替换为该摘要。
  */
@@ -166,6 +179,8 @@ export type CompactionSpan = {
   keywords?: string[]
   /** 压缩模型顺带输出的文本附件类型分类映射（rule_or_persona | rule_replace:<oldKey> | reference | one_off） */
   docTypes?: Record<string, string>
+  /** 压缩前原文中必须保持的 Markdown/公式格式指纹 */
+  formatFingerprint?: CompactionFormatFingerprint
   /** 是否经用户手动编辑（编辑后锁定内容） */
   editedByUser?: boolean
   /** 软停用标记：还原原文/停用时仅标记为不使用，不真删除；仅在用户确认再次整理且新记忆落盘时覆盖真删除 */
@@ -183,7 +198,7 @@ export type CompactionSpan = {
 export type CompactionFailure = {
   startMessageId: string
   endMessageId: string
-  reason: 'truncated' | 'empty' | 'noGain' | 'changed' | 'request' | 'cancelled'
+  reason: 'truncated' | 'empty' | 'noGain' | 'format' | 'changed' | 'request' | 'cancelled'
 }
 
 /** 最近一次上下文记忆整理批次的执行统计报告。 */

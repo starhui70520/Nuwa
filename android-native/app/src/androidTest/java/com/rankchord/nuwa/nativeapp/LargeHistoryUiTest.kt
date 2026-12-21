@@ -28,9 +28,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * 30 万级历史库真机冷启动 UI 浏览、抽屉分页、手势滚动、全文检索与精确跳转无障碍端到端压测。
+ * 30 万级历史库真机冷启动 UI 浏览、抽屉连续滚动、全文检索与精确跳转无障碍端到端压测。
  *
- * - **模块职责**：在已预置大规模会话的离线 `com.rankchord.nuwa.scalelab` 进程中真实启动 [MainActivity]，通过 `UiAutomation` 无障碍树驱动并测量：冷启动首屏就绪、窄屏/宽屏侧边栏打开与展开、256 条/页正反向翻页与底部翻页回归、真实触摸拖拽滚动帧率（配合 [HistoryFrameSampler] 与 [HistoryVisibilityProbe]）、前台极端内存裁剪回调（`TRIM_MEMORY_RUNNING_CRITICAL`）、标题与正文关键词搜索高亮渲染、点击搜索命中跳转至目标轮次及软键盘弹出时输入框布局自适应，另提供项目分组窗口翻页的 [exerciseProject] 验证。
+ * - **模块职责**：在已预置大规模会话的离线 `com.rankchord.nuwa.scalelab` 进程中真实启动 [MainActivity]，通过 `UiAutomation` 无障碍树驱动并测量：冷启动首屏就绪、窄屏/宽屏侧边栏打开与展开、历史目录连续滚动与提前预取、真实触摸拖拽滚动帧率（配合 [HistoryFrameSampler] 与 [HistoryVisibilityProbe]）、前台极端内存裁剪回调（`TRIM_MEMORY_RUNNING_CRITICAL`）、标题与正文关键词搜索高亮渲染、点击搜索命中跳转至目标轮次及软键盘弹出时输入框布局自适应，另提供项目分组窗口连续滚动的 [exerciseProject] 验证。
  * - **调用链与依赖**：在 `-e phase ui` 下独立运行，或由 [LargeHistoryDeviceTest]、[LargeHistoryDrawerScrollTest]、[StudioHistoryScaleTest] 内部组合调用。
  * - **核心约束**：
  *   1. 所有无障碍节点查找与点击均强制校验 `node.packageName == "com.rankchord.nuwa.scalelab"` 且实时 `refresh()` 可见可点，兼容 API <= 33 子树缓存刷新，严禁跨包误点或泄露界面文本到失败诊断日志。
@@ -46,7 +46,6 @@ class LargeHistoryUiTest {
     private val clock get() = SystemClock.elapsedRealtime()
     private lateinit var model: ChatViewModel
     private var iteration = 1
-    private var pageOrdinal = 0
     private lateinit var probe: HistoryVisibilityProbe
 
     private companion object {
@@ -185,52 +184,6 @@ class LargeHistoryUiTest {
     private fun ids() = model.drawerState.value.snapshot.rows
         .filterIsInstance<DrawerRow.Session>().map { it.summary.id }
 
-    /** 点击抽屉翻页按钮（下一页/上一页/返回最新），同步校验 ViewModel 分页版本推进与新页首行在无障碍树中的实际渲染可见性。 */
-    private fun page(
-        zh: String,
-        en: String,
-        newer: Boolean,
-        firstTurn: HistoryFrameSampler? = null,
-        verifiedButton: AccessibilityNodeInfo? = null,
-    ): List<String> {
-        val button = verifiedButton ?: drawerButton(zh, en)
-        if (firstTurn != null) probe.finish(completed = true)
-        val version = model.drawerState.value.paging.positionVersion
-        probe.start(en, pageOrdinal + 1)
-        firstTurn?.mark("firstPageWait")
-        val start = clock
-        click(button)
-        await("page $en") {
-            val current = model.drawerState.value.paging
-            current.positionVersion > version && !current.loading && current.newer == newer &&
-                ids().size == PAGE_SIZE
-        }
-        firstTurn?.mark("firstPageLayout")
-        val modelMs = clock - start
-        val rows = ids()
-        assertEquals(PAGE_SIZE, rows.toSet().size)
-        fun title(id: String) = "目录 第" + id.removePrefix("scale-") + " 卷"
-        val firstTitle = title(rows.first())
-        probe.expect(firstTitle)
-        try {
-            visible("$en first row") { !it.isEditable && it.text?.contains(firstTitle) == true }
-        } catch (failure: AssertionError) {
-            // Keep the original failure. Distinguish a visible non-first row, an old
-            // page and an empty accessibility tree without logging any UI content.
-            val shown = runCatching {
-                find { !it.isEditable && it.text?.contains("目录 第") == true }?.text?.toString()
-            }.getOrNull()
-            val observed = if (shown == null) -2 else rows.indexOfFirst { shown.contains(title(it)) }
-            report("stage=uiPageUnavailable action=$en modelMs=$modelMs observedIndex=$observed" +
-                " samePage=" + (ids() == rows) + " elapsedMs=" + (clock - start))
-            throw failure
-        }
-        pageOrdinal++
-        report("stage=uiPage action=$en ordinal=$pageOrdinal rows=" + rows.size + " modelMs=$modelMs visibleMs=" + (clock - start))
-        probe.finish(completed = true)
-        return rows
-    }
-
     /** 在当前 256 条展开页内使用 [DrawerDrag] 执行 4 次向旧拖拽与 4+1 次向新回顶拖拽，验证页内滚动帧率且不意外触发跨页或改变选中会话。 */
     private fun scrollDrawer(activity: MainActivity, first: List<String>, frames: HistoryFrameSampler) {
         val version = model.drawerState.value.paging.positionVersion
@@ -246,7 +199,7 @@ class LargeHistoryUiTest {
         }.bounds()
         val driver = DrawerDrag(activity, viewport)
         fun checkPage() {
-            assertEquals(first, ids())
+            assertTrue("Resident history lost rows after a drag", ids().containsAll(first))
             assertEquals(version, model.drawerState.value.paging.positionVersion)
             assertEquals(selected, model.uiState.value.activeSessionId)
             assertTrue(model.drawerState.value.searchQuery.isEmpty())
@@ -276,61 +229,38 @@ class LargeHistoryUiTest {
             " olderDrags=4 newerDrags=4 homeDrags=1 restored=true")
     }
 
-    /** 滚动至首页最底部第 256 行使页尾“下一页”链接出现，点击底部分页控件翻至第二页再点“返回最新”，验证滚动锚点精确复位至页首。 */
-    // Optional boundary regression after the measured drags. Keep positioning and
-    // accessibility polling out of both scroll timing windows.
-    private fun pageFromBottom(first: List<String>, second: List<String>, frames: HistoryFrameSampler) {
-        frames.mark("bottomSetup")
-        val selected = model.uiState.value.activeSessionId
-        fun title(id: String) = "目录 第" + id.removePrefix("scale-") + " 卷"
-        val startLabel = title(first.first())
-        val endLabel = title(first.last())
-        val origin = visible("latest page first row") { it.text?.toString() == startLabel }.bounds()
-        val forward = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-        val list = visible("latest page list") { node ->
-            node.isScrollable && node.bounds().contains(origin.centerX(), origin.centerY()) &&
-                node.actionList.any { it.id == forward }
+    /** 连续向旧记录滚动，验证在距离底部仍有预留行时已经开始加载下一批，并可顺畅回到顶部。 */
+    private fun scrollAndPrefetchOlder(activity: MainActivity, first: List<String>, frames: HistoryFrameSampler) {
+        val origin = visible("first session before prefetch") { it.text?.toString()?.contains("目录 第") == true }.bounds()
+        val list = visible("expanded history list for prefetch") { node ->
+            node.isScrollable && !node.isEditable && node.bounds().contains(origin.centerX(), origin.centerY()) &&
+                node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
         }
-        val viewport = list.bounds()
-        val move = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_TO_POSITION.id
-        val direct = list.actionList.any { it.id == move } && list.performAction(move, Bundle().apply {
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_ROW_INT, PAGE_SIZE - 1)
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_COLUMN_INT, 0)
-        })
-        if (direct) SystemClock.sleep(450)
-        val nextLabels = setOf("下一页", "Next")
-        var steps = 0
-        var bottom: AccessibilityNodeInfo? = null
-        val deadline = clock + 60_000
-        do {
-            val last = find { it.text?.toString() == endLabel }?.bounds()
-            if (last != null) {
-                bottom = find { node ->
-                    node.isEnabled && node.text?.toString() in nextLabels &&
-                        node.bounds().centerY() > last.centerY() && Rect.intersects(node.bounds(), viewport)
-                }
-                if (bottom != null) break
-            }
-            val scroller = find { node ->
-                node.isScrollable && node.bounds().contains(viewport.centerX(), viewport.centerY()) &&
-                    node.actionList.any { it.id == forward }
-            }
-            if (scroller?.performAction(forward) == true) steps++
-            SystemClock.sleep(400)
-        } while (clock < deadline)
-        checkNotNull(bottom) { "Last session and bottom page link never became visible together" }
-        check(find { it.text?.toString() == startLabel } == null)
-        assertEquals(first, ids())
-        frames.mark("bottomNext")
-        // Use the actual lower control. The ordinary helper may scroll to find a top control.
-        assertEquals(second, page("下一页", "Next", true, verifiedButton = bottom))
-        frames.mark("bottomLatest")
-        assertEquals(first, page("返回最新", "Latest", false))
-        await("restored latest page position") {
-            find { it.text?.toString() == startLabel && kotlin.math.abs(it.bounds().top - origin.top) <= 2 } != null
+        val driver = DrawerDrag(activity, list.bounds())
+        val firstTitle = "目录 第" + first.first().removePrefix("scale-") + " 卷"
+        frames.mark("prefetchOlder")
+        for (step in 0 until 48) {
+            driver.drag(older = true)
+            if (model.drawerState.value.snapshot.visibleSessionCount >= PAGE_SIZE * 2) break
         }
-        assertEquals(selected, model.uiState.value.activeSessionId)
-        report("stage=uiBottomPage direct=$direct accessibilityScrolls=$steps rows=${first.size} restored=true")
+        await("older history prefetch") {
+            model.drawerState.value.snapshot.visibleSessionCount >= PAGE_SIZE * 2
+        }
+        val loaded = ids()
+        assertTrue("Prefetched rows replaced the resident window", loaded.size >= PAGE_SIZE * 2)
+        assertTrue(first.all { it in loaded })
+        frames.mark("prefetchOlderLoaded")
+        for (step in 0 until 48) {
+            driver.drag(older = false)
+            if (find { it.text?.toString() == firstTitle } != null) {
+                break
+            }
+        }
+        await("return to latest history") {
+            find { it.text?.toString() == firstTitle } != null
+        }
+        assertEquals(first.first(), ids().first())
+        report("stage=scrollPrefetch first=${first.size} loaded=${loaded.size} resident=${ids().size} restored=true")
     }
 
     /** 向侧边栏搜索框填入查询词，等待首帧命中与完整搜索结束，核对标题/正文高亮切片坐标并返回渲染出的命中节点。 */
@@ -380,13 +310,12 @@ class LargeHistoryUiTest {
         exercise()
     }
 
-    /** 按 `uiRepeats`（1..5 次）循环执行完整窗口冷/温启动浏览、翻页、可选拖拽滚动与搜索跳转验证。 */
+    /** 按 `uiRepeats`（1..5 次）循环执行完整窗口冷/温启动浏览、连续滚动与搜索跳转验证。 */
     internal fun exercise(scroll: Boolean = InstrumentationRegistry.getArguments().getString("uiScroll") == "true") {
         val times = InstrumentationRegistry.getArguments().getString("uiRepeats")?.toInt() ?: 1
         require(times in 1..5)
         for (attempt in 1..times) {
             iteration = attempt
-            pageOrdinal = 0
             exerciseOnce(scroll = scroll, awaitFinish = attempt < times ||
                 InstrumentationRegistry.getArguments().getString("verifyStudio") == "true" ||
                 InstrumentationRegistry.getArguments().getString("verifyTimeline") == "true")
@@ -470,7 +399,7 @@ class LargeHistoryUiTest {
         assertTrue("Composer must stay close to the keyboard without hiding the conversation", sample("editing"))
     }
 
-    /** 在真实无障碍 UI 中验证创作工坊项目组折叠窗口（48 条/页）连续正向翻 3 页、反向退回首页并点击打开项目对话时间线的全流程。 */
+    /** 在真实无障碍 UI 中验证创作工坊项目组折叠窗口的连续滚动预取和反向回顶。 */
     internal fun exerciseProject() {
         check(app.packageName == LAB)
         check(app.packageManager.checkPermission(Manifest.permission.INTERNET, LAB) == PackageManager.PERMISSION_DENIED)
@@ -489,29 +418,39 @@ class LargeHistoryUiTest {
             if (!wide) click(visible("open project drawer") { it.contentDescription?.contains("打开边栏") == true })
             visible("project search", ::searchField)
             val group = model.creationStudioState.value.creationGroups.first().id
-            fun pageRows(newer: Boolean, previous: List<String> = emptyList()): List<String> {
+            fun projectRows(): List<String> {
                 await("project page") {
                     val window = model.creationStudioState.value.projectWindows[group]
                     check(window?.failed != true)
-                    window != null && !window.loading && window.newer == newer &&
-                        window.rows.size == 48 && window.rows.first().id != previous.firstOrNull()
+                    window != null && !window.loading && window.rows.isNotEmpty()
                 }
                 val rows = model.creationStudioState.value.projectWindows.getValue(group).rows.map { it.id }
-                assertEquals(48, rows.toSet().size)
-                val label = "目录 第" + rows.first().removePrefix("scale-") + " 卷"
-                drawerButton(label, label, forward = true)
+                assertEquals(rows.size, rows.toSet().size)
                 return rows
             }
-            val first = pageRows(false)
-            click(drawerButton("下一页", "Next"))
-            val next = pageRows(true, first)
-            click(drawerButton("下一页", "Next"))
-            val third = pageRows(true, next)
-            assertEquals(144, (first + next + third).toSet().size)
-            click(drawerButton("上一页", "Previous"))
-            assertEquals(next, pageRows(true, third))
-            click(drawerButton("上一页", "Previous"))
-            assertEquals(first, pageRows(false, next))
+            val first = projectRows()
+            val anchor = visible("project first row") { it.text?.toString()?.contains("目录 第") == true }.bounds()
+            val list = visible("project history list") { node ->
+                node.isScrollable && node.bounds().contains(anchor.centerX(), anchor.centerY()) &&
+                    node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
+            }
+            val driver = DrawerDrag(activity, list.bounds())
+            repeat(48) {
+                driver.drag(older = true)
+                if (model.creationStudioState.value.projectWindows.getValue(group).rows.size > first.size) return@repeat
+            }
+            await("project older history prefetch") {
+                val window = model.creationStudioState.value.projectWindows.getValue(group)
+                !window.loading && window.rows.size > first.size
+            }
+            val loaded = projectRows()
+            assertTrue(first.all { it in loaded })
+            val firstTitle = "目录 第" + first.first().removePrefix("scale-") + " 卷"
+            repeat(48) {
+                driver.drag(older = false)
+                if (find { it.text?.toString() == firstTitle } != null) return@repeat
+            }
+            await("project latest history") { find { it.text?.toString() == firstTitle } != null }
             val id = first.first()
             val number = id.removePrefix("scale-")
             val title = "目录 第$number 卷"
@@ -537,7 +476,7 @@ class LargeHistoryUiTest {
         await("project activity destruction") { activity.isDestroyed }
     }
 
-    /** 单轮完整 UI 压测执行体：串联启动、抽屉展开、分页往返、可选滚动与底部分页、可选内存裁剪、标题/正文搜索、点击跳转及帧率采集收尾。 */
+    /** 单轮完整 UI 压测执行体：串联启动、抽屉展开、连续滚动预取、可选内存裁剪、标题/正文搜索、点击跳转及帧率采集收尾。 */
     private fun exerciseOnce(scroll: Boolean, awaitFinish: Boolean) {
         val args = InstrumentationRegistry.getArguments()
         check(app.packageName == LAB)
@@ -597,20 +536,12 @@ class LargeHistoryUiTest {
             visible("first page row") { !it.isEditable && it.text?.contains("目录 第") == true }
             report("stage=uiDrawer wide=$wide visibleMs=" + (clock - open))
             probe.finish(completed = true)
-            frames.mark("expand")
-            val expand = drawerButton("展开", "Expand", forward = true)
-            probe.start("Expand", 0)
-            click(expand)
-            val second = page("下一页", "Next", true, firstTurn = frames)
-            frames.mark("otherPages")
-            assertTrue("Page boundary duplicated a record", first.intersect(second.toSet()).isEmpty())
-            assertEquals(first, page("上一页", "Previous", false))
-            assertEquals(second, page("下一页", "Next", true))
-            assertEquals(first, page("返回最新", "Latest", false))
+            frames.mark("continuousScroll")
+            probe.start("ContinuousScroll", 0)
+            scrollAndPrefetchOlder(activity, first, frames)
             if (scroll) {
                 frames.mark("scrollSetup")
                 scrollDrawer(activity, first, frames)
-                if (args.getString("uiBottomPage") == "true") pageFromBottom(first, second, frames)
             }
 
             frames.samplePressure()

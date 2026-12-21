@@ -55,6 +55,8 @@ export type ImportProgress = {
   phase: 'reading' | 'merging'
   sessions: number
   images: number
+  /** 合并事务已经处理的暂存会话数，仅在 `merging` 阶段有意义。 */
+  mergedSessions?: number
 }
 
 /** 聊天核心 Zustand Store 状态结构。 */
@@ -570,9 +572,22 @@ const mergeStagedHistory = async (write: StageHistory, signal?: AbortSignal): Pr
           phase: 'merging',
           sessions: current?.sessions ?? 0,
           images: current?.images ?? 0,
+          mergedSessions: 0,
         },
       })
-      result = await db.mergeStaging(pageSize ?? 1, signal, get().sessions)
+      result = await db.mergeStaging(pageSize ?? 1, signal, get().sessions, ({ done, total }) => {
+        const currentProgress = get().importProgress
+        if (currentProgress?.phase !== 'merging') {
+          return
+        }
+        set({
+          importProgress: {
+            ...currentProgress,
+            sessions: total > 0 ? total : currentProgress.sessions,
+            mergedSessions: Math.min(done, total || done),
+          },
+        })
+      })
     } catch (error) {
       await db.clearStaging().catch(db.reportStorageError('clear unfinished history merge'))
       throw error

@@ -427,19 +427,59 @@ class ChatViewModel @JvmOverloads internal constructor(
         page: CatalogPage,
         count: Int,
         moveToTop: Boolean = false,
+        mergeDirection: CatalogDirection? = null,
         activeIdOverride: String? = null,
         updateActiveId: Boolean = false,
     ) {
-        currentPage = page
+        val accepted = if (mergeDirection == null || currentPage.rows.isEmpty()) {
+            page
+        } else {
+            val merged = sortSummaries(
+                (currentPage.rows + page.rows)
+                    .associateBy { it.id }
+                    .values
+                    .toList(),
+            )
+            // Keep a generous resident window so scrolling remains continuous while
+            // preventing an old catalog from growing without bound on very large histories.
+            val bounded = when {
+                mergeDirection == CatalogDirection.OLDER && merged.size > MAX_RESIDENT_CATALOG_ROWS ->
+                    merged.takeLast(MAX_RESIDENT_CATALOG_ROWS)
+                mergeDirection == CatalogDirection.NEWER && merged.size > MAX_RESIDENT_CATALOG_ROWS ->
+                    merged.take(MAX_RESIDENT_CATALOG_ROWS)
+                else -> merged
+            }
+            CatalogPage(
+                rows = bounded,
+                hasNewer = if (mergeDirection == CatalogDirection.OLDER) {
+                    currentPage.hasNewer || page.hasNewer
+                } else page.hasNewer,
+                hasOlder = if (mergeDirection == CatalogDirection.NEWER) {
+                    currentPage.hasOlder || page.hasOlder
+                } else page.hasOlder,
+            )
+        }
+        currentPage = accepted
         permanentCount = count
         val before = _drawerState.value.paging
         val paging = HistoryPaging(
-            newer = page.hasNewer, older = page.hasOlder,
+            newer = accepted.hasNewer, older = accepted.hasOlder,
             positionVersion = before.positionVersion + if (moveToTop) 1 else 0,
         )
-        val sorted = page.rows
-        val snapshot = buildDrawerRowsSnapshot(sorted, _uiState.value.settings.locale, version = ++drawerSnapshotVersion)
-        publishCatalogSummaries(sorted, snapshot, activeIdOverride, updateActiveId, paging)
+        val sorted = accepted.rows
+        val snapshot = mergeDirection?.let { null } ?: buildDrawerRowsSnapshot(
+            sorted,
+            _uiState.value.settings.locale,
+            version = ++drawerSnapshotVersion,
+        )
+        publishCatalogSummaries(
+            sorted,
+            snapshot,
+            activeIdOverride,
+            updateActiveId,
+            paging,
+            deferSnapshot = mergeDirection != null,
+        )
     }
 
     /** 展开侧边栏指定的创作项目集合（受限于最大并发窗口数）并触发各自首屏历史分页读取。 */
@@ -480,7 +520,12 @@ class ChatViewModel @JvmOverloads internal constructor(
                 }
                 if (catalogChange != revision || epoch != historyEpoch || _uiState.value.importingHistory) return@launch
                 if (older != null && _drawerState.value.searchQuery.isNotBlank()) return@launch
-                acceptPage(page, permanentCount, moveToTop = older != null || from.hasNewer)
+                acceptPage(
+                    page,
+                    permanentCount,
+                    moveToTop = older != null || from.hasNewer,
+                    mergeDirection = direction.takeUnless { it == CatalogDirection.FIRST },
+                )
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
@@ -500,6 +545,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         activeIdOverride: String? = null,
         updateActiveId: Boolean = false,
         paging: HistoryPaging = _drawerState.value.paging,
+        deferSnapshot: Boolean = false,
     ) {
         catalogChange++
         rebuildCatalogIndex(sortedSummaries, activeIdOverride)
@@ -526,6 +572,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             activeSessionId = nextActiveId,
             paging = paging,
             isSearching = curDrawer.isSearching,
+            deferSnapshot = deferSnapshot,
         )
     }
 
@@ -541,10 +588,11 @@ class ChatViewModel @JvmOverloads internal constructor(
             query.isNotBlank() && it.searchQuery == query
         }?.searchNotice,
         paging: HistoryPaging = _drawerState.value.paging,
+        deferSnapshot: Boolean = false,
     ) {
         drawerRebuildJob?.cancel()
         val version = ++drawerSnapshotVersion
-        if (summaries.size <= 512 || matchedIds != null) {
+        if (!deferSnapshot && (summaries.size <= 512 || matchedIds != null)) {
             val filtered = filterSummariesForDrawer(summaries, query, matchedIds)
             val snap = buildDrawerRowsSnapshot(filtered, locale, version = version)
             _drawerState.value = DrawerUiState(
@@ -3649,7 +3697,9 @@ class ChatViewModel @JvmOverloads internal constructor(
         require(source.count > 0) { "未发现可导入的对话" }
         check(!_uiState.value.isGenerating && compactionJobs.values.none { it.isActive } &&
             loadSessionJob?.isActive != true) { "请等待对话加载、生成或压缩结束后再导入" }
-        _uiState.update { it.copy(importProgress = ImportProgress("saving", source.count, 0)) }
+        _uiState.update {
+            it.copy(importProgress = ImportProgress("saving", sessionCount = source.count, completedSessionCount = 0))
+        }
         val activeSnap = _uiState.value.activeSession
         val activeId = _uiState.value.activeSessionId
         pageJob?.cancel()
@@ -3666,6 +3716,18 @@ class ChatViewModel @JvmOverloads internal constructor(
                 jobContext.ensureActive()
                 check(catalogChange == revision && !persistence.hasPendingOrFailedWrites()) {
                     "导入期间对话发生变化，已取消合并，请重试"
+                }
+            }, onProgress = { completed, total ->
+                _uiState.update {
+                    val current = it.importProgress
+                    if (current?.stage == "saving") {
+                        it.copy(importProgress = current.copy(
+                            sessionCount = total,
+                            completedSessionCount = completed.coerceIn(0, total),
+                        ))
+                    } else {
+                        it
+                    }
                 }
             }) { result ->
                 val nextTl = result.active?.let { timelineProjection.build(it, prewarmInitialWindow = true) }
@@ -5481,5 +5543,6 @@ class ChatViewModel @JvmOverloads internal constructor(
 
     companion object {
         private const val NEW_CHAT_DRAFT_KEY = "__new__"
+        private const val MAX_RESIDENT_CATALOG_ROWS = HistoryCatalog.PAGE_SIZE * 4
     }
 }
