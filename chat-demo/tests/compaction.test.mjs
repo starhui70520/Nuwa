@@ -13,6 +13,7 @@ import { conversation, memory } from './fixtures.mjs'
 
 const {
   estimateWrappedSummary,
+  estimateAttachmentTokens,
   detectCompactionFormatFingerprint,
   generateCompactionSpan,
   inspectContextStats,
@@ -176,6 +177,18 @@ test('format fingerprint rejects a summary that explains syntax instead of prese
   const target = selectBatchCompactionTargets(source.messages)[0]
   mockReplies(() => response('模型把格式改写成说明'))
   await assert.rejects(generateCompactionSpan(target, 'manual', signal), { reason: 'format' })
+})
+
+test('attachment token estimates include bounded carried files and exclude memory-disabled files', () => {
+  assert.equal(
+    estimateAttachmentTokens([
+      { id: 'image', name: 'image.png', size: 20_000_000, isImage: true, mimeType: 'image/png', serverId: null },
+      { id: 'doc', name: 'doc.txt', size: 4_000, isImage: false, mimeType: 'text/plain', serverId: null },
+      { id: 'unknown', name: 'unknown.bin', size: 0, isImage: false, mimeType: '', serverId: null },
+      { id: 'excluded', name: 'excluded.pdf', size: 8_000, isImage: false, mimeType: 'application/pdf', serverId: null, excludeFromMemory: true },
+    ]),
+    2_048 + 1_000 + 512,
+  )
 })
 
 /** 验证批处理部分失败时未成功区间保留完整原文，且后续显式重试仅针对缺口区间发起请求。 */
