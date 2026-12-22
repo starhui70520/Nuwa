@@ -62,7 +62,7 @@ import {
   RANKAI_MODEL,
   useSettings,
 } from '../settings.js'
-import { scheduleAsyncSessionTitle } from './autoTitle.js'
+import { cancelAutoTitleJob, scheduleAsyncSessionTitle } from './autoTitle.js'
 import {
   get,
   getSession,
@@ -86,7 +86,7 @@ import {
   sentFileIds,
 } from './requestFiles.js'
 import { createLatestReminder } from './latestReminder.js'
-import { applyEvent, getReplyText, settleReply, toRequestMessages, type RequestHistoryItem } from './reply.js'
+import { applyEvent, settleReply, toRequestMessages, type RequestHistoryItem } from './reply.js'
 import {
   measuredInputTokens,
   estimateTextTokens,
@@ -187,7 +187,14 @@ export const streamReply = async (
     titleRequests.add(controller)
   }
   let inlineTitleApplied = false
+  let parallelTitleStarted = false
   let lastResolvedModel = MODEL
+  const questionTextForTitle =
+    request.question.content.trim() ||
+    request.question.files
+      .map((file) => file.name.trim())
+      .filter(Boolean)
+      .join(', ')
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
   syncStreamKeepAlive()
   let reply = initial
@@ -558,6 +565,26 @@ export const streamReply = async (
           })
         )
         preparing = false
+        if (
+          wantsAutoTitle &&
+          !parallelTitleStarted &&
+          !isUsingDeepSeekAccount() &&
+          questionTextForTitle &&
+          effectiveAutoGenerateTitle() &&
+          !getSession(sessionId)?.title
+        ) {
+          parallelTitleStarted = true
+          void scheduleAsyncSessionTitle({
+            sessionId,
+            question: questionTextForTitle,
+            model: resolvedModel,
+            getSession,
+            updateSession,
+            persist,
+            isImporting: () => get().importingHistory,
+            isDeleted: isSessionDeleting,
+          })
+        }
         const events = streamMessage(
           getActiveSecret(),
           {
@@ -946,12 +973,15 @@ export const streamReply = async (
     }))
     syncStreamKeepAlive()
     // 已回滚并撤销的新会话不再写回空记录，避免幽灵会话与无人引用的附件原件。
-    if (!rolledBackUnsentTurn) {
+    if (rolledBackUnsentTurn) {
+      cancelAutoTitleJob(sessionId)
+    } else {
       persist(sessionId)
     }
     if (
       stillCurrent &&
       wantsAutoTitle &&
+      !parallelTitleStarted &&
       !inlineTitleApplied &&
       !rolledBackUnsentTurn &&
       reply.status === 'done' &&
@@ -959,28 +989,19 @@ export const streamReply = async (
       !controller.signal.aborted &&
       !get().importingHistory &&
       effectiveAutoGenerateTitle() &&
-      !getSession(sessionId)?.title
+      !getSession(sessionId)?.title &&
+      questionTextForTitle
     ) {
-      const answerText = getReplyText(reply).trim()
-      const questionText =
-        request.question.content.trim() ||
-        request.question.files
-          .map((file) => file.name.trim())
-          .filter(Boolean)
-          .join(', ')
-      if (answerText && questionText) {
-        void scheduleAsyncSessionTitle({
-          sessionId,
-          question: questionText,
-          answer: answerText,
-          model: lastResolvedModel,
-          getSession,
-          updateSession,
-          persist,
-          isImporting: () => get().importingHistory,
-          isDeleted: isSessionDeleting,
-        })
-      }
+      void scheduleAsyncSessionTitle({
+        sessionId,
+        question: questionTextForTitle,
+        model: lastResolvedModel,
+        getSession,
+        updateSession,
+        persist,
+        isImporting: () => get().importingHistory,
+        isDeleted: isSessionDeleting,
+      })
     }
     if (stillCurrent) {
       refreshBalanceAfterReply()

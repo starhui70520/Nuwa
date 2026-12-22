@@ -577,7 +577,7 @@ export const zh = {
   settingsAutoCompactLabel: '自动上下文压缩',
   settingsAutoGenerateTitleLabel: '自动生成对话标题',
   settingsAutoGenerateTitleHint:
-    '首轮回复后自动提炼简短概括标题（默认开启，非 DeepSeek 官方账号渠道会额外发起一次轻量请求，可随时关闭）',
+    '发送首条消息时并行根据输入需求提炼简短标题（默认开启，非 DeepSeek 官方账号渠道会额外发起一次轻量请求，可随时关闭）',
   settingsIncludeTimeContextLabel: '附带日期与环境上下文',
   settingsIncludeTimeContextHint:
     '向模型发送当前日期、星期与位置信息（创作或角色扮演可关闭，避免干扰架空时间线）',

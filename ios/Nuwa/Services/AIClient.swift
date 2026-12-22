@@ -2910,19 +2910,18 @@ enum AIClient {
     }
 }
 
-/// 新对话首轮完成后的轻量级对话标题总结与清洗服务（与 Android `ChatTitleGenerator` 1:1 对齐）。
+/// 发送首条消息时并行依据用户输入需求生成对话标题的轻量总结与清洗服务（与 Android `ChatTitleGenerator` 1:1 对齐）。
 enum ChatTitleGenerator {
-    private static let maxQuestionChars = 500
-    private static let maxAnswerChars = 1000
+    private static let maxQuestionChars = 800
     private static let maxCollectedChars = 2048
     private static let maxTitleChars = 32
     private static let provisionalTitleChars = 24
     private static let placeholderTitles: Set<String> = ["新对话", "未命名对话", "new chat", "untitled", "untitled chat"]
 
     static let systemPrompt =
-        "You summarize a chat conversation into a single concise, descriptive title in the same language as the user's message " +
+        "You summarize the user's request into a single concise, descriptive chat title in the same language as the user's message " +
         "(4 to 14 Chinese characters or 2 to 6 English words). " +
-        "For creative writing, stories, novels, or articles, prefer the work's own title or core literary theme instead of repeating the user's instruction phrasing. " +
+        "Focus strictly on the user's intent, topic, or requirement. " +
         "Reply with ONLY the plain title text — no quotes, no book-title marks, no markdown, no prefixes, no trailing punctuation, no explanation."
 
     /// 未显式关闭时对所有渠道默认开启自动生成对话标题；显式关闭时严格尊重用户设置。
@@ -2958,13 +2957,12 @@ enum ChatTitleGenerator {
         return trimmed == provisionalTitle(summary, fallback: fallback) || trimmed == legacyProvisional
     }
 
-    static func buildUserPrompt(question: String, answer: String, locale: AppLocale) -> String {
+    static func buildUserPrompt(question: String, locale: AppLocale) -> String {
         let q = String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxQuestionChars))
-        let a = String(answer.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxAnswerChars))
         if locale == .enUS {
-            return "User: \(q)\n\nAssistant: \(a)\n\nConcise title:"
+            return "User request:\n\(q)\n\nConcise title:"
         }
-        return "用户：\(q)\n\n助手：\(a)\n\n请提炼一个简洁准确的概括标题："
+        return "用户需求：\(q)\n\n请根据用户的输入需求提炼一个简洁准确的会话标题："
     }
 
     static func sanitize(_ raw: String) -> String? {
@@ -3028,14 +3026,12 @@ enum ChatTitleGenerator {
         secret: String,
         model: String,
         locale: AppLocale,
-        question: String,
-        answer: String
+        question: String
     ) async -> String? {
         guard !secret.isEmpty, !model.isEmpty else { return nil }
         let qTrim = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        let aTrim = answer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !qTrim.isEmpty || !aTrim.isEmpty else { return nil }
-        let prompt = buildUserPrompt(question: qTrim, answer: aTrim, locale: locale)
+        guard !qTrim.isEmpty else { return nil }
+        let prompt = buildUserPrompt(question: qTrim, locale: locale)
         let params = AIClient.StreamParams(
             history: [],
             compactions: nil,

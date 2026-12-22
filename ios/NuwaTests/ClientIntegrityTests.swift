@@ -187,6 +187,9 @@ final class ClientIntegrityTests: XCTestCase {
         let prov = ChatTitleGenerator.provisionalTitle(ChatTitleGenerator.questionSummary(novelMsg))
         XCTAssertTrue(ChatTitleGenerator.isProvisionalTitle(prov, firstUserMessage: novelMsg))
         XCTAssertFalse(ChatTitleGenerator.isProvisionalTitle("月球上的园丁", firstUserMessage: novelMsg))
+        let userOnlyPrompt = ChatTitleGenerator.buildUserPrompt(question: novelMsg.content, locale: .zhCN)
+        XCTAssertTrue(userOnlyPrompt.contains("用户需求："))
+        XCTAssertFalse(userOnlyPrompt.contains("助手："))
 
         var u1 = ChatMessage(role: .user, content: "请写一段开场白")
         let a1 = ChatMessage(parentId: u1.id, role: .assistant, content: "雨落青瓦，长街灯火初明。", reasoning: "构思江南意象")

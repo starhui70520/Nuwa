@@ -1,22 +1,21 @@
 /**
- * @fileoverview 首轮回复完成后的轻量级对话标题自动总结、单次重试与清洗服务（支持 RankAI / DeepSeek 账号 / OpenAI / Gemini / 标准 Anthropic 全渠道）。
+ * @fileoverview 发送首条消息时并行依据用户输入需求生成对话标题的轻量总结、单次重试与清洗服务（支持 RankAI / DeepSeek 账号 / OpenAI / Gemini / 标准 Anthropic 全渠道）。
  *
  * 模块职责：
- * - 封装跨渠道一致的自动生标题提示词构造（`buildAutoTitlePrompt`）与模型输出清洗（`sanitizeGeneratedTitle`）；
- * - 管理每个会话正在运行的后台异步生标题 `AbortController` 生命周期（`cancelAutoTitleJob` / `cancelAllAutoTitleJobs`）；
- * - 提供首轮自动总结（`scheduleAsyncSessionTitle`）与用户手动触发重新总结（`generateSessionTitleNow`）两条路径。
+ * - 封装跨渠道一致的用户需求标题提示词构造（`buildAutoTitlePrompt`）与模型输出清洗（`sanitizeGeneratedTitle`）；
+ * - 管理每个会话正在运行的并行生标题 `AbortController` 生命周期（`cancelAutoTitleJob` / `cancelAllAutoTitleJobs`）；
+ * - 提供首轮发送即并行总结（`scheduleAsyncSessionTitle`）与用户手动触发重新总结（`generateSessionTitleNow`）两条路径。
  *
  * 核心约束：
  * - 默认全渠道开启：见 `effectiveAutoGenerateTitle`（未显式关闭时开启，可在设置中随时关闭）；
- * - 不阻塞下一轮输入与发送：独立后台任务，强制关闭思考与联网搜索、截断输入（500+1000 字）、限时 25 秒、瞬态异常退避重试 1 次。
+ * - 仅根据用户输入需求提炼且不阻塞主回复：发消息同时并行触发，强制关闭思考与联网搜索、截断输入前 800 字、限时 25 秒、瞬态异常退避重试 1 次。
  */
 import { streamMessage } from '../api/client.js'
 import { watchActiveProvider } from '../api/providerSession.js'
 import { effectiveAutoGenerateTitle, getActiveSecret } from '../settings.js'
 import type { Session } from './types.js'
 
-const MAX_QUESTION_CHARS = 500
-const MAX_ANSWER_CHARS = 1000
+const MAX_QUESTION_CHARS = 800
 const MAX_COLLECTED_CHARS = 2048
 const MAX_TITLE_CHARS = 32
 const AUTO_TITLE_TIMEOUT_MS = 25_000
@@ -25,15 +24,14 @@ const AUTO_TITLE_RETRY_DELAY_MS = 1_200
 const PLACEHOLDER_TITLES = new Set(['新对话', '未命名对话', 'new chat', 'untitled', 'untitled chat'])
 
 export const AUTO_TITLE_SYSTEM_PROMPT =
-  "You summarize a chat conversation into a single concise, descriptive title in the same language as the user's message (4 to 14 Chinese characters or 2 to 6 English words). For creative writing, stories, novels, or articles, prefer the work's own title or core literary theme instead of repeating the user's instruction phrasing. Output ONLY the plain title text without quotes, book-title marks, markdown, prefixes, or trailing punctuation."
+  "You summarize the user's request into a single concise, descriptive chat title in the same language as the user's message (4 to 14 Chinese characters or 2 to 6 English words). Focus strictly on the user's intent, topic, or requirement. Output ONLY the plain title text without quotes, book-title marks, markdown, prefixes, or trailing punctuation."
 
 const activeTitleJobs = new Map<string, AbortController>()
 
-/** 构造异步生成对话标题的轻量用户提示词（截断问题前 500 字与回复前 1000 字以兼顾小说/长文首段与控本）。 */
-export const buildAutoTitlePrompt = (question: string, answer: string): string => {
+/** 构造仅依据用户输入需求的轻量标题提示词（截断前 800 字，不依赖助手回复正文）。 */
+export const buildAutoTitlePrompt = (question: string): string => {
   const q = question.trim().slice(0, MAX_QUESTION_CHARS)
-  const a = answer.trim().slice(0, MAX_ANSWER_CHARS)
-  return `User:\n${q}\n\nAssistant:\n${a}\n\nConcise title:`
+  return `User request:\n${q}\n\nConcise title:`
 }
 
 /** 清理模型返回的对话标题文本：剥离闭合/未闭合思考块、Markdown 标题符、常见前缀、包裹引号及尾部标点，拒收通用占位词，最长保留 32 个字符。 */
@@ -84,7 +82,6 @@ export const cancelAllAutoTitleJobs = (): void => {
 export type AsyncTitleParams = {
   sessionId: string
   question: string
-  answer: string
   model: string
   getSession: (id: string) => Session | undefined
   updateSession: (id: string, update: (session: Session) => Session) => void
@@ -142,7 +139,6 @@ export const generateSessionTitleNow = async (
   const {
     sessionId,
     question,
-    answer,
     model,
     getSession,
     updateSession,
@@ -159,7 +155,7 @@ export const generateSessionTitleNow = async (
     return null
   }
   const secret = getActiveSecret()
-  if (!secret || (!question.trim() && !answer.trim())) {
+  if (!secret || !question.trim()) {
     return null
   }
   cancelAutoTitleJob(sessionId)
@@ -171,7 +167,7 @@ export const generateSessionTitleNow = async (
   }, AUTO_TITLE_TIMEOUT_MS)
 
   try {
-    const prompt = buildAutoTitlePrompt(question, answer)
+    const prompt = buildAutoTitlePrompt(question)
     let title = ''
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (controller.signal.aborted || activeTitleJobs.get(sessionId) !== controller) {

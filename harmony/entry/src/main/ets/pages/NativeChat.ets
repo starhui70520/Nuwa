@@ -4885,14 +4885,13 @@ struct NativeChat {
   }
 
   /**
-   * 首轮普通对话结束后在后台异步向当前模型渠道请求精简对话标题（不阻塞下一轮输入与发送）：
+   * 发送首条消息时并行依据用户输入需求向当前模型渠道请求精简对话标题（不等主回复完成且不阻塞输入与流式输出）：
    * 仅当会话未删除、未手动重命名、仍无标题、渠道绑定未切换且自动生成标题仍处于开启状态时原子写回。
    */
   private async generateAsyncSessionTitle(
     context: common.UIAbilityContext,
     sessionId: string,
     question: string,
-    answer: string,
     binding: string
   ): Promise<void> {
     if (!nativeAutoGenerateTitleEnabled(this.settings) || this.deletingSessionIds.has(sessionId) ||
@@ -4901,6 +4900,7 @@ struct NativeChat {
     }
     const existing = this.session(sessionId);
     if (!existing || existing.title) return;
+    if (!question.trim()) return;
     const config = nativeAuxiliaryRoute(this.requestConfig(), NATIVE_CHAT_TITLE_SYSTEM_PROMPT);
     if (!canRequestNativeModel(config)) return;
     const previous = this.titleJobs.get(sessionId);
@@ -4914,7 +4914,7 @@ struct NativeChat {
           client.cancel();
         }
       }, 25000);
-      const prompt = buildNativeChatTitleUserPrompt(question, answer);
+      const prompt = buildNativeChatTitleUserPrompt(question);
       let cleaned = '';
       for (let attempt = 0; attempt < 2; attempt++) {
         if (this.titleJobs.get(sessionId) !== client) return;
@@ -4974,23 +4974,18 @@ struct NativeChat {
     }
     const path = visibleMessages(loaded);
     let qText = '';
-    let aText = '';
     for (let i = 0; i < path.length; i++) {
       const msg = path[i];
-      if (msg.role === 'assistant' && msg.status === 'done' && msg.stopReason !== 'refusal' &&
-        msg.content.trim().length > 0) {
-        aText = msg.content.trim();
-        for (let j = i - 1; j >= 0; j--) {
-          if (path[j].role === 'user') {
-            const txt = path[j].content.trim();
-            qText = txt || (path[j].files ?? []).map((f: NativeAttachment): string => f.name).join(', ');
-            break;
-          }
+      if (msg.role === 'user') {
+        const txt = msg.content.trim();
+        const candidate = txt || (msg.files ?? []).map((f: NativeAttachment): string => f.name).join(', ');
+        if (candidate) {
+          qText = candidate;
+          break;
         }
-        break;
       }
     }
-    if (!aText) {
+    if (!qText) {
       this.toast(this.label('当前对话暂无可总结的内容', 'No completed messages to summarize yet'));
       return;
     }
@@ -5006,7 +5001,7 @@ struct NativeChat {
           client.cancel();
         }
       }, 25000);
-      const prompt = buildNativeChatTitleUserPrompt(qText, aText);
+      const prompt = buildNativeChatTitleUserPrompt(qText);
       let rawOutput = '';
       await client.send(config, [{ role: 'user', content: prompt }], (delta: string): void => {
         if (rawOutput.length < 2048) {
@@ -6465,6 +6460,28 @@ struct NativeChat {
       }, 0);
     }
     this.jumpToNewestMessages();
+    if (config.requestTitle === true && !config.accountToken) {
+      const pathForTitle = visibleMessages(next);
+      let questionText = '';
+      for (let i = 0; i < pathForTitle.length; i++) {
+        const candidate = pathForTitle[i];
+        if (candidate.role === 'user') {
+          const trimmedText = candidate.content.trim();
+          if (trimmedText) {
+            questionText = trimmedText;
+            break;
+          }
+          const files = candidate.files ?? [];
+          if (files.length > 0) {
+            questionText = files.map((f: NativeAttachment): string => f.name).join(', ');
+            break;
+          }
+        }
+      }
+      if (questionText) {
+        void this.generateAsyncSessionTitle(this.host(), next.id, questionText, this.settings.attachmentBinding);
+      }
+    }
     reply.completion = this.receive(this.host(), config, next, reply);
     return true;
   }
@@ -7033,6 +7050,7 @@ struct NativeChat {
         void this.extractCharacterMemoriesFromSession(boundCharacter, session.id);
       }
       if (!restoredRetry && !error && !reply.stopped && config.requestTitle === true &&
+        !!config.accountToken &&
         this.bindingForSession(session.id)?.mode !== 'character_chat' && settledMessage &&
         settledMessage.stopReason !== 'refusal' && settledMessage.content.trim().length > 0 &&
         reply.attachmentBinding === this.settings.attachmentBinding &&
@@ -7057,8 +7075,7 @@ struct NativeChat {
             }
           }
           if (questionText) {
-            void this.generateAsyncSessionTitle(context, session.id, questionText,
-              settledMessage.content, reply.attachmentBinding);
+            void this.generateAsyncSessionTitle(context, session.id, questionText, reply.attachmentBinding);
           }
         }
       }
@@ -7843,6 +7860,28 @@ struct NativeChat {
     this.syncReplyKeepAlive();
     this.history = upsertConversation(this.history, next);
     this.jumpToNewestMessages();
+    if (config.requestTitle === true && !config.accountToken) {
+      const pathForTitle = visibleMessages(next);
+      let questionText = '';
+      for (let i = 0; i < pathForTitle.length; i++) {
+        const candidate = pathForTitle[i];
+        if (candidate.role === 'user') {
+          const trimmedText = candidate.content.trim();
+          if (trimmedText) {
+            questionText = trimmedText;
+            break;
+          }
+          const files = candidate.files ?? [];
+          if (files.length > 0) {
+            questionText = files.map((f: NativeAttachment): string => f.name).join(', ');
+            break;
+          }
+        }
+      }
+      if (questionText) {
+        void this.generateAsyncSessionTitle(this.host(), next.id, questionText, this.settings.attachmentBinding);
+      }
+    }
     reply.completion = this.receive(this.host(), config, next, reply);
   }
 
@@ -7990,6 +8029,28 @@ struct NativeChat {
     this.compactToolsOpen = false;
     if (!this.wide()) this.getUIContext().getFocusController().clearFocus();
     this.jumpToNewestMessages();
+    if (config.requestTitle === true && !config.accountToken) {
+      const pathForTitle = visibleMessages(next);
+      let questionText = '';
+      for (let i = 0; i < pathForTitle.length; i++) {
+        const candidate = pathForTitle[i];
+        if (candidate.role === 'user') {
+          const trimmedText = candidate.content.trim();
+          if (trimmedText) {
+            questionText = trimmedText;
+            break;
+          }
+          const files = candidate.files ?? [];
+          if (files.length > 0) {
+            questionText = files.map((f: NativeAttachment): string => f.name).join(', ');
+            break;
+          }
+        }
+      }
+      if (questionText) {
+        void this.generateAsyncSessionTitle(this.host(), next.id, questionText, this.settings.attachmentBinding);
+      }
+    }
     reply.completion = this.receive(this.host(), config, next, reply);
     return true;
   }
@@ -12037,8 +12098,8 @@ struct NativeChat {
           Text(this.label('自动生成对话标题', 'Auto-generate chat title'))
             .fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
           Text(this.label(
-            '首轮回复后自动提炼简短概括标题（默认开启，非 DeepSeek 官方账号渠道会额外发起一次轻量请求，可随时关闭）',
-            'Automatically summarizes a concise title after the first reply (on by default; non-DeepSeek Account providers send a small extra request).'
+            '发送首条消息时并行根据输入需求提炼简短标题（默认开启，非 DeepSeek 官方账号渠道会额外发起一次轻量请求，可随时关闭）',
+            'Concurrently summarizes a concise title from your first message when sent (on by default; non-DeepSeek Account providers send a small extra request).'
           ))
             .fontSize(this.appFontSize(12)).lineHeight(this.appFontSize(16))
             .fontColor($r('app.color.native_chat_secondary'))

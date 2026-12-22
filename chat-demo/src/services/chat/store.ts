@@ -45,7 +45,7 @@ import {
   updateSession,
 } from './sessionStore.js'
 import { clearSentDraft, getDraft, prepareDraftMessage, restoreUnsentDraft } from './drafts.js'
-import { canContinueReply, getReplyText } from './reply.js'
+import { canContinueReply } from './reply.js'
 import { generateSessionTitleNow } from './autoTitle.js'
 import * as db from './db.js'
 import { toSessionSummary, type AssistantMessage, type Session, type UserMessage } from './types.js'
@@ -425,30 +425,22 @@ export const regenerateSessionTitle = async (
   }
   const path = getVisibleMessages(source)
   let questionText = ''
-  let answerText = ''
   for (let i = 0; i < path.length; i += 1) {
     const msg = path[i]
-    if (msg.role === 'assistant' && msg.status === 'done' && msg.stopReason !== 'refusal') {
-      const text = getReplyText(msg).trim()
-      if (text) {
-        answerText = text
-        for (let j = i - 1; j >= 0; j -= 1) {
-          const prev = path[j]
-          if (prev.role === 'user') {
-            questionText =
-              prev.content.trim() ||
-              prev.files
-                .map((file) => file.name.trim())
-                .filter(Boolean)
-                .join(', ')
-            break
-          }
-        }
+    if (msg.role === 'user') {
+      const candidate =
+        msg.content.trim() ||
+        msg.files
+          .map((file) => file.name.trim())
+          .filter(Boolean)
+          .join(', ')
+      if (candidate) {
+        questionText = candidate
         break
       }
     }
   }
-  if (!answerText) {
+  if (!questionText) {
     return 'no_content'
   }
   const settings = useSettings.getState()
@@ -460,7 +452,6 @@ export const regenerateSessionTitle = async (
   const generated = await generateSessionTitleNow({
     sessionId,
     question: questionText,
-    answer: answerText,
     model,
     getSession: (id) => getSession(id) ?? (id === sessionId ? source : undefined),
     updateSession: (id, update) => {

@@ -60,11 +60,11 @@ test('NW-B8DTRZ Web title sanitization strips think tags, prefixes, quotes/brack
   assert.equal(sanitizeGeneratedTitle('<think>unclosed thinking'), '')
   assert.equal(sanitizeGeneratedTitle('新对话'), '')
 
-  const prompt = buildAutoTitlePrompt('q'.repeat(600), 'a'.repeat(1200))
-  assert.ok(prompt.includes('User:\n'))
-  assert.ok(prompt.includes('Assistant:\n'))
+  const prompt = buildAutoTitlePrompt('q'.repeat(1000))
+  assert.ok(prompt.includes('User request:\n'))
+  assert.ok(!prompt.includes('Assistant:'))
   assert.ok(prompt.includes('Concise title:'))
-  assert.ok(prompt.length < 1600)
+  assert.ok(prompt.length < 900)
 })
 
 test('NW-SWLCNR Web formatSessionAsMarkdown & formatSessionsAsMarkdown preserve rounds, attachments, and thinking', () => {

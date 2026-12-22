@@ -799,8 +799,8 @@ fun SettingsScreenDialog(
                                 icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
                                 title = if (locale == AppLocale.EN_US) "Auto-generate chat title" else "自动生成对话标题",
                                 subtitle = if (locale == AppLocale.EN_US)
-                                    "Automatically summarize a concise title after the first reply (on by default; custom API channels send one tiny extra request)"
-                                else "首轮回复后自动提炼简短概括标题（默认开启，自定义 API 渠道将额外发起一次轻量请求，可随时关闭）",
+                                    "Concurrently summarize a concise title from your first message when sent (on by default; custom API channels send one tiny extra request)"
+                                else "发送首条消息时并行根据输入需求提炼简短标题（默认开启，非 DeepSeek 账号渠道会额外发起一次轻量请求，可随时关闭）",
                                 checked = s.effectiveAutoGenerateTitle,
                                 onCheckedChange = { next -> viewModel.updateSettings { it.copy(autoGenerateTitle = next) } },
                             )

@@ -107,11 +107,12 @@ class ChatTitleAndMarkdownExportTest {
             aiClient = client,
             settings = settings,
             question = "帮我总结一下如何在 Android 上优雅导出 Markdown 对话记录",
-            answer = "可以通过流式 BufferedWriter 写出 UTF-8 Markdown，并保留思考折叠块与附件名称。",
         )
         assertEquals("OpenAI 标题测试", generated)
         assertFalse("Title request must not enable web search tools", capturedBody.contains("web_search"))
         assertTrue("Title request must force thinking disabled", capturedBody.contains("\"disabled\"") || !capturedBody.contains("\"enabled\""))
+        assertTrue("Title prompt should summarize user request only", capturedBody.contains("用户需求："))
+        assertFalse("Title prompt must not include assistant answer", capturedBody.contains("助手："))
     }
 
     @Test

@@ -1922,9 +1922,23 @@ class ChatViewModel @JvmOverloads internal constructor(
                 request.bind()
                 settings = managedAccess.chatSettings(selected, request.rank)
                 if (!settings.hasActiveCredential) throw AiStreamException("请先登录账号或配置 API Key")
+                val isCharSess = isCharacterSession(sessionId)
+                val firstUserForTitle = currentHistory.firstOrNull { it.role == "user" } ?: currentQuestion
+                val questionForTitle = ChatTitleGenerator.questionSummary(firstUserForTitle)
+                val provisionalTitle = ChatTitleGenerator.provisionalTitle(questionForTitle, fallback = "新对话")
+                val requestAiTitle = wantsTitle && settings.effectiveAutoGenerateTitle && !isCharSess
+                var parallelTitleLaunched = false
+                if (requestAiTitle && !settings.isUsingDeepSeekAccount && questionForTitle.isNotBlank()) {
+                    parallelTitleLaunched = true
+                    scheduleParallelTitleGeneration(
+                        sessionId = sessionId,
+                        provisionalTitle = provisionalTitle,
+                        settings = settings,
+                        question = questionForTitle,
+                    )
+                }
                 // Character chats are eligible automatically. Sending excerpts off-channel still requires consent.
                 val curSession = loadedSessionById(sessionId)
-                val isCharSess = isCharacterSession(sessionId)
                 val autoCompactActive = MemoryAccess.allowsSummary(settings) &&
                     (isCharSess || settings.autoCompactEnabled && curSession?.autoCompact == true)
                 if (prefixReply == null && curSession != null && autoCompactActive) {
@@ -2139,7 +2153,6 @@ class ChatViewModel @JvmOverloads internal constructor(
                 } else qWithRecallBase
 
                 val requestSession = loadedSessionById(sessionId)
-                val requestAiTitle = wantsTitle && settings.effectiveAutoGenerateTitle && !isCharacterSession(sessionId)
                 val reply = LiveReply(localDraft, requestSession, prefixReply?.usage)
                 val params = StreamChatParams(
                     protocol = protocol,
@@ -2186,21 +2199,18 @@ class ChatViewModel @JvmOverloads internal constructor(
                     }
 
                     if (activeStreamGeneration.get() != generation) return@launch
-                    val questionForTitle = ChatTitleGenerator.questionSummary(currentQuestion)
-                    val provisionalTitle = ChatTitleGenerator.provisionalTitle(questionForTitle, fallback = "新对话")
                     val finalTitle = reply.title ?: if (wantsTitle) provisionalTitle else null
                     draft = reply.complete(localDraft, continuing = prefixReply != null)
                     _liveReply.value = null
                     if (!commitLiveReply(sessionId, draft, title = finalTitle)) return@launch
-                    if (requestAiTitle && reply.title.isNullOrBlank() &&
-                        draft.stopReason != "refusal" && draft.fullTextContent.isNotBlank()
+                    if (requestAiTitle && !parallelTitleLaunched && reply.title.isNullOrBlank() &&
+                        draft.stopReason != "refusal" && questionForTitle.isNotBlank()
                     ) {
-                        scheduleAsyncTitleGeneration(
+                        scheduleParallelTitleGeneration(
                             sessionId = sessionId,
                             provisionalTitle = provisionalTitle,
                             settings = settings,
                             question = questionForTitle,
-                            answer = draft.fullTextContent,
                         )
                     }
                     recordContext(requestSession, statsFor1M.estimatedProjectedTokens,
@@ -3238,22 +3248,21 @@ class ChatViewModel @JvmOverloads internal constructor(
         return ChatTitleGenerator.isProvisionalTitle(session.title, firstUser)
     }
 
-    /** 在首轮或临时标题会话落盘后异步发起轻量标题总结；仅在会话仍存在且未被用户手动重命名时以元数据方式静默回填。 */
-    private fun scheduleAsyncTitleGeneration(
+    /** 在发送首条消息时立刻并行依据用户输入需求生成会话标题（不等主回复完成）；仅在会话仍存在且未被用户手动重命名时以元数据方式写回。 */
+    private fun scheduleParallelTitleGeneration(
         sessionId: String,
         provisionalTitle: String,
         settings: AppSettings,
         question: String,
-        answer: String,
     ) {
-        if (sessionId in manuallyRenamedSessions || !settings.hasActiveCredential) return
+        if (sessionId in manuallyRenamedSessions || !settings.hasActiveCredential || question.isBlank()) return
         titleJobs.remove(sessionId)?.cancel()
         lateinit var job: Job
         job = viewModelScope.launch {
             try {
                 val generated = withContext(Dispatchers.IO) {
-                    ChatTitleGenerator.generate(aiClient, settings, question, answer) { reason ->
-                        logStore.record(AppLogLevel.WARN, "chatStore.autoTitle", "async:$reason")
+                    ChatTitleGenerator.generate(aiClient, settings, question) { reason ->
+                        logStore.record(AppLogLevel.WARN, "chatStore.autoTitle", "parallel:$reason")
                     }
                 } ?: return@launch
                 if (sessionId in manuallyRenamedSessions || sessionId !in catalogById) return@launch
@@ -3275,7 +3284,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         titleJobs[sessionId] = job
     }
 
-    /** 用户手动触发「AI 生成标题」：通过当前有效渠道重新总结已有会话的精炼概括标题并原子落盘。 */
+    /** 用户手动触发「AI 生成标题」：依据该会话首条用户输入需求调用当前有效渠道重新提炼概括标题并原子落盘。 */
     fun regenerateSessionTitle(sessionId: String) {
         if (historyMutationBusy()) return
         val locale = _uiState.value.settings.locale
@@ -3290,33 +3299,18 @@ class ChatViewModel @JvmOverloads internal constructor(
         job = viewModelScope.launch {
             try {
                 request.bind()
+                val authorized = managedAccess.chatSettings(request.settings, request.rank)
                 val source = loadFullSession(sessionId)
                 if (source == null || sessionId !in catalogById) return@launch
-                val visible = source.visibleMessages()
-                var pair: Pair<String, String>? = null
-                for (i in visible.indices) {
-                    val msg = visible[i]
-                    if (msg.role == "assistant" && msg.status == ReplyStatus.DONE &&
-                        msg.stopReason != "refusal" && msg.fullTextContent.isNotBlank()
-                    ) {
-                        val prevUser = (i - 1 downTo 0).asSequence()
-                            .map { visible[it] }
-                            .firstOrNull { it.role == "user" }
-                        val qText = prevUser?.let(ChatTitleGenerator::questionSummary).orEmpty()
-                        val aText = msg.fullTextContent.trim()
-                        if (qText.isNotEmpty() || aText.isNotEmpty()) {
-                            pair = qText to aText
-                            break
-                        }
-                    }
-                }
-                if (pair == null) {
+                val firstUser = source.visibleMessages().firstOrNull { it.role == "user" }
+                val qText = firstUser?.let(ChatTitleGenerator::questionSummary).orEmpty()
+                if (qText.isBlank()) {
                     showToast(L10n.t("aiTitleNoContent", locale))
                     return@launch
                 }
                 showToast(L10n.t("aiGeneratingTitle", locale))
                 val generated = withContext(Dispatchers.IO) {
-                    ChatTitleGenerator.generate(aiClient, request.settings, pair.first, pair.second) { reason ->
+                    ChatTitleGenerator.generate(aiClient, authorized, qText) { reason ->
                         logStore.record(AppLogLevel.WARN, "chatStore.autoTitle", "manual:$reason")
                     }
                 }
@@ -5555,15 +5549,14 @@ class ChatViewModel @JvmOverloads internal constructor(
             val done = reply.snapshot(done = true)
             activeStreamGeneration.publish(generation) { _liveReply.value = null }
             if (!commitLiveReply(sessionId, done, title = finalTitle)) return
-            if (requestAiTitle && reply.title.isNullOrBlank() &&
-                done.stopReason != "refusal" && done.fullTextContent.isNotBlank()
+            if (requestAiTitle && settings.isUsingDeepSeekAccount && reply.title.isNullOrBlank() &&
+                done.stopReason != "refusal" && questionForTitle.isNotBlank()
             ) {
-                scheduleAsyncTitleGeneration(
+                scheduleParallelTitleGeneration(
                     sessionId = sessionId,
                     provisionalTitle = provisionalTitle,
                     settings = settings,
                     question = questionForTitle,
-                    answer = done.fullTextContent,
                 )
             }
             if (!_uiState.value.settings.ttsMuted && _uiState.value.activeSessionId == sessionId) {

@@ -111,13 +111,12 @@ export function nativeAutoGenerateTitleEnabled(settings?: NativeSettings): boole
 }
 
 export const NATIVE_CHAT_TITLE_SYSTEM_PROMPT: string =
-  'You summarize a chat conversation into a single concise, descriptive title in the same language as the user\'s message (4 to 14 Chinese characters or 2 to 6 English words). For creative writing, stories, novels, or articles, prefer the work\'s own title or core literary theme instead of repeating the user\'s instruction phrasing. Output ONLY the plain title text without quotes, book-title marks, markdown, prefixes, or trailing punctuation.';
+  'You summarize the user\'s request into a single concise, descriptive chat title in the same language as the user\'s message (4 to 14 Chinese characters or 2 to 6 English words). Focus strictly on the user\'s intent, topic, or requirement. Output ONLY the plain title text without quotes, book-title marks, markdown, prefixes, or trailing punctuation.';
 
-/** 构造首轮异步生成对话标题的轻量用户提示词（截断问题前 500 字与回复前 1000 字以兼顾小说/长文首段与控本）。 */
-export function buildNativeChatTitleUserPrompt(question: string, answer: string): string {
-  const q = question.trim().slice(0, 500);
-  const a = answer.trim().slice(0, 1000);
-  return `User:\n${q}\n\nAssistant:\n${a}\n\nConcise title:`;
+/** 构造发送首条消息时并行生成对话标题的轻量用户提示词（仅依据用户输入需求前 800 字，不依赖助手回复正文）。 */
+export function buildNativeChatTitleUserPrompt(question: string): string {
+  const q = question.trim().slice(0, 800);
+  return `User request:\n${q}\n\nConcise title:`;
 }
 
 const NATIVE_TITLE_PLACEHOLDERS: string[] = ['新对话', '未命名对话', 'new chat', 'untitled', 'untitled chat'];

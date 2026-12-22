@@ -1832,11 +1832,14 @@ final class ChatStore: ObservableObject {
         let customSystemPrompt = settings.systemPrompt
         let thinkingEnabled = prefixReply?.thinkingEnabled ?? settings.thinkingEnabled
         let searchEnabled = prefixReply?.searchEnabled ?? settings.searchEnabled
+        let firstUserForTitle: ChatMessage = sessions.first(where: { $0.id == sessionId })?.messages.first(where: { $0.role == .user }) ?? question
+        let questionForTitle = ChatTitleGenerator.questionSummary(firstUserForTitle)
+        let provisionalTitle = ChatTitleGenerator.provisionalTitle(questionForTitle, fallback: "新对话")
         let initialWantsTitle: Bool = {
             guard let target = sessions.first(where: { $0.id == sessionId }) else { return true }
-            let firstUser = target.messages.first(where: { $0.role == .user }) ?? question
-            return ChatTitleGenerator.isProvisionalTitle(target.title, firstUserMessage: firstUser)
+            return ChatTitleGenerator.isProvisionalTitle(target.title, firstUserMessage: firstUserForTitle)
         }()
+        let initialRequestAiTitle = initialWantsTitle && settings.effectiveAutoGenerateTitle && !studioStore.isCharacterSession(sessionId)
 
         if NuwaUITestMode.isStressTestEnabled {
             runSimulatedStressStream(
@@ -1846,6 +1849,21 @@ final class ChatStore: ObservableObject {
                 thinkingEnabled: thinkingEnabled
             )
             return
+        }
+
+        let parallelTitleLaunched = initialRequestAiTitle && !useAccount && !questionForTitle.isEmpty
+        if parallelTitleLaunched {
+            scheduleParallelTitleGeneration(
+                sessionId: sessionId,
+                provisionalTitle: provisionalTitle,
+                settings: settings,
+                useAccount: useAccount,
+                apiProtocol: apiProtocol,
+                baseUrl: baseUrl,
+                secret: secret,
+                model: settings.effectiveModel(thinkingEnabled: false),
+                question: questionForTitle
+            )
         }
 
         streamingSessionId = sessionId
@@ -2564,25 +2582,19 @@ final class ChatStore: ObservableObject {
                         draft.reasoning = ""
                     }
                     draft.status = .done
-                    let questionForTitle = ChatTitleGenerator.questionSummary(question)
-                    let provisionalTitle = ChatTitleGenerator.provisionalTitle(questionForTitle, fallback: "新对话")
                     commitReply(draft, sessionId: sessionId, title: pendingTitle ?? (wantsTitle ? provisionalTitle : nil))
-                    if requestAiTitle && pendingTitle == nil && draft.stopReason != "refusal" {
-                        let answerText = draft.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !answerText.isEmpty {
-                            scheduleAsyncTitleGeneration(
-                                sessionId: sessionId,
-                                provisionalTitle: provisionalTitle,
-                                settings: settings,
-                                useAccount: useAccount,
-                                apiProtocol: apiProtocol,
-                                baseUrl: baseUrl,
-                                secret: secret,
-                                model: settings.effectiveModel(thinkingEnabled: false),
-                                question: questionForTitle,
-                                answer: answerText
-                            )
-                        }
+                    if requestAiTitle && !parallelTitleLaunched && pendingTitle == nil && draft.stopReason != "refusal" && !questionForTitle.isEmpty {
+                        scheduleParallelTitleGeneration(
+                            sessionId: sessionId,
+                            provisionalTitle: provisionalTitle,
+                            settings: settings,
+                            useAccount: useAccount,
+                            apiProtocol: apiProtocol,
+                            baseUrl: baseUrl,
+                            secret: secret,
+                            model: settings.effectiveModel(thinkingEnabled: false),
+                            question: questionForTitle
+                        )
                     }
                     if let sIdxNow = sessionIndex(for: sessionId) {
                         studioStore.maybeAutoExtractCharacterMemories(
@@ -3642,7 +3654,7 @@ final class ChatStore: ObservableObject {
         }.value
     }
 
-    private func scheduleAsyncTitleGeneration(
+    private func scheduleParallelTitleGeneration(
         sessionId: UUID,
         provisionalTitle: String,
         settings: SettingsStore,
@@ -3651,10 +3663,9 @@ final class ChatStore: ObservableObject {
         baseUrl: String,
         secret: String,
         model: String,
-        question: String,
-        answer: String
+        question: String
     ) {
-        guard !manuallyRenamedSessions.contains(sessionId), !secret.isEmpty else { return }
+        guard !manuallyRenamedSessions.contains(sessionId), !secret.isEmpty, !question.isEmpty else { return }
         titleTasks.removeValue(forKey: sessionId)?.cancel()
         let locale = settings.locale
         let task = Task { @MainActor [weak self] in
@@ -3665,8 +3676,7 @@ final class ChatStore: ObservableObject {
                 secret: secret,
                 model: model,
                 locale: locale,
-                question: question,
-                answer: answer
+                question: question
             )
             guard let self else { return }
             self.titleTasks.removeValue(forKey: sessionId)
@@ -3693,7 +3703,7 @@ final class ChatStore: ObservableObject {
         titleTasks[sessionId] = task
     }
 
-    /// 用户手动触发「AI 生成标题」：调用当前激活渠道重新总结并写回会话概括标题。
+    /// 用户手动触发「AI 生成标题」：依据首条用户输入需求调用当前激活渠道重新总结并写回会话概括标题。
     func regenerateSessionTitle(_ sessionId: UUID, settings: SettingsStore) {
         let locale = settings.locale
         guard !studioStore.isCharacterSession(sessionId) else { return }
@@ -3705,21 +3715,9 @@ final class ChatStore: ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             guard let loaded = try? await self.sessionForSharing(sessionId) else { return }
-            let visible = loaded.visibleMessages()
-            var foundPair: (String, String)? = nil
-            for i in visible.indices {
-                let msg = visible[i]
-                if msg.role == .assistant && msg.status == .done && msg.stopReason != "refusal" {
-                    let answerText = msg.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !answerText.isEmpty {
-                        let prevUser = visible[0..<i].reversed().first(where: { $0.role == .user })
-                        let qText = prevUser.map(ChatTitleGenerator.questionSummary) ?? ""
-                        foundPair = (qText, answerText)
-                        break
-                    }
-                }
-            }
-            guard let pair = foundPair else {
+            let firstUser = loaded.visibleMessages().first(where: { $0.role == .user })
+            let qText = firstUser.map(ChatTitleGenerator.questionSummary) ?? ""
+            guard !qText.isEmpty else {
                 self.showToast(L10n.t("aiTitleNoContent", locale: locale))
                 return
             }
@@ -3736,8 +3734,7 @@ final class ChatStore: ObservableObject {
                 secret: secret,
                 model: model,
                 locale: locale,
-                question: pair.0,
-                answer: pair.1
+                question: qText
             )
             self.titleTasks.removeValue(forKey: sessionId)
             guard !Task.isCancelled else { return }
@@ -5514,8 +5511,8 @@ final class ChatStore: ObservableObject {
             let doneDraft = makeLiveSnapshot(visibleText: cleanDirect, status: .done)
             liveReply.message = nil
             commitReply(doneDraft, sessionId: sessionId, title: finalTitle)
-            if requestAiTitle && pendingTitle == nil && lastStopReason != "refusal" && !cleanDirect.isEmpty {
-                scheduleAsyncTitleGeneration(
+            if requestAiTitle && useAccount && pendingTitle == nil && lastStopReason != "refusal" && !rawQuestionText.isEmpty {
+                scheduleParallelTitleGeneration(
                     sessionId: sessionId,
                     provisionalTitle: provisionalTitle,
                     settings: settings,
@@ -5524,8 +5521,7 @@ final class ChatStore: ObservableObject {
                     baseUrl: baseUrl,
                     secret: secret,
                     model: settings.effectiveModel(thinkingEnabled: false),
-                    question: rawQuestionText,
-                    answer: cleanDirect
+                    question: rawQuestionText
                 )
             }
             if !settings.ttsMuted && activeSessionId == sessionId && lastStopReason != "refusal" && !cleanDirect.isEmpty
@@ -5722,8 +5718,8 @@ final class ChatStore: ObservableObject {
         let doneDraft = makeLiveSnapshot(visibleText: finalAnswer, status: .done)
         liveReply.message = nil
         commitReply(doneDraft, sessionId: sessionId, title: finalTitle)
-        if requestAiTitle && pendingTitle == nil && lastStopReason != "refusal" && !finalAnswer.isEmpty {
-            scheduleAsyncTitleGeneration(
+        if requestAiTitle && useAccount && pendingTitle == nil && lastStopReason != "refusal" && !rawQuestionText.isEmpty {
+            scheduleParallelTitleGeneration(
                 sessionId: sessionId,
                 provisionalTitle: provisionalTitle,
                 settings: settings,
@@ -5732,8 +5728,7 @@ final class ChatStore: ObservableObject {
                 baseUrl: baseUrl,
                 secret: secret,
                 model: settings.effectiveModel(thinkingEnabled: false),
-                question: rawQuestionText,
-                answer: finalAnswer
+                question: rawQuestionText
             )
         }
         if !settings.ttsMuted && activeSessionId == sessionId && lastStopReason != "refusal" && !finalAnswer.isEmpty

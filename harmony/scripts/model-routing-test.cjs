@@ -540,7 +540,11 @@ test('NW-B8DTRZ auto-title default policy, sanitization, and non-DeepSeek async 
   assert.equal(api.sanitizeNativeGeneratedTitle('新对话'), '')
   assert.equal(api.sanitizeNativeGeneratedTitle('  "Hello World!"  '), 'Hello World')
   assert.equal(Array.from(api.sanitizeNativeGeneratedTitle('一'.repeat(45))).length, 32)
-  assert.ok(api.buildNativeChatTitleUserPrompt('a'.repeat(600), 'b'.repeat(1200)).includes('Concise title:'))
+  const titlePrompt = api.buildNativeChatTitleUserPrompt('a'.repeat(1000))
+  assert.ok(titlePrompt.includes('User request:\n'))
+  assert.ok(!titlePrompt.includes('Assistant:'))
+  assert.ok(titlePrompt.includes('Concise title:'))
+  assert.ok(titlePrompt.length < 900)
 
   // Async background title generation applies title on OpenAI when enabled, respects rename & binding switch
   const sentConfigs = []
@@ -572,7 +576,7 @@ test('NW-B8DTRZ auto-title default policy, sanitization, and non-DeepSeek async 
     activeRankAISecret: () => '',
     save: async () => { savedCount += 1 },
   })
-  await page.generateAsyncSessionTitle(context(), 's1', '怎么查 OOM？', '可以用 Profiler 看堆栈', 'first')
+  await page.generateAsyncSessionTitle(context(), 's1', '怎么查 OOM？', 'first')
   assert.equal(sentConfigs.length, 1)
   assert.equal(sentConfigs[0].thinking, false)
   assert.equal(sentConfigs[0].search, false)
@@ -581,7 +585,7 @@ test('NW-B8DTRZ auto-title default policy, sanitization, and non-DeepSeek async 
   assert.equal(savedCount, 1)
 
   // Already-titled session must NOT trigger another title request
-  await page.generateAsyncSessionTitle(context(), 's1', 'q2', 'a2', 'first')
+  await page.generateAsyncSessionTitle(context(), 's1', 'q2', 'first')
   assert.equal(sentConfigs.length, 1)
 
   // Channel binding rotation discards late title result
@@ -612,7 +616,7 @@ test('NW-B8DTRZ auto-title default policy, sanitization, and non-DeepSeek async 
     activeRankAISecret: () => '',
     save: async () => {},
   })
-  await pageSwitched.generateAsyncSessionTitle(context(), 's2', 'q', 'a', 'orig')
+  await pageSwitched.generateAsyncSessionTitle(context(), 's2', 'q', 'orig')
   assert.equal(pageSwitched.session('s2').title, '')
 })
 

@@ -599,7 +599,7 @@ export const en = {
   settingsAutoCompactLabel: 'Auto Context Compaction',
   settingsAutoGenerateTitleLabel: 'Auto-generate Chat Title',
   settingsAutoGenerateTitleHint:
-    'Automatically summarizes a concise title after the first reply (on by default; non-DeepSeek Account providers send a small extra request)',
+    'Concurrently summarizes a concise title from your first message when sent (on by default; non-DeepSeek Account providers send a small extra request)',
   settingsIncludeTimeContextLabel: 'Include Date & Context',
   settingsIncludeTimeContextHint:
     'Send current date, weekday, and location to the model (turn off for fictional timelines)',

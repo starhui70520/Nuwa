@@ -13,16 +13,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * 模块职责：对话标题自动总结、临时标题识别与输出清洗服务（全渠道支持 DeepSeek 账号 / RankAI / OpenAI / Gemini / 标准 Anthropic）。
- * 调用链与依赖：由 `ChatViewModel` 在首轮落盘、首轮重试/编辑/续写、临时标题自动修复以及用户手动点击「AI 生成标题」时通过后台协程异步调用，底层复用 [AiStreamClient.streamChat]。
+ * 模块职责：对话标题并行总结、临时标题识别与输出清洗服务（全渠道支持 DeepSeek 账号 / RankAI / OpenAI / Gemini / 标准 Anthropic）。
+ * 调用链与依赖：由 `ChatViewModel` 在首轮发送、首轮编辑/重试/续写、临时标题自动修复以及用户手动点击「AI 生成标题」时立刻并行调用（不等主回复完成），底层复用 [AiStreamClient.streamChat]。
  * 核心约束与容错边界：
  * 1. 默认全渠道开启：[effectiveAutoGenerateTitle] 在用户未显式关闭时对所有渠道（含 RankAI 官方渠道与自定义 API Key）默认开启，并保留设置页随时关闭的能力。
- * 2. 极小上下文、超时与单次重试保护：仅摘取用户提问前 500 字（纯附件消息自动降级为文件名列表）与助手回复前 1000 字，关闭思考、搜索与扩展工具，限时 25 秒；遇瞬态网络波动自动退避重试 1 次（鉴权/余额错误不重试），失败回调诊断日志且绝不中断对话。
+ * 2. 仅依据用户输入需求提炼、极小上下文与单次重试保护：只摘取用户输入需求前 800 字（纯附件消息自动降级为文件名列表），不依赖 AI 回复正文；关闭思考、搜索与扩展工具，限时 25 秒，遇瞬态网络波动自动退避重试 1 次（鉴权/余额错误不重试），失败回调诊断日志且绝不阻塞主对话。
  * 3. 严格输出清洗：[sanitize] 剥离闭合与未闭合 `<think>`/`<reasoning>`/`<thought>` 块、Markdown 标题井号、引导前缀、成对引号/书名号及尾部标点，拒收通用占位标题，仅保留首行有效短标题（≤ 32 字符）。
  */
 object ChatTitleGenerator {
-    private const val MAX_QUESTION_CHARS = 500
-    private const val MAX_ANSWER_CHARS = 1000
+    private const val MAX_QUESTION_CHARS = 800
     private const val MAX_COLLECTED_CHARS = 2048
     private const val MAX_TITLE_CHARS = 32
     private const val PROVISIONAL_TITLE_CHARS = 24
@@ -39,9 +38,9 @@ object ChatTitleGenerator {
     private val PLACEHOLDER_TITLES = setOf("新对话", "未命名对话", "new chat", "untitled", "untitled chat")
 
     internal const val SYSTEM_PROMPT =
-        "You summarize a chat conversation into a single concise, descriptive title in the same language as the user's message " +
+        "You summarize the user's request into a single concise, descriptive chat title in the same language as the user's message " +
             "(4 to 14 Chinese characters or 2 to 6 English words). " +
-            "For creative writing, stories, novels, or articles, prefer the work's own title or core literary theme instead of repeating the user's instruction phrasing. " +
+            "Focus strictly on the user's intent, topic, or requirement. " +
             "Reply with ONLY the plain title text — no quotes, no book-title marks, no markdown, no prefixes, no trailing punctuation, no explanation."
 
     /** 计算当前账号模式下的最终自动生标题开关状态：未显式关闭时全渠道默认开启，显式关闭时严格尊重用户选择。 */
@@ -72,14 +71,13 @@ object ChatTitleGenerator {
         return trimmed == provisionalTitle(firstSummary, fallback)
     }
 
-    /** 为首轮问答构造紧凑的低开销标题总结用户提示词。 */
-    fun buildUserPrompt(question: String, answer: String, locale: AppLocale): String {
+    /** 根据用户的输入需求构造紧凑的低开销标题总结提示词（不依赖 AI 回复正文）。 */
+    fun buildUserPrompt(question: String, locale: AppLocale): String {
         val q = question.trim().take(MAX_QUESTION_CHARS)
-        val a = answer.trim().take(MAX_ANSWER_CHARS)
         return if (locale == AppLocale.EN_US) {
-            "User: $q\n\nAssistant: $a\n\nConcise title:"
+            "User request:\n$q\n\nConcise title:"
         } else {
-            "用户：$q\n\n助手：$a\n\n请提炼一个简洁准确的概括标题："
+            "用户需求：$q\n\n请根据用户的输入需求提炼一个简洁准确的会话标题："
         }
     }
 
@@ -119,17 +117,16 @@ object ChatTitleGenerator {
         return cleaned.take(MAX_TITLE_CHARS).trim().ifEmpty { null }
     }
 
-    /** 使用调用方快照的 [settings] 异步发起一次极短总结请求并返回清洗后的标题；瞬态失败自动重试一次，异常通过 [onFailure] 上报并静默返回 `null`。 */
+    /** 使用调用方快照的 [settings] 仅依据用户输入需求 [question] 发起极短标题总结请求并返回清洗后的标题；瞬态失败自动重试一次，异常通过 [onFailure] 上报并静默返回 `null`。 */
     suspend fun generate(
         aiClient: AiStreamClient,
         settings: AppSettings,
         question: String,
-        answer: String,
         onFailure: ((String) -> Unit)? = null,
     ): String? {
         if (!settings.hasActiveCredential) return null
-        if (question.isBlank() && answer.isBlank()) return null
-        val prompt = buildUserPrompt(question, answer, settings.locale)
+        if (question.isBlank()) return null
+        val prompt = buildUserPrompt(question, settings.locale)
         val params = StreamChatParams(
             protocol = settings.effectiveProtocol,
             baseUrl = settings.effectiveBaseUrl,
