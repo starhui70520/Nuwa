@@ -59,8 +59,8 @@ test('maxOutputTokens routes to active chat only and honors Claude thinking floo
 
 test('deleteConversationBranch and pruneOtherConversationBranches clean subtrees, compactions, and orphans', () => {
   const { api } = sandbox()
-  const shared = { id: 'f1', name: 's.png', size: 10, mimeType: 'image/png', isImage: true, localPath: '/tmp/shared.png' }
-  const orphan = { id: 'f2', name: 'o.png', size: 10, mimeType: 'image/png', isImage: true, localPath: '/tmp/orphan.png' }
+  const shared = { id: 'f-shared', name: 's.png', size: 10, mimeType: 'image/png', isImage: true, purpose: null, createdAt: 1, serverId: null, local: true }
+  const orphan = { id: 'f-orphan', name: 'o.png', size: 10, mimeType: 'image/png', isImage: true, purpose: null, createdAt: 1, serverId: null, local: true }
   const session = {
     id: 'conv-1',
     title: 'Branch Test',
@@ -86,7 +86,7 @@ test('deleteConversationBranch and pruneOtherConversationBranches clean subtrees
   assert.deepEqual(delRes.session.messages.map(m => m.id), ['u1', 'a1', 'a3'])
   assert.equal(delRes.session.messages.find(m => m.id === 'u1').selectedChildId, 'a1')
   assert.deepEqual(delRes.session.compactions.map(c => c.id), ['c-keep'])
-  assert.deepEqual(delRes.orphanedLocalPaths, ['/tmp/orphan.png'])
+  assert.deepEqual(delRes.orphanedLocalIds, ['f-orphan'])
 
   // Single-sibling root cannot be deleted
   const noOp = api.deleteConversationBranch(delRes.session, 'u1', 1000)
@@ -98,7 +98,7 @@ test('deleteConversationBranch and pruneOtherConversationBranches clean subtrees
   assert.deepEqual(pruneRes.session.messages.map(m => m.id), ['u1', 'a3'])
   assert.equal(pruneRes.session.messages.find(m => m.id === 'u1').selectedChildId, 'a3')
   assert.equal(pruneRes.session.compactions, undefined)
-  assert.deepEqual(pruneRes.orphanedLocalPaths, ['/tmp/orphan.png'])
+  assert.deepEqual(pruneRes.orphanedLocalIds, ['f-orphan'])
 
   // Root branch deletion updates rootMessageId
   const rootSession = {

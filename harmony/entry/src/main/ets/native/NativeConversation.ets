@@ -370,11 +370,11 @@ export function selectMessageVersion(session: NativeConversation, messageId: str
   return next;
 }
 
-/** 分支裁剪操作结果，包含更新后的会话、被删节点数及仅被已删分支引用的本地文件路径。 */
+/** 分支裁剪操作结果，包含更新后的会话、被删节点数及仅被已删分支引用的本地附件 ID。 */
 export interface NativeBranchDeletionResult {
   session: NativeConversation;
   removedCount: number;
-  orphanedLocalPaths: string[];
+  orphanedLocalIds: string[];
 }
 
 function removeConversationSubtrees(
@@ -413,21 +413,21 @@ function removeConversationSubtrees(
     }
   }
   const surviving: NativeConversationMessage[] = [];
-  const removedPaths = new Set<string>();
-  const survivingPaths = new Set<string>();
+  const removedLocalIds = new Set<string>();
+  const survivingLocalIds = new Set<string>();
   for (let i = 0; i < session.messages.length; i++) {
     const msg = session.messages[i];
-    const files = msg.files ?? [];
+    const files: NativeAttachment[] = msg.files ?? [];
     if (removedIds.has(msg.id)) {
       for (let f = 0; f < files.length; f++) {
-        const p = files[f].localPath;
-        if (p) removedPaths.add(p);
+        const file: NativeAttachment = files[f];
+        if (file.local && file.id) removedLocalIds.add(file.id);
       }
       continue;
     }
     for (let f = 0; f < files.length; f++) {
-      const p = files[f].localPath;
-      if (p) survivingPaths.add(p);
+      const file: NativeAttachment = files[f];
+      if (file.local && file.id) survivingLocalIds.add(file.id);
     }
     if (msg.id === resolvedParent) {
       const parentCopy = copyMessage(msg);
@@ -460,11 +460,11 @@ function removeConversationSubtrees(
       next.compactionsUpdatedAt = now;
     }
   }
-  const orphanedLocalPaths: string[] = [];
-  removedPaths.forEach((p: string): void => {
-    if (!survivingPaths.has(p)) orphanedLocalPaths.push(p);
+  const orphanedLocalIds: string[] = [];
+  removedLocalIds.forEach((id: string): void => {
+    if (!survivingLocalIds.has(id)) orphanedLocalIds.push(id);
   });
-  return { session: next, removedCount: removedIds.size, orphanedLocalPaths: orphanedLocalPaths };
+  return { session: next, removedCount: removedIds.size, orphanedLocalIds: orphanedLocalIds };
 }
 
 /** 递归删除指定兄弟分支及其子孙节点，自动切换至相邻保留分支并清理失效压缩跨度（同级版本数 < 2 时无操作）。 */
@@ -475,11 +475,11 @@ export function deleteConversationBranch(
 ): NativeBranchDeletionResult {
   const siblings = messageVersions(session, targetMessageId);
   if (siblings.length < 2) {
-    return { session: session, removedCount: 0, orphanedLocalPaths: [] };
+    return { session: session, removedCount: 0, orphanedLocalIds: [] };
   }
   const targetIdx = siblings.findIndex((item: NativeConversationMessage): boolean => item.id === targetMessageId);
   if (targetIdx < 0) {
-    return { session: session, removedCount: 0, orphanedLocalPaths: [] };
+    return { session: session, removedCount: 0, orphanedLocalIds: [] };
   }
   const resolvedParent: string | null = siblings[targetIdx].parentId;
   const fallbackId: string = targetIdx > 0 ? siblings[targetIdx - 1].id : siblings[targetIdx + 1].id;
@@ -496,11 +496,11 @@ export function pruneOtherConversationBranches(
 ): NativeBranchDeletionResult {
   const siblings = messageVersions(session, keepMessageId);
   if (siblings.length < 2) {
-    return { session: session, removedCount: 0, orphanedLocalPaths: [] };
+    return { session: session, removedCount: 0, orphanedLocalIds: [] };
   }
   const keepIdx = siblings.findIndex((item: NativeConversationMessage): boolean => item.id === keepMessageId);
   if (keepIdx < 0) {
-    return { session: session, removedCount: 0, orphanedLocalPaths: [] };
+    return { session: session, removedCount: 0, orphanedLocalIds: [] };
   }
   const resolvedParent: string | null = siblings[keepIdx].parentId;
   const otherRoots = new Set<string>();
@@ -508,7 +508,7 @@ export function pruneOtherConversationBranches(
     if (siblings[i].id !== keepMessageId) otherRoots.add(siblings[i].id);
   }
   if (otherRoots.size === 0) {
-    return { session: session, removedCount: 0, orphanedLocalPaths: [] };
+    return { session: session, removedCount: 0, orphanedLocalIds: [] };
   }
   return removeConversationSubtrees(session, otherRoots, resolvedParent, keepMessageId, now);
 }
