@@ -165,19 +165,28 @@ final class ClientIntegrityTests: XCTestCase {
         XCTAssertEqual(CloudBackupPolicy.resolve("iCloud.example.test", signedIn: true) { _ in folder }, folder)
     }
 
-    /// 验证自动标题默认开关策略（仅零额外开销 DeepSeek 账号默认开启）、输出清洗及流式 Markdown 导出格式。
+    /// 验证自动标题默认全渠道开启策略（显式关闭仍尊重）、闭合/未闭合思考块与占位词清洗、临时标题识别及流式 Markdown 导出格式。
     func testAutoTitlePolicySanitizationAndStreamingMarkdownExport() throws {
         XCTAssertTrue(ChatTitleGenerator.effectiveAutoGenerateTitle(preference: nil, isUsingDeepSeekAccount: true))
-        XCTAssertFalse(ChatTitleGenerator.effectiveAutoGenerateTitle(preference: nil, isUsingDeepSeekAccount: false))
+        XCTAssertTrue(ChatTitleGenerator.effectiveAutoGenerateTitle(preference: nil, isUsingDeepSeekAccount: false))
         XCTAssertTrue(ChatTitleGenerator.effectiveAutoGenerateTitle(preference: true, isUsingDeepSeekAccount: false))
         XCTAssertFalse(ChatTitleGenerator.effectiveAutoGenerateTitle(preference: false, isUsingDeepSeekAccount: true))
+        XCTAssertFalse(ChatTitleGenerator.effectiveAutoGenerateTitle(preference: false, isUsingDeepSeekAccount: false))
 
         XCTAssertEqual(
             ChatTitleGenerator.sanitize("<think>分析主题</think>\n标题：《古风长文润色指南》！\n附注"),
             "古风长文润色指南"
         )
         XCTAssertEqual(ChatTitleGenerator.sanitize("### \"Swift Async Guide\"."), "Swift Async Guide")
+        XCTAssertEqual(ChatTitleGenerator.sanitize("小说标题：《月球上的园丁》"), "月球上的园丁")
         XCTAssertNil(ChatTitleGenerator.sanitize("<think>无正文</think>   "))
+        XCTAssertNil(ChatTitleGenerator.sanitize("<think>思考未闭合被截断"))
+        XCTAssertNil(ChatTitleGenerator.sanitize("新对话"))
+
+        let novelMsg = ChatMessage(role: .user, content: "请写一篇短篇小说：一位机器人在月球上发现了一朵花。")
+        let prov = ChatTitleGenerator.provisionalTitle(ChatTitleGenerator.questionSummary(novelMsg))
+        XCTAssertTrue(ChatTitleGenerator.isProvisionalTitle(prov, firstUserMessage: novelMsg))
+        XCTAssertFalse(ChatTitleGenerator.isProvisionalTitle("月球上的园丁", firstUserMessage: novelMsg))
 
         var u1 = ChatMessage(role: .user, content: "请写一段开场白")
         let a1 = ChatMessage(parentId: u1.id, role: .assistant, content: "雨落青瓦，长街灯火初明。", reasoning: "构思江南意象")

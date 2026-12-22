@@ -4896,7 +4896,7 @@ struct NativeChat {
     binding: string
   ): Promise<void> {
     if (!nativeAutoGenerateTitleEnabled(this.settings) || this.deletingSessionIds.has(sessionId) ||
-      this.bindingForSession(sessionId)) {
+      this.bindingForSession(sessionId)?.mode === 'character_chat') {
       return;
     }
     const existing = this.session(sessionId);
@@ -4914,17 +4914,31 @@ struct NativeChat {
           client.cancel();
         }
       }, 25000);
-      let rawOutput = '';
       const prompt = buildNativeChatTitleUserPrompt(question, answer);
-      await client.send(config, [{ role: 'user', content: prompt }], (delta: string): void => {
-        rawOutput += delta;
-      });
+      let cleaned = '';
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (this.titleJobs.get(sessionId) !== client) return;
+        let rawOutput = '';
+        try {
+          await client.send(config, [{ role: 'user', content: prompt }], (delta: string): void => {
+            if (rawOutput.length < 2048) {
+              rawOutput += delta.slice(0, 2048 - rawOutput.length);
+            }
+          });
+          cleaned = sanitizeNativeGeneratedTitle(rawOutput);
+          if (cleaned) break;
+        } catch {
+          // Retry once on transient failure
+        }
+        if (attempt === 0 && this.titleJobs.get(sessionId) === client) {
+          await new Promise<void>((resolve: () => void): void => { setTimeout((): void => { resolve(); }, 1200); });
+        }
+      }
       if (this.titleJobs.get(sessionId) !== client) return;
       if (binding !== this.settings.attachmentBinding || !nativeAutoGenerateTitleEnabled(this.settings) ||
         this.deletingSessionIds.has(sessionId)) {
         return;
       }
-      const cleaned = sanitizeNativeGeneratedTitle(rawOutput);
       if (!cleaned) return;
       const latest = this.session(sessionId);
       if (!latest || latest.title) return;
@@ -4935,6 +4949,96 @@ struct NativeChat {
     } finally {
       if (timerId >= 0) clearTimeout(timerId);
       if (this.titleJobs.get(sessionId) === client) this.titleJobs.delete(sessionId);
+    }
+  }
+
+  /** 用户在侧边栏菜单手动触发「AI 生成标题」：读取目标会话首轮问答并调用当前渠道总结写回新标题。 */
+  private async regenerateSidebarSessionTitle(sessionId: string): Promise<void> {
+    if (!this.canEditSidebarMetadata(sessionId) || this.deletingSessionIds.has(sessionId) ||
+      this.bindingForSession(sessionId)?.mode === 'character_chat') {
+      return;
+    }
+    const config = nativeAuxiliaryRoute(this.requestConfig(), NATIVE_CHAT_TITLE_SYSTEM_PROMPT);
+    if (!canRequestNativeModel(config)) {
+      this.requestAccessRequired();
+      return;
+    }
+    const binding = this.settings.attachmentBinding;
+    if (this.session(sessionId)?.unloaded) {
+      await this.retryConversation(sessionId);
+    }
+    const loaded = this.session(sessionId);
+    if (!loaded || loaded.unloaded || loaded.unreadable) {
+      this.toast(this.label('当前对话暂无可总结的内容', 'No completed messages to summarize yet'));
+      return;
+    }
+    const path = visibleMessages(loaded);
+    let qText = '';
+    let aText = '';
+    for (let i = 0; i < path.length; i++) {
+      const msg = path[i];
+      if (msg.role === 'assistant' && msg.status === 'done' && msg.stopReason !== 'refusal' &&
+        msg.content.trim().length > 0) {
+        aText = msg.content.trim();
+        for (let j = i - 1; j >= 0; j--) {
+          if (path[j].role === 'user') {
+            const txt = path[j].content.trim();
+            qText = txt || (path[j].files ?? []).map((f: NativeAttachment): string => f.name).join(', ');
+            break;
+          }
+        }
+        break;
+      }
+    }
+    if (!aText) {
+      this.toast(this.label('当前对话暂无可总结的内容', 'No completed messages to summarize yet'));
+      return;
+    }
+    this.toast(this.label('正在生成标题…', 'Generating title…'));
+    const previous = this.titleJobs.get(sessionId);
+    const client = new NativeChatClient();
+    this.titleJobs.set(sessionId, client);
+    previous?.cancel();
+    let timerId: number = -1;
+    try {
+      timerId = setTimeout((): void => {
+        if (this.titleJobs.get(sessionId) === client) {
+          client.cancel();
+        }
+      }, 25000);
+      const prompt = buildNativeChatTitleUserPrompt(qText, aText);
+      let rawOutput = '';
+      await client.send(config, [{ role: 'user', content: prompt }], (delta: string): void => {
+        if (rawOutput.length < 2048) {
+          rawOutput += delta.slice(0, 2048 - rawOutput.length);
+        }
+      });
+      if (this.titleJobs.get(sessionId) !== client || binding !== this.settings.attachmentBinding ||
+        this.deletingSessionIds.has(sessionId)) {
+        return;
+      }
+      const cleaned = sanitizeNativeGeneratedTitle(rawOutput);
+      if (!cleaned) {
+        this.toast(this.label('暂未能生成标题，请稍后重试', 'Could not generate a title right now'));
+        return;
+      }
+      if (this.session(sessionId)?.unloaded) {
+        await this.retryConversation(sessionId);
+      }
+      if (!this.canEditSidebarMetadata(sessionId) || this.session(sessionId)?.unloaded) {
+        return;
+      }
+      this.history = renameConversation(this.history, sessionId, cleaned);
+      void this.save(this.host(), true);
+      this.toast(this.label(`已更新标题：${cleaned}`, `Title updated: ${cleaned}`));
+    } catch {
+      if (this.titleJobs.get(sessionId) === client) {
+        this.toast(this.label('暂未能生成标题，请稍后重试', 'Could not generate a title right now'));
+      }
+    } finally {
+      if (timerId >= 0) clearTimeout(timerId);
+      if (this.titleJobs.get(sessionId) === client) this.titleJobs.delete(sessionId);
+      this.trimConversationCache();
     }
   }
 
@@ -6326,7 +6430,7 @@ struct NativeChat {
     message.search = config.search;
     message.canPrefill = true;
     config.requestTitle = !session.title && nativeAutoGenerateTitleEnabled(this.settings) &&
-      !this.bindingForSession?.(session.id);
+      this.bindingForSession?.(session.id)?.mode !== 'character_chat';
     const next = appendBranch(session, parentId, prompt ? [prompt, message] : [message], Date.now(), false);
     for (const file of prompt?.files ?? []) {
       this.newDraftFiles.delete(file.id);
@@ -6929,7 +7033,7 @@ struct NativeChat {
         void this.extractCharacterMemoriesFromSession(boundCharacter, session.id);
       }
       if (!restoredRetry && !error && !reply.stopped && config.requestTitle === true &&
-        !this.bindingForSession(session.id) && settledMessage &&
+        this.bindingForSession(session.id)?.mode !== 'character_chat' && settledMessage &&
         settledMessage.stopReason !== 'refusal' && settledMessage.content.trim().length > 0 &&
         reply.attachmentBinding === this.settings.attachmentBinding &&
         nativeAutoGenerateTitleEnabled(this.settings)) {
@@ -7703,7 +7807,7 @@ struct NativeChat {
       if (config.model.trim().toLowerCase() === 'deepseek-reasoner') config.model = 'deepseek-chat';
     }
     config.requestTitle = !session.title && nativeAutoGenerateTitleEnabled(this.settings) &&
-      !this.bindingForSession?.(session.id);
+      this.bindingForSession?.(session.id)?.mode !== 'character_chat';
     config.prefill = {
       text: message.content, reasoning: message.reasoning, thinkingSignature: message.thinkingSignature ?? '',
       blocks: message.prefillBlocks ??
@@ -7781,7 +7885,7 @@ struct NativeChat {
     config.thinking = failed.thinking ?? config.thinking;
     config.search = failed.search ?? config.search;
     config.requestTitle = !session.title && nativeAutoGenerateTitleEnabled(this.settings) &&
-      !this.bindingForSession?.(session.id);
+      this.bindingForSession?.(session.id)?.mode !== 'character_chat';
     this.resumeReplyInPlace(session, failed, config);
   }
 
@@ -11933,8 +12037,8 @@ struct NativeChat {
           Text(this.label('自动生成对话标题', 'Auto-generate chat title'))
             .fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
           Text(this.label(
-            '首轮回复后调用当前模型生成标题；非 DeepSeek 官方账号渠道可能产生少量额外 Token 消耗',
-            'Summarizes a title after the first reply; non-DeepSeek Account providers may use a small extra request.'
+            '首轮回复后自动提炼简短概括标题（默认开启，非 DeepSeek 官方账号渠道会额外发起一次轻量请求，可随时关闭）',
+            'Automatically summarizes a concise title after the first reply (on by default; non-DeepSeek Account providers send a small extra request).'
           ))
             .fontSize(this.appFontSize(12)).lineHeight(this.appFontSize(16))
             .fontColor($r('app.color.native_chat_secondary'))
@@ -12997,6 +13101,12 @@ struct NativeChat {
       MenuItem(this.sidebarMenuLabel($r('app.media.native_edit'), this.label('重命名', "Rename")))
         .enabled(this.canEditSidebarMetadata(session.id))
         .onClick(() => { void this.beginSidebarRename(session); })
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_think'), this.label('AI 生成标题', 'Generate Title with AI')))
+        .enabled(this.canEditSidebarMetadata(session.id) && this.bindingForSession(session.id)?.mode !== 'character_chat')
+        .onClick(() => {
+          triggerNativeHaptic('selection');
+          void this.regenerateSidebarSessionTitle(session.id);
+        })
       MenuItem(this.sidebarMenuLabel($r('app.media.native_trash'), this.label('删除', "Delete"),
         $r('app.color.native_chat_error')))
         .onClick(() => { this.deleteSessions([session.id], 'single'); })

@@ -1832,7 +1832,11 @@ final class ChatStore: ObservableObject {
         let customSystemPrompt = settings.systemPrompt
         let thinkingEnabled = prefixReply?.thinkingEnabled ?? settings.thinkingEnabled
         let searchEnabled = prefixReply?.searchEnabled ?? settings.searchEnabled
-        let initialWantsTitle = sessions.first(where: { $0.id == sessionId })?.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+        let initialWantsTitle: Bool = {
+            guard let target = sessions.first(where: { $0.id == sessionId }) else { return true }
+            let firstUser = target.messages.first(where: { $0.role == .user }) ?? question
+            return ChatTitleGenerator.isProvisionalTitle(target.title, firstUserMessage: firstUser)
+        }()
 
         if NuwaUITestMode.isStressTestEnabled {
             runSimulatedStressStream(
@@ -2560,9 +2564,9 @@ final class ChatStore: ObservableObject {
                         draft.reasoning = ""
                     }
                     draft.status = .done
-                    let fallbackTitle = question.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let provisionalTitle = fallbackTitle.isEmpty ? "新对话" : String(fallbackTitle.prefix(24))
-                    commitReply(draft, sessionId: sessionId, title: pendingTitle ?? provisionalTitle)
+                    let questionForTitle = ChatTitleGenerator.questionSummary(question)
+                    let provisionalTitle = ChatTitleGenerator.provisionalTitle(questionForTitle, fallback: "新对话")
+                    commitReply(draft, sessionId: sessionId, title: pendingTitle ?? (wantsTitle ? provisionalTitle : nil))
                     if requestAiTitle && pendingTitle == nil && draft.stopReason != "refusal" {
                         let answerText = draft.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !answerText.isEmpty {
@@ -2575,7 +2579,7 @@ final class ChatStore: ObservableObject {
                                 baseUrl: baseUrl,
                                 secret: secret,
                                 model: settings.effectiveModel(thinkingEnabled: false),
-                                question: question.content,
+                                question: questionForTitle,
                                 answer: answerText
                             )
                         }
@@ -2840,8 +2844,9 @@ final class ChatStore: ObservableObject {
         }
         session.messages[mIdx] = merged
         session.updatedAt = Date()
+        let firstUserForTitle = session.messages.first(where: { $0.role == .user })
         if let title, !manuallyRenamedSessions.contains(sessionId),
-           session.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           ChatTitleGenerator.isProvisionalTitle(session.title, firstUserMessage: firstUserForTitle) {
             session.title = title
         }
         sessions[sIdx] = session
@@ -3670,7 +3675,11 @@ final class ChatStore: ObservableObject {
                   !self.manuallyRenamedSessions.contains(sessionId),
                   let idx = self.sessionIndex(for: sessionId) else { return }
             let currentTitle = self.sessions[idx].title.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard currentTitle.isEmpty || currentTitle == provisionalTitle else { return }
+            let firstUser = self.sessions[idx].messages.first(where: { $0.role == .user })
+            let stillProvisional = currentTitle.isEmpty ||
+                currentTitle == provisionalTitle ||
+                ChatTitleGenerator.isProvisionalTitle(currentTitle, firstUserMessage: firstUser)
+            guard stillProvisional else { return }
             guard generated != self.sessions[idx].title else { return }
             self.sessions[idx].title = generated
             self.listStore.sync(from: self.sessions)
@@ -3680,6 +3689,73 @@ final class ChatStore: ObservableObject {
                 updatedAt: self.sessions[idx].updatedAt.timeIntervalSince1970
             )
             self.scheduleSave()
+        }
+        titleTasks[sessionId] = task
+    }
+
+    /// 用户手动触发「AI 生成标题」：调用当前激活渠道重新总结并写回会话概括标题。
+    func regenerateSessionTitle(_ sessionId: UUID, settings: SettingsStore) {
+        let locale = settings.locale
+        guard !studioStore.isCharacterSession(sessionId) else { return }
+        guard settings.hasActiveCredential else {
+            showToast(L10n.t("aiTitleFailed", locale: locale))
+            return
+        }
+        titleTasks.removeValue(forKey: sessionId)?.cancel()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let loaded = try? await self.sessionForSharing(sessionId) else { return }
+            let visible = loaded.visibleMessages()
+            var foundPair: (String, String)? = nil
+            for i in visible.indices {
+                let msg = visible[i]
+                if msg.role == .assistant && msg.status == .done && msg.stopReason != "refusal" {
+                    let answerText = msg.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !answerText.isEmpty {
+                        let prevUser = visible[0..<i].reversed().first(where: { $0.role == .user })
+                        let qText = prevUser.map(ChatTitleGenerator.questionSummary) ?? ""
+                        foundPair = (qText, answerText)
+                        break
+                    }
+                }
+            }
+            guard let pair = foundPair else {
+                self.showToast(L10n.t("aiTitleNoContent", locale: locale))
+                return
+            }
+            self.showToast(L10n.t("aiGeneratingTitle", locale: locale))
+            let useAccount = settings.isUsingDeepSeekAccount
+            let apiProtocol = settings.effectiveProtocol
+            let baseUrl = settings.effectiveBaseUrl
+            let secret = settings.activeSecret
+            let model = settings.effectiveModel(thinkingEnabled: false)
+            let generated = await ChatTitleGenerator.generate(
+                useAccount: useAccount,
+                apiProtocol: apiProtocol,
+                baseUrl: baseUrl,
+                secret: secret,
+                model: model,
+                locale: locale,
+                question: pair.0,
+                answer: pair.1
+            )
+            self.titleTasks.removeValue(forKey: sessionId)
+            guard !Task.isCancelled else { return }
+            guard let generated, !generated.isEmpty else {
+                self.showToast(L10n.t("aiTitleFailed", locale: locale))
+                return
+            }
+            guard let latestIdx = self.sessionIndex(for: sessionId) else { return }
+            self.sessions[latestIdx].title = generated
+            self.sessions[latestIdx].updatedAt = Date()
+            self.listStore.sync(from: self.sessions)
+            self.searchIndex.indexSessionTitleOnlyAsync(
+                sessionId: sessionId,
+                title: generated,
+                updatedAt: self.sessions[latestIdx].updatedAt.timeIntervalSince1970
+            )
+            self.scheduleSave()
+            self.showToast(L10n.t("aiTitleUpdated", locale: locale).replacingOccurrences(of: "{title}", with: generated))
         }
         titleTasks[sessionId] = task
     }

@@ -1666,6 +1666,7 @@ private fun DrawerSessionRow(
                         iconTint = if (summary.isPinned) palette.brandText else palette.labelSecondary,
                         onClick = onTogglePin,
                     )
+                    val regenerateSessionTitle = LocalRegenerateSessionTitle.current
                     MinimalContextMenuRow(
                         label = L10n.t("rename", locale),
                         trailingIcon = if (classicUi) ClassicWebViewIcons.EditOutline16 else Icons.Outlined.Edit,
@@ -1673,6 +1674,18 @@ private fun DrawerSessionRow(
                         iconTint = palette.labelSecondary,
                         onClick = onRequestRename,
                     )
+                    if (regenerateSessionTitle != null) {
+                        MinimalContextMenuRow(
+                            label = L10n.t("aiGenerateTitle", locale),
+                            trailingIcon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
+                            textColor = palette.labelPrimary,
+                            iconTint = palette.labelSecondary,
+                            onClick = {
+                                onDismissMenu()
+                                regenerateSessionTitle(summary.id)
+                            },
+                        )
+                    }
                     MinimalContextMenuRow(
                         label = if (locale == AppLocale.EN_US) "More" else "更多操作",
                         trailingIcon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,

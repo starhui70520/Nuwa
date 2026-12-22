@@ -1,43 +1,46 @@
 /**
- * @fileoverview 首轮回复完成后的轻量级对话标题自动总结与清洗服务（支持 OpenAI / Gemini / 标准 Anthropic / RankAI 等未内置标题字段的渠道）。
+ * @fileoverview 首轮回复完成后的轻量级对话标题自动总结、单次重试与清洗服务（支持 RankAI / DeepSeek 账号 / OpenAI / Gemini / 标准 Anthropic 全渠道）。
  *
  * 模块职责：
  * - 封装跨渠道一致的自动生标题提示词构造（`buildAutoTitlePrompt`）与模型输出清洗（`sanitizeGeneratedTitle`）；
  * - 管理每个会话正在运行的后台异步生标题 `AbortController` 生命周期（`cancelAutoTitleJob` / `cancelAllAutoTitleJobs`）；
- * - 仅在首轮回复成功、服务端未返回内联 `delta.title`、用户开启自动标题开关且会话未被手动重命名/删除/切渠道时异步写回短标题。
+ * - 提供首轮自动总结（`scheduleAsyncSessionTitle`）与用户手动触发重新总结（`generateSessionTitleNow`）两条路径。
  *
  * 核心约束：
- * - 计费透明默认策略：见 `effectiveAutoGenerateTitle`，默认仅对零额外费用的 DeepSeek 官方账号开启；
- * - 不阻塞下一轮输入与发送：独立后台任务，强制关闭思考与联网搜索、截断输入（400+600 字）、限时 25 秒、失败静默忽略。
+ * - 默认全渠道开启：见 `effectiveAutoGenerateTitle`（未显式关闭时开启，可在设置中随时关闭）；
+ * - 不阻塞下一轮输入与发送：独立后台任务，强制关闭思考与联网搜索、截断输入（500+1000 字）、限时 25 秒、瞬态异常退避重试 1 次。
  */
 import { streamMessage } from '../api/client.js'
 import { watchActiveProvider } from '../api/providerSession.js'
 import { effectiveAutoGenerateTitle, getActiveSecret } from '../settings.js'
 import type { Session } from './types.js'
 
-const MAX_QUESTION_CHARS = 400
-const MAX_ANSWER_CHARS = 600
-const MAX_COLLECTED_CHARS = 512
+const MAX_QUESTION_CHARS = 500
+const MAX_ANSWER_CHARS = 1000
+const MAX_COLLECTED_CHARS = 2048
 const MAX_TITLE_CHARS = 32
 const AUTO_TITLE_TIMEOUT_MS = 25_000
+const AUTO_TITLE_RETRY_DELAY_MS = 1_200
+
+const PLACEHOLDER_TITLES = new Set(['新对话', '未命名对话', 'new chat', 'untitled', 'untitled chat'])
 
 export const AUTO_TITLE_SYSTEM_PROMPT =
-  'Generate a concise chat title (4-14 Chinese characters or 2-6 English words) matching the conversation language. Output ONLY the plain title text without quotes, markdown, or trailing punctuation.'
+  "You summarize a chat conversation into a single concise, descriptive title in the same language as the user's message (4 to 14 Chinese characters or 2 to 6 English words). For creative writing, stories, novels, or articles, prefer the work's own title or core literary theme instead of repeating the user's instruction phrasing. Output ONLY the plain title text without quotes, book-title marks, markdown, prefixes, or trailing punctuation."
 
 const activeTitleJobs = new Map<string, AbortController>()
 
-/** 构造首轮异步生成对话标题的轻量用户提示词（截断问题前 400 字与回复前 600 字以控本）。 */
+/** 构造异步生成对话标题的轻量用户提示词（截断问题前 500 字与回复前 1000 字以兼顾小说/长文首段与控本）。 */
 export const buildAutoTitlePrompt = (question: string, answer: string): string => {
   const q = question.trim().slice(0, MAX_QUESTION_CHARS)
   const a = answer.trim().slice(0, MAX_ANSWER_CHARS)
-  return `User:\n${q}\n\nAssistant:\n${a}\n\nTitle:`
+  return `User:\n${q}\n\nAssistant:\n${a}\n\nConcise title:`
 }
 
-/** 清理模型返回的对话标题文本：剥离 `<think>` 块、Markdown 标题符、常见前缀、包裹引号及尾部标点，最长保留 32 个字符。 */
+/** 清理模型返回的对话标题文本：剥离闭合/未闭合思考块、Markdown 标题符、常见前缀、包裹引号及尾部标点，拒收通用占位词，最长保留 32 个字符。 */
 export const sanitizeGeneratedTitle = (raw: string): string => {
   let cleaned = raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
-    .replace(/<think>[\s\S]*$/gi, ' ')
+    .replace(/<(?:think|reasoning|thought)>[\s\S]*?<\/(?:think|reasoning|thought)>/gi, ' ')
+    .replace(/<(?:think|reasoning|thought)>[\s\S]*$/gi, ' ')
     .trim()
   const firstLine = cleaned
     .split(/\r?\n/)
@@ -49,12 +52,12 @@ export const sanitizeGeneratedTitle = (raw: string): string => {
   cleaned = firstLine
     .replace(/^#+\s*/, '')
     .replace(/^[-*•·]\s+/, '')
-    .replace(/^(?:标题|对话标题|题目|title|chat title)\s*[:：\-—]\s*/i, '')
+    .replace(/^(?:标题|对话标题|会话标题|题目|小说标题|主题|title|chat title|summary)\s*[:：\-—]\s*/i, '')
     .replace(/^["'“”‘’「」『』《》【】`*\s]+/, '')
     .replace(/["'“”‘’「」『』《》【】`*。！？.!?：:；;，,\s]+$/, '')
     .replace(/\s+/g, ' ')
     .trim()
-  if (!cleaned) {
+  if (!cleaned || PLACEHOLDER_TITLES.has(cleaned.toLowerCase())) {
     return ''
   }
   const chars = Array.from(cleaned)
@@ -88,22 +91,76 @@ export type AsyncTitleParams = {
   persist: (id: string) => void
   isImporting: () => boolean
   isDeleted: (id: string) => boolean
+  forceOverwrite?: boolean
 }
 
-/** 首轮完成后异步向当前激活模型发起一次极轻量标题总结请求，仅在仍未命名且环境未变更时写回。 */
-export const scheduleAsyncSessionTitle = async (params: AsyncTitleParams): Promise<void> => {
-  const { sessionId, question, answer, model, getSession, updateSession, persist, isImporting, isDeleted } =
-    params
-  if (!effectiveAutoGenerateTitle() || isImporting() || isDeleted(sessionId)) {
-    return
+const requestTitleOnce = async (
+  secret: NonNullable<ReturnType<typeof getActiveSecret>>,
+  model: string,
+  prompt: string,
+  signal: AbortSignal
+): Promise<string> => {
+  const events = streamMessage(
+    secret,
+    {
+      model,
+      system: AUTO_TITLE_SYSTEM_PROMPT,
+      messages: [{ role: 'user', content: prompt }],
+      thinking: { type: 'disabled' },
+      safety_check: { level: 'low' },
+    },
+    signal,
+    {
+      includeThinking: false,
+      searchMode: 'none',
+      geminiSearch: false,
+      geminiThinking: false,
+    }
+  )
+  let raw = ''
+  for await (const event of events) {
+    if (signal.aborted) {
+      return ''
+    }
+    if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
+      const remain = MAX_COLLECTED_CHARS - raw.length
+      if (remain > 0) {
+        raw += event.delta.text.slice(0, remain)
+      }
+      if (raw.length >= MAX_COLLECTED_CHARS) {
+        break
+      }
+    }
+  }
+  return sanitizeGeneratedTitle(raw)
+}
+
+/** 异步向当前激活模型发起轻量标题总结请求（瞬态失败退避重试 1 次），返回实际写回的标题或 `null`。 */
+export const generateSessionTitleNow = async (
+  params: AsyncTitleParams
+): Promise<string | null> => {
+  const {
+    sessionId,
+    question,
+    answer,
+    model,
+    getSession,
+    updateSession,
+    persist,
+    isImporting,
+    isDeleted,
+    forceOverwrite = false,
+  } = params
+  if ((!forceOverwrite && !effectiveAutoGenerateTitle()) || isImporting() || isDeleted(sessionId)) {
+    return null
   }
   const existing = getSession(sessionId)
-  if (!existing || existing.title) {
-    return
+  if (!forceOverwrite && (!existing || existing.title)) {
+    return null
   }
   const secret = getActiveSecret()
   if (!secret || (!question.trim() && !answer.trim())) {
-    return
+    return null
   }
   cancelAutoTitleJob(sessionId)
   const controller = new AbortController()
@@ -115,61 +172,48 @@ export const scheduleAsyncSessionTitle = async (params: AsyncTitleParams): Promi
 
   try {
     const prompt = buildAutoTitlePrompt(question, answer)
-    const events = streamMessage(
-      secret,
-      {
-        model,
-        system: AUTO_TITLE_SYSTEM_PROMPT,
-        messages: [{ role: 'user', content: prompt }],
-        thinking: { type: 'disabled' },
-        safety_check: { level: 'low' },
-      },
-      controller.signal,
-      {
-        includeThinking: false,
-        searchMode: 'none',
-        geminiSearch: false,
-        geminiThinking: false,
-      }
-    )
-    let raw = ''
-    for await (const event of events) {
+    let title = ''
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       if (controller.signal.aborted || activeTitleJobs.get(sessionId) !== controller) {
-        return
+        return null
       }
-      if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
-        const remain = MAX_COLLECTED_CHARS - raw.length
-        if (remain > 0) {
-          raw += event.delta.text.slice(0, remain)
-        }
-        if (raw.length >= MAX_COLLECTED_CHARS) {
+      try {
+        title = await requestTitleOnce(secret, model, prompt, controller.signal)
+        if (title) {
           break
         }
+      } catch {
+        // Retry once on transient transport error unless aborted or auth/quota rejected.
+      }
+      if (attempt === 0 && !controller.signal.aborted) {
+        await new Promise((resolve) => setTimeout(resolve, AUTO_TITLE_RETRY_DELAY_MS))
       }
     }
     const stillCurrent = releaseProvider()
     if (
       !stillCurrent ||
+      !title ||
       controller.signal.aborted ||
       activeTitleJobs.get(sessionId) !== controller ||
-      !effectiveAutoGenerateTitle() ||
+      (!forceOverwrite && !effectiveAutoGenerateTitle()) ||
       isImporting() ||
       isDeleted(sessionId)
     ) {
-      return
+      return null
     }
-    const title = sanitizeGeneratedTitle(raw)
-    if (!title) {
-      return
+    if (!forceOverwrite) {
+      const latest = getSession(sessionId)
+      if (!latest || latest.title) {
+        return null
+      }
+      updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
+    } else {
+      updateSession(sessionId, (session) => ({ ...session, title }))
     }
-    const latest = getSession(sessionId)
-    if (!latest || latest.title) {
-      return
-    }
-    updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
     persist(sessionId)
+    return title
   } catch {
-    // 静默回退：标题总结失败绝不影响正常聊天体验。
+    return null
   } finally {
     clearTimeout(timer)
     releaseProvider()
@@ -177,4 +221,9 @@ export const scheduleAsyncSessionTitle = async (params: AsyncTitleParams): Promi
       activeTitleJobs.delete(sessionId)
     }
   }
+}
+
+/** 首轮完成后异步向当前激活模型发起一次极轻量标题总结请求，仅在仍未命名且环境未变更时写回。 */
+export const scheduleAsyncSessionTitle = async (params: AsyncTitleParams): Promise<void> => {
+  await generateSessionTitleNow({ ...params, forceOverwrite: false })
 }

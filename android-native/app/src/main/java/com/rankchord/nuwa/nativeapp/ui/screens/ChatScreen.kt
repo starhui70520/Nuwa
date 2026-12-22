@@ -181,6 +181,7 @@ import com.rankchord.nuwa.nativeapp.service.ReplyBilling
 import com.rankchord.nuwa.nativeapp.service.ReplyBillingEstimate
 import com.rankchord.nuwa.nativeapp.ui.components.CoinsOutlineIcon
 import com.rankchord.nuwa.nativeapp.ui.components.LocalOpenTextSelection
+import com.rankchord.nuwa.nativeapp.ui.components.LocalRegenerateSessionTitle
 import com.rankchord.nuwa.nativeapp.ui.components.MessageTextSelectionSheet
 import com.rankchord.nuwa.nativeapp.ui.components.ReplyBillingSheet
 import com.rankchord.nuwa.nativeapp.ui.components.SelectTextOutlineIcon
@@ -386,7 +387,10 @@ fun ChatScreen(
         }
     }
 
-    CompositionLocalProvider(LocalOpenTextSelection provides openTextSelectionHandler) {
+    CompositionLocalProvider(
+        LocalOpenTextSelection provides openTextSelectionHandler,
+        LocalRegenerateSessionTitle provides viewModel::regenerateSessionTitle,
+    ) {
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -760,12 +764,22 @@ fun ChatScreen(
             onDismissRequest = { renameTarget = null },
             title = { Text(L10n.t("rename", locale)) },
             text = {
-                OutlinedTextField(
-                    value = titleDraft,
-                    onValueChange = { titleDraft = it },
-                    singleLine = true,
-                    placeholder = { Text("输入对话标题") },
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = titleDraft,
+                        onValueChange = { titleDraft = it },
+                        singleLine = true,
+                        placeholder = { Text(if (locale == AppLocale.EN_US) "Enter chat title" else "输入对话标题") },
+                    )
+                    TextButton(
+                        onClick = {
+                            renameTarget = null
+                            viewModel.regenerateSessionTitle(target.id)
+                        },
+                    ) {
+                        Text(L10n.t("aiGenerateTitle", locale), color = palette.brandText)
+                    }
+                }
             },
             confirmButton = {
                 TextButton(

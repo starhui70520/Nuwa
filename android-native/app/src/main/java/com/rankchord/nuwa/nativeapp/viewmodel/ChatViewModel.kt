@@ -1601,7 +1601,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             question = userMsg,
             prefixReply = null,
             latestReminder = reminder,
-            wantsTitle = updatedSession.title.isBlank() && visible.isEmpty(),
+            wantsTitle = shouldAutoTitleSession(updatedSession, visible, userMsg),
             submittedDraft = draftNow,
         )
     }
@@ -1660,7 +1660,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             question = editedUser,
             prefixReply = null,
             latestReminder = reminder,
-            wantsTitle = false,
+            wantsTitle = shouldAutoTitleSession(updatedSession, history, editedUser),
         )
     }
 
@@ -1720,7 +1720,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             question = question,
             prefixReply = null,
             latestReminder = reminder,
-            wantsTitle = false,
+            wantsTitle = shouldAutoTitleSession(updatedSession, history, question),
         )
     }
 
@@ -1754,7 +1754,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             question = question,
             prefixReply = target,
             latestReminder = if (st.settings.includeTimeContext) target.latestReminder else null,
-            wantsTitle = false,
+            wantsTitle = shouldAutoTitleSession(updatedSession, history, question),
         )
     }
 
@@ -2186,7 +2186,8 @@ class ChatViewModel @JvmOverloads internal constructor(
                     }
 
                     if (activeStreamGeneration.get() != generation) return@launch
-                    val provisionalTitle = currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { "新对话" }
+                    val questionForTitle = ChatTitleGenerator.questionSummary(currentQuestion)
+                    val provisionalTitle = ChatTitleGenerator.provisionalTitle(questionForTitle, fallback = "新对话")
                     val finalTitle = reply.title ?: if (wantsTitle) provisionalTitle else null
                     draft = reply.complete(localDraft, continuing = prefixReply != null)
                     _liveReply.value = null
@@ -2198,7 +2199,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                             sessionId = sessionId,
                             provisionalTitle = provisionalTitle,
                             settings = settings,
-                            question = currentQuestion.content,
+                            question = questionForTitle,
                             answer = draft.fullTextContent,
                         )
                     }
@@ -2536,7 +2537,9 @@ class ChatViewModel @JvmOverloads internal constructor(
                 )
             } else existing
         }
-        val allowAutoTitle = sessionId !in manuallyRenamedSessions && session.title.isBlank()
+        val firstUser = updatedMsgs.firstOrNull { it.role == "user" }
+        val allowAutoTitle = sessionId !in manuallyRenamedSessions &&
+            ChatTitleGenerator.isProvisionalTitle(session.title, firstUser)
         val nextTitle = if (!title.isNullOrBlank() && allowAutoTitle) title else session.title
         val final = session.copy(title = nextTitle, messages = updatedMsgs, updatedAt = System.currentTimeMillis())
             .resolveCharacterRetry()
@@ -3223,7 +3226,19 @@ class ChatViewModel @JvmOverloads internal constructor(
         commitSessionUpdate(target.copy(title = clean, updatedAt = System.currentTimeMillis()), metadataOnly = true)
     }
 
-    /** 在首轮对话落盘后异步发起轻量标题总结；仅在会话仍存在且未被用户手动重命名时以元数据方式静默回填。 */
+    /** 判断当前回合完成后是否需要自动总结会话标题（首轮、首轮重试/编辑/续写或仍停留在原始截断临时标题时自动补齐；角色单聊及手动重命名会话严格跳过）。 */
+    private fun shouldAutoTitleSession(
+        session: ChatSession,
+        history: List<ChatMessage>,
+        question: ChatMessage,
+    ): Boolean {
+        if (session.id in manuallyRenamedSessions || isCharacterSession(session.id)) return false
+        if (session.title.isBlank()) return true
+        val firstUser = history.firstOrNull { it.role == "user" } ?: question
+        return ChatTitleGenerator.isProvisionalTitle(session.title, firstUser)
+    }
+
+    /** 在首轮或临时标题会话落盘后异步发起轻量标题总结；仅在会话仍存在且未被用户手动重命名时以元数据方式静默回填。 */
     private fun scheduleAsyncTitleGeneration(
         sessionId: String,
         provisionalTitle: String,
@@ -3237,14 +3252,86 @@ class ChatViewModel @JvmOverloads internal constructor(
         job = viewModelScope.launch {
             try {
                 val generated = withContext(Dispatchers.IO) {
-                    ChatTitleGenerator.generate(aiClient, settings, question, answer)
+                    ChatTitleGenerator.generate(aiClient, settings, question, answer) { reason ->
+                        logStore.record(AppLogLevel.WARN, "chatStore.autoTitle", "async:$reason")
+                    }
                 } ?: return@launch
                 if (sessionId in manuallyRenamedSessions || sessionId !in catalogById) return@launch
                 val target = loadedSessionById(sessionId) ?: catalogById[sessionId]?.toMetadataSession() ?: return@launch
-                if (target.title.isNotBlank() && target.title != provisionalTitle) return@launch
+                val firstUser = if (target.hasLoadedMessages) {
+                    target.visibleMessages().firstOrNull { it.role == "user" }
+                } else null
+                val stillProvisional = target.title.isBlank() ||
+                    target.title == provisionalTitle ||
+                    ChatTitleGenerator.isProvisionalTitle(target.title, firstUser)
+                if (!stillProvisional) return@launch
                 if (generated != target.title) {
                     commitSessionUpdate(target.copy(title = generated), metadataOnly = true)
                 }
+            } finally {
+                if (titleJobs[sessionId] === job) titleJobs.remove(sessionId)
+            }
+        }
+        titleJobs[sessionId] = job
+    }
+
+    /** 用户手动触发「AI 生成标题」：通过当前有效渠道重新总结已有会话的精炼概括标题并原子落盘。 */
+    fun regenerateSessionTitle(sessionId: String) {
+        if (historyMutationBusy()) return
+        val locale = _uiState.value.settings.locale
+        if (isCharacterSession(sessionId)) return
+        if (!_uiState.value.settings.hasActiveCredential) {
+            showToast(L10n.t("aiTitleFailed", locale))
+            return
+        }
+        titleJobs.remove(sessionId)?.cancel()
+        val request = accounts.beginChatRequest()
+        lateinit var job: Job
+        job = viewModelScope.launch {
+            try {
+                request.bind()
+                val source = loadFullSession(sessionId)
+                if (source == null || sessionId !in catalogById) return@launch
+                val visible = source.visibleMessages()
+                var pair: Pair<String, String>? = null
+                for (i in visible.indices) {
+                    val msg = visible[i]
+                    if (msg.role == "assistant" && msg.status == ReplyStatus.DONE &&
+                        msg.stopReason != "refusal" && msg.fullTextContent.isNotBlank()
+                    ) {
+                        val prevUser = (i - 1 downTo 0).asSequence()
+                            .map { visible[it] }
+                            .firstOrNull { it.role == "user" }
+                        val qText = prevUser?.let(ChatTitleGenerator::questionSummary).orEmpty()
+                        val aText = msg.fullTextContent.trim()
+                        if (qText.isNotEmpty() || aText.isNotEmpty()) {
+                            pair = qText to aText
+                            break
+                        }
+                    }
+                }
+                if (pair == null) {
+                    showToast(L10n.t("aiTitleNoContent", locale))
+                    return@launch
+                }
+                showToast(L10n.t("aiGeneratingTitle", locale))
+                val generated = withContext(Dispatchers.IO) {
+                    ChatTitleGenerator.generate(aiClient, request.settings, pair.first, pair.second) { reason ->
+                        logStore.record(AppLogLevel.WARN, "chatStore.autoTitle", "manual:$reason")
+                    }
+                }
+                if (generated.isNullOrBlank()) {
+                    showToast(L10n.t("aiTitleFailed", locale))
+                    return@launch
+                }
+                if (sessionId !in catalogById) return@launch
+                val latest = loadedSessionById(sessionId) ?: catalogById[sessionId]?.toMetadataSession() ?: return@launch
+                commitSessionUpdate(latest.copy(title = generated, updatedAt = System.currentTimeMillis()), metadataOnly = true)
+                showToast(L10n.t("aiTitleUpdated", locale).replace("{title}", generated))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                showToast(L10n.t("aiTitleFailed", locale))
             } finally {
                 if (titleJobs[sessionId] === job) titleJobs.remove(sessionId)
             }
@@ -5462,7 +5549,8 @@ class ChatViewModel @JvmOverloads internal constructor(
 
         fun finish() {
             checkTurn()
-            val provisionalTitle = currentQuestion.content.replace(Regex("""\s+"""), " ").trim().take(24).ifEmpty { group.name }
+            val questionForTitle = ChatTitleGenerator.questionSummary(currentQuestion)
+            val provisionalTitle = ChatTitleGenerator.provisionalTitle(questionForTitle, fallback = group.name)
             val finalTitle = reply.title ?: if (wantsTitle) provisionalTitle else null
             val done = reply.snapshot(done = true)
             activeStreamGeneration.publish(generation) { _liveReply.value = null }
@@ -5474,7 +5562,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                     sessionId = sessionId,
                     provisionalTitle = provisionalTitle,
                     settings = settings,
-                    question = currentQuestion.content,
+                    question = questionForTitle,
                     answer = done.fullTextContent,
                 )
             }

@@ -81,6 +81,9 @@ import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 /** 全局打开消息自由选择/裁剪复制弹层的回调透传槽（零额外参数透传，避免增加大 Composable DEX 寄存器开销）。 */
 val LocalOpenTextSelection = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
+/** 全局触发指定会话「AI 生成标题」的回调透传槽（零额外参数透传至 SessionDrawer，避免增加 DEX 寄存器占用）。 */
+val LocalRegenerateSessionTitle = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
 /** 按段裁剪拆分后的文本块集合与原始语义分隔符。 */
 data class SelectableTextBlocks(
     val items: List<String>,

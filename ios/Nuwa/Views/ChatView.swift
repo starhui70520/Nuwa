@@ -171,6 +171,9 @@ struct ChatView: View {
                                 },
                                 onSetSessionsPinned: { chatStore.setSessionsPinned($0, pinned: $1) },
                                 onRenameSession: { chatStore.renameSession($0, title: $1) },
+                                onRegenerateTitle: { id in
+                                    chatStore.regenerateSessionTitle(id, settings: settings)
+                                },
                                 onExportSession: { id in
                                     guard let target = listStore.summaries.first(where: { $0.id == id }) else { return }
                                     if !wide { closeDrawer() }

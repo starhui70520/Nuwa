@@ -45,7 +45,9 @@ import {
   updateSession,
 } from './sessionStore.js'
 import { clearSentDraft, getDraft, prepareDraftMessage, restoreUnsentDraft } from './drafts.js'
-import { canContinueReply } from './reply.js'
+import { canContinueReply, getReplyText } from './reply.js'
+import { generateSessionTitleNow } from './autoTitle.js'
+import * as db from './db.js'
 import { toSessionSummary, type AssistantMessage, type Session, type UserMessage } from './types.js'
 import { MODEL } from './requestPolicy.js'
 import { streamReply } from './streamReply.js'
@@ -408,4 +410,80 @@ export const retryUpload = (sessionId: string, messageId: string) => {
     question,
     ...(isContinuation ? { prefix: previous } : {}),
   })
+}
+
+/** 用户手动触发「AI 生成标题」：读取会话首轮有效问答并调用当前激活渠道总结新标题。 */
+export const regenerateSessionTitle = async (
+  sessionId: string
+): Promise<'no_content' | 'failed' | { title: string }> => {
+  if (get().importingHistory || deletingSessions.has(sessionId)) {
+    return 'failed'
+  }
+  const source = getSession(sessionId) ?? (await db.loadSession(sessionId))
+  if (!source || deletingSessions.has(sessionId)) {
+    return 'no_content'
+  }
+  const path = getVisibleMessages(source)
+  let questionText = ''
+  let answerText = ''
+  for (let i = 0; i < path.length; i += 1) {
+    const msg = path[i]
+    if (msg.role === 'assistant' && msg.status === 'done' && msg.stopReason !== 'refusal') {
+      const text = getReplyText(msg).trim()
+      if (text) {
+        answerText = text
+        for (let j = i - 1; j >= 0; j -= 1) {
+          const prev = path[j]
+          if (prev.role === 'user') {
+            questionText =
+              prev.content.trim() ||
+              prev.files
+                .map((file) => file.name.trim())
+                .filter(Boolean)
+                .join(', ')
+            break
+          }
+        }
+        break
+      }
+    }
+  }
+  if (!answerText) {
+    return 'no_content'
+  }
+  const settings = useSettings.getState()
+  const model = isUsingRankAIFree(settings)
+    ? RANKAI_MODEL
+    : isUsingDeepSeekAccount(settings)
+      ? MODEL
+      : settings.apiModel.trim() || MODEL
+  const generated = await generateSessionTitleNow({
+    sessionId,
+    question: questionText,
+    answer: answerText,
+    model,
+    getSession: (id) => getSession(id) ?? (id === sessionId ? source : undefined),
+    updateSession: (id, update) => {
+      if (getSession(id)) {
+        updateSession(id, update)
+      } else {
+        const next = update(source)
+        set((state) => ({
+          sessions: state.sessions.map((item) =>
+            item.id === id ? { ...item, title: next.title } : item
+          ),
+        }))
+        void db.renameSession(id, next.title)
+      }
+    },
+    persist: (id) => {
+      if (getSession(id)) {
+        persist(id)
+      }
+    },
+    isImporting: () => get().importingHistory,
+    isDeleted: (id) => deletingSessions.has(id),
+    forceOverwrite: true,
+  })
+  return generated ? { title: generated } : 'failed'
 }

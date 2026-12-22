@@ -33,6 +33,11 @@ export const en = {
   cancel: 'Cancel',
   delete: 'Delete',
   sessionItemMenuRenameOption: 'Rename',
+  sessionItemMenuAutoTitleOption: 'Generate Title with AI',
+  aiGeneratingTitleToast: 'Generating title…',
+  aiTitleUpdatedToast: 'Title updated: {title}',
+  aiTitleFailedToast: 'Could not generate a title right now',
+  aiTitleNoContentToast: 'No completed messages to summarize yet',
   sessionItemMenuExportOption: 'Export',
   sessionItemMenuPinOption: 'Pin',
   sessionItemMenuUnpinOption: 'Unpin',
@@ -594,7 +599,7 @@ export const en = {
   settingsAutoCompactLabel: 'Auto Context Compaction',
   settingsAutoGenerateTitleLabel: 'Auto-generate Chat Title',
   settingsAutoGenerateTitleHint:
-    'Summarizes a concise title after the first reply; non-DeepSeek Account providers send a small extra request',
+    'Automatically summarizes a concise title after the first reply (on by default; non-DeepSeek Account providers send a small extra request)',
   settingsIncludeTimeContextLabel: 'Include Date & Context',
   settingsIncludeTimeContextHint:
     'Send current date, weekday, and location to the model (turn off for fictional timelines)',

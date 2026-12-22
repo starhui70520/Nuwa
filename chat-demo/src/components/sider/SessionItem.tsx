@@ -21,6 +21,7 @@ import {
   IconEllipsisOutline16,
   IconMultiSelectOutline16,
   IconPinOutline16,
+  IconSparkleOutline18,
   IconTrashOutline16,
 } from '../base/icons.js'
 import {
@@ -30,6 +31,7 @@ import {
 } from '../../services/chat/backup.js'
 import {
   branchSession,
+  regenerateSessionTitle,
   renameSession,
   selectSession,
   togglePinSession,
@@ -67,6 +69,7 @@ export const SessionItem = memo(function SessionItem({
   const [exportMode, setExportMode] = useState<ExportDestination | null>(null)
   const exportingRef = useRef(false)
   const branchingRef = useRef(false)
+  const retitlingRef = useRef(false)
   const longPressTimerRef = useRef<number | null>(null)
   const longPressTriggeredRef = useRef(false)
   const touchStartRef = useRef<{ x: number; y: number } | null>(null)
@@ -88,6 +91,30 @@ export const SessionItem = memo(function SessionItem({
         showToast({ key: 'sessionBranchFailedToast', type: 'error' })
       } finally {
         branchingRef.current = false
+      }
+    })()
+  }
+
+  const handleAutoTitle = () => {
+    if (retitlingRef.current) {
+      return
+    }
+    retitlingRef.current = true
+    showToast({ key: 'aiGeneratingTitleToast' })
+    void (async () => {
+      try {
+        const result = await regenerateSessionTitle(session.id)
+        if (result === 'no_content') {
+          showToast({ key: 'aiTitleNoContentToast' })
+        } else if (result === 'failed') {
+          showToast({ key: 'aiTitleFailedToast', type: 'error' })
+        } else {
+          showToast({ key: 'aiTitleUpdatedToast', params: { title: result.title } })
+        }
+      } catch {
+        showToast({ key: 'aiTitleFailedToast', type: 'error' })
+      } finally {
+        retitlingRef.current = false
       }
     })()
   }
@@ -281,6 +308,12 @@ export const SessionItem = memo(function SessionItem({
                 label: t('sessionItemMenuRenameOption'),
                 icon: <IconEditOutline16 />,
                 onSelect: () => setEditing(true),
+              },
+              {
+                key: 'autoTitle',
+                label: t('sessionItemMenuAutoTitleOption'),
+                icon: <IconSparkleOutline18 />,
+                onSelect: handleAutoTitle,
               },
               {
                 key: 'export',

@@ -30,15 +30,16 @@ import java.io.ByteArrayOutputStream
 class ChatTitleAndMarkdownExportTest {
 
     @Test
-    fun effectiveAutoGenerateTitleDefaultsToTrueOnlyForZeroCostDeepSeekAccount() {
+    fun effectiveAutoGenerateTitleDefaultsToTrueAcrossAllChannelsAndRespectsExplicitOff() {
         assertTrue(ChatTitleGenerator.effectiveAutoGenerateTitle(null, isUsingDeepSeekAccount = true))
-        assertFalse(ChatTitleGenerator.effectiveAutoGenerateTitle(null, isUsingDeepSeekAccount = false))
+        assertTrue(ChatTitleGenerator.effectiveAutoGenerateTitle(null, isUsingDeepSeekAccount = false))
         assertTrue(ChatTitleGenerator.effectiveAutoGenerateTitle(true, isUsingDeepSeekAccount = false))
         assertFalse(ChatTitleGenerator.effectiveAutoGenerateTitle(false, isUsingDeepSeekAccount = true))
+        assertFalse(ChatTitleGenerator.effectiveAutoGenerateTitle(false, isUsingDeepSeekAccount = false))
     }
 
     @Test
-    fun sanitizeTitleStripsThinkingQuotesMarkdownAndTrailingPunctuation() {
+    fun sanitizeTitleStripsClosedAndUnclosedThinkingQuotesMarkdownAndPlaceholders() {
         assertEquals(
             "古风长文润色指南",
             ChatTitleGenerator.sanitize("<think>先分析一下主题</think>\n标题：《古风长文润色指南》！\n第二行说明"),
@@ -51,9 +52,22 @@ class ChatTitleAndMarkdownExportTest {
             "周报总结",
             ChatTitleGenerator.sanitize("**「周报总结」**："),
         )
+        assertEquals(
+            "月球上的园丁",
+            ChatTitleGenerator.sanitize("小说标题：《月球上的园丁》"),
+        )
         assertNull(ChatTitleGenerator.sanitize("<think>只有思考没有正文</think>   "))
+        assertNull(ChatTitleGenerator.sanitize("<think>思考被截断未闭合"))
+        assertNull(ChatTitleGenerator.sanitize("新对话"))
+        assertNull(ChatTitleGenerator.sanitize("Untitled Chat"))
         val clamped = ChatTitleGenerator.sanitize("这是一个非常非常长超过三十二个字符上限的自动生成测试对话标题示例文本")!!
         assertEquals(32, clamped.length)
+
+        val userMsg = ChatMessage(role = "user", content = "请写一篇短篇小说：一位机器人在月球上发现了一朵花。")
+        val prov = ChatTitleGenerator.provisionalTitle(ChatTitleGenerator.questionSummary(userMsg))
+        assertTrue(ChatTitleGenerator.isProvisionalTitle(prov, userMsg))
+        assertTrue(ChatTitleGenerator.isProvisionalTitle("", userMsg))
+        assertFalse(ChatTitleGenerator.isProvisionalTitle("月球上的园丁", userMsg))
     }
 
     @Test

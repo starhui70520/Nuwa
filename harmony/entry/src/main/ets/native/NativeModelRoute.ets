@@ -101,31 +101,32 @@ export function nativeLocationReminderEnabled(settings: NativeSettings): boolean
 
 /**
  * 判断当前设置下是否开启首轮自动生成对话标题：
- * - `'on'` / `'off'` 遵循用户显式选择；
- * - 未显式设置（`'auto'` 或缺省）时，仅对零额外费用的 DeepSeek 官方账号默认开启，其余需要额外发起一次请求的渠道默认关闭，防止产生计划外计费。
+ * - `'off'` 严格关闭；
+ * - 未显式关闭（`'auto'` / `'on'` / 缺省）时，全渠道默认开启（含 RankAI 官方渠道、DeepSeek 账号与自定义 API Key）。
  */
 export function nativeAutoGenerateTitleEnabled(settings?: NativeSettings): boolean {
   if (!settings) return false;
-  if (settings.autoGenerateTitleMode === 'on') return true;
   if (settings.autoGenerateTitleMode === 'off') return false;
-  return settings.authMode === 'deepseek-account';
+  return true;
 }
 
 export const NATIVE_CHAT_TITLE_SYSTEM_PROMPT: string =
-  'Generate a concise chat title (4-14 Chinese characters or 2-6 English words) matching the conversation language. Output ONLY the plain title text without quotes, markdown, or trailing punctuation.';
+  'You summarize a chat conversation into a single concise, descriptive title in the same language as the user\'s message (4 to 14 Chinese characters or 2 to 6 English words). For creative writing, stories, novels, or articles, prefer the work\'s own title or core literary theme instead of repeating the user\'s instruction phrasing. Output ONLY the plain title text without quotes, book-title marks, markdown, prefixes, or trailing punctuation.';
 
-/** 构造首轮异步生成对话标题的轻量用户提示词（截断问题前 400 字与回复前 600 字以控本）。 */
+/** 构造首轮异步生成对话标题的轻量用户提示词（截断问题前 500 字与回复前 1000 字以兼顾小说/长文首段与控本）。 */
 export function buildNativeChatTitleUserPrompt(question: string, answer: string): string {
-  const q = question.trim().slice(0, 400);
-  const a = answer.trim().slice(0, 600);
-  return `User:\n${q}\n\nAssistant:\n${a}\n\nTitle:`;
+  const q = question.trim().slice(0, 500);
+  const a = answer.trim().slice(0, 1000);
+  return `User:\n${q}\n\nAssistant:\n${a}\n\nConcise title:`;
 }
 
-/** 清理模型返回的对话标题文本：剥离思考标签、Markdown 标题符、包裹引号、常见前缀及尾部标点，并限制最长 32 字符。 */
+const NATIVE_TITLE_PLACEHOLDERS: string[] = ['新对话', '未命名对话', 'new chat', 'untitled', 'untitled chat'];
+
+/** 清理模型返回的对话标题文本：剥离闭合/未闭合思考标签、Markdown 标题符、包裹引号、常见前缀及尾部标点，拒收通用占位标题，并限制最长 32 字符。 */
 export function sanitizeNativeGeneratedTitle(raw: string): string {
   let cleaned = raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
-    .replace(/<think>[\s\S]*$/gi, ' ')
+    .replace(/<(?:think|reasoning|thought)>[\s\S]*?<\/(?:think|reasoning|thought)>/gi, ' ')
+    .replace(/<(?:think|reasoning|thought)>[\s\S]*$/gi, ' ')
     .trim();
   const lines = cleaned.split(/\r?\n/);
   cleaned = '';
@@ -138,12 +139,14 @@ export function sanitizeNativeGeneratedTitle(raw: string): string {
   }
   cleaned = cleaned
     .replace(/^#+\s*/, '')
-    .replace(/^(?:标题|对话标题|title)\s*[:：]\s*/i, '')
+    .replace(/^[-*•·]\s+/, '')
+    .replace(/^(?:标题|对话标题|会话标题|题目|小说标题|主题|title|chat title|summary)\s*[:：\-—]\s*/i, '')
     .replace(/^["'“”‘’「」『』《》【】`*\s]+/, '')
     .replace(/["'“”‘’「」『』《》【】`*。！？.!?：:；;，,\s]+$/, '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return '';
+  if (NATIVE_TITLE_PLACEHOLDERS.includes(cleaned.toLowerCase())) return '';
   const chars = Array.from(cleaned);
   return chars.length > 32 ? chars.slice(0, 32).join('').trim() : cleaned;
 }

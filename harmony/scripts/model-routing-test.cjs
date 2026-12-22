@@ -522,21 +522,25 @@ test('SYS-01 late, cancelled, rejected and incomplete vision replies cannot fill
 
 test('NW-B8DTRZ auto-title default policy, sanitization, and non-DeepSeek async generation', async () => {
   const { api } = sandbox()
-  // Billing-safe defaults when unset / 'auto'
+  // Default ON across all channels when unset / 'auto', strictly off when explicitly disabled
   assert.equal(api.nativeAutoGenerateTitleEnabled({ ...account, autoGenerateTitleMode: 'auto' }), true)
-  assert.equal(api.nativeAutoGenerateTitleEnabled({ ...remote, autoGenerateTitleMode: 'auto' }), false)
-  assert.equal(api.nativeAutoGenerateTitleEnabled({ ...managed, autoGenerateTitleMode: 'auto' }), false)
+  assert.equal(api.nativeAutoGenerateTitleEnabled({ ...remote, autoGenerateTitleMode: 'auto' }), true)
+  assert.equal(api.nativeAutoGenerateTitleEnabled({ ...managed, autoGenerateTitleMode: 'auto' }), true)
   assert.equal(api.nativeAutoGenerateTitleEnabled({ ...remote, autoGenerateTitleMode: 'on' }), true)
   assert.equal(api.nativeAutoGenerateTitleEnabled({ ...account, autoGenerateTitleMode: 'off' }), false)
+  assert.equal(api.nativeAutoGenerateTitleEnabled({ ...managed, autoGenerateTitleMode: 'off' }), false)
 
-  // Sanitization strips <think>, prefixes, markdown headings, quotes, trailing punctuation, clamps to 32 chars
+  // Sanitization strips <think> (closed & unclosed), prefixes, markdown headings, quotes, trailing punctuation, placeholders, clamps to 32 chars
   assert.equal(
     api.sanitizeNativeGeneratedTitle('<think>先思考</think>\n### 标题：《Markdown 导出方案》。'),
     'Markdown 导出方案'
   )
+  assert.equal(api.sanitizeNativeGeneratedTitle('小说标题：《月球上的园丁》'), '月球上的园丁')
+  assert.equal(api.sanitizeNativeGeneratedTitle('<think>被截断未闭合思考'), '')
+  assert.equal(api.sanitizeNativeGeneratedTitle('新对话'), '')
   assert.equal(api.sanitizeNativeGeneratedTitle('  "Hello World!"  '), 'Hello World')
   assert.equal(Array.from(api.sanitizeNativeGeneratedTitle('一'.repeat(45))).length, 32)
-  assert.ok(api.buildNativeChatTitleUserPrompt('a'.repeat(500), 'b'.repeat(700)).includes('Title:'))
+  assert.ok(api.buildNativeChatTitleUserPrompt('a'.repeat(600), 'b'.repeat(1200)).includes('Concise title:'))
 
   // Async background title generation applies title on OpenAI when enabled, respects rename & binding switch
   const sentConfigs = []

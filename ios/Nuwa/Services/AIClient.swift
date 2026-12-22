@@ -2912,34 +2912,69 @@ enum AIClient {
 
 /// 新对话首轮完成后的轻量级对话标题总结与清洗服务（与 Android `ChatTitleGenerator` 1:1 对齐）。
 enum ChatTitleGenerator {
-    private static let maxQuestionChars = 400
-    private static let maxAnswerChars = 600
-    private static let maxCollectedChars = 512
+    private static let maxQuestionChars = 500
+    private static let maxAnswerChars = 1000
+    private static let maxCollectedChars = 2048
     private static let maxTitleChars = 32
+    private static let provisionalTitleChars = 24
+    private static let placeholderTitles: Set<String> = ["新对话", "未命名对话", "new chat", "untitled", "untitled chat"]
 
     static let systemPrompt =
-        "You summarize a chat conversation into a single concise title. " +
-        "Reply with ONLY the title in the same language as the user's message " +
-        "(at most 16 Chinese characters or 8 English words). " +
-        "No quotes, no markdown, no prefixes, no trailing punctuation, no explanation."
+        "You summarize a chat conversation into a single concise, descriptive title in the same language as the user's message " +
+        "(4 to 14 Chinese characters or 2 to 6 English words). " +
+        "For creative writing, stories, novels, or articles, prefer the work's own title or core literary theme instead of repeating the user's instruction phrasing. " +
+        "Reply with ONLY the plain title text — no quotes, no book-title marks, no markdown, no prefixes, no trailing punctuation, no explanation."
 
-    /// 未显式设置开关时仅对零额外调用开销的 DeepSeek 账号默认开启；其余自带 Key / RankAI 渠道默认关闭。
+    /// 未显式关闭时对所有渠道默认开启自动生成对话标题；显式关闭时严格尊重用户设置。
     static func effectiveAutoGenerateTitle(preference: Bool?, isUsingDeepSeekAccount: Bool) -> Bool {
-        preference ?? isUsingDeepSeekAccount
+        preference ?? true
+    }
+
+    static func questionSummary(_ message: ChatMessage) -> String {
+        let text = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { return text }
+        return message.files
+            .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+    }
+
+    static func provisionalTitle(_ questionText: String, fallback: String = "新对话") -> String {
+        let collapsed = questionText
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return fallback }
+        return String(collapsed.prefix(provisionalTitleChars))
+    }
+
+    static func isProvisionalTitle(_ currentTitle: String, firstUserMessage: ChatMessage?, fallback: String = "新对话") -> Bool {
+        let trimmed = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == fallback { return true }
+        guard let first = firstUserMessage else { return false }
+        let summary = questionSummary(first)
+        guard !summary.isEmpty else { return false }
+        let legacyTrimmed = first.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let legacyProvisional = legacyTrimmed.isEmpty ? fallback : String(legacyTrimmed.prefix(provisionalTitleChars))
+        return trimmed == provisionalTitle(summary, fallback: fallback) || trimmed == legacyProvisional
     }
 
     static func buildUserPrompt(question: String, answer: String, locale: AppLocale) -> String {
         let q = String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxQuestionChars))
         let a = String(answer.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxAnswerChars))
         if locale == .enUS {
-            return "User: \(q)\n\nAssistant: \(a)\n\nTitle:"
+            return "User: \(q)\n\nAssistant: \(a)\n\nConcise title:"
         }
-        return "用户：\(q)\n\n助手：\(a)\n\n请总结一个简短标题："
+        return "用户：\(q)\n\n助手：\(a)\n\n请提炼一个简洁准确的概括标题："
     }
 
     static func sanitize(_ raw: String) -> String? {
-        let withoutThink = raw.replacingOccurrences(
-            of: #"(?is)<think>[\s\S]*?</think>"#,
+        let withoutClosedThink = raw.replacingOccurrences(
+            of: #"(?is)<(?:think|reasoning|thought)>[\s\S]*?</(?:think|reasoning|thought)>"#,
+            with: " ",
+            options: .regularExpression
+        )
+        let withoutThink = withoutClosedThink.replacingOccurrences(
+            of: #"(?is)<(?:think|reasoning|thought)>[\s\S]*$"#,
             with: " ",
             options: .regularExpression
         )
@@ -2952,7 +2987,7 @@ enum ChatTitleGenerator {
         var cleaned = firstLine
             .replacingOccurrences(of: #"^#+\s*"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"^[-*•·]\s+"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)^(?:标题|对话标题|题目|Title|Chat Title)\s*[:：\-—]\s*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)^(?:标题|对话标题|会话标题|题目|小说标题|主题|Title|Chat Title|Summary)\s*[:：\-—]\s*"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -2981,7 +3016,7 @@ enum ChatTitleGenerator {
             cleaned.unicodeScalars.removeLast()
         }
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
+        guard !cleaned.isEmpty, !placeholderTitles.contains(cleaned.lowercased()) else { return nil }
         let clamped = String(cleaned.prefix(maxTitleChars)).trimmingCharacters(in: .whitespacesAndNewlines)
         return clamped.isEmpty ? nil : clamped
     }
@@ -3022,31 +3057,39 @@ enum ChatTitleGenerator {
             openAISearchMode: .none,
             openAIIncludeThinking: false
         )
-        return await withTaskGroup(of: String?.self) { group in
-            group.addTask {
-                do {
-                    var out = ""
-                    for try await event in AIClient.streamChat(params) {
-                        if case .textDelta(_, let delta) = event {
-                            let remain = maxCollectedChars - out.count
-                            if remain > 0 {
-                                out.append(String(delta.prefix(remain)))
+        for attempt in 0...1 {
+            if Task.isCancelled { return nil }
+            let result = await withTaskGroup(of: String?.self) { group in
+                group.addTask {
+                    do {
+                        var out = ""
+                        for try await event in AIClient.streamChat(params) {
+                            if case .textDelta(_, let delta) = event {
+                                let remain = maxCollectedChars - out.count
+                                if remain > 0 {
+                                    out.append(String(delta.prefix(remain)))
+                                }
+                                if out.count >= maxCollectedChars { break }
                             }
-                            if out.count >= maxCollectedChars { break }
                         }
+                        return sanitize(out)
+                    } catch {
+                        return nil
                     }
-                    return sanitize(out)
-                } catch {
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 25_000_000_000)
                     return nil
                 }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 25_000_000_000)
-                return nil
+            if let result, !result.isEmpty { return result }
+            if attempt == 0 {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
             }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
         }
+        return nil
     }
 }

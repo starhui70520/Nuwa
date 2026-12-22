@@ -872,7 +872,7 @@ export const setPlatformCompactionScope = (scope: string | null) => {
 
 /** 计算当前渠道下是否启用首轮自动生成对话标题：未显式设置时仅对零额外请求开销的 DeepSeek 官方账号默认开启。 */
 export const effectiveAutoGenerateTitle = (state: Settings = useSettings.getState()): boolean =>
-  state.autoGenerateTitle ?? state.authMode === 'deepseek-account'
+  state.autoGenerateTitle ?? true
 
 /** 更新并持久化首轮自动生成对话标题开关。 */
 export const setAutoGenerateTitle = (autoGenerateTitle: boolean) => {

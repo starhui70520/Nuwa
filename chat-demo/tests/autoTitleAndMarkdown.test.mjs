@@ -25,40 +25,46 @@ const { effectiveAutoGenerateTitle, setAutoGenerateTitle, useSettings } = await 
 const { buildAutoTitlePrompt, sanitizeGeneratedTitle } = await import('../src/services/chat/autoTitle.ts')
 const { formatSessionAsMarkdown, formatSessionsAsMarkdown } = await import('../src/services/chat/backup.ts')
 
-test('NW-B8DTRZ Web auto-generate title defaults on ONLY for DeepSeek Account and honors explicit choice', () => {
+test('NW-B8DTRZ Web auto-generate title defaults on across all channels and honors explicit off', () => {
   localStorage.clear()
   useSettings.setState({ authMode: 'deepseek-account', autoGenerateTitle: null })
   assert.equal(effectiveAutoGenerateTitle(), true)
 
   useSettings.setState({ authMode: 'api-key', autoGenerateTitle: null })
-  assert.equal(effectiveAutoGenerateTitle(), false)
+  assert.equal(effectiveAutoGenerateTitle(), true)
 
   useSettings.setState({ authMode: 'rankai-free', autoGenerateTitle: null })
+  assert.equal(effectiveAutoGenerateTitle(), true)
+
+  setAutoGenerateTitle(false)
+  assert.equal(effectiveAutoGenerateTitle(), false)
+  assert.equal(localStorage.getItem('chat-demo:auto-generate-title'), 'false')
+
+  useSettings.setState({ authMode: 'deepseek-account' })
   assert.equal(effectiveAutoGenerateTitle(), false)
 
   setAutoGenerateTitle(true)
   assert.equal(effectiveAutoGenerateTitle(), true)
   assert.equal(localStorage.getItem('chat-demo:auto-generate-title'), 'true')
-
-  useSettings.setState({ authMode: 'deepseek-account' })
-  setAutoGenerateTitle(false)
-  assert.equal(effectiveAutoGenerateTitle(), false)
-  assert.equal(localStorage.getItem('chat-demo:auto-generate-title'), 'false')
 })
 
-test('NW-B8DTRZ Web title sanitization strips think tags, prefixes, quotes/brackets, punctuation and clamps length', () => {
+test('NW-B8DTRZ Web title sanitization strips think tags, prefixes, quotes/brackets, placeholders, punctuation and clamps length', () => {
   assert.equal(
     sanitizeGeneratedTitle('<think>先思考</think>\n### 标题：《Markdown 导出方案》。'),
     'Markdown 导出方案'
   )
+  assert.equal(sanitizeGeneratedTitle('小说标题：《月球上的园丁》'), '月球上的园丁')
   assert.equal(sanitizeGeneratedTitle('  "Hello World!"  '), 'Hello World')
   assert.equal(Array.from(sanitizeGeneratedTitle('一'.repeat(45))).length, 32)
   assert.equal(sanitizeGeneratedTitle('<think>only thinking</think>'), '')
+  assert.equal(sanitizeGeneratedTitle('<think>unclosed thinking'), '')
+  assert.equal(sanitizeGeneratedTitle('新对话'), '')
 
-  const prompt = buildAutoTitlePrompt('q'.repeat(500), 'a'.repeat(700))
+  const prompt = buildAutoTitlePrompt('q'.repeat(600), 'a'.repeat(1200))
   assert.ok(prompt.includes('User:\n'))
   assert.ok(prompt.includes('Assistant:\n'))
-  assert.ok(prompt.length < 1100)
+  assert.ok(prompt.includes('Concise title:'))
+  assert.ok(prompt.length < 1600)
 })
 
 test('NW-SWLCNR Web formatSessionAsMarkdown & formatSessionsAsMarkdown preserve rounds, attachments, and thinking', () => {

@@ -23,6 +23,7 @@ struct SessionDrawerView: View {
     let onBranchSession: (UUID) -> Void
     let onSetSessionsPinned: (Set<UUID>, Bool) -> Void
     let onRenameSession: (UUID, String) -> Void
+    var onRegenerateTitle: (UUID) -> Void = { _ in }
     let onExportSession: (UUID) -> Void
     var onExportSessions: ((Set<UUID>) -> Void)? = nil
     let onShareSession: (UUID) -> Void
@@ -1099,6 +1100,12 @@ struct SessionDrawerView: View {
             renamingSession = session
         } label: {
             Label(L10n.t("rename", locale: loc), systemImage: "pencil")
+        }
+        Button {
+            dismissSearchFocus()
+            onRegenerateTitle(session.id)
+        } label: {
+            Label(L10n.t("aiGenerateTitle", locale: loc), systemImage: "sparkles")
         }
         Button {
             dismissSearchFocus()
