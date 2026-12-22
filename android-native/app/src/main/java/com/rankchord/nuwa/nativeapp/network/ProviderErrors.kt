@@ -25,11 +25,28 @@ private val imageFailure = Regex(
     RegexOption.IGNORE_CASE,
 )
 
+private val unsupportedFileCodes = setOf(
+    "unsupported_file_type",
+    "invalid_file_type",
+    "unsupported_media_type",
+    "empty_file",
+)
+private val unsupportedFilePattern = Regex(
+    """unsupported_file_type|unsupported file format|you have uploaded an (?:unsupported|invalid) file|failed to recognize the file|password-protected|empty_file|uploaded file is empty""",
+    RegexOption.IGNORE_CASE,
+)
+private val openAIFilesEndpointUnsupportedPattern = Regex(
+    """(?:files?\s+endpoint|/v\d+/files|file\s+upload|multipart).*(?:not\s+supported|unsupported|not\s+implemented|not\s+found|disabled)|unsupported\s+(?:endpoint|path|route).*/files""",
+    RegexOption.IGNORE_CASE,
+)
+
 /**
- * 解析 HTTP 状态码与上游错误 JSON，识别 32K 限制、图片超数、特定位置坏图、失效 `file_id` 及 OpenAI 工具/思考/文件块不支持等可协商类型，并映射为安全的中文提示。
+ * 解析 HTTP 状态码与上游错误 JSON，识别 32K 限制、图片超数、特定位置坏图、失效 `file_id`、单文件格式拒收及 OpenAI 工具/思考/文件块不支持等可协商类型，并映射为安全的中文提示。
  */
 internal fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtocol): AiStreamException {
-    val rawMsg = if (rawBody.length > ERROR_BYTES) "" else extractRawErrorMessage(rawBody)
+    val safeRaw = if (rawBody.length > ERROR_BYTES) "" else rawBody
+    val rawMsg = extractRawErrorMessage(safeRaw)
+    val rawCode = extractRawErrorCode(safeRaw).lowercase()
     val inputRejected = InputRejections.isParameterError(status)
     if (inputRejected && Regex("""user input too long.*exceeds max 32768 tokens""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg)) {
         return AiStreamException("当前输入超出 32K 上下文限制", status, AiFailureKind.Input32kLimit)
@@ -40,13 +57,20 @@ internal fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtoc
     }
     if (inputRejected && imageFailure.containsMatchIn(rawMsg)) {
         val point = imagePosition.findAll(rawMsg).singleOrNull()
-            ?.takeUnless { imagePosition.findAll(rawBody).drop(1).any() }
+            ?.takeUnless { imagePosition.findAll(safeRaw).drop(1).any() }
         val mi = point?.groupValues?.get(1)?.toIntOrNull()
         val bi = point?.groupValues?.get(2)?.toIntOrNull()
         if (mi != null && bi != null) {
             return AiStreamException("当前渠道无法识别其中一张图片", status, AiFailureKind.UnsupportedImage(mi, bi))
         }
         return AiStreamException("渠道未明确指出异常图片，请检查本轮附件", status)
+    }
+    if (status == 415 || (inputRejected && (rawCode in unsupportedFileCodes || unsupportedFilePattern.containsMatchIn(rawMsg)))) {
+        return AiStreamException(
+            "当前渠道不支持该文件格式或无法解析，请确认文件编码与类型后重试",
+            status,
+            AiFailureKind.UnsupportedFileType,
+        )
     }
     if (inputRejected) {
         if (Regex("""file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id""", RegexOption.IGNORE_CASE)
@@ -66,13 +90,16 @@ internal fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtoc
             if (Regex("""type.*file.*not supported|invalid.*file_id|file_id.*required""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg)) {
                 return AiStreamException("当前渠道不支持附件引用", status, AiFailureKind.OpenAIFileBlockRejected)
             }
+            if (openAIFilesEndpointUnsupportedPattern.containsMatchIn(rawMsg)) {
+                return AiStreamException("当前渠道不支持远程文件上传接口", status, AiFailureKind.OpenAIFilesEndpointUnsupported)
+            }
         }
     }
 
     val friendly = when {
         status == 401 -> "API Key 无效或已过期，请检查后重试"
         status == 402 -> "账户余额不足，请充值后重试"
-        status == 413 -> "文件体积超过服务端限制（HTTP 413），请压缩或精简后重试"
+        status == 413 || rawCode == "file_too_large" -> "文件体积超过服务端限制（HTTP $status），请压缩或精简后重试"
         status == 429 -> "请求过于频繁（HTTP 429），请稍后再试"
         status >= 500 -> "服务器繁忙（HTTP $status），请稍后再试"
         Regex("""User file count limit exceeded.*?limit (\d+)""", RegexOption.IGNORE_CASE).containsMatchIn(rawMsg) -> {
@@ -106,4 +133,16 @@ private fun extractRawErrorMessage(raw: String): String {
             ?: obj.optNullable("error")?.takeIf { it.isNotBlank() }
             ?: trimmed
     }.getOrDefault(if (trimmed.startsWith("{") || trimmed.startsWith("[")) "" else trimmed)
+}
+
+private fun extractRawErrorCode(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || !trimmed.startsWith("{")) return ""
+    return runCatching {
+        val obj = JSONObject(trimmed)
+        val errObj = obj.optJSONObject("error")
+        errObj?.optNullable("code")?.takeIf { it.isNotBlank() }
+            ?: obj.optNullable("code")?.takeIf { it.isNotBlank() }
+            ?: ""
+    }.getOrDefault("")
 }

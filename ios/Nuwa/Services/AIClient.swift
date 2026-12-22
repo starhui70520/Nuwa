@@ -419,7 +419,7 @@ enum AIClient {
     private static let unsupportedThinking = CapabilityCache<Bool>()
     static let maxInlineTextFileBytes = 200 * 1024
 
-    private static let inlineTextExtensions: Set<String> = [
+    static let inlineTextExtensions: Set<String> = [
         "txt", "md", "markdown", "mkd", "csv", "tsv", "json", "json5", "jsonl", "yaml", "yml",
         "toml", "ini", "cfg", "conf", "env", "log", "xml", "html", "htm", "css", "scss", "less",
         "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "py", "pyi", "java", "kt", "kts",
@@ -583,23 +583,9 @@ enum AIClient {
         return !ext.isEmpty && inlineTextExtensions.contains(ext)
     }
 
-    /// 统一解码本地可内联纯文本（支持 UTF-8 与带 BOM 的 UTF-16LE/BE，拒绝含 NUL 字节或无法解码的二进制内容）。
+    /// 统一解码本地可内联纯文本（支持 UTF-8、UTF-16/UTF-32 BOM、无 BOM 中英文 UTF-16LE/BE 与 GB18030，严格拦截二进制魔数与控制字符）。
     static func decodeInlineText(_ data: Data) -> String? {
-        guard !data.isEmpty else { return nil }
-        let hasUTF16BOM = data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF))
-        let decoded: String
-        if hasUTF16BOM {
-            guard let text = String(data: data, encoding: .utf16),
-                  !text.unicodeScalars.contains("\0")
-            else { return nil }
-            decoded = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
-        } else {
-            guard !data.contains(0),
-                  let text = String(data: data, encoding: .utf8)
-            else { return nil }
-            decoded = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
-        }
-        return decoded.isEmpty ? nil : decoded
+        AttachmentStore.decodePlainTextStrict(data, allowLegacy: true)
     }
 
     /// 判断附件是否满足内联纯文本规则且本地原件（若已落盘）确实可无损解码，确保上传跳过判定与实际内联读取口径一致。
@@ -624,7 +610,19 @@ enum AIClient {
         return "<attached_file name=\"\(safeName)\">\n\(text)\n</attached_file>"
     }
 
+    /// 判断 HTTP 400/415/422 响应是否属于单文件格式不受支持或内容为空拒收（绝不应触发全局 `/files` 端点不支持缓存）。
+    static func isUnsupportedFileTypeError(_ error: Error) -> Bool {
+        guard case AIClientError.httpError(let status, let msg) = error else { return false }
+        if status == 415 { return true }
+        guard status == 400 || status == 422 else { return false }
+        return msg.range(
+            of: #"unsupported_file_type|unsupported file format|you have uploaded an (?:unsupported|invalid) file|failed to recognize the file|password-protected|empty_file|uploaded file is empty|invalid_file_type|unsupported_media_type"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
     static func isOpenAIFilesEndpointUnsupportedError(_ error: Error) -> Bool {
+        if isUnsupportedFileTypeError(error) { return false }
         if case AIClientError.decodingError = error { return true }
         if case AIClientError.openAIFilesUnsupported = error { return true }
         guard case AIClientError.httpError(let status, let msg) = error else { return false }
@@ -691,6 +689,7 @@ enum AIClient {
     }
 
     /// 将本地文件或内存数据按 256KB 分块流式拼装为临时磁盘 Multipart 文件并上传至 `/files` 端点（180s 超时覆盖大文档服务端版面解析耗时），返回分配的 `file_id`。
+    /// 若服务端对纯文本文件返回 HTTP 400/415/422 `unsupported_file_type`，则在不改写本地原件的前提下做一次性严格 UTF-8 归一化重试。
     static func uploadFile(
         fileURL: URL?,
         fallbackData: Data? = nil,
@@ -701,6 +700,57 @@ enum AIClient {
         useAccount: Bool,
         baseUrl: String,
         apiProtocol: ApiProtocol = .anthropic
+    ) async throws -> String {
+        let isImage = mimeType.lowercased().hasPrefix("image/") || AttachmentStore.isImageName(fileName)
+        do {
+            return try await performUploadFileAttempt(
+                fileURL: fileURL,
+                fallbackData: fallbackData,
+                fileName: fileName,
+                mimeType: mimeType,
+                purpose: purpose,
+                secret: secret,
+                useAccount: useAccount,
+                baseUrl: baseUrl,
+                apiProtocol: apiProtocol,
+                isImage: isImage
+            )
+        } catch {
+            if !isImage, isUnsupportedFileTypeError(error),
+               let normalized = AttachmentStore.normalizePlainTextForUpload(
+                   fileURL: fileURL,
+                   fallbackData: fallbackData,
+                   fileName: fileName,
+                   mimeType: mimeType
+               ) {
+                return try await performUploadFileAttempt(
+                    fileURL: nil,
+                    fallbackData: normalized,
+                    fileName: fileName,
+                    mimeType: "text/plain; charset=utf-8",
+                    purpose: purpose,
+                    secret: secret,
+                    useAccount: useAccount,
+                    baseUrl: baseUrl,
+                    apiProtocol: apiProtocol,
+                    isImage: false
+                )
+            }
+            throw error
+        }
+    }
+
+    private static func performUploadFileAttempt(
+        fileURL: URL?,
+        fallbackData: Data?,
+        fileName: String,
+        mimeType: String,
+        purpose: String?,
+        secret: String,
+        useAccount: Bool,
+        baseUrl: String,
+        apiProtocol: ApiProtocol,
+        isImage: Bool
     ) async throws -> String {
         let isOpenAI = !useAccount && apiProtocol == .openai
         let resolvedURL: URL? = isOpenAI
@@ -715,7 +765,6 @@ enum AIClient {
         defer { try? FileManager.default.removeItem(at: tempMultipartURL) }
 
         let policy = AttachmentPolicy(baseURL: baseUrl, useAccount: useAccount)
-        let isImage = mimeType.lowercased().hasPrefix("image/") || AttachmentStore.isImageName(fileName)
         let effectivePurpose = ProviderRouting.filePurpose(
             purpose, openAI: isOpenAI, officialAnthropic: !useAccount && ProviderRouting.isAnthropic(baseUrl), isImage: isImage
         )
@@ -804,7 +853,7 @@ enum AIClient {
             throw AIClientError.decodingError
         }
         guard (200...299).contains(http.statusCode) else {
-            let msg = extractErrorMessage(from: respData)
+            let msg = extractUploadErrorMessage(from: respData)
             await AppLogStore.shared.record(.error, source: "api.upload", message: "HTTP \(http.statusCode)")
             throw AIClientError.httpError(http.statusCode, msg)
         }
@@ -813,6 +862,17 @@ enum AIClient {
             return id
         }
         throw AIClientError.decodingError
+    }
+
+    private static func extractUploadErrorMessage(from data: Data) -> String {
+        let msg = extractErrorMessage(from: data)
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let err = obj["error"] as? [String: Any],
+           let code = err["code"] as? String, !code.isEmpty,
+           !msg.localizedCaseInsensitiveContains(code) {
+            return msg.isEmpty ? code : "\(msg) (\(code))"
+        }
+        return msg
     }
 
     // MARK: - Multi-Provider Balance Query (1:1 balance.ts)

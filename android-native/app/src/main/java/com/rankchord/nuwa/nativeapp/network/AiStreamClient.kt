@@ -14,6 +14,7 @@ import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.AttachmentPolicy
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.PlainTextUploadNormalizer
 import com.rankchord.nuwa.nativeapp.service.ProjectedContextItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -55,15 +56,22 @@ import kotlin.math.min
 class AiStreamClient internal constructor(
     private val attachmentStore: AttachmentStore?,
     customQuickClient: OkHttpClient?,
+    customUploadClient: OkHttpClient?,
     streamClientFactory: () -> OkHttpClient,
 ) {
     internal constructor(
         attachmentStore: AttachmentStore?,
+        customQuickClient: OkHttpClient?,
         streamClientFactory: () -> OkHttpClient,
-    ) : this(attachmentStore, null, streamClientFactory)
+    ) : this(attachmentStore, customQuickClient, null, streamClientFactory)
+
+    internal constructor(
+        attachmentStore: AttachmentStore?,
+        streamClientFactory: () -> OkHttpClient,
+    ) : this(attachmentStore, null, null, streamClientFactory)
 
     @JvmOverloads
-    constructor(attachmentStore: AttachmentStore? = null) : this(attachmentStore, null, {
+    constructor(attachmentStore: AttachmentStore? = null) : this(attachmentStore, null, null, {
         OkHttpClient.Builder()
             .followRedirects(false)
             .connectionPool(okhttp3.ConnectionPool(5, 45, TimeUnit.SECONDS))
@@ -158,7 +166,7 @@ class AiStreamClient internal constructor(
     }
 
     private val uploadClient by lazy {
-        OkHttpClient.Builder()
+        customUploadClient ?: OkHttpClient.Builder()
             .followRedirects(false)
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(180, TimeUnit.SECONDS)
@@ -300,36 +308,77 @@ class AiStreamClient internal constructor(
             return@withContext "inline:${attachment.id.ifBlank { "local" }}"
         }
         val purpose = AttachmentStore.uploadPurpose(attachment.name, attachment.isImage)
+        val wireMode = ProviderEndpoints.resolveAnthropicMode(baseUrl, useAccount, isRankAi)
         val mediaType = attachment.mimeType.ifBlank { "application/octet-stream" }.toMediaType()
-
-        val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
-        if (isOpenAI) {
-            // MUST append purpose BEFORE file field for OpenAI / RankAI
-            multipart.addFormDataPart("purpose", purpose ?: "user_data")
-            multipart.addFormDataPart("file", attachment.name, file.asRequestBody(mediaType))
-        } else {
-            if (purpose != null &&
-                ProviderEndpoints.resolveAnthropicMode(baseUrl, useAccount, isRankAi) == AnthropicWireMode.DEEPSEEK_EXT
-            ) {
-                multipart.addFormDataPart("purpose", purpose)
-            }
-            multipart.addFormDataPart("file", attachment.name, file.asRequestBody(mediaType))
-        }
-
         val url = if (isOpenAI) {
             resolveOpenAIEndpoint(baseUrl, "files")
         } else {
             resolveAnthropicEndpoint(baseUrl, useAccount, "files", isRankAi)
+        }
+        try {
+            postUploadMultipart(
+                url = url,
+                secret = secret,
+                useAccount = useAccount,
+                isOpenAI = isOpenAI,
+                purpose = purpose,
+                wireMode = wireMode,
+                fileName = attachment.name,
+                body = file.asRequestBody(mediaType),
+                protocol = settings.effectiveProtocol,
+            )
+        } catch (e: AiStreamException) {
+            if (e.kind is AiFailureKind.UnsupportedFileType && !attachment.isImage) {
+                val normalized = PlainTextUploadNormalizer.normalizeToUtf8(file, attachment)
+                if (normalized != null) {
+                    return@withContext postUploadMultipart(
+                        url = url,
+                        secret = secret,
+                        useAccount = useAccount,
+                        isOpenAI = isOpenAI,
+                        purpose = purpose,
+                        wireMode = wireMode,
+                        fileName = attachment.name,
+                        body = normalized.toRequestBody("text/plain; charset=utf-8".toMediaType()),
+                        protocol = settings.effectiveProtocol,
+                    )
+                }
+            }
+            throw e
+        }
+    }
+
+    private suspend fun postUploadMultipart(
+        url: String,
+        secret: String,
+        useAccount: Boolean,
+        isOpenAI: Boolean,
+        purpose: String?,
+        wireMode: AnthropicWireMode,
+        fileName: String,
+        body: okhttp3.RequestBody,
+        protocol: ApiProtocol,
+    ): String {
+        val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
+        if (isOpenAI) {
+            // MUST append purpose BEFORE file field for OpenAI / RankAI
+            multipart.addFormDataPart("purpose", purpose ?: "user_data")
+            multipart.addFormDataPart("file", fileName, body)
+        } else {
+            if (purpose != null && wireMode == AnthropicWireMode.DEEPSEEK_EXT) {
+                multipart.addFormDataPart("purpose", purpose)
+            }
+            multipart.addFormDataPart("file", fileName, body)
         }
         val req = ProviderRequests.fileRequest(url, secret, useAccount, isOpenAI)
             .header("Accept", "application/json")
             .post(multipart.build())
             .build()
 
-        uploadClient.newCall(req).consumeCancellable { res ->
+        return uploadClient.newCall(req).consumeCancellable { res ->
             val raw = res.rejectionBody()
             if (!res.isSuccessful) {
-                throw classifyHttpError(res.code, raw, settings.effectiveProtocol)
+                throw classifyHttpError(res.code, raw, protocol)
             }
             val id = runCatching {
                 val reference = JSONObject(raw).opt("id")

@@ -312,4 +312,40 @@ final class ClientIntegrityTests: XCTestCase {
             "条目二\n条目三"
         )
     }
+
+    /// 验证纯中文无 BOM UTF-16LE（含“一” U+4E00 低字节 0x00）、奇尾 UTF-16 BOM、偶发 NUL UTF-8 上传归一化、二进制魔数拦截与 400 单文件拒收不污染端点能力缓存。
+    func testPlainTextUploadNormalizationAndUnsupportedFileErrorIsolation() {
+        let novel = String(repeating: "第一章 月球上的花，风吹过荒芜的静海。\n", count: 20)
+        let utf16LE = novel.data(using: .utf16LittleEndian)!
+        XCTAssertEqual(AIClient.decodeInlineText(utf16LE), novel)
+
+        let normalized = AttachmentStore.normalizePlainTextBytesForUpload(utf16LE, fileName: "novel.txt", mimeType: "text/plain")
+        XCTAssertEqual(normalized.flatMap { String(data: $0, encoding: .utf8) }, novel)
+
+        var oddBom = Data([0xFF, 0xFE])
+        oddBom.append("第二章 归途\n".data(using: .utf16LittleEndian)!)
+        oddBom.append(0x20)
+        let oddNormalized = AttachmentStore.normalizePlainTextBytesForUpload(oddBom, fileName: "odd.txt", mimeType: "text/plain")
+        XCTAssertEqual(oddNormalized.flatMap { String(data: $0, encoding: .utf8) }, "第二章 归途\n")
+
+        let asciiWithNul = (String(repeating: "hello world nuwa log line\n", count: 6) + "\0tail").data(using: .utf8)!
+        let asciiNormalized = AttachmentStore.normalizePlainTextBytesForUpload(asciiWithNul, fileName: "app.log", mimeType: "text/plain")
+        XCTAssertEqual(
+            asciiNormalized.flatMap { String(data: $0, encoding: .utf8) },
+            String(repeating: "hello world nuwa log line\n", count: 6) + "tail"
+        )
+
+        let fakeZip = Data([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00])
+        XCTAssertNil(AIClient.decodeInlineText(fakeZip))
+        XCTAssertNil(AttachmentStore.normalizePlainTextBytesForUpload(fakeZip, fileName: "fake.txt", mimeType: "text/plain"))
+        XCTAssertNil(AttachmentStore.normalizePlainTextBytesForUpload(utf16LE, fileName: "doc.pdf", mimeType: "application/pdf"))
+
+        let unsupportedErr = AIClientError.httpError(400, "Unsupported file format. (unsupported_file_type)")
+        XCTAssertTrue(AIClient.isUnsupportedFileTypeError(unsupportedErr))
+        XCTAssertFalse(AIClient.isOpenAIFilesEndpointUnsupportedError(unsupportedErr))
+
+        let endpointErr = AIClientError.httpError(404, "Not Found")
+        XCTAssertFalse(AIClient.isUnsupportedFileTypeError(endpointErr))
+        XCTAssertTrue(AIClient.isOpenAIFilesEndpointUnsupportedError(endpointErr))
+    }
 }

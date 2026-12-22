@@ -16,6 +16,7 @@ import {
   getActiveFileProviderScope,
   getActiveOpenAIBaseUrl,
   isOpenAIFilesEndpointUnsupportedError,
+  normalizePlainTextForUpload,
   setOpenAIFileCapability,
 } from './api/openaiFiles.js'
 import type { FilePurpose, FileObject } from './api/types.js'
@@ -410,7 +411,27 @@ const enqueueUpload = (
             ? file
             : new File([file], name, { type: file.type })
         validate(body.size, 'upload')
-        const uploaded = await uploadFile(apiKey, body, getUploadPurpose(body.name, isImage), signal)
+        const purpose = getUploadPurpose(body.name, isImage)
+        let uploaded: FileObject
+        try {
+          uploaded = await uploadFile(apiKey, body, purpose, signal)
+        } catch (firstError) {
+          if (
+            !isImage &&
+            !signal.aborted &&
+            getUploadErrorInfo(firstError)?.code === 'parseFailed'
+          ) {
+            const normalized = await normalizePlainTextForUpload(body, name)
+            if (normalized && !signal.aborted) {
+              validate(normalized.size, 'upload')
+              uploaded = await uploadFile(apiKey, normalized, purpose, signal)
+            } else {
+              throw firstError
+            }
+          } else {
+            throw firstError
+          }
+        }
         validate(body.size, 'upload')
         if (!uploaded.id?.trim()) {
           throw new ApiError('protocol', { key: 'uploadFileStatusFailed' })

@@ -96,7 +96,15 @@ export type UploadErrorCode = 'fileCountLimit' | 'storageLimit' | 'parseFailed'
 export type UploadErrorInfo = { code: UploadErrorCode; limit?: string }
 
 /** 服务端无法解析文件内容：图片损坏或尺寸过大、格式不受支持、加密、文档解析失败 */
+const PARSE_FAILED_CODES = new Set([
+  'unsupported_file_type',
+  'invalid_file_type',
+  'unsupported_media_type',
+  'empty_file',
+])
+
 const PARSE_FAILED_PATTERNS = [
+  /unsupported_file_type|unsupported file format|empty_file|uploaded file is empty|invalid_file_type|unsupported_media_type/i,
   /You have uploaded an (unsupported|invalid) (file|image)/i,
   /The image is too large to process/i,
   /password-protected/i,
@@ -104,13 +112,16 @@ const PARSE_FAILED_PATTERNS = [
 ]
 
 /**
- * 识别 Files API 上传的 400。配额类文案带上限数值，单个 Key 与账号合计（across all sub keys）共用同一提示。
+ * 识别 Files API 上传的单文件 400/415/422 拒收。配额类文案带上限数值，单个 Key 与账号合计（across all sub keys）共用同一提示。
  */
 export const getUploadErrorInfo = (error: unknown): UploadErrorInfo | null => {
-  if (!(error instanceof ApiError) || error.status !== 400) {
+  if (!(error instanceof ApiError) || (error.status !== 400 && error.status !== 415 && error.status !== 422)) {
     return null
   }
-  const { message } = error
+  if (error.status === 415) {
+    return { code: 'parseFailed' }
+  }
+  const { message, errorCode } = error
   const count = /User file count limit exceeded.*?limit (\d+)/i.exec(message)
   if (count) {
     return { code: 'fileCountLimit', limit: count[1] }
@@ -119,7 +130,10 @@ export const getUploadErrorInfo = (error: unknown): UploadErrorInfo | null => {
   if (storage) {
     return { code: 'storageLimit', limit: storage[1] }
   }
-  if (PARSE_FAILED_PATTERNS.some((pattern) => pattern.test(message))) {
+  if (
+    (errorCode && PARSE_FAILED_CODES.has(errorCode.toLowerCase())) ||
+    PARSE_FAILED_PATTERNS.some((pattern) => pattern.test(message))
+  ) {
     return { code: 'parseFailed' }
   }
   return null

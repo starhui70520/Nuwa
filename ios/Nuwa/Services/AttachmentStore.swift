@@ -572,22 +572,144 @@ enum AttachmentStore {
     /// 旧编码整文件有界解码上限：16 MiB 文本足以覆盖规则文档，同时避免无界读入；MIME 仍是普通 UTF-8 有界切片。
     private static let legacyWholeDecodeLimit = 16 * 1024 * 1024
 
-    /// 识别 UTF-16 字节序：BOM 优先；无 BOM 时根据 ASCII 文本每隔一字节为零的密度判定小端/大端（纯随机二进制不会通过后续控制符校验）。
-    private static func utf16EncodingHint(_ data: Data) -> String.Encoding? {
-        guard data.count >= 2 else { return nil }
-        let prefix = [UInt8](data.prefix(2))
-        if prefix[0] == 0xFF && prefix[1] == 0xFE { return .utf16 }
-        if prefix[0] == 0xFE && prefix[1] == 0xFF { return .utf16 }
-        let sample = [UInt8](data.prefix(min(data.count, 4_096)))
-        guard sample.count >= 4 else { return nil }
-        var evenZeros = 0
-        var oddZeros = 0
-        for (index, byte) in sample.enumerated() where byte == 0 {
-            if index % 2 == 0 { evenZeros += 1 } else { oddZeros += 1 }
+    private static let nonPlainDocumentExtensions: Set<String> = [
+        "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "odt", "ods", "odp", "rtf", "epub", "pages", "numbers", "key",
+        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "dmg", "iso", "pkg", "exe", "dll", "so", "dylib",
+        "apk", "ipa", "hap", "mp3", "wav", "m4a", "aac", "flac", "ogg", "mp4", "mov", "avi", "mkv", "webm",
+        "sqlite", "db", "psd", "ai", "sketch", "fig",
+    ]
+
+    private static let textApplicationMIMEs: Set<String> = [
+        "application/json", "application/xml", "application/javascript", "application/x-javascript",
+        "application/typescript", "application/csv", "application/yaml", "application/x-yaml",
+        "application/toml", "application/sql", "application/x-sh",
+    ]
+
+    /// 识别常见二进制/容器/媒体魔数，防止伪装成 `.txt` 的压缩包、PDF 或图片进入纯文本解码与上传归一化通道。
+    static func hasBinaryMagic(_ data: Data) -> Bool {
+        let bytes = [UInt8](data.prefix(16))
+        let count = bytes.count
+        if count >= 5 && bytes[0] == 0x25 && bytes[1] == 0x50 && bytes[2] == 0x44 && bytes[3] == 0x46 && bytes[4] == 0x2D { return true } // %PDF-
+        if count >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B &&
+            ((bytes[2] == 0x03 && bytes[3] == 0x04) || (bytes[2] == 0x05 && bytes[3] == 0x06) || (bytes[2] == 0x07 && bytes[3] == 0x08)) { return true } // ZIP
+        if count >= 8 && bytes[0] == 0xD0 && bytes[1] == 0xCF && bytes[2] == 0x11 && bytes[3] == 0xE0 &&
+            bytes[4] == 0xA1 && bytes[5] == 0xB1 && bytes[6] == 0x1A && bytes[7] == 0xE1 { return true } // OLE2
+        if count >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
+            bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A { return true } // PNG
+        if count >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF { return true } // JPEG
+        if count >= 6 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38 &&
+            (bytes[4] == 0x37 || bytes[4] == 0x39) && bytes[5] == 0x61 { return true } // GIF
+        if count >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+            ((bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50) ||
+             (bytes[8] == 0x57 && bytes[9] == 0x41 && bytes[10] == 0x56 && bytes[11] == 0x45) ||
+             (bytes[8] == 0x41 && bytes[9] == 0x56 && bytes[10] == 0x49 && bytes[11] == 0x20)) { return true } // RIFF
+        if count >= 6 && bytes[0] == 0x52 && bytes[1] == 0x61 && bytes[2] == 0x72 && bytes[3] == 0x21 &&
+            bytes[4] == 0x1A && bytes[5] == 0x07 { return true } // RAR
+        if count >= 6 && bytes[0] == 0x37 && bytes[1] == 0x7A && bytes[2] == 0xBC && bytes[3] == 0xAF &&
+            bytes[4] == 0x27 && bytes[5] == 0x1C { return true } // 7z
+        if count >= 3 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 0x08 { return true } // GZIP
+        if count >= 6 && bytes[0] == 0xFD && bytes[1] == 0x37 && bytes[2] == 0x7A && bytes[3] == 0x58 &&
+            bytes[4] == 0x5A && bytes[5] == 0x00 { return true } // XZ
+        if count >= 4 && bytes[0] == 0x28 && bytes[1] == 0xB5 && bytes[2] == 0x2F && bytes[3] == 0xFD { return true } // ZSTD
+        if count >= 4 && bytes[0] == 0x7F && bytes[1] == 0x45 && bytes[2] == 0x4C && bytes[3] == 0x46 { return true } // ELF
+        if count >= 16 && bytes[0] == 0x53 && bytes[1] == 0x51 && bytes[2] == 0x4C && bytes[3] == 0x69 &&
+            bytes[4] == 0x74 && bytes[5] == 0x65 && bytes[15] == 0x00 { return true } // SQLite
+        if count >= 12 && bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 { return true } // MP4/MOV/HEIC ftyp
+        if count >= 14 && bytes[0] == 0x42 && bytes[1] == 0x4D &&
+            bytes[6] == 0 && bytes[7] == 0 && bytes[8] == 0 && bytes[9] == 0 { return true } // BMP
+        if count >= 4 && ((bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A && bytes[3] == 0x00) ||
+            (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00 && bytes[3] == 0x2A)) { return true } // TIFF
+        return false
+    }
+
+    private struct UTF16CandidateScore {
+        let alignedAscii: Int
+        let weightedScore: Int
+    }
+
+    private static func scoreUTF16Sample(_ sample: [UInt8], length: Int, littleEndian: Bool) -> UTF16CandidateScore? {
+        let pairs = length / 2
+        var totalUnits = 0
+        var alignedAscii = 0
+        var cjkCommon = 0
+        var latinCommon = 0
+        var validSurrogates = 0
+        var pua = 0
+        var i = 0
+        while i < pairs {
+            let a = UInt16(sample[2 * i])
+            let b = UInt16(sample[2 * i + 1])
+            let unit: UInt16 = littleEndian ? (a | (b << 8)) : ((a << 8) | b)
+            if unit == 0x0000 || unit == 0xFFFE || unit == 0xFFFF { return nil }
+            if unit >= 0xD800 && unit <= 0xDBFF {
+                if i + 1 >= pairs { break }
+                let na = UInt16(sample[2 * (i + 1)])
+                let nb = UInt16(sample[2 * (i + 1) + 1])
+                let low: UInt16 = littleEndian ? (na | (nb << 8)) : ((na << 8) | nb)
+                guard low >= 0xDC00 && low <= 0xDFFF else { return nil }
+                totalUnits += 1
+                validSurrogates += 1
+                i += 2
+                continue
+            }
+            if unit >= 0xDC00 && unit <= 0xDFFF { return nil }
+            if (unit < 0x20 && unit != 0x09 && unit != 0x0A && unit != 0x0D && unit != 0x0C) || (unit >= 0x7F && unit <= 0x9F) {
+                return nil
+            }
+            totalUnits += 1
+            if unit >= 0xE000 && unit <= 0xF8FF {
+                pua += 1
+            } else if (unit >= 0x20 && unit <= 0x7E) || unit == 0x09 || unit == 0x0A || unit == 0x0D {
+                alignedAscii += 1
+            } else if (unit >= 0x4E00 && unit <= 0x9FFF) || (unit >= 0x3400 && unit <= 0x4DBF) ||
+                (unit >= 0x3000 && unit <= 0x303F) || (unit >= 0xFF01 && unit <= 0xFF60) ||
+                (unit >= 0xFFE0 && unit <= 0xFFEE) || (unit >= 0x2010 && unit <= 0x203B) ||
+                (unit >= 0x3040 && unit <= 0x30FF) || (unit >= 0xAC00 && unit <= 0xD7AF) {
+                cjkCommon += 1
+            } else if unit >= 0x00A0 && unit <= 0x024F {
+                latinCommon += 1
+            }
+            i += 1
         }
-        let dense = max(evenZeros, oddZeros) * 8 >= sample.count
-        guard dense, evenZeros != oddZeros else { return nil }
-        return oddZeros > evenZeros ? .utf16LittleEndian : .utf16BigEndian
+        guard totalUnits >= 2, pua * 50 <= totalUnits else { return nil }
+        let common = alignedAscii + cjkCommon + latinCommon + validSurrogates
+        guard common * 100 >= totalUnits * 85 else { return nil }
+        let weighted = alignedAscii * 3 + cjkCommon * 2 + latinCommon * 2 + validSurrogates * 2
+        return UTF16CandidateScore(alignedAscii: alignedAscii, weightedScore: weighted)
+    }
+
+    /// 面向中英文混合与纯中文文档的无 BOM UTF-16LE / UTF-16BE 探测，兼容低字节为 `0x00` 的常见汉字（如“一” U+4E00）并排除含偶发 NUL 的合法 UTF-8。
+    static func detectUTF16WithoutBOM(_ data: Data) -> String.Encoding? {
+        guard data.count >= 4, !hasBinaryMagic(data) else { return nil }
+        let sampleLen = min(data.count, 4_096) & ~1
+        guard sampleLen >= 4 else { return nil }
+        let sample = [UInt8](data.prefix(sampleLen))
+        var nulCount = 0
+        for byte in sample where byte == 0 { nulCount += 1 }
+        if nulCount > 0 && nulCount * 100 <= sampleLen {
+            let stripped = sample.filter { $0 != 0 }
+            if let utf8 = String(bytes: stripped, encoding: .utf8),
+               utf8.unicodeScalars.allSatisfy({ $0.value >= 0x20 || $0.value == 0x09 || $0.value == 0x0A || $0.value == 0x0D || $0.value == 0x0C }) {
+                return nil
+            }
+        }
+        let le = scoreUTF16Sample(sample, length: sampleLen, littleEndian: true)
+        let be = scoreUTF16Sample(sample, length: sampleLen, littleEndian: false)
+        switch (le, be) {
+        case (nil, nil):
+            return nil
+        case (.some, nil):
+            return .utf16LittleEndian
+        case (nil, .some):
+            return .utf16BigEndian
+        case (.some(let l), .some(let b)):
+            if (l.alignedAscii >= 2 || b.alignedAscii >= 2) && l.alignedAscii != b.alignedAscii {
+                return l.alignedAscii > b.alignedAscii ? .utf16LittleEndian : .utf16BigEndian
+            }
+            if l.weightedScore * 100 >= b.weightedScore * 115 { return .utf16LittleEndian }
+            if b.weightedScore * 100 >= l.weightedScore * 115 { return .utf16BigEndian }
+            return nil
+        }
     }
 
     /// 解码结果必须非空、无替换符且不含 NUL/非文本控制符，防止二进制字节被旧编码回退误当成可读正文。
@@ -596,37 +718,251 @@ enum AttachmentStore {
         for scalar in text.unicodeScalars {
             let value = scalar.value
             if value == 0xFFFD { return false }
-            if value < 0x20 && value != 0x09 && value != 0x0A && value != 0x0D { return false }
+            if value < 0x20 && value != 0x09 && value != 0x0A && value != 0x0D && value != 0x0C { return false }
             if value >= 0x7F && value <= 0x9F { return false }
         }
         return true
     }
 
-    /// 对已完整读入的有界文本按同一编码解码：严格 UTF-8 优先；已知文本类型才回退 GB18030/UTF-16，避免修改二进制被误认成正文。
+    /// 面向内联预览与压缩的严格纯文本解码（支持 UTF-32/UTF-16 BOM、UTF-8、GB18030 与中英文无 BOM UTF-16LE/BE，拦截二进制魔数与控制符）。
+    static func decodePlainTextStrict(_ data: Data, allowLegacy: Bool = true) -> String? {
+        decodeWholeCompactionText(data, allowLegacy: allowLegacy)
+    }
+
+    /// 对已完整读入的有界文本按同一编码解码：魔数拦阻 + BOM 优先 + 无 NUL 时先试严格 UTF-8/GB18030 + 无 BOM UTF-16 评分回退。
     private static func decodeWholeCompactionText(_ data: Data, allowLegacy: Bool) -> String? {
-        guard !data.isEmpty else { return nil }
+        guard !data.isEmpty, !hasBinaryMagic(data) else { return nil }
         let bomOnly = CharacterSet(charactersIn: "\u{FEFF}")
-        if allowLegacy, let encoding = utf16EncodingHint(data),
-           let decoded = String(data: data, encoding: encoding) {
-            let text = decoded.trimmingCharacters(in: bomOnly)
-            if compactionDecodedTextIsUsable(text) { return text }
-        }
-        if let decoded = String(data: data, encoding: .utf8) {
-            let text = decoded.trimmingCharacters(in: bomOnly)
-            if compactionDecodedTextIsUsable(text) { return text }
-        }
-        guard allowLegacy else { return nil }
-        if let decoded = String(data: data, encoding: gb18030Encoding) {
-            let text = decoded.trimmingCharacters(in: bomOnly)
-            if compactionDecodedTextIsUsable(text) { return text }
-        }
-        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
-            if let decoded = String(data: data, encoding: encoding) {
+        let prefix = [UInt8](data.prefix(4))
+        if prefix.count >= 4 {
+            if prefix[0] == 0xFF && prefix[1] == 0xFE && prefix[2] == 0x00 && prefix[3] == 0x00,
+               data.count % 4 == 0,
+               let decoded = String(data: data.dropFirst(4), encoding: .utf32LittleEndian) {
+                let text = decoded.trimmingCharacters(in: bomOnly)
+                if compactionDecodedTextIsUsable(text) { return text }
+            }
+            if prefix[0] == 0x00 && prefix[1] == 0x00 && prefix[2] == 0xFE && prefix[3] == 0xFF,
+               data.count % 4 == 0,
+               let decoded = String(data: data.dropFirst(4), encoding: .utf32BigEndian) {
                 let text = decoded.trimmingCharacters(in: bomOnly)
                 if compactionDecodedTextIsUsable(text) { return text }
             }
         }
+        if prefix.count >= 2 && ((prefix[0] == 0xFF && prefix[1] == 0xFE) || (prefix[0] == 0xFE && prefix[1] == 0xFF)) {
+            guard data.count % 2 == 0, let decoded = String(data: data, encoding: .utf16) else { return nil }
+            let text = decoded.trimmingCharacters(in: bomOnly)
+            return compactionDecodedTextIsUsable(text) ? text : nil
+        }
+        let hasUTF8BOM = prefix.count >= 3 && prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF
+        let hasNul = data.contains(0)
+        if !hasNul {
+            if let decoded = String(data: data, encoding: .utf8) {
+                let text = decoded.trimmingCharacters(in: bomOnly)
+                if compactionDecodedTextIsUsable(text) { return text }
+            }
+            if allowLegacy && !hasUTF8BOM, let decoded = String(data: data, encoding: gb18030Encoding) {
+                let text = decoded.trimmingCharacters(in: bomOnly)
+                if compactionDecodedTextIsUsable(text) { return text }
+            }
+        }
+        if allowLegacy && !hasUTF8BOM && data.count % 2 == 0,
+           let encoding = detectUTF16WithoutBOM(data),
+           let decoded = String(data: data, encoding: encoding) {
+            let text = decoded.trimmingCharacters(in: bomOnly)
+            if compactionDecodedTextIsUsable(text) { return text }
+        }
         return nil
+    }
+
+    static func isPlainTextUploadCandidate(fileName: String, mimeType: String) -> Bool {
+        if isImageName(fileName) { return false }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if nonPlainDocumentExtensions.contains(ext) { return false }
+        if !ext.isEmpty && AIClient.inlineTextExtensions.contains(ext) { return true }
+        let baseMime = mimeType.split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        return baseMime.hasPrefix("text/") || textApplicationMIMEs.contains(baseMime)
+    }
+
+    /// 服务端因格式拒收时对经严格校验的纯文本做一次性内存级 UTF-8 归一化（绝不改写磁盘原件）；伪装二进制或无需改写时返回 `nil`。
+    static func normalizePlainTextForUpload(
+        fileURL: URL?,
+        fallbackData: Data?,
+        fileName: String,
+        mimeType: String
+    ) -> Data? {
+        guard isPlainTextUploadCandidate(fileName: fileName, mimeType: mimeType) else { return nil }
+        let raw: Data
+        if let fileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+            if let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+               size <= 0 || size > legacyWholeDecodeLimit {
+                return nil
+            }
+            guard let loaded = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
+                  !loaded.isEmpty, loaded.count <= legacyWholeDecodeLimit else { return nil }
+            raw = loaded
+        } else if let fallbackData, !fallbackData.isEmpty, fallbackData.count <= legacyWholeDecodeLimit {
+            raw = fallbackData
+        } else {
+            return nil
+        }
+        return normalizePlainTextBytesForUpload(raw, fileName: fileName, mimeType: mimeType)
+    }
+
+    static func normalizePlainTextBytesForUpload(_ raw: Data, fileName: String, mimeType: String) -> Data? {
+        guard !raw.isEmpty, raw.count <= legacyWholeDecodeLimit,
+              isPlainTextUploadCandidate(fileName: fileName, mimeType: mimeType),
+              !hasBinaryMagic(raw) else { return nil }
+        guard let decoded = decodePlainTextForUpload(raw),
+              let sanitized = sanitizeAndVerifyUploadText(decoded),
+              let utf8 = sanitized.data(using: .utf8),
+              !utf8.isEmpty else { return nil }
+        let baseMime = mimeType.split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        if utf8 == raw && baseMime == "text/plain" { return nil }
+        return utf8
+    }
+
+    private static func decodePlainTextForUpload(_ raw: Data) -> String? {
+        let prefix = [UInt8](raw.prefix(4))
+        if prefix.count >= 4 {
+            if prefix[0] == 0xFF && prefix[1] == 0xFE && prefix[2] == 0x00 && prefix[3] == 0x00 {
+                return decodeBOMMultiByte(raw, offset: 4, unitBytes: 4, encoding: .utf32LittleEndian)
+            }
+            if prefix[0] == 0x00 && prefix[1] == 0x00 && prefix[2] == 0xFE && prefix[3] == 0xFF {
+                return decodeBOMMultiByte(raw, offset: 4, unitBytes: 4, encoding: .utf32BigEndian)
+            }
+        }
+        if prefix.count >= 2 {
+            if prefix[0] == 0xFF && prefix[1] == 0xFE {
+                return decodeBOMMultiByte(raw, offset: 2, unitBytes: 2, encoding: .utf16LittleEndian)
+            }
+            if prefix[0] == 0xFE && prefix[1] == 0xFF {
+                return decodeBOMMultiByte(raw, offset: 2, unitBytes: 2, encoding: .utf16BigEndian)
+            }
+        }
+        let hasUTF8BOM = prefix.count >= 3 && prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF
+        let body = hasUTF8BOM ? raw.dropFirst(3) : raw[...]
+        guard !body.isEmpty else { return nil }
+
+        let nulCount = raw.reduce(0) { $0 + ($1 == 0 ? 1 : 0) }
+        if !hasUTF8BOM && raw.count >= 4 && nulCount > 0 {
+            let evenLen = raw.count & ~1
+            let probe = raw.prefix(evenLen)
+            if let encoding = detectUTF16WithoutBOM(Data(probe)),
+               let text = String(data: Data(probe), encoding: encoding) {
+                return text
+            }
+        }
+
+        let working: Data
+        if nulCount == 0 {
+            working = Data(body)
+        } else if nulCount * 100 <= raw.count && raw.count >= 16 {
+            working = Data(body.filter { $0 != 0 })
+        } else {
+            return nil
+        }
+        guard !working.isEmpty else { return nil }
+
+        if let strictUTF8 = String(data: working, encoding: .utf8), passesControlThreshold(strictUTF8) {
+            return strictUTF8
+        }
+        let lossyUTF8 = String(decoding: working, as: UTF8.self)
+        if hasUTF8BOM { return lossyUTF8 }
+        if isNearValidMultibyteUTF8(working, decoded: lossyUTF8) { return lossyUTF8 }
+
+        if let strictGB = String(data: working, encoding: gb18030Encoding), passesControlThreshold(strictGB) {
+            return strictGB
+        }
+        if nulCount == 0 && raw.count >= 4 && raw.count % 2 == 0,
+           let encoding = detectUTF16WithoutBOM(raw),
+           let text = String(data: raw, encoding: encoding) {
+            return text
+        }
+        return lossyUTF8
+    }
+
+    private static func decodeBOMMultiByte(_ raw: Data, offset: Int, unitBytes: Int, encoding: String.Encoding) -> String? {
+        let available = raw.count - offset
+        guard available >= unitBytes else { return nil }
+        if available % unitBytes != 0 && available < unitBytes * 2 { return nil }
+        let aligned = available - (available % unitBytes)
+        let slice = Data(raw.dropFirst(offset).prefix(aligned))
+        return String(data: slice, encoding: encoding)
+    }
+
+    private static func passesControlThreshold(_ text: String) -> Bool {
+        var total = 0
+        var bad = 0
+        for scalar in text.unicodeScalars {
+            total += 1
+            let v = scalar.value
+            if (v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D && v != 0x0C) || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                bad += 1
+            }
+        }
+        return total > 0 && bad * 100 <= total
+    }
+
+    private static func isNearValidMultibyteUTF8(_ raw: Data, decoded: String) -> Bool {
+        guard decoded.unicodeScalars.count >= 32, passesControlThreshold(decoded) else { return false }
+        var total = 0
+        var replacements = 0
+        var nonAscii = 0
+        for scalar in decoded.unicodeScalars {
+            total += 1
+            if scalar.value == 0xFFFD { replacements += 1 }
+            else if scalar.value >= 0x80 { nonAscii += 1 }
+        }
+        return nonAscii >= 8 && replacements * 200 <= total && raw.contains(where: { $0 >= 0x80 })
+    }
+
+    private static func sanitizeAndVerifyUploadText(_ decoded: String) -> String? {
+        let withoutBom = decoded.hasPrefix("\u{FEFF}") ? String(decoded.dropFirst()) : decoded
+        guard !withoutBom.isEmpty else { return nil }
+        var total = 0
+        var disallowedControls = 0
+        var replacements = 0
+        var sampleChecked = 0
+        var sampleReadable = 0
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(withoutBom.unicodeScalars.count)
+
+        for scalar in withoutBom.unicodeScalars {
+            let v = scalar.value
+            total += 1
+            if v == 0xFFFD {
+                replacements += 1
+                scalars.append(scalar)
+                if sampleChecked < 8_192 { sampleChecked += 1 }
+                continue
+            }
+            if (v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D && v != 0x0C) || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                disallowedControls += 1
+                if sampleChecked < 8_192 { sampleChecked += 1 }
+                continue
+            }
+            scalars.append(scalar)
+            if sampleChecked < 8_192 {
+                sampleChecked += 1
+                if isReadableUploadScalar(scalar) { sampleReadable += 1 }
+            }
+        }
+        guard total > 0, disallowedControls * 100 <= total else { return nil }
+        if total < 100 && replacements > 0 { return nil }
+        guard replacements * 50 <= total else { return nil }
+        if sampleChecked > 0 && sampleReadable * 100 < sampleChecked * 80 { return nil }
+        let out = String(scalars)
+        guard !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return out
+    }
+
+    private static func isReadableUploadScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        if (v >= 0x20 && v <= 0x7E) || v == 0x09 || v == 0x0A || v == 0x0D || v == 0x0C { return true }
+        if v >= 0xE000 && v <= 0xF8FF { return false }
+        let props = scalar.properties
+        return props.isAlphabetic || props.numericType != nil || props.isWhitespace ||
+            CharacterSet.punctuationCharacters.contains(scalar) || CharacterSet.symbols.contains(scalar)
     }
 
     private static func compactionTextLooksGarbled(_ text: String) -> Bool {

@@ -434,9 +434,11 @@ final class DraftStore: ObservableObject {
                     onToast(msg)
                     return
                 }
-                entry.attachments[idx].status = .failed(error.localizedDescription)
+                let desc = AIClient.isUnsupportedFileTypeError(error)
+                    ? "当前渠道不支持该文件格式或无法解析，请确认文件编码与类型后重试"
+                    : error.localizedDescription
+                entry.attachments[idx].status = .failed(desc)
                 self.drafts[k] = entry
-                let desc = error.localizedDescription
                 AppLogStore.shared.record(.error, source: "attachment.upload", message: ClientDiagnostics.failure(error))
                 onToast(desc.hasPrefix("附件上传失败") || desc.hasPrefix("上传失败") ? desc : "附件上传失败：\(desc)")
             }

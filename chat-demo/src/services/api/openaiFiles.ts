@@ -15,7 +15,8 @@ import {
   useSettings,
 } from '../settings.js'
 import { ApiError } from './client.js'
-import { getFileErrorCode } from './errors.js'
+import { getFileErrorCode, getUploadErrorInfo } from './errors.js'
+import { decodePlainTextStrict, normalizePlainTextFileForUpload } from './plainText.js'
 
 const getFileExt = (name: string) => {
   const dot = name.lastIndexOf('.')
@@ -257,7 +258,13 @@ export const clearOpenAIFileCapability = (baseUrl?: string): void => {
 
 /** 判断 POST /files 错误是否表明该端点本身未实现或不支持 OpenAI Files API */
 export const isOpenAIFilesEndpointUnsupportedError = (error: unknown): boolean => {
-  if (!(error instanceof ApiError) || error.localMessage || error.status === 413 || getFileErrorCode(error)) {
+  if (
+    !(error instanceof ApiError) ||
+    error.localMessage ||
+    error.status === 413 ||
+    getFileErrorCode(error) ||
+    getUploadErrorInfo(error)
+  ) {
     return false
   }
   if (error.status === 404 || error.status === 405 || error.status === 501) {
@@ -427,14 +434,19 @@ export const isOpenAIThinkingParamRejectedError = (error: unknown): boolean => {
 export const canInlineTextFile = (name: string, size: number): boolean =>
   size > 0 && size <= MAX_INLINE_TEXT_FILE_BYTES && INLINE_TEXT_EXTS.has(getFileExt(name))
 
-/** 读取纯文本/代码小文件用于无 Files API 端点的内联兜底；含 NUL 字节的伪装二进制跳过。 */
+/** 将经严格校验的纯文本 `Blob` 归一化为用于 `/files` 重试的 UTF-8 `File`（绝不修改原件）。 */
+export const normalizePlainTextForUpload = (blob: Blob, name: string): Promise<File | null> =>
+  normalizePlainTextFileForUpload(blob, name, INLINE_TEXT_EXTS)
+
+/** 读取纯文本/代码小文件用于无 Files API 端点的内联兜底；支持 UTF-8 / UTF-16 / UTF-32 / GB18030 并拦截二进制魔数与控制字符。 */
 export const readInlineTextFile = async (blob: Blob, name: string): Promise<string | null> => {
   if (!canInlineTextFile(name, blob.size)) {
     return null
   }
   try {
-    const text = await blob.text()
-    if (!text || text.includes('\0')) {
+    const bytes = new Uint8Array(await blob.arrayBuffer())
+    const text = decodePlainTextStrict(bytes, true)
+    if (!text) {
       return null
     }
     const safeName = name.replace(/["\r\n<>]/g, '_')

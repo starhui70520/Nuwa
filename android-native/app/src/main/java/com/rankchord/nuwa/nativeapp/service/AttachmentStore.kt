@@ -879,9 +879,27 @@ class AttachmentStore private constructor(private val appContext: Context, priva
             "plist", "srt", "vtt", "svg",
         )
 
+        private val NON_PLAIN_DOCUMENT_EXTS = setOf(
+            "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "odt", "ods", "odp", "rtf", "epub", "pages", "numbers", "key",
+        )
+        private val TEXT_APPLICATION_MIMES = setOf(
+            "application/json", "application/xml", "application/javascript", "application/x-javascript",
+            "application/typescript", "application/csv", "application/yaml", "application/x-yaml",
+            "application/toml", "application/sql", "application/x-sh",
+        )
+
         fun isImageFile(name: String, mimeType: String): Boolean {
             if (mimeType.lowercase().startsWith("image/") && !mimeType.lowercase().contains("svg")) return true
             return name.substringAfterLast('.', "").lowercase() in IMAGE_EXTS
+        }
+
+        internal fun isPlainTextUploadCandidate(name: String, mimeType: String): Boolean {
+            if (isImageFile(name, mimeType)) return false
+            val ext = name.substringAfterLast('.', "").lowercase()
+            if (ext in BLOCKED_BINARY_EXTS || ext in NON_PLAIN_DOCUMENT_EXTS) return false
+            if (ext in INLINE_TEXT_EXTS) return true
+            val mime = mimeType.substringBefore(';').trim().lowercase()
+            return mime.startsWith("text/") || mime in TEXT_APPLICATION_MIMES
         }
 
         fun uploadPurpose(fileName: String, isImage: Boolean): String? =

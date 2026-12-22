@@ -33,7 +33,7 @@ import javax.net.ssl.SSLHandshakeException
  */
 internal object ClientDiagnostics {
     private val sources = setOf(
-        "chatStore.load", "chatStore.loadSession", "chatStore.stream", "chatStore.turn", "chatDb.save",
+        "chatStore.load", "chatStore.loadSession", "chatStore.stream", "chatStore.turn", "chatStore.autoTitle", "chatDb.save",
         "attachment.upload", "attachment.prepare", "attachment.expired", "attachment.scopeUpload",
         "request.attachments", "request.context", "compaction.start", "compaction.segment",
         "compaction.batch", "compaction.cancel", "history.batch", "history.cleanup", "history.delete",
@@ -63,7 +63,8 @@ internal object ClientDiagnostics {
         "SQLiteDatabaseCorruptException", "SecurityException", "IllegalStateException", "IllegalArgumentException",
         "AiStreamException", "ArchiveImportUserException", "JSONException", "ZipException", "CancellationException",
         "MissingCurrentAttachments", "InterruptedStream", "InvalidatedFiles", "TooManyImages", "UnsupportedImage",
-        "Input32kLimit", "OpenAIFileBlockRejected", "OpenAIThinkingRejected", "OpenAISearchRejected",
+        "Input32kLimit", "OpenAIFileBlockRejected", "OpenAIFilesEndpointUnsupported", "UnsupportedFileType",
+        "OpenAIThinkingRejected", "OpenAISearchRejected",
         "deferred", "unclassified",
     )
     private val secondsUtc = Regex("""\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z""")
@@ -85,6 +86,8 @@ internal object ClientDiagnostics {
         AiFailureKind.OpenAISearchRejected -> "OpenAISearchRejected"
         AiFailureKind.OpenAIThinkingRejected -> "OpenAIThinkingRejected"
         AiFailureKind.OpenAIFileBlockRejected -> "OpenAIFileBlockRejected"
+        AiFailureKind.OpenAIFilesEndpointUnsupported -> "OpenAIFilesEndpointUnsupported"
+        AiFailureKind.UnsupportedFileType -> "UnsupportedFileType"
         is AiFailureKind.TooManyImages -> "TooManyImages"
         is AiFailureKind.UnsupportedImage -> "UnsupportedImage"
         is AiFailureKind.InvalidatedFiles -> "InvalidatedFiles"

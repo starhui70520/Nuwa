@@ -72,18 +72,21 @@ export type ApiErrorKind =
   /** 响应不符合协议（如非 SSE 响应） */
   | 'protocol'
 
-/** 统一接口层异常类型：封装错误分类 `kind`、HTTP 状态码及可选的多语言结构化消息 `localMessage`。 */
+/** 统一接口层异常类型：封装错误分类 `kind`、HTTP 状态码、可选上游错误码 `errorCode` 及多语言结构化消息 `localMessage`。 */
 export class ApiError extends Error {
   readonly localMessage?: TranslationMessage
+  readonly errorCode?: string
 
   constructor(
     readonly kind: ApiErrorKind,
     message: string | TranslationMessage,
-    readonly status?: number
+    readonly status?: number,
+    errorCode?: string
   ) {
     super(typeof message === 'string' ? message : translate(message.key, message.params))
     this.name = 'ApiError'
     this.localMessage = typeof message === 'string' ? undefined : message
+    this.errorCode = errorCode
   }
 }
 
@@ -100,16 +103,21 @@ const readErrorResponse = async (
 ): Promise<ApiError> => {
   const text = await response.text().catch(() => '')
   let message = text || fallback
+  let errorCode: string | undefined
   try {
     const parsed: unknown = JSON.parse(text)
     const body: unknown = Array.isArray(parsed) ? parsed[0] : parsed
     if (isErrorBody(body)) {
       message = body.error.message
+      const maybeCode = (body.error as { code?: unknown }).code
+      if (typeof maybeCode === 'string' && maybeCode.trim()) {
+        errorCode = maybeCode.trim()
+      }
     }
   } catch {
     // 非 JSON 响应体直接展示原文
   }
-  return new ApiError(kind, message, response.status)
+  return new ApiError(kind, message, response.status, errorCode)
 }
 
 /** 发起带 `redirect: 'error'` 安全约束的底层 HTTP 请求，自动将网络断连与非 2xx 响应转换为 `ApiError` 并写入诊断日志。 */

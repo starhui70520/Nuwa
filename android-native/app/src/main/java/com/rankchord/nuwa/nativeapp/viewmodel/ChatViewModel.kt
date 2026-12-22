@@ -1348,8 +1348,15 @@ class ChatViewModel @JvmOverloads internal constructor(
                     onSuccess = { finish(it) },
                     onFailure = {
                         logStore.record(AppLogLevel.WARN, "attachment.upload", ClientDiagnostics.failure(it))
-                        finish(null, if (it is AttachmentPolicy.LimitExceeded) it.message ?: "附件超过限制"
-                            else "附件上传失败，请检查账号或网络后重试")
+                        val userError = when {
+                            it is AttachmentPolicy.LimitExceeded -> it.message ?: "附件超过限制"
+                            it is AiStreamException && (
+                                it.kind is AiFailureKind.UnsupportedFileType ||
+                                    it.httpStatus in setOf(401, 402, 403, 413, 415)
+                                ) -> it.message ?: "附件上传失败，请检查文件格式或账号状态后重试"
+                            else -> "附件上传失败，请检查账号或网络后重试"
+                        }
+                        finish(null, userError)
                     },
                 )
             },
@@ -1363,8 +1370,14 @@ class ChatViewModel @JvmOverloads internal constructor(
             throw cancel
         } catch (e: Exception) {
             // OpenAI relays without /files support may accept inline content.
-            val inline = e !is AttachmentPolicy.LimitExceeded && !settings.isUsingDeepSeekAccount &&
-                settings.effectiveProtocol == ApiProtocol.OPENAI && (e as? AiStreamException)?.httpStatus !in listOf(401, 402, 403, 413) &&
+            val streamErr = e as? AiStreamException
+            val isRankAiUnsupportedImage = file.isImage &&
+                streamErr?.kind is AiFailureKind.UnsupportedFileType &&
+                AttachmentPolicy.isRankAI(settings)
+            val inline = e !is AttachmentPolicy.LimitExceeded && !isRankAiUnsupportedImage &&
+                !settings.isUsingDeepSeekAccount &&
+                settings.effectiveProtocol == ApiProtocol.OPENAI &&
+                streamErr?.httpStatus !in listOf(401, 402, 403, 413, 415) &&
                 (file.isImage || (AttachmentPolicy.inlineTextSourceAllowed(file, local.length()) &&
                     withContext(Dispatchers.IO) { attachmentStore.readInlineTextFile(file) != null }))
             if (inline) return file
@@ -2362,8 +2375,9 @@ class ChatViewModel @JvmOverloads internal constructor(
         val uploaded = ConcurrentHashMap<FileAttachment, FileAttachment>()
         var startIdx = 0
 
-        // On unknown OpenAI relays, probe a single file first: if /files returns 400/404/405/501,
-        // cache UNSUPPORTED and short-circuit immediately instead of looping 400+ failed uploads!
+        // On unknown OpenAI relays, probe a single file first: ONLY endpoint-level rejections
+        // (404/405/501, OpenAIFilesEndpointUnsupported, OpenAIFileBlockRejected) cache UNSUPPORTED.
+        // Single-file HTTP 400 (e.g. unsupported_file_type) MUST NEVER poison the endpoint capability cache.
         if (isOpenAIRelay && aiClient.openAIFileStyleFor(settings.effectiveBaseUrl) == OpenAIFileStyle.UNKNOWN) {
             val (firstFile, firstLocal) = pending[0]
             startIdx = 1
@@ -2372,10 +2386,14 @@ class ChatViewModel @JvmOverloads internal constructor(
                 uploaded[firstFile] = firstFile.copy(serverId = sid, serverIdScope = currentScope)
             } catch (e: AiStreamException) {
                 if (e.httpStatus == 401 || e.httpStatus == 402) throw e
-                if (e.httpStatus in setOf(400, 404, 405, 501) || e.kind is AiFailureKind.OpenAIFileBlockRejected) {
+                if (e.httpStatus in setOf(404, 405, 501) ||
+                    e.kind is AiFailureKind.OpenAIFilesEndpointUnsupported ||
+                    e.kind is AiFailureKind.OpenAIFileBlockRejected
+                ) {
                     aiClient.cacheOpenAIFileStyle(settings.effectiveBaseUrl, OpenAIFileStyle.UNSUPPORTED)
                     return history to question
                 }
+                logStore.record(AppLogLevel.WARN, "attachment.scopeUpload", ClientDiagnostics.failure(e))
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -2401,10 +2419,15 @@ class ChatViewModel @JvmOverloads internal constructor(
                                 } catch (e: AiStreamException) {
                                     if (e.httpStatus == 401 || e.httpStatus == 402) {
                                         fatalAuthErr.compareAndSet(null, e)
-                                    } else if (isOpenAIRelay && e.httpStatus in setOf(400, 404, 405, 501)) {
+                                    } else if (isOpenAIRelay && (
+                                            e.httpStatus in setOf(404, 405, 501) ||
+                                                e.kind is AiFailureKind.OpenAIFilesEndpointUnsupported ||
+                                                e.kind is AiFailureKind.OpenAIFileBlockRejected
+                                            )
+                                    ) {
                                         aiClient.cacheOpenAIFileStyle(settings.effectiveBaseUrl, OpenAIFileStyle.UNSUPPORTED)
                                         abortUnsupported.set(true)
-                                    } else if (!isOpenAIRelay) {
+                                    } else {
                                         logStore.record(AppLogLevel.WARN, "attachment.scopeUpload", ClientDiagnostics.failure(e))
                                     }
                                 } catch (e: CancellationException) {

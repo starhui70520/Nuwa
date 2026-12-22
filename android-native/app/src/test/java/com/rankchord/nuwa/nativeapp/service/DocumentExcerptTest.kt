@@ -82,4 +82,60 @@ class DocumentExcerptTest {
         assertEquals("{}", StudioInput.readJson("\uFEFF{}".byteInputStream(), 5))
         assertTrue(runCatching { StudioInput.readJson("PK".byteInputStream()) }.isFailure)
     }
+
+    /** 验证无 BOM 纯中文 UTF-16LE/BE（含低字节为 0x00 的汉字“一” U+4E00 及无 NUL 场景）、UTF-32 BOM 解码与二进制魔数拒绝。 */
+    @Test fun decodesBomlessChineseUtf16IncludingLowZeroCjkAndRejectsBinaryMagic() {
+        val novel = "第一章 月球上的花，风吹过荒芜的静海。\n".repeat(40)
+        assertEquals(novel.trim(), decode(novel.toByteArray(Charsets.UTF_16LE)))
+        assertEquals(novel.trim(), decode(novel.toByteArray(Charsets.UTF_16BE)))
+        val noNulChinese = "月球上的花风吹过荒芜静海"
+        assertEquals(noNulChinese, decode(noNulChinese.toByteArray(Charsets.UTF_16LE)))
+        val utf32LeBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x00) +
+            "第一章规则".toByteArray(Charset.forName("UTF-32LE"))
+        assertEquals("第一章规则", decode(utf32LeBom))
+
+        assertNull(decode(byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 3, 4, 20, 0, 0, 0)))
+        assertNull(decode("%PDF-1.7\n1 0 obj".toByteArray()))
+        assertNull(decode(byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 0x0D, 0x0A, 0x1A, 0x0A)))
+    }
+
+    /** 验证上传归一化器能无损转换无 BOM UTF-16、奇尾 UTF-16 BOM、GB18030、含偶发 NUL/坏字节 UTF-8，且严格拦截二进制伪装文本。 */
+    @Test fun plainTextUploadNormalizerConvertsVerifiedTextAndRejectsBinary() {
+        val novel = "第一章 月球上的花，风吹过荒芜的静海。\n".repeat(20)
+        val utf16LeNorm = PlainTextUploadNormalizer.normalizeBytes(
+            novel.toByteArray(Charsets.UTF_16LE),
+            "novel.txt",
+            "text/plain",
+        )
+        assertEquals(novel, utf16LeNorm?.toString(Charsets.UTF_8))
+
+        val oddBomUtf16 = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) +
+            "第二章 归途\n".toByteArray(Charsets.UTF_16LE) + byteArrayOf(0x20)
+        val oddNorm = PlainTextUploadNormalizer.normalizeBytes(oddBomUtf16, "odd.txt", "text/plain")
+        assertEquals("第二章 归途\n", oddNorm?.toString(Charsets.UTF_8))
+
+        // ASCII with a single stray NUL must stay ASCII UTF-8, never mis-decoded as UTF-16 CJK.
+        val asciiWithNul = ("hello world from nuwa log line\n".repeat(6) + "\u0000tail line").toByteArray(Charsets.UTF_8)
+        val asciiNorm = PlainTextUploadNormalizer.normalizeBytes(asciiWithNul, "app.log", "text/plain")
+        assertEquals("hello world from nuwa log line\n".repeat(6) + "tail line", asciiNorm?.toString(Charsets.UTF_8))
+
+        // UTF-8 Chinese text with a single corrupt byte must not mojibake into GB18030.
+        val utf8Base = "第一章 月球上的花，风吹过荒芜的静海。\n".repeat(12).toByteArray(Charsets.UTF_8)
+        val corruptUtf8 = utf8Base + byteArrayOf(0xFF.toByte()) + "结尾完整".toByteArray(Charsets.UTF_8)
+        val corruptNorm = PlainTextUploadNormalizer.normalizeBytes(corruptUtf8, "corrupt.txt", "text/plain")
+        val corruptText = corruptNorm?.toString(Charsets.UTF_8) ?: ""
+        assertTrue(corruptText.contains("第一章 月球上的花") && corruptText.endsWith("结尾完整"))
+
+        // Already clean UTF-8 + text/plain returns null to avoid pointless duplicate upload.
+        assertNull(PlainTextUploadNormalizer.normalizeBytes(utf8Base, "clean.txt", "text/plain"))
+        // Identical clean UTF-8 sent with octet-stream still normalizes to allow text/plain retry.
+        assertNotNull(PlainTextUploadNormalizer.normalizeBytes(utf8Base, "clean.txt", "application/octet-stream"))
+
+        // Binary magic and non-plain-text office files are strictly rejected.
+        assertNull(PlainTextUploadNormalizer.normalizeBytes(byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 3, 4, 1, 2, 3, 4), "fake.txt", "text/plain"))
+        assertNull(PlainTextUploadNormalizer.normalizeBytes("%PDF-1.7\nhello".toByteArray(), "fake.txt", "text/plain"))
+        assertNull(PlainTextUploadNormalizer.normalizeBytes(novel.toByteArray(Charsets.UTF_16LE), "doc.pdf", "application/pdf"))
+        val randomBinary = ByteArray(512) { i -> ((i * 73 + 17) and 0xFF).toByte() }
+        assertNull(PlainTextUploadNormalizer.normalizeBytes(randomBinary, "rand.txt", "text/plain"))
+    }
 }

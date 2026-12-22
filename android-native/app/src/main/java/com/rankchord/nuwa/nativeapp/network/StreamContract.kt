@@ -40,6 +40,8 @@ sealed class AiFailureKind {
     data object OpenAISearchRejected : AiFailureKind()
     data object OpenAIThinkingRejected : AiFailureKind()
     data object OpenAIFileBlockRejected : AiFailureKind()
+    data object OpenAIFilesEndpointUnsupported : AiFailureKind()
+    data object UnsupportedFileType : AiFailureKind()
     data class TooManyImages(val reportedCap: Int) : AiFailureKind()
     data class UnsupportedImage(val messageIndex: Int, val blockIndex: Int) : AiFailureKind()
     data class InvalidatedFiles(val fileIds: Set<String>) : AiFailureKind()

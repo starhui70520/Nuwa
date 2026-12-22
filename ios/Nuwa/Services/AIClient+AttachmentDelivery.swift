@@ -149,6 +149,9 @@ extension AIClient {
                     throw AttachmentDeliveryError(fileName: file.name, reason: anthropicProxyFilesUnsupportedReason)
                 }
                 if error is CancellationError || error is AttachmentDeliveryError { throw error }
+                if isUnsupportedFileTypeError(error) {
+                    throw AttachmentDeliveryError(fileName: file.name, reason: "当前渠道不支持该文件格式或无法解析，请确认文件编码与类型后重试")
+                }
                 throw AttachmentDeliveryError(fileName: file.name, reason: "上传失败，请确认当前渠道和网络后重试")
             }
         }

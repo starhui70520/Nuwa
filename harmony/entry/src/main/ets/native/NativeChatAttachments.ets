@@ -20,6 +20,14 @@ import { existingNativeAvifPreview, NATIVE_AVIF_PREVIEW_SUFFIX, writeNativeAvifP
 import { ensureBackupSpace, withBackupInput } from './NativeBackupFiles';
 import type { NativeChatConfig } from './NativeChatClient';
 import { boundedNativeExcerpt } from './NativeDocumentExcerpt';
+import {
+  decodeNativePlainTextStrict,
+  detectNativeUtf16WithoutBom,
+  hasNativeBinaryMagic,
+  isNativePlainTextUploadCandidate,
+  MAX_NATIVE_PLAIN_TEXT_NORMALIZE_BYTES,
+  normalizeNativePlainTextForUpload,
+} from './NativePlainTextCodec';
 import { extractDocxPlainTextFromZipResult, NativeBackupZipInput } from './NativeBackupZip';
 import type { NativeClipboardAttachments } from './NativeAttachmentClipboard';
 import { recordNativeFeedbackLog } from './NativeFeedbackService';
@@ -91,7 +99,7 @@ function attachmentQuota(result: string): NativeAttachmentQuota | undefined {
 
 function rejectedAttachmentContents(result: string): boolean {
   const message = result.slice(0, 8192);
-  return /You have uploaded an (unsupported|invalid) (file|image)|The image is too large to process|password-protected|Failed to recognize the file/i.test(message);
+  return /unsupported_file_type|unsupported file format|You have uploaded an (unsupported|invalid) (file|image)|The image is too large to process|password-protected|Failed to recognize the file|empty_file|uploaded file is empty|invalid_file_type|unsupported_media_type/i.test(message);
 }
 
 interface UploadErrorDetail {
@@ -284,18 +292,56 @@ export async function readNativeDocumentTextResult(input: NativeBackupZipInput, 
   const split = size > cap;
   const headSize = split ? Math.floor(cap * 0.6) : size;
   const headBytes = await input.read(0, headSize);
-  if (headBytes.length !== headSize || headBytes.includes(0)) return empty;
-  const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-  const head = decoder.decodeToString(headBytes).replace(/\uFFFD+$/, '');
+  if (headBytes.length !== headSize || hasNativeBinaryMagic(headBytes)) return empty;
   if (!split) {
-    const trimmed = head.trim();
+    const decoded = decodeNativePlainTextStrict(headBytes, true);
+    if (!decoded) return empty;
+    const trimmed = decoded.trim();
     const text = boundedNativeExcerpt(trimmed, maxChars);
     return { text: text || null, complete: !!text && trimmed.length <= Math.floor(maxChars) };
   }
   const tailSize = cap - headSize;
   const tailBytes = await input.read(size - tailSize, tailSize);
-  if (tailBytes.length !== tailSize || tailBytes.includes(0)) return empty;
-  const tail = decoder.decodeToString(tailBytes).replace(/^\uFFFD+/, '');
+  if (tailBytes.length !== tailSize) return empty;
+  const hasUtf16Bom = headBytes.length >= 2 &&
+    ((headBytes[0] === 0xff && headBytes[1] === 0xfe) || (headBytes[0] === 0xfe && headBytes[1] === 0xff));
+  const utf16Enc = hasUtf16Bom
+    ? (headBytes[0] === 0xff ? 'utf-16le' : 'utf-16be')
+    : (size % 2 === 0 ? detectNativeUtf16WithoutBom(headBytes) : null);
+  let head = '';
+  let tail = '';
+  if (utf16Enc) {
+    const headStart = hasUtf16Bom ? 2 : 0;
+    const headEnd = headBytes.length - ((headBytes.length - headStart) % 2);
+    const tailStart = tailBytes.length % 2;
+    try {
+      const dec = util.TextDecoder.create(utf16Enc, { ignoreBOM: true });
+      head = dec.decodeToString(headBytes.subarray(headStart, headEnd)).replace(/\uFFFD+$/, '');
+      tail = dec.decodeToString(tailBytes.subarray(tailStart)).replace(/^\uFFFD+/, '');
+    } catch {
+      return empty;
+    }
+  } else {
+    if (headBytes.includes(0) || tailBytes.includes(0)) return empty;
+    let validEnd = headBytes.length;
+    let back = 0;
+    while (validEnd > 0 && back < 4 && (headBytes[validEnd - 1] & 0xc0) === 0x80) {
+      validEnd--;
+      back++;
+    }
+    if (validEnd > 0 && (headBytes[validEnd - 1] & 0x80) !== 0) {
+      validEnd--;
+    }
+    const utf8Strict = validEnd > 0 ? decodeNativePlainTextStrict(headBytes.subarray(0, validEnd), false) : null;
+    const enc = utf8Strict !== null ? 'utf-8' : 'gb18030';
+    try {
+      const dec = util.TextDecoder.create(enc, { ignoreBOM: true });
+      head = dec.decodeToString(headBytes).replace(/\uFFFD+$/, '');
+      tail = dec.decodeToString(tailBytes).replace(/^\uFFFD+/, '');
+    } catch {
+      return empty;
+    }
+  }
   if (!head.trim() && !tail.trim()) return empty;
   const text = boundedNativeExcerpt((head + '\n…[中间部分已省略]…\n' + tail).trim(), maxChars);
   return { text: text || null, complete: false };
@@ -1065,12 +1111,7 @@ export class NativeChatAttachments {
       if (!bytes || bytes.length === 0 || bytes.length > MAX_NATIVE_INLINE_TEXT_BYTES) {
         return null;
       }
-      for (let i = 0; i < bytes.length; i++) {
-        if (bytes[i] === 0) {
-          return null;
-        }
-      }
-      const text = util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(bytes);
+      const text = decodeNativePlainTextStrict(bytes, true);
       if (!text) {
         return null;
       }
@@ -1313,6 +1354,7 @@ export class NativeChatAttachments {
     if (item.isImage) {
       file = await queueImageConversion(file, transfer);
     }
+    let normalizedTempPath: string | undefined;
     try {
       rejectCanceled(transfer);
       const actual = (await fileIo.stat(file.localPath)).size;
@@ -1322,17 +1364,11 @@ export class NativeChatAttachments {
       }
       if (!file.temporary && actual !== item.size) throw new NativeAttachmentValidationError('unreadable');
       rejectCanceled(transfer);
-      const fields: http.MultiFormData[] = [];
-      // OpenAI / DeepSeek Files API 要求 purpose 必填且必须排在 file 之前（图片用 user_data）
       const anthropicMode = !account && config.protocol === 'anthropic'
         ? resolveNativeAnthropicMode(config.baseUrl, config.accountToken, config.authMode) : '';
       const official = anthropicMode === 'official';
       const standardProxy = anthropicMode === 'standard_proxy';
       const effectivePurpose = official ? null : isOpenAI ? (item.purpose ?? 'user_data') : item.purpose;
-      if (effectivePurpose) {
-        fields.push({ name: 'purpose', contentType: 'text/plain', data: effectivePurpose });
-      }
-      fields.push({ name: 'file', contentType: file.mimeType, remoteFileName: file.name, filePath: file.localPath });
       const header: Record<string, string> = {
         'content-type': 'multipart/form-data', 'accept': 'application/json',
       };
@@ -1348,43 +1384,90 @@ export class NativeChatAttachments {
           header['x-api-key'] = apiKey;
         }
       }
-      const request = http.createHttp();
-      transfer.request = request;
-      const response = await request.request(endpoint, {
-        method: http.RequestMethod.POST, header: header, multiFormDataList: fields,
-        expectDataType: http.HttpDataType.STRING, usingCache: false, maxRedirects: 0,
-        connectTimeout: 15000, readTimeout: 300000,
-      });
-      rejectCanceled(transfer);
-      const status = response.responseCode;
-      if (status < 200 || status >= 300) {
-        const rawBody = typeof response.result === 'string' ? response.result : '';
-        const serverMessage = extractUploadErrorMessage(rawBody);
-        const endpointUnsupported = (isOpenAI || standardProxy) && isOpenAIFilesUnsupportedHttp(status, rawBody);
-        const contentRejected = status === 400 && !!rawBody && rejectedAttachmentContents(rawBody);
-        const quota = status === 400 && rawBody ? attachmentQuota(rawBody) : undefined;
-        const detail = endpointUnsupported
-          ? (standardProxy ? '当前 Anthropic 兼容接口不支持文件上传，仅支持图片、PDF 及 200KB 以内的纯文本/代码文件' :
-            '当前接口暂不支持文件上传解析，请使用支持 Files API 的接口（如 DeepSeek 官方 / RankAI）或切换为 Anthropic 兼容协议')
-          : formatUploadHttpError(status, serverMessage, contentRejected, quota);
-        void recordNativeFeedbackLog(context, 'error', 'api.upload',
-          'POST /files -> HTTP ' + status.toString(),
-          endpointUnsupported ? 'unsupported' : contentRejected ? 'rejected' : quota ? 'quota' : 'http');
-        throw new NativeAttachmentUploadError(detail,
-          !endpointUnsupported && (status === 429 || status >= 500),
-          status >= 100 && status <= 599 ? status : undefined,
-          contentRejected, quota, endpointUnsupported);
-      }
-      let payload: UploadData;
+
+      const sendAttempt = async (uploadPath: string, uploadMime: string): Promise<string> => {
+        const fields: http.MultiFormData[] = [];
+        // OpenAI / DeepSeek Files API 要求 purpose 必填且必须排在 file 之前（图片用 user_data）
+        if (effectivePurpose) {
+          fields.push({ name: 'purpose', contentType: 'text/plain', data: effectivePurpose });
+        }
+        fields.push({ name: 'file', contentType: uploadMime, remoteFileName: file.name, filePath: uploadPath });
+        const request = http.createHttp();
+        transfer.request = request;
+        try {
+          const response = await request.request(endpoint, {
+            method: http.RequestMethod.POST, header: header, multiFormDataList: fields,
+            expectDataType: http.HttpDataType.STRING, usingCache: false, maxRedirects: 0,
+            connectTimeout: 15000, readTimeout: 300000,
+          });
+          rejectCanceled(transfer);
+          const status = response.responseCode;
+          if (status < 200 || status >= 300) {
+            const rawBody = typeof response.result === 'string' ? response.result : '';
+            const serverMessage = extractUploadErrorMessage(rawBody);
+            const contentRejected = status === 415 ||
+              ((status === 400 || status === 422) && !!rawBody && rejectedAttachmentContents(rawBody));
+            const endpointUnsupported = !contentRejected && (isOpenAI || standardProxy) &&
+              isOpenAIFilesUnsupportedHttp(status, rawBody);
+            const quota = status === 400 && rawBody ? attachmentQuota(rawBody) : undefined;
+            const detail = endpointUnsupported
+              ? (standardProxy ? '当前 Anthropic 兼容接口不支持文件上传，仅支持图片、PDF 及 200KB 以内的纯文本/代码文件' :
+                '当前接口暂不支持文件上传解析，请使用支持 Files API 的接口（如 DeepSeek 官方 / RankAI）或切换为 Anthropic 兼容协议')
+              : formatUploadHttpError(status, serverMessage, contentRejected, quota);
+            void recordNativeFeedbackLog(context, 'error', 'api.upload',
+              'POST /files -> HTTP ' + status.toString(),
+              endpointUnsupported ? 'unsupported' : contentRejected ? 'rejected' : quota ? 'quota' : 'http');
+            throw new NativeAttachmentUploadError(detail,
+              !endpointUnsupported && (status === 429 || status >= 500),
+              status >= 100 && status <= 599 ? status : undefined,
+              contentRejected, quota, endpointUnsupported);
+          }
+          let payload: UploadData;
+          try {
+            payload = JSON.parse(typeof response.result === 'string' ? response.result : '') as UploadData;
+          } catch {
+            throw new NativeAttachmentUploadError('附件服务返回的响应格式无效。', !isOpenAI, undefined, false, undefined, isOpenAI);
+          }
+          if (typeof payload?.id !== 'string' || !payload.id.trim()) {
+            throw new NativeAttachmentUploadError('附件服务未返回文件 ID。', !isOpenAI, undefined, false, undefined, isOpenAI);
+          }
+          return payload.id.trim();
+        } finally {
+          request.destroy();
+          if (transfer.request === request) {
+            transfer.request = undefined;
+          }
+        }
+      };
+
       try {
-        payload = JSON.parse(typeof response.result === 'string' ? response.result : '') as UploadData;
-      } catch {
-        throw new NativeAttachmentUploadError('附件服务返回的响应格式无效。', !isOpenAI, undefined, false, undefined, isOpenAI);
+        return await sendAttempt(file.localPath, file.mimeType);
+      } catch (firstError) {
+        if (firstError instanceof NativeAttachmentUploadError && firstError.contentRejected &&
+          !item.isImage && actual <= MAX_NATIVE_PLAIN_TEXT_NORMALIZE_BYTES &&
+          isNativePlainTextUploadCandidate(item.name, file.mimeType, INLINE_TEXT_EXTS)) {
+          rejectCanceled(transfer);
+          const rawBytes = await this.readOriginal(context, item);
+          const normalized = rawBytes
+            ? normalizeNativePlainTextForUpload(rawBytes, item.name, file.mimeType, INLINE_TEXT_EXTS)
+            : null;
+          if (normalized) {
+            rejectCanceled(transfer);
+            const tempPath = file.localPath + '.utf8.' + util.generateRandomUUID() + '.upload';
+            const handle = await fileIo.open(tempPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+            try {
+              const slice = normalized.buffer.slice(normalized.byteOffset, normalized.byteOffset + normalized.byteLength);
+              await fileIo.write(handle.fd, slice);
+              await fileIo.fsync(handle.fd);
+            } finally {
+              await fileIo.close(handle);
+            }
+            normalizedTempPath = tempPath;
+            return await sendAttempt(tempPath, 'text/plain; charset=utf-8');
+          }
+        }
+        throw firstError as Error;
       }
-      if (typeof payload?.id !== 'string' || !payload.id.trim()) {
-        throw new NativeAttachmentUploadError('附件服务未返回文件 ID。', !isOpenAI, undefined, false, undefined, isOpenAI);
-      }
-      return payload.id.trim();
     } catch (error) {
       rejectCanceled(transfer);
       if (!(error instanceof NativeAttachmentUploadError)) {
@@ -1395,6 +1478,9 @@ export class NativeChatAttachments {
     } finally {
       transfer.request?.destroy();
       transfer.request = undefined;
+      if (normalizedTempPath) {
+        await fileIo.unlink(normalizedTempPath).catch(() => {});
+      }
       if (file.temporary) {
         await fileIo.unlink(file.localPath).catch(() => {});
       }
