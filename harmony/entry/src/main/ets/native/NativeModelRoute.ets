@@ -30,22 +30,29 @@ export function canRequestNativeModel(config: NativeChatConfig): boolean {
 export function activeNativeModelRoute(settings: NativeSettings, accountToken: string,
   managedKey: string, managedBase: string, managedModel: string): NativeChatConfig {
   if (settings.signedOut || settings.authMode === 'unselected') return { baseUrl: '', model: '', apiKey: '' };
+  const maxOutputTokens: number | undefined = (typeof settings.maxOutputTokens === 'number' &&
+    settings.maxOutputTokens >= 256 && settings.maxOutputTokens <= 131072)
+    ? Math.floor(settings.maxOutputTokens)
+    : undefined;
   if (settings.authMode === 'rankai-free') {
     return {
       baseUrl: managedBase, model: managedModel, apiKey: managedKey,
       protocol: 'openai', thinking: settings.thinking, search: settings.search, accountToken: '',
+      maxOutputTokens: maxOutputTokens,
     };
   }
   if (settings.authMode === 'deepseek-account') {
     return {
       baseUrl: '', model: 'deepseek-flash', apiKey: '', accountToken: accountToken,
       protocol: 'anthropic', thinking: settings.thinking, search: settings.search,
+      maxOutputTokens: maxOutputTokens,
     };
   }
   if (!savedNativeApiAvailable(settings)) return { baseUrl: '', model: '', apiKey: '' };
   return {
     baseUrl: settings.baseUrl.trim(), model: settings.model.trim(), apiKey: settings.apiKey.trim(),
     protocol: settings.protocol, thinking: settings.thinking, search: settings.search, accountToken: '',
+    maxOutputTokens: maxOutputTokens,
   };
 }
 
@@ -86,6 +93,7 @@ export function nativeAutomaticMemoryEnabled(settings: NativeSettings): boolean 
 // place sharing to a new provider requires an explicit choice for that binding.
 export function nativeLocationReminderEnabled(settings: NativeSettings): boolean {
   if (settings.signedOut || !settings.attachmentBinding) return false;
+  if (settings.includeTimeContext === false) return false;
   if (settings.locationReminderBinding) return settings.locationReminderBinding === settings.attachmentBinding;
   return settings.authMode === 'deepseek-account' || (settings.authMode === 'api-key' &&
     settings.protocol === 'anthropic' && /^https:\/\/api\.deepseek\.com(?::443)?(?:\/|$)/i.test(settings.baseUrl.trim()));

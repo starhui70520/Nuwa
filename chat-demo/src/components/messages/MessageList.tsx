@@ -23,7 +23,11 @@ import {
 } from '../../services/chat/branches.js'
 import { resolveActiveCompactions } from '../../services/chat/compaction.js'
 import { getContextRounds } from '../../services/chat/reply.js'
-import { selectMessageVersion } from '../../services/chat/store.js'
+import {
+  deleteMessageBranch,
+  pruneOtherMessageBranches,
+  selectMessageVersion,
+} from '../../services/chat/store.js'
 import type { CompactionSpan, Message, Session } from '../../services/chat/types.js'
 import { closeSearchPanel } from '../search/searchPanelState.js'
 import { AssistantMessage } from './AssistantMessage.js'
@@ -302,6 +306,28 @@ export const MessageList = ({
     [session.id, streaming]
   )
 
+  const handleDeleteBranch = useCallback(
+    (messageId: string) => {
+      if (streaming) {
+        return
+      }
+      closeSearchPanel()
+      deleteMessageBranch(session.id, messageId)
+    },
+    [session.id, streaming]
+  )
+
+  const handlePruneOtherBranches = useCallback(
+    (messageId: string) => {
+      if (streaming) {
+        return
+      }
+      closeSearchPanel()
+      pruneOtherMessageBranches(session.id, messageId)
+    },
+    [session.id, streaming]
+  )
+
   // 跨移动端断点时切换滚动层，并保持输入框及当前阅读位置；用 ref 读取窗口计数，避免分页加载时反复拆绑 scroll 监听。
   useLayoutEffect(() => {
     const el = scrollRef.current
@@ -388,6 +414,8 @@ export const MessageList = ({
                     busy={streaming}
                     versions={versions.get(message.id) ?? EMPTY_VERSIONS}
                     onSelectVersion={selectVersion}
+                    onDeleteBranch={handleDeleteBranch}
+                    onPruneOtherBranches={handlePruneOtherBranches}
                   />
                 )
               }
@@ -402,6 +430,8 @@ export const MessageList = ({
                     busy={streaming}
                     versions={versions.get(message.id) ?? EMPTY_VERSIONS}
                     onSelectVersion={selectVersion}
+                    onDeleteBranch={handleDeleteBranch}
+                    onPruneOtherBranches={handlePruneOtherBranches}
                   />
                   {compaction ? <CompactionCard sessionId={session.id} span={compaction} /> : null}
                 </Fragment>

@@ -276,10 +276,13 @@ export const streamReply = async (
         assertFileScope(scope)
         const firstPrepared = !cachedPrepared && !pendingRepair
         cachedPrepared = prepared
-        // 附件就绪后获取本轮信息；续写沿用原回答快照，重新生成的快照独立保存。
-        const latestReminder = prepared.prefix
-          ? prepared.prefix.latestReminder
-          : (reply.latestReminder ?? createLatestReminder(useSettings.getState()))
+        // 附件就绪后获取本轮信息；关闭日期与环境上下文时不注入任何时间/地点提醒。
+        const settingsNow = useSettings.getState()
+        const latestReminder = !settingsNow.includeTimeContext
+          ? undefined
+          : prepared.prefix
+            ? prepared.prefix.latestReminder
+            : (reply.latestReminder ?? createLatestReminder(settingsNow))
         let needsReplyMetaPersist = false
         if (firstPrepared) {
           reply = { ...reply, latestReminder }
@@ -370,7 +373,12 @@ export const streamReply = async (
               content: `${recalledBlockText}\n\n${prepared.question.content}`,
             }
           : prepared.question
-        const requestForSend: Request = { ...prepared, question: requestQuestion, latestReminder }
+        const requestForSend: Request = {
+          ...prepared,
+          question: requestQuestion,
+          latestReminder,
+          includeTimeContext: settingsNow.includeTimeContext,
+        }
         const projectedContext = projectContextItems(
           prepared.history,
           sessionCompactions,
@@ -446,7 +454,8 @@ export const streamReply = async (
             prepared.prefix,
             initial.thinking ?? false,
             latestReminder,
-            projectedHistory
+            projectedHistory,
+            settingsNow.includeTimeContext
           )
           const limited = limitRequestImages(originalMessages, imageCap)
           messages = stripRejectedImages(limited, rejectedImages, originalMessages)
@@ -559,6 +568,7 @@ export const streamReply = async (
             safety_check: omitExtended ? SAFETY_CHECK_LOW : SAFETY_CHECK_HIGH,
             ...(tools.length > 0 ? { tools } : {}),
             ...(!omitExtended && titleRequests.has(controller) ? { title: { enabled: true } } : {}),
+            ...(settings.maxOutputTokens ? { max_tokens: settings.maxOutputTokens } : {}),
           },
           controller.signal,
           {

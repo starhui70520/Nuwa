@@ -1785,11 +1785,15 @@ enum ContextCompaction {
             """)
         }
 
+        let targetMaxChars = min(3_200, max(300, Int(Double(target.originalTokensEstimate) * 0.55)))
+        let lengthBudgetHint = "篇幅控制：本段原文约 \(target.originalTokensEstimate) tokens，摘要总篇幅务必精炼且明显短于原文（建议控制在约 \(targetMaxChars) 字以内），切勿逐段照抄原文或重复复述【既有记忆】中未变更的旧内容。"
+
         if target.scene == .creative {
             let anchorHint = isOpeningBlock
                 ? "（完整提炼角色性格、称呼、口癖、文风要求与世界观规则）"
                 : "（仅记录本段新增或变更的设定）"
             sections.append("""
+            \(lengthBudgetHint)
             请按以下结构输出整理后的记忆档案（无内容的条目可省略）：
             ### 0. 明确约束与原文语气
             仅逐条原样保留明确的格式、量化限制、视角与禁忌。叙述风格、节奏、称谓、情绪和陪伴边界用一小段自然语言与代表性原句说明，避免把文学意象写成命令。
@@ -1813,6 +1817,7 @@ enum ContextCompaction {
                 ? "（提炼用户背景、核心需求、格式或风格要求）"
                 : "（仅记录本段新增或变更的要求）"
             sections.append("""
+            \(lengthBudgetHint)
             请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：
             ### 0. 明确提出的格式与约束
             原样保留明确要求的模板、量化限制与禁止项。示例和语气偏好另用自然语言描述，不添加原文中没有的限制。

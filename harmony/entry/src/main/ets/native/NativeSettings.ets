@@ -125,6 +125,8 @@ export interface NativeSettings {
   hapticFeedback: boolean;
   alwaysExpandThinking: boolean;
   autoGenerateTitleMode?: NativeAutoTitleMode;
+  includeTimeContext?: boolean;
+  maxOutputTokens?: number;
   pullUpNewChat: boolean;
   migrationPromptHandled: boolean;
   desktopSidebarCollapsed: boolean;
@@ -305,6 +307,10 @@ export class NativeSettingsController {
     const autoGenerateTitleMode: NativeAutoTitleMode = autoGenerateTitleRaw === 'on'
       ? 'on'
       : (autoGenerateTitleRaw === 'off' ? 'off' : 'auto');
+    const includeTimeContext = await store.get('includeTimeContext', true) !== false;
+    const maxOutputTokensRaw = await store.get('maxOutputTokens', 0) as number;
+    const maxOutputTokens: number = (typeof maxOutputTokensRaw === 'number' &&
+      maxOutputTokensRaw >= 256 && maxOutputTokensRaw <= 131072) ? Math.floor(maxOutputTokensRaw) : 0;
     const pullUpNewChat = await store.get('pullUpNewChat', true) !== false;
     const migrationPromptHandled = await store.get('migrationPromptHandled', false) as boolean;
     const desktopSidebarCollapsed = await store.get('desktopSidebarCollapsed', false) as boolean;
@@ -345,6 +351,8 @@ export class NativeSettingsController {
       hapticFeedback,
       alwaysExpandThinking,
       autoGenerateTitleMode,
+      includeTimeContext,
+      maxOutputTokens,
       pullUpNewChat,
       migrationPromptHandled,
       desktopSidebarCollapsed,
@@ -476,6 +484,9 @@ export class NativeSettingsController {
           store.put('hapticFeedback', settings.hapticFeedback),
           store.put('alwaysExpandThinking', settings.alwaysExpandThinking),
           store.put('autoGenerateTitleMode', settings.autoGenerateTitleMode ?? 'auto'),
+          store.put('includeTimeContext', settings.includeTimeContext !== false),
+          store.put('maxOutputTokens', (typeof settings.maxOutputTokens === 'number' &&
+            settings.maxOutputTokens >= 256 && settings.maxOutputTokens <= 131072) ? Math.floor(settings.maxOutputTokens) : 0),
           store.put('pullUpNewChat', settings.pullUpNewChat),
           store.put('migrationPromptHandled', settings.migrationPromptHandled),
           store.put('desktopSidebarCollapsed', settings.desktopSidebarCollapsed),

@@ -38,6 +38,8 @@ data class StreamChatParams(
     val openAIForceInlineFallback: Boolean = false,
     /** Optional OpenAI-compatible sampling temperature for deterministic callers. */
     val samplingTemperature: Double? = null,
+    /** 用户可选的模型最大输出 Token 上限（`null` 表示不覆盖模型/协议默认上限）。 */
+    val maxOutputTokens: Int? = null,
     // Non-null only for sponsored summaries. Includes the JSON envelope and escaped text.
     val sponsoredByteLimitExclusive: Long? = null,
     val onAttachmentsBuilt: ((RequestAttachments) -> Unit)? = null,

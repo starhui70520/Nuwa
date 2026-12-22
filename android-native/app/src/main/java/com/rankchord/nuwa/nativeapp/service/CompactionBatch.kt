@@ -311,7 +311,19 @@ internal class CompactionBatch(
             } catch (error: Exception) {
                 stateLock.withLock {
                     if (error is java.io.IOException) pause("网络中断")
-                    reject(target, range, if (error is IllegalStateException) "摘要未通过校验，已保留原文" else "未完成整理")
+                    val reason = if (error is IllegalStateException) {
+                        error.message?.takeIf { it.isNotBlank() } ?: "摘要未通过校验，已保留原文"
+                    } else "未完成整理"
+                    val reasonTag = when {
+                        error !is IllegalStateException -> "exception"
+                        reason.contains("未节省") -> "no_savings"
+                        reason.contains("硬性规则账本") -> "missing_ledger"
+                        reason.contains("未正常结束") -> "truncated"
+                        reason.contains("未收到摘要正文") -> "empty"
+                        reason.contains("未变小") -> "not_smaller"
+                        else -> "validation"
+                    }
+                    reject(target, range, reason, reasonTag = reasonTag)
                 }
             }
         }
@@ -324,12 +336,19 @@ internal class CompactionBatch(
     }
 
     /** 仅由 [process] 在持有 [stateLock] 时调用，原子更新失败计数、首败锚点、终态原因与进度。 */
-    private fun reject(target: CompactionTarget, range: String, reason: String, status: Int? = null) {
+    private fun reject(
+        target: CompactionTarget,
+        range: String,
+        reason: String,
+        status: Int? = null,
+        reasonTag: String? = null,
+    ) {
         done++
         if (firstRejectedReply == null) firstRejectedReply = target.rounds.first().reply.id
         if (!paused) lastError = reason
         report()
         record(true, "range=$range result=failed original=${target.originalTokensEstimate}" +
-            (status?.let { " status=$it" } ?: ""))
+            (status?.let { " status=$it" } ?: "") +
+            (reasonTag?.let { " reason=$it" } ?: ""))
     }
 }

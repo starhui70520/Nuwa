@@ -2007,15 +2007,36 @@ private struct CodeBlockView: View {
 
 // MARK: - Lightweight In-Scroll Message Controls (Zero Glass Shader Overhead)
 
-/// 消息多分支版本（如 `< 1/2 >`）左右切换胶囊控件（仅在分支数 `> 1` 时渲染，零毛玻璃着色器开销）。
+/// 消息多分支版本（如 `< 1/2 >`）左右切换与冗余分支清理胶囊控件（仅在分支数 `> 1` 时渲染，零毛玻璃着色器开销）。
 struct BranchSwitcherView: View {
     let versionInfo: MessageVersionInfo
+    var locale: AppLocale = .zhCN
+    var onDeleteCurrentBranch: ((UUID) -> Void)? = nil
+    var onPruneOtherBranches: ((UUID) -> Void)? = nil
     let onSelect: (UUID) -> Void
 
     @Environment(\.nuwaFontScale) private var fontScale
+    @State private var pendingAction: PendingBranchAction?
+
+    private enum PendingBranchAction: Identifiable {
+        case current(UUID)
+        case others(UUID)
+
+        var id: String {
+            switch self {
+            case .current(let uid): return "cur-\(uid.uuidString)"
+            case .others(let uid): return "oth-\(uid.uuidString)"
+            }
+        }
+    }
 
     var body: some View {
         if versionInfo.count > 1 {
+            let currentId = versionInfo.ids.indices.contains(versionInfo.index) ? versionInfo.ids[versionInfo.index] : nil
+            let canManage = currentId != nil && (onDeleteCurrentBranch != nil || onPruneOtherBranches != nil)
+            let isEn = locale == .enUS
+            let otherCount = max(1, versionInfo.count - 1)
+
             HStack(spacing: 2) {
                 Button {
                     if versionInfo.index > 0 {
@@ -2048,10 +2069,80 @@ struct BranchSwitcherView: View {
                 }
                 .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.86))
                 .disabled(versionInfo.index + 1 >= versionInfo.count)
+
+                if canManage, let cid = currentId {
+                    Menu {
+                        if onDeleteCurrentBranch != nil {
+                            Button(role: .destructive) {
+                                pendingAction = .current(cid)
+                            } label: {
+                                Label(
+                                    isEn ? "Delete current branch" : "删除当前分支",
+                                    systemImage: "trash"
+                                )
+                            }
+                        }
+                        if onPruneOtherBranches != nil {
+                            Button {
+                                pendingAction = .others(cid)
+                            } label: {
+                                Label(
+                                    isEn ? "Keep only current (delete \(otherCount))" : "仅保留当前分支（删其余 \(otherCount) 条）",
+                                    systemImage: "scissors"
+                                )
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(NuwaFont.sized(11, weight: .medium, scale: fontScale))
+                            .foregroundStyle(Color.nuwaLabelTertiary)
+                            .frame(width: 24, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(isEn ? "Manage branches" : "清理分支")
+                }
             }
             .padding(.horizontal, 6)
             .frame(minHeight: 28)
             .nuwaPillSurface()
+            .alert(
+                pendingAlertTitle(isEn: isEn),
+                isPresented: Binding(
+                    get: { pendingAction != nil },
+                    set: { if !$0 { pendingAction = nil } }
+                ),
+                presenting: pendingAction
+            ) { action in
+                Button(isEn ? "Delete" : "确认删除", role: .destructive) {
+                    pendingAction = nil
+                    switch action {
+                    case .current(let id): onDeleteCurrentBranch?(id)
+                    case .others(let id): onPruneOtherBranches?(id)
+                    }
+                }
+                Button(isEn ? "Cancel" : "取消", role: .cancel) {
+                    pendingAction = nil
+                }
+            } message: { action in
+                switch action {
+                case .current:
+                    Text(isEn
+                         ? "This will permanently delete this message version and all following replies under it, then switch to an adjacent branch."
+                         : "将永久删除该版本及其后续所有对话分支，并自动切换到相邻版本。此操作不可撤销。")
+                case .others:
+                    Text(isEn
+                         ? "This will permanently delete the other \(otherCount) sibling branch(es) and their following replies while keeping the current branch."
+                         : "将永久删除同级的其余 \(otherCount) 条分支及其后续对话，仅保留当前正在查看的分支。此操作不可撤销。")
+                }
+            }
+        }
+    }
+
+    private func pendingAlertTitle(isEn: Bool) -> String {
+        switch pendingAction {
+        case .current: return isEn ? "Delete current branch?" : "删除当前分支？"
+        case .others: return isEn ? "Keep only current branch?" : "仅保留当前分支？"
+        case nil: return ""
         }
     }
 }

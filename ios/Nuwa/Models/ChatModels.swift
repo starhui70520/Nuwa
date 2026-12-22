@@ -769,6 +769,101 @@ struct ChatSession: Identifiable, Codable, Equatable {
         }
     }
 
+    /// 递归删除指定兄弟分支及其全部子孙消息，自动切换至相邻保留分支并清理失效压缩跨度。
+    /// 仅在同级兄弟版本数 >= 2 时生效；返回仅被已删消息引用的本地附件文件名列表。
+    @discardableResult
+    mutating func deleteBranch(targetMessageId: UUID) -> [String] {
+        ensureTreeNormalized()
+        let validIds = Set(messages.map(\.id))
+        guard let target = messages.first(where: { $0.id == targetMessageId }) else { return [] }
+        let resolvedParent = target.parentId.flatMap { validIds.contains($0) ? $0 : nil }
+        let siblings = messages.filter {
+            ($0.parentId.flatMap { validIds.contains($0) ? $0 : nil }) == resolvedParent
+        }
+        guard siblings.count >= 2, let targetIdx = siblings.firstIndex(where: { $0.id == targetMessageId }) else {
+            return []
+        }
+        let fallbackId = targetIdx > 0 ? siblings[targetIdx - 1].id : siblings[targetIdx + 1].id
+        return removeSubtrees(rootIdsToRemove: [targetMessageId], resolvedParent: resolvedParent, nextSelectedId: fallbackId)
+    }
+
+    /// 仅保留指定兄弟分支（及其后代），批量裁剪同一父节点下所有其余冗余兄弟分支并清理失效压缩跨度。
+    /// 返回仅被已删消息引用的本地附件文件名列表。
+    @discardableResult
+    mutating func pruneOtherBranches(keeping keepMessageId: UUID) -> [String] {
+        ensureTreeNormalized()
+        let validIds = Set(messages.map(\.id))
+        guard let keep = messages.first(where: { $0.id == keepMessageId }) else { return [] }
+        let resolvedParent = keep.parentId.flatMap { validIds.contains($0) ? $0 : nil }
+        let otherRoots = Set(
+            messages
+                .filter { ($0.parentId.flatMap { validIds.contains($0) ? $0 : nil }) == resolvedParent && $0.id != keepMessageId }
+                .map(\.id)
+        )
+        guard !otherRoots.isEmpty else { return [] }
+        return removeSubtrees(rootIdsToRemove: otherRoots, resolvedParent: resolvedParent, nextSelectedId: keepMessageId)
+    }
+
+    private mutating func removeSubtrees(
+        rootIdsToRemove: Set<UUID>,
+        resolvedParent: UUID?,
+        nextSelectedId: UUID
+    ) -> [String] {
+        var childrenByParent: [UUID: [UUID]] = [:]
+        for msg in messages {
+            if let pid = msg.parentId {
+                childrenByParent[pid, default: []].append(msg.id)
+            }
+        }
+        var removedIds = rootIdsToRemove
+        var queue = Array(rootIdsToRemove)
+        var head = 0
+        while head < queue.count {
+            let cur = queue[head]
+            head += 1
+            for child in childrenByParent[cur] ?? [] {
+                if removedIds.insert(child).inserted {
+                    queue.append(child)
+                }
+            }
+        }
+        var surviving: [ChatMessage] = []
+        surviving.reserveCapacity(max(0, messages.count - removedIds.count))
+        var removedFiles = Set<String>()
+        var survivingFiles = Set<String>()
+        for var msg in messages {
+            if removedIds.contains(msg.id) {
+                for f in msg.files {
+                    if let name = f.localFileName, !name.isEmpty { removedFiles.insert(name) }
+                }
+            } else {
+                for f in msg.files {
+                    if let name = f.localFileName, !name.isEmpty { survivingFiles.insert(name) }
+                }
+                if msg.id == resolvedParent {
+                    msg.selectedChildId = nextSelectedId
+                } else if let sel = msg.selectedChildId, removedIds.contains(sel) {
+                    msg.selectedChildId = nil
+                }
+                surviving.append(msg)
+            }
+        }
+        messages = surviving
+        if resolvedParent == nil || (rootMessageId.map { removedIds.contains($0) } ?? true) {
+            rootMessageId = nextSelectedId
+        }
+        if let existingCompactions = compactions {
+            let filtered = existingCompactions.filter {
+                !removedIds.contains($0.startMessageId) && !removedIds.contains($0.endMessageId)
+            }
+            if filtered.count != existingCompactions.count {
+                compactions = filtered.isEmpty ? nil : filtered
+                compactionsUpdatedAt = Date()
+            }
+        }
+        return Array(removedFiles.subtracting(survivingFiles))
+    }
+
     /// 基于源会话标题剥离旧分支后缀并生成不与 `existingTitles` 冲突的唯一分支会话标题（如 `标题 · 分支 2`）。
     static func makeUniqueBranchTitle(
         sourceTitle: String,

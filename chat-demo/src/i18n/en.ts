@@ -584,6 +584,29 @@ export const en = {
   settingsAutoGenerateTitleLabel: 'Auto-generate Chat Title',
   settingsAutoGenerateTitleHint:
     'Summarizes a concise title after the first reply; non-DeepSeek Account providers send a small extra request',
+  settingsIncludeTimeContextLabel: 'Include Date & Context',
+  settingsIncludeTimeContextHint:
+    'Send current date, weekday, and location to the model (turn off for fictional timelines)',
+  settingsMaxOutputTokensLabel: 'Max Output Tokens',
+  settingsMaxOutputTokensHint:
+    'Limit per-reply output length (256–131072); leave default to follow the model. Does not affect compaction or auto-title.',
+  settingsMaxOutputTokensDefault: 'Default',
+  settingsMaxOutputTokensCustom: 'Custom…',
+  settingsMaxOutputTokensPlaceholder: '256–131072, empty = default',
+  settingsMaxOutputTokensInvalid: 'Enter an integer between 256 and 131072',
+  settingsMaxOutputTokensApply: 'Apply',
+  branchManage: 'Manage branches',
+  branchDeleteCurrent: 'Delete current branch',
+  branchPruneOthers: 'Keep only current (delete {count})',
+  branchDeleteCurrentTitle: 'Delete current branch?',
+  branchDeleteCurrentDesc:
+    'This will permanently delete this message version and all following replies under it, then switch to an adjacent branch.',
+  branchPruneOthersTitle: 'Keep only current branch?',
+  branchPruneOthersDesc:
+    'This will permanently delete the other {count} sibling branch(es) and their following replies while keeping the current branch.',
+  branchDeleteConfirm: 'Delete',
+  branchDeletedToast: 'Branch deleted',
+  branchPrunedToast: 'Other branches removed',
   settingsAutoCompactDescOn: 'Allowed per session (only runs when enabled on a chat)',
   settingsAutoCompactDescOff: 'Disabled globally across all chats',
   settingsAutoCompactOffToast: 'Auto compaction disabled for all chats',

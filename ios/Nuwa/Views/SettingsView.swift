@@ -143,6 +143,7 @@ struct SettingsView: View {
     @State private var showClearCompactionsConfirm = false
     @State private var showEnableAutoCompactConfirm = false
     @State private var showSignOutConfirm = false
+    @State private var showMaxOutputTokensSheet = false
 
     @State private var isCheckingUpdate = false
     @State private var updateResult: AppUpdateResult?
@@ -324,6 +325,16 @@ struct SettingsView: View {
             RankChordProfileSheetView(settings: settings, onToast: { chatStore.showToast($0) })
                 .environment(\.nuwaFontScale, fontScale)
                 .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
+        }
+        .sheet(isPresented: $showMaxOutputTokensSheet) {
+            MaxOutputTokensSheetView(
+                initialValue: settings.maxOutputTokens,
+                locale: settings.locale
+            ) { updated in
+                settings.maxOutputTokens = updated
+            }
+            .presentationDetents([.medium])
+            .environment(\.nuwaFontScale, fontScale)
         }
         .sheet(item: $migrationOptions) { opts in
             DeepSeekMigrationSheet(clearSession: opts.clearSession, forceReExport: opts.forceReExport) { filePath, _ in
@@ -623,6 +634,27 @@ struct SettingsView: View {
                 withAnimation(.easeInOut(duration: 0.2)) { page = .location }
             }
             .accessibilityIdentifier("nuwa.settings.row.location")
+            rowDivider
+            pickerRow(
+                icon: "clock",
+                label: loc == .enUS ? "Include date & context" : "附带日期与环境上下文"
+            ) {
+                Toggle(
+                    loc == .enUS ? "Include date & context" : "附带日期与环境上下文",
+                    isOn: $settings.includeTimeContext
+                )
+                .labelsHidden()
+                .accessibilityIdentifier("nuwa.settings.toggle.includeTimeContext")
+            }
+            rowDivider
+            navRow(
+                icon: "text.alignleft",
+                label: loc == .enUS ? "Max output tokens" : "最大输出 Token",
+                value: settings.maxOutputTokens.map(String.init) ?? (loc == .enUS ? "Default" : "跟随默认")
+            ) {
+                showMaxOutputTokensSheet = true
+            }
+            .accessibilityIdentifier("nuwa.settings.row.maxOutputTokens")
             rowDivider
             pickerRow(
                 icon: "sparkles",
@@ -2319,6 +2351,107 @@ private struct OptionalGlassCapsule: ViewModifier {
             content.nuwaPillSurface(selected: false, destructive: tint == .red)
         } else {
             content
+        }
+    }
+}
+
+/// 单次回复最大输出 Token 配置弹窗（预设档位 + 自定义 256–131072 数值输入，不影响记忆压缩与标题总结）。
+private struct MaxOutputTokensSheetView: View {
+    let initialValue: Int?
+    let locale: AppLocale
+    let onSave: (Int?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.nuwaFontScale) private var fontScale
+    @State private var text: String
+
+    private let presets: [Int?] = [nil, 4096, 8192, 16384, 32768, 65536]
+
+    init(initialValue: Int?, locale: AppLocale, onSave: @escaping (Int?) -> Void) {
+        self.initialValue = initialValue
+        self.locale = locale
+        self.onSave = onSave
+        _text = State(initialValue: initialValue.map(String.init) ?? "")
+    }
+
+    private var isEn: Bool { locale == .enUS }
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var parsedValue: Int? { Int(trimmed) }
+    private var isValid: Bool {
+        if trimmed.isEmpty { return true }
+        guard let value = parsedValue else { return false }
+        return (256...131_072).contains(value)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(
+                    isEn
+                        ? "Set an explicit max output limit per reply (256–131072). Leave empty to follow the model default. Does not affect compaction or auto-title."
+                        : "限制模型单次回复的最大输出长度（256–131072）。留空则跟随模型默认上限；不影响记忆压缩与标题总结。"
+                )
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
+                    ForEach(Array(presets.enumerated()), id: \.offset) { _, preset in
+                        let selected = preset == nil ? trimmed.isEmpty : parsedValue == preset
+                        Button {
+                            text = preset.map(String.init) ?? ""
+                        } label: {
+                            Text(preset.map(String.init) ?? (isEn ? "Default" : "默认"))
+                                .font(NuwaFont.badge(fontScale))
+                                .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(selected ? Color.nuwaBrand.opacity(0.14) : Color.secondary.opacity(0.12))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(selected ? Color.nuwaBrand : Color.clear, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(isEn ? "Custom (256–131072, empty = default)" : "自定义（256–131072，留空为默认）")
+                        .font(NuwaFont.caption(fontScale))
+                        .foregroundStyle(Color.nuwaLabelSecondary)
+                    TextField(isEn ? "Model default" : "跟随模型默认", text: $text)
+                        .keyboardType(.numberPad)
+                        .textFieldStyle(.roundedBorder)
+                        .nuwaOnChange(of: text) { next in
+                            let filtered = String(next.filter(\.isNumber).prefix(6))
+                            if filtered != next { text = filtered }
+                        }
+                    if !isValid {
+                        Text(isEn ? "Enter a number between 256 and 131072" : "请输入 256 到 131072 之间的整数")
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.red)
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .navigationTitle(isEn ? "Max output tokens" : "最大输出 Token")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(isEn ? "Cancel" : "取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isEn ? "Save" : "保存") {
+                        onSave(trimmed.isEmpty ? nil : parsedValue.map { min(131_072, max(256, $0)) })
+                        dismiss()
+                    }
+                    .disabled(!isValid)
+                }
+            }
         }
     }
 }

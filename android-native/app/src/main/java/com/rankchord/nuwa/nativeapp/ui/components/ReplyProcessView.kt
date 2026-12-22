@@ -48,6 +48,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
@@ -55,11 +56,15 @@ import androidx.compose.material.icons.rounded.NorthEast
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -1566,15 +1571,25 @@ fun SearchSourcesSheet(
 
 // MARK: - Branch Version Switcher (< 1/2 >)
 
-/** 多分支对话树的兄弟版本切换胶囊（`< 1/2 >`），等宽数字排版防止翻页宽度抖动。 */
+/** 多分支对话树的兄弟版本切换胶囊（`< 1/2 >`），支持翻页及删除当前分支/仅保留当前分支（清理其余冗余分支）。 */
 @Composable
 fun BranchSwitcherPill(
     versionInfo: MessageVersionInfo,
     onSelect: (String) -> Unit,
+    onDeleteCurrentBranch: ((String) -> Unit)? = null,
+    onPruneOtherBranches: ((String) -> Unit)? = null,
+    locale: AppLocale = AppLocale.ZH_CN,
 ) {
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
     if (versionInfo.count <= 1) return
+    val currentId = versionInfo.ids.getOrNull(versionInfo.index)
+    val canManage = currentId != null && (onDeleteCurrentBranch != null || onPruneOtherBranches != null)
+    var menuExpanded by remember { mutableStateOf(false) }
+    var confirmAction by remember { mutableStateOf<String?>(null) } // "current" | "others"
+    val isEn = locale == AppLocale.EN_US
+    val otherCount = (versionInfo.count - 1).coerceAtLeast(1)
+
     Row(
         modifier = Modifier
             .heightIn(min = 28.dp)
@@ -1598,7 +1613,7 @@ fun BranchSwitcherPill(
         ) {
             Icon(
                 imageVector = if (classicUi) ClassicWebViewIcons.ChevronRightOutline14 else Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                contentDescription = "上一版本",
+                contentDescription = if (isEn) "Previous version" else "上一版本",
                 tint = if (versionInfo.canGoPrev) palette.labelSecondary else palette.labelTertiary.copy(alpha = 0.4f),
                 modifier = Modifier
                     .size(if (classicUi) 14.dp else 16.dp)
@@ -1622,11 +1637,122 @@ fun BranchSwitcherPill(
         ) {
             Icon(
                 imageVector = if (classicUi) ClassicWebViewIcons.ChevronRightOutline14 else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = "下一版本",
+                contentDescription = if (isEn) "Next version" else "下一版本",
                 tint = if (versionInfo.canGoNext) palette.labelSecondary else palette.labelTertiary.copy(alpha = 0.4f),
                 modifier = Modifier.size(if (classicUi) 14.dp else 16.dp),
             )
         }
+        if (canManage) {
+            Box {
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .clickable { menuExpanded = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = if (isEn) "Manage branches" else "清理分支",
+                        tint = palette.labelTertiary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                ) {
+                    if (onDeleteCurrentBranch != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (isEn) "Delete current branch" else "删除当前分支",
+                                    color = palette.error,
+                                    fontSize = 14.sp,
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                confirmAction = "current"
+                            },
+                        )
+                    }
+                    if (onPruneOtherBranches != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (isEn) {
+                                        "Keep only current (delete $otherCount)"
+                                    } else {
+                                        "仅保留当前分支（删其余 $otherCount 条）"
+                                    },
+                                    color = palette.labelPrimary,
+                                    fontSize = 14.sp,
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                confirmAction = "others"
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val pending = confirmAction
+    if (pending != null && currentId != null) {
+        val isCurrent = pending == "current"
+        AlertDialog(
+            onDismissRequest = { confirmAction = null },
+            title = {
+                Text(
+                    text = when {
+                        isCurrent && isEn -> "Delete current branch?"
+                        isCurrent -> "删除当前分支？"
+                        isEn -> "Keep only current branch?"
+                        else -> "仅保留当前分支？"
+                    },
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Text(
+                    text = when {
+                        isCurrent && isEn ->
+                            "This will permanently delete this message version and all following replies under it, then switch to an adjacent branch."
+                        isCurrent ->
+                            "将永久删除该版本及其后续所有对话分支，并自动切换到相邻版本。此操作不可撤销。"
+                        isEn ->
+                            "This will permanently delete the other $otherCount sibling branch(es) and their following replies while keeping the current branch."
+                        else ->
+                            "将永久删除同级的其余 $otherCount 条分支及其后续对话，仅保留当前正在查看的分支。此操作不可撤销。"
+                    },
+                    fontSize = 14.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmAction = null
+                        if (isCurrent) onDeleteCurrentBranch?.invoke(currentId)
+                        else onPruneOtherBranches?.invoke(currentId)
+                    },
+                ) {
+                    Text(
+                        text = if (isEn) "Delete" else "确认删除",
+                        color = palette.error,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmAction = null }) {
+                    Text(text = if (isEn) "Cancel" else "取消")
+                }
+            },
+        )
     }
 }
 

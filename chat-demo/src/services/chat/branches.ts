@@ -159,6 +159,136 @@ export const selectVersion = (original: Session, messageId: string): Session => 
   }
 }
 
+const removeSubtrees = (
+  session: Session,
+  rootIdsToRemove: ReadonlySet<string>,
+  resolvedParent: string | null,
+  nextSelectedId: string,
+  now: number
+): { session: Session; removedCount: number } => {
+  const childrenByParent = new Map<string, string[]>()
+  for (const msg of session.messages) {
+    if (msg.parentId) {
+      const list = childrenByParent.get(msg.parentId)
+      if (list) {
+        list.push(msg.id)
+      } else {
+        childrenByParent.set(msg.parentId, [msg.id])
+      }
+    }
+  }
+  const removedIds = new Set<string>(rootIdsToRemove)
+  const queue = Array.from(rootIdsToRemove)
+  let head = 0
+  while (head < queue.length) {
+    const cur = queue[head++]
+    const children = childrenByParent.get(cur)
+    if (!children) {
+      continue
+    }
+    for (const cid of children) {
+      if (!removedIds.has(cid)) {
+        removedIds.add(cid)
+        queue.push(cid)
+      }
+    }
+  }
+  const surviving: Message[] = []
+  for (const msg of session.messages) {
+    if (removedIds.has(msg.id)) {
+      continue
+    }
+    if (msg.id === resolvedParent) {
+      surviving.push({ ...msg, selectedChildId: nextSelectedId })
+    } else if (msg.selectedChildId && removedIds.has(msg.selectedChildId)) {
+      surviving.push({ ...msg, selectedChildId: undefined })
+    } else {
+      surviving.push(msg)
+    }
+  }
+  const nextRoot =
+    resolvedParent === null || !session.rootMessageId || removedIds.has(session.rootMessageId)
+      ? nextSelectedId
+      : session.rootMessageId
+  let nextCompactions = session.compactions
+  let compactionsUpdatedAt = session.compactionsUpdatedAt
+  if (session.compactions?.length) {
+    const filtered = session.compactions.filter(
+      (span) => !removedIds.has(span.startMessageId) && !removedIds.has(span.endMessageId)
+    )
+    if (filtered.length !== session.compactions.length) {
+      nextCompactions = filtered.length > 0 ? filtered : undefined
+      compactionsUpdatedAt = now
+    }
+  }
+  return {
+    session: {
+      ...session,
+      rootMessageId: nextRoot,
+      messages: surviving,
+      compactions: nextCompactions,
+      compactionsUpdatedAt,
+      updatedAt: now,
+    },
+    removedCount: removedIds.size,
+  }
+}
+
+/** 递归删除指定兄弟分支及其子孙消息，自动切换至相邻保留分支并清理失效压缩跨度（同级版本数 < 2 时无操作）。 */
+export const deleteBranch = (
+  original: Session,
+  targetMessageId: string,
+  now = Date.now()
+): { session: Session; removedCount: number } => {
+  const session = normalizeSession(original)
+  const validIds = new Set(session.messages.map((item) => item.id))
+  const target = session.messages.find((item) => item.id === targetMessageId)
+  if (!target) {
+    return { session: original, removedCount: 0 }
+  }
+  const resolvedParent = target.parentId && validIds.has(target.parentId) ? target.parentId : null
+  const siblings = session.messages.filter(
+    (item) => (item.parentId && validIds.has(item.parentId) ? item.parentId : null) === resolvedParent
+  )
+  if (siblings.length < 2) {
+    return { session: original, removedCount: 0 }
+  }
+  const targetIdx = siblings.findIndex((item) => item.id === targetMessageId)
+  if (targetIdx < 0) {
+    return { session: original, removedCount: 0 }
+  }
+  const fallbackId = targetIdx > 0 ? siblings[targetIdx - 1].id : siblings[targetIdx + 1].id
+  return removeSubtrees(session, new Set([targetMessageId]), resolvedParent, fallbackId, now)
+}
+
+/** 仅保留指定兄弟分支（及其后代），批量裁剪同一父节点下所有其余冗余兄弟分支并清理失效压缩跨度。 */
+export const pruneOtherBranches = (
+  original: Session,
+  keepMessageId: string,
+  now = Date.now()
+): { session: Session; removedCount: number } => {
+  const session = normalizeSession(original)
+  const validIds = new Set(session.messages.map((item) => item.id))
+  const keep = session.messages.find((item) => item.id === keepMessageId)
+  if (!keep) {
+    return { session: original, removedCount: 0 }
+  }
+  const resolvedParent = keep.parentId && validIds.has(keep.parentId) ? keep.parentId : null
+  const otherRoots = new Set(
+    session.messages
+      .filter(
+        (item) =>
+          (item.parentId && validIds.has(item.parentId) ? item.parentId : null) === resolvedParent &&
+          item.id !== keepMessageId
+      )
+      .map((item) => item.id)
+  )
+  if (otherRoots.size === 0) {
+    return { session: original, removedCount: 0 }
+  }
+  return removeSubtrees(session, otherRoots, resolvedParent, keepMessageId, now)
+}
+
 const BRANCH_SUFFIX_RE = /\s*·\s*(?:分支|Branch)(?:\s+\d+)?$/i
 
 /** 生成不重复的分支标题，避免反复创建分支时出现「对话 · 分支 · 分支」叠层 */

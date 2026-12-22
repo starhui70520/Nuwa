@@ -139,13 +139,18 @@ export interface NativeClaudeRequest<T> {
  * 组装 Anthropic 官方 `/v1/messages` 流式请求载荷，按需挂载 `system`、思考预算与联网搜索工具。
  */
 export function buildNativeClaudeRequest<T>(
-  model: string, messages: T[], system: string | undefined, thinking: boolean, search: boolean
+  model: string, messages: T[], system: string | undefined, thinking: boolean, search: boolean,
+  maxOutputTokens?: number
 ): NativeClaudeRequest<T> {
+  const configuredMax: number = (typeof maxOutputTokens === 'number' &&
+    maxOutputTokens >= 256 && maxOutputTokens <= 131072) ? Math.floor(maxOutputTokens) : 8192;
+  const budgetTokens: number = 1024;
+  const resolvedMaxTokens: number = thinking ? Math.max(configuredMax, budgetTokens + 1024) : configuredMax;
   const body: NativeClaudeRequest<T> = {
-    model: model, messages: messages, stream: true, max_tokens: 8192,
+    model: model, messages: messages, stream: true, max_tokens: resolvedMaxTokens,
   };
   if (system?.trim()) body.system = system;
-  if (thinking) body.thinking = { type: 'enabled', budget_tokens: 1024 };
+  if (thinking) body.thinking = { type: 'enabled', budget_tokens: budgetTokens };
   if (search) body.tools = [{ type: 'web_search_20250305', name: 'web_search' }];
   return body;
 }

@@ -104,6 +104,8 @@ final class SettingsStore: ObservableObject {
         static let alwaysExpandThinking = "nuwa.alwaysExpandThinking"
         static let pullUpNewChatEnabled = "nuwa.pullUpNewChatEnabled"
         static let autoGenerateTitle = "nuwa.autoGenerateTitle"
+        static let includeTimeContext = "nuwa.includeTimeContext"
+        static let maxOutputTokens = "nuwa.maxOutputTokens"
         static let ttsVoice = "nuwa.ttsVoice"
         static let speechEngine = "nuwa.speechEngine"
         static let icloudAutoBackup = "nuwa.icloudAutoBackup"
@@ -208,6 +210,25 @@ final class SettingsStore: ObservableObject {
                 defaults.set(value, forKey: Keys.autoGenerateTitle)
             } else {
                 defaults.removeObject(forKey: Keys.autoGenerateTitle)
+            }
+        }
+    }
+
+    @Published var includeTimeContext: Bool {
+        didSet { defaults.set(includeTimeContext, forKey: Keys.includeTimeContext) }
+    }
+
+    @Published var maxOutputTokens: Int? {
+        didSet {
+            let sanitized = maxOutputTokens.map { min(131_072, max(256, $0)) }
+            if sanitized != maxOutputTokens {
+                maxOutputTokens = sanitized
+                return
+            }
+            if let value = sanitized {
+                defaults.set(value, forKey: Keys.maxOutputTokens)
+            } else {
+                defaults.removeObject(forKey: Keys.maxOutputTokens)
             }
         }
     }
@@ -408,6 +429,9 @@ final class SettingsStore: ObservableObject {
         alwaysExpandThinking = defaults.bool(forKey: Keys.alwaysExpandThinking)
         pullUpNewChatEnabled = defaults.object(forKey: Keys.pullUpNewChatEnabled) as? Bool ?? true
         autoGenerateTitle = defaults.object(forKey: Keys.autoGenerateTitle) as? Bool
+        includeTimeContext = defaults.object(forKey: Keys.includeTimeContext) as? Bool ?? true
+        let storedMaxOutputTokens = defaults.integer(forKey: Keys.maxOutputTokens)
+        maxOutputTokens = (256...131_072).contains(storedMaxOutputTokens) ? storedMaxOutputTokens : nil
         ttsVoice = TtsVoiceOption(rawValue: defaults.string(forKey: Keys.ttsVoice) ?? "") ?? .stella
         speechEngine = SpeechEngineOption(rawValue: defaults.string(forKey: Keys.speechEngine) ?? "") ?? .auto
         icloudAutoBackup = CloudBackupPolicy.configuredContainer != nil && defaults.bool(forKey: Keys.icloudAutoBackup)

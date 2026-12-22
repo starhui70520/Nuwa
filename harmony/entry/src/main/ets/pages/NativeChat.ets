@@ -120,9 +120,11 @@ import {
   resolveHarmonyVisualTier, setHarmonyVisualEffectMode, yieldNativeTurn,
 } from '../native/NativeDevicePerf';
 import {
-  appendBranch, branchConversation, copyCompactionSpan, createConversation, createConversationMessage, deleteConversations, groupConversations,
+  appendBranch, branchConversation, copyCompactionSpan, createConversation, createConversationMessage,
+  deleteConversationBranch, deleteConversations, groupConversations,
   messageVersions, NativeCompactionSpan, NativeConversation, NativeConversationGroup, NativeConversationMessage,
-  NativeConversationState, renameConversation, replaceConversationAttachment, selectConversation, selectMessageVersion,
+  NativeConversationState, pruneOtherConversationBranches, renameConversation, replaceConversationAttachment,
+  selectConversation, selectMessageVersion,
   setConversationAutoCompact, setConversationsPinned, toggleConversationPin,
   restoreConversationMessage, unloadedConversation, unreadableConversation, usableNativeReplyText, updateConversationCompactions,
   updateConversationMessage, upsertConversation, visibleMessages,
@@ -396,11 +398,13 @@ struct NativeChat {
     thinking: false, search: false, autoCompactEnabled: false, ttsMuted: true,
     automaticCompactionBinding: '', automaticMemoryBinding: '', locationReminderBinding: '',
     speechEngine: 'auto', speechVoice: 'stella', hapticFeedback: true, alwaysExpandThinking: false,
-    autoGenerateTitleMode: 'auto', pullUpNewChat: true,
+    autoGenerateTitleMode: 'auto', includeTimeContext: true, maxOutputTokens: 0, pullUpNewChat: true,
     migrationPromptHandled: false,
     desktopSidebarCollapsed: false,
     locale: defaultNativeLocale(), location: null,
   };
+  @State private showMaxOutputCustomInput: boolean = false;
+  @State private maxOutputCustomInput: string = '';
   @State private draft: string = '';
   @State private draftFiles: NativeDraftAttachment[] = [];
   @State private uploadQuotaText: string = '';
@@ -1427,6 +1431,8 @@ struct NativeChat {
       hapticFeedback: this.settings.hapticFeedback,
       alwaysExpandThinking: this.settings.alwaysExpandThinking,
       autoGenerateTitleMode: this.settings.autoGenerateTitleMode,
+      includeTimeContext: this.settings.includeTimeContext !== false,
+      maxOutputTokens: this.settings.maxOutputTokens ?? 0,
       pullUpNewChat: this.settings.pullUpNewChat,
       migrationPromptHandled: this.settings.migrationPromptHandled,
       desktopSidebarCollapsed: this.settings.desktopSidebarCollapsed,
@@ -1440,6 +1446,19 @@ struct NativeChat {
 
   private label(chinese: string, english: string): string {
     return this.settings.locale === 'en-US' ? english : chinese;
+  }
+
+  private maxOutputTokenPresetIndex(): number {
+    const val: number = this.settings.maxOutputTokens ?? 0;
+    if (val < 256) return 0;
+    const presets: number[] = [0, 4096, 8192, 16384, 32768, 65536, 131072];
+    const idx: number = presets.indexOf(val);
+    return idx >= 0 ? idx : presets.length;
+  }
+
+  private maxOutputTokenLabel(): string {
+    const val: number = this.settings.maxOutputTokens ?? 0;
+    return val >= 256 ? String(val) : this.label('跟随默认', 'Default');
   }
 
   private historyGroupLabel(key: string, label: string): string {
@@ -7994,6 +8013,79 @@ struct NativeChat {
     }
   }
 
+  private async promptManageBranches(message: NativeConversationMessage): Promise<void> {
+    if (!this.canChangeVersion()) return;
+    const session = this.session();
+    if (!session) return;
+    const siblings = this.versions(message);
+    if (siblings.length < 2) return;
+    const otherCount: number = siblings.length - 1;
+    let actionIdx = -1;
+    try {
+      const choice = await this.getUIContext().getPromptAction().showDialog({
+        title: this.label('管理对话分支', 'Manage Branches'),
+        message: this.label(
+          `当前位置共有 ${siblings.length} 个分支版本，请选择清理方式：`,
+          `${siblings.length} sibling branches at this point. Choose an action:`
+        ),
+        buttons: [
+          { text: this.label('删除当前分支', 'Delete current branch'), color: '#E04444' },
+          {
+            text: this.label(`仅保留当前（删其余 ${otherCount} 条）`, `Keep only current (delete ${otherCount})`),
+            color: '#3964FE',
+          },
+          { text: this.label('取消', 'Cancel'), color: '#666666' },
+        ],
+      });
+      actionIdx = choice.index;
+    } catch {
+      return;
+    }
+    if (actionIdx !== 0 && actionIdx !== 1) return;
+    const isCurrent: boolean = actionIdx === 0;
+    try {
+      const confirm = await this.getUIContext().getPromptAction().showDialog({
+        title: isCurrent
+          ? this.label('确认删除当前分支？', 'Delete current branch?')
+          : this.label('确认仅保留当前分支？', 'Keep only current branch?'),
+        message: isCurrent
+          ? this.label(
+            '将永久删除该版本及其后续所有对话分支，并自动切换到相邻版本。此操作不可撤销。',
+            'This will permanently delete this version and all following replies under it, then switch to an adjacent branch.'
+          )
+          : this.label(
+            `将永久删除同级的其余 ${otherCount} 条分支及其后续对话，仅保留当前分支。此操作不可撤销。`,
+            `This will permanently delete the other ${otherCount} sibling branch(es) and their following replies while keeping the current branch.`
+          ),
+        buttons: [
+          { text: this.label('取消', 'Cancel'), color: '#666666' },
+          { text: this.label('确认删除', 'Delete'), color: '#E04444' },
+        ],
+      });
+      if (confirm.index !== 1) return;
+    } catch {
+      return;
+    }
+    if (!this.canChangeVersion()) return;
+    const latestSession = this.session();
+    if (!latestSession || latestSession.id !== session.id) return;
+    const result = isCurrent
+      ? deleteConversationBranch(latestSession, message.id)
+      : pruneOtherConversationBranches(latestSession, message.id);
+    if (result.removedCount <= 0) return;
+    this.branchScrollAnchor.cancel();
+    this.cancelLatestScroll();
+    this.closeMessageEditor();
+    this.closeSources();
+    this.stopReadAloud();
+    invalidateNativeCompactionDocTextCache(latestSession.id);
+    this.history = upsertConversation(this.history, result.session);
+    void this.save();
+    this.toast(isCurrent
+      ? this.label('已删除当前分支', 'Branch deleted')
+      : this.label('已清理多余分支', 'Other branches removed'));
+  }
+
   private hasMicrophonePermissionSync(): boolean {
     try {
       const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
@@ -9555,6 +9647,9 @@ struct NativeChat {
         this.iconButton($r('app.media.native_chevron_right'), this.label('下一个版本', "Next version"), () => { this.changeVersion(message, 1); },
           28, 14, $r('app.color.native_chat_action'), Color.Transparent,
           () => this.canChangeVersion() && this.version(message) + 1 < this.versions(message).length)
+        this.iconButton($r('app.media.native_trash'), this.label('清理分支', 'Manage branches'), () => { void this.promptManageBranches(message); },
+          26, 13, $r('app.color.native_chat_action'), Color.Transparent,
+          () => this.canChangeVersion())
       }
       .id(nativeBranchControlsId(message.id))
     }
@@ -11562,6 +11657,7 @@ struct NativeChat {
           .layoutWeight(1).fontSize(this.appFontSize(14)).fontColor($r('app.color.native_chat_primary'))
         Toggle({ type: ToggleType.Switch, isOn: nativeLocationReminderEnabled(this.settings) })
           .onChange((enabled: boolean) => {
+            this.settings.includeTimeContext = enabled;
             this.settings.locationReminderBinding = enabled ? this.settings.attachmentBinding : 'off';
             void this.saveSettings();
           })
@@ -11795,6 +11891,121 @@ struct NativeChat {
           })
       }
       .width('100%').constraintSize({ minHeight: 56 }).padding({ left: 16, right: 16, top: 6, bottom: 6 })
+      Divider().color($r('app.color.native_chat_stroke'))
+      Row({ space: 12 }) {
+        this.settingsIcon($r('app.media.native_settings_location'))
+        Column({ space: 2 }) {
+          Text(this.label('附带日期与环境上下文', 'Include date & context'))
+            .fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
+          Text(this.label(
+            '向模型发送当前日期、星期与位置信息（创作或角色扮演可关闭，避免干扰架空时间线）',
+            'Send current date, weekday, and location to the model (turn off for fictional timelines)'
+          ))
+            .fontSize(this.appFontSize(12)).lineHeight(this.appFontSize(16))
+            .fontColor($r('app.color.native_chat_secondary'))
+        }
+        .layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.settings.includeTimeContext !== false })
+          .selectedColor($r('app.color.native_chat_blue'))
+          .accessibilityText(this.label('附带日期与环境上下文', 'Include date & context'))
+          .onChange((isOn: boolean) => {
+            if ((this.settings.includeTimeContext !== false) === isOn) return;
+            this.settings.includeTimeContext = isOn;
+            if (!isOn) {
+              this.settings.locationReminderBinding = 'off';
+            } else if (this.settings.locationReminderBinding === 'off') {
+              this.settings.locationReminderBinding = '';
+            }
+            void this.saveSettings();
+          })
+      }
+      .width('100%').constraintSize({ minHeight: 56 }).padding({ left: 16, right: 16, top: 6, bottom: 6 })
+      Divider().color($r('app.color.native_chat_stroke'))
+      Column({ space: 8 }) {
+        Row({ space: 12 }) {
+          this.settingsIcon($r('app.media.native_edit'))
+          Column({ space: 2 }) {
+            Text(this.label('最大输出 Token', 'Max output tokens'))
+              .fontSize(this.appFontSize(15)).fontColor($r('app.color.native_chat_primary'))
+            Text(this.label(
+              '控制单次回复上限（256–131072），不影响压缩与标题总结',
+              'Limit per-reply output (256–131072); compaction & titles unaffected'
+            ))
+              .fontSize(this.appFontSize(12)).lineHeight(this.appFontSize(16))
+              .fontColor($r('app.color.native_chat_secondary'))
+          }
+          .layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Select([
+            { value: this.label('跟随默认', 'Default') },
+            { value: '4096' },
+            { value: '8192' },
+            { value: '16384' },
+            { value: '32768' },
+            { value: '65536' },
+            { value: '131072' },
+            { value: this.label('自定义…', 'Custom…') },
+          ])
+            .font({ size: this.appFontSize(14) })
+            .optionFont({ size: this.appFontSize(14) })
+            .selectedOptionFont({ size: this.appFontSize(14) })
+            .selected(this.maxOutputTokenPresetIndex())
+            .value(this.maxOutputTokenLabel())
+            .accessibilityText(this.label('最大输出 Token', 'Max output tokens'))
+            .onSelect((index: number) => {
+              triggerNativeHaptic('selection');
+              const presets: number[] = [0, 4096, 8192, 16384, 32768, 65536, 131072];
+              if (index === presets.length) {
+                this.maxOutputCustomInput = (this.settings.maxOutputTokens ?? 0) >= 256
+                  ? String(this.settings.maxOutputTokens)
+                  : '';
+                this.showMaxOutputCustomInput = true;
+                return;
+              }
+              this.showMaxOutputCustomInput = false;
+              this.settings.maxOutputTokens = presets[index] ?? 0;
+              void this.saveSettings();
+            })
+        }
+        .width('100%')
+        if (this.showMaxOutputCustomInput) {
+          Row({ space: 8 }) {
+            TextInput({
+              text: this.maxOutputCustomInput,
+              placeholder: this.label('256–131072，留空为默认', '256–131072, empty = default'),
+            })
+              .type(InputType.Number)
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(this.appFontSize(14))
+              .onChange((val: string) => {
+                this.maxOutputCustomInput = val.replace(/[^0-9]/g, '').slice(0, 6);
+              })
+            Button(this.label('应用', 'Apply'))
+              .height(34)
+              .fontSize(this.appFontSize(13))
+              .backgroundColor($r('app.color.native_chat_blue'))
+              .onClick(() => {
+                const raw = this.maxOutputCustomInput.trim();
+                if (!raw) {
+                  this.settings.maxOutputTokens = 0;
+                  this.showMaxOutputCustomInput = false;
+                  void this.saveSettings();
+                  return;
+                }
+                const parsed = Number.parseInt(raw, 10);
+                if (!Number.isFinite(parsed) || parsed < 256 || parsed > 131072) {
+                  this.toast(this.label('请输入 256 到 131072 之间的整数', 'Enter a number between 256 and 131072'));
+                  return;
+                }
+                this.settings.maxOutputTokens = parsed;
+                this.showMaxOutputCustomInput = false;
+                void this.saveSettings();
+              })
+          }
+          .width('100%')
+        }
+      }
+      .width('100%').padding({ left: 16, right: 16, top: 8, bottom: 8 })
       Divider().color($r('app.color.native_chat_stroke'))
       Row({ space: 12 }) {
         SymbolGlyph($r('sys.symbol.rectangle_portrait_wave_2'))

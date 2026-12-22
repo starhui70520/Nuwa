@@ -1337,7 +1337,9 @@ final class ChatStore: ObservableObject {
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
             searchEnabled: settings.searchEnabled,
-            latestReminder: LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location),
+            latestReminder: settings.includeTimeContext
+                ? LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
+                : nil,
             model: settings.effectiveModel,
             billingSource: ReplyBilling.resolveBillingSource(settings)
         )
@@ -1386,7 +1388,9 @@ final class ChatStore: ObservableObject {
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
             searchEnabled: settings.searchEnabled,
-            latestReminder: LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location),
+            latestReminder: settings.includeTimeContext
+                ? LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
+                : nil,
             model: settings.effectiveModel,
             billingSource: ReplyBilling.resolveBillingSource(settings)
         )
@@ -1438,7 +1442,9 @@ final class ChatStore: ObservableObject {
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
             searchEnabled: settings.searchEnabled,
-            latestReminder: LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location),
+            latestReminder: settings.includeTimeContext
+                ? LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
+                : nil,
             model: settings.effectiveModel,
             billingSource: ReplyBilling.resolveBillingSource(settings)
         )
@@ -1524,7 +1530,7 @@ final class ChatStore: ObservableObject {
             history: history,
             question: question,
             prefixReply: prefixSnapshot,
-            latestReminder: prefixSnapshot.latestReminder,
+            latestReminder: settings.includeTimeContext ? prefixSnapshot.latestReminder : nil,
             settings: settings
         )
     }
@@ -1538,6 +1544,48 @@ final class ChatStore: ObservableObject {
         sessions[sIdx].selectVersion(messageId: messageId)
         bumpSessionRevision(sessionId)
         scheduleSave()
+    }
+
+    /// 删除指定兄弟分支及其全部子孙消息，自动切换到相邻保留分支并安全回收孤立本地附件。
+    func deleteBranch(messageId: UUID, locale: AppLocale = .zhCN) {
+        guard !committingImport, !isActiveSessionGenerating,
+              let sessionId = activeSessionId,
+              compactingProgress[sessionId] == nil,
+              let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
+        else { return }
+        let beforeCount = sessions[sIdx].messages.count
+        let orphans = sessions[sIdx].deleteBranch(targetMessageId: messageId)
+        guard sessions[sIdx].messages.count < beforeCount else { return }
+        sessions[sIdx].updatedAt = Date()
+        bumpSessionRevision(sessionId)
+        listStore.sync(from: sessions)
+        scheduleSave()
+        if !orphans.isEmpty {
+            discardedDraftFiles.formUnion(orphans)
+            Task { await retryHistoryCleanup() }
+        }
+        showToast(locale == .enUS ? "Branch deleted" : "已删除当前分支")
+    }
+
+    /// 仅保留指定兄弟分支（及其后代），批量裁剪同级所有其余冗余分支并安全回收孤立本地附件。
+    func pruneOtherBranches(keeping messageId: UUID, locale: AppLocale = .zhCN) {
+        guard !committingImport, !isActiveSessionGenerating,
+              let sessionId = activeSessionId,
+              compactingProgress[sessionId] == nil,
+              let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
+        else { return }
+        let beforeCount = sessions[sIdx].messages.count
+        let orphans = sessions[sIdx].pruneOtherBranches(keeping: messageId)
+        guard sessions[sIdx].messages.count < beforeCount else { return }
+        sessions[sIdx].updatedAt = Date()
+        bumpSessionRevision(sessionId)
+        listStore.sync(from: sessions)
+        scheduleSave()
+        if !orphans.isEmpty {
+            discardedDraftFiles.formUnion(orphans)
+            Task { await retryHistoryCleanup() }
+        }
+        showToast(locale == .enUS ? "Other branches removed" : "已清理多余分支")
     }
 
     // MARK: - Attachment Preparation & Re-upload Recovery
@@ -2118,7 +2166,8 @@ final class ChatStore: ObservableObject {
                         openAIForceInlineFallback: next?.openAIForceInlineFallback ?? false,
                         openAISearchMode: activeOpenAISearchMode,
                         openAIIncludeThinking: activeOpenAIIncludeThinking,
-                        requestScope: recovery.scope
+                        requestScope: recovery.scope,
+                        maxOutputTokens: settings.maxOutputTokens
                     )
 
                     guard let initSIdx = sessions.firstIndex(where: { $0.id == sessionId }),
@@ -5309,7 +5358,8 @@ final class ChatStore: ObservableObject {
             imageCap: imageCap,
             openAIFileBlockStyle: fileStyle,
             openAISearchMode: openAISearchMode,
-            openAIIncludeThinking: openAIIncludeThinking
+            openAIIncludeThinking: openAIIncludeThinking,
+            maxOutputTokens: settings.maxOutputTokens
         )
 
         let accepted: AIClient.StreamParams

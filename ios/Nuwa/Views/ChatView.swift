@@ -1562,7 +1562,18 @@ struct ChatView: View {
 
                     if !isCharacterSession {
                     HStack(spacing: 8) {
-                        BranchSwitcherView(versionInfo: versionInfo) { targetId in
+                        BranchSwitcherView(
+                            versionInfo: versionInfo,
+                            locale: settings.locale,
+                            onDeleteCurrentBranch: chatStore.isActiveSessionGenerating ? nil : { targetId in
+                                speech.stopSpeaking()
+                                chatStore.deleteBranch(messageId: targetId, locale: settings.locale)
+                            },
+                            onPruneOtherBranches: chatStore.isActiveSessionGenerating ? nil : { targetId in
+                                speech.stopSpeaking()
+                                chatStore.pruneOtherBranches(keeping: targetId, locale: settings.locale)
+                            }
+                        ) { targetId in
                             chatStore.selectVersion(messageId: targetId)
                         }
 
@@ -1631,7 +1642,18 @@ struct ChatView: View {
                 }
             )
             if versionInfo.count > 1 {
-                BranchSwitcherView(versionInfo: versionInfo) { targetId in
+                BranchSwitcherView(
+                    versionInfo: versionInfo,
+                    locale: settings.locale,
+                    onDeleteCurrentBranch: chatStore.isActiveSessionGenerating ? nil : { targetId in
+                        speech.stopSpeaking()
+                        chatStore.deleteBranch(messageId: targetId, locale: settings.locale)
+                    },
+                    onPruneOtherBranches: chatStore.isActiveSessionGenerating ? nil : { targetId in
+                        speech.stopSpeaking()
+                        chatStore.pruneOtherBranches(keeping: targetId, locale: settings.locale)
+                    }
+                ) { targetId in
                     chatStore.selectVersion(messageId: targetId)
                 }
                 .padding(.leading, 44)
@@ -1870,7 +1892,18 @@ struct ChatView: View {
                             .buttonStyle(NuwaTactileButtonStyle())
                         }
 
-                        BranchSwitcherView(versionInfo: versionInfo) { targetId in
+                        BranchSwitcherView(
+                            versionInfo: versionInfo,
+                            locale: settings.locale,
+                            onDeleteCurrentBranch: chatStore.isActiveSessionGenerating ? nil : { targetId in
+                                speech.stopSpeaking()
+                                chatStore.deleteBranch(messageId: targetId, locale: settings.locale)
+                            },
+                            onPruneOtherBranches: chatStore.isActiveSessionGenerating ? nil : { targetId in
+                                speech.stopSpeaking()
+                                chatStore.pruneOtherBranches(keeping: targetId, locale: settings.locale)
+                            }
+                        ) { targetId in
                             chatStore.selectVersion(messageId: targetId)
                         }
 

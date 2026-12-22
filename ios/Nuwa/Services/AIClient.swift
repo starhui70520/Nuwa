@@ -1044,6 +1044,7 @@ enum AIClient {
         var requiresStudioFinish: Bool = false
         var requestScope: StreamRequestScope? = nil
         var compactionLimit: CompactionRequestLimit? = nil
+        var maxOutputTokens: Int? = nil
 
         /// Inspect the provider's reason before mapping it to the chat UI's stop reasons.
         func validateFinish(_ reason: String?) throws {
@@ -1176,7 +1177,9 @@ enum AIClient {
         var previousReminder: String?
 
         func appendReminder(_ reminder: String?) {
-            guard isDeepSeekTarget, let reminder, !reminder.isEmpty else { return }
+            guard isDeepSeekTarget,
+                  let currentReminder = params.latestReminder, !currentReminder.isEmpty,
+                  let reminder, !reminder.isEmpty else { return }
             let normalized = LocationCatalog.normalizeLatestReminder(reminder)
             guard normalized != previousReminder else { return }
             payloadMessages.append(["role": "latest_reminder", "content": normalized])
@@ -1419,7 +1422,11 @@ enum AIClient {
             body["system"] = systemPrompt
         }
 
+        let clampedMaxOutput = params.maxOutputTokens.map { min(131_072, max(256, $0)) }
         if isDeepSeekTarget {
+            if let maxOut = clampedMaxOutput {
+                body["max_tokens"] = maxOut
+            }
             body["thinking"] = ["type": params.thinkingEnabled ? "enabled" : "disabled"]
             let hasDocWithoutSearch = !params.searchEnabled
                 && params.question.files.contains(where: { !$0.isImage })
@@ -1439,9 +1446,11 @@ enum AIClient {
                 }
             }
         } else {
-            body["max_tokens"] = 8192
+            let budgetTokens = 2048
+            let configuredMax = clampedMaxOutput ?? 8192
+            body["max_tokens"] = params.thinkingEnabled ? max(configuredMax, budgetTokens + 1024) : configuredMax
             if params.thinkingEnabled {
-                body["thinking"] = ["type": "enabled", "budget_tokens": 2048]
+                body["thinking"] = ["type": "enabled", "budget_tokens": budgetTokens]
             }
             if params.searchEnabled && !params.omitExtendedFor1M {
                 body["tools"] = [
@@ -2021,6 +2030,9 @@ enum AIClient {
             "stream": true,
         ]
         if includeUsage { body["stream_options"] = ["include_usage": true] }
+        if let maxOut = params.maxOutputTokens.map({ min(131_072, max(256, $0)) }) {
+            body["max_tokens"] = maxOut
+        }
         if params.openAIIncludeThinking {
             body["thinking"] = ["type": params.thinkingEnabled ? "enabled" : "disabled"]
         }
@@ -2677,8 +2689,15 @@ enum AIClient {
             if !trimmedSystem.isEmpty {
                 body["systemInstruction"] = ["parts": [["text": trimmedSystem]]]
             }
+            var genConfig: [String: Any] = [:]
             if includeThinking {
-                body["generationConfig"] = ["thinkingConfig": ["includeThoughts": true]]
+                genConfig["thinkingConfig"] = ["includeThoughts": true]
+            }
+            if let maxOut = params.maxOutputTokens.map({ min(131_072, max(256, $0)) }) {
+                genConfig["maxOutputTokens"] = maxOut
+            }
+            if !genConfig.isEmpty {
+                body["generationConfig"] = genConfig
             }
             if includeSearch {
                 body["tools"] = [["google_search": [String: Any]()]]

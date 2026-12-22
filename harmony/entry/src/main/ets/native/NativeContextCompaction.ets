@@ -1790,11 +1790,15 @@ export function formatTranscriptForNativeCompaction(
     );
   }
 
+  const targetMaxChars: number = Math.min(3200, Math.max(300, Math.floor(target.originalTokensEstimate * 0.55)));
+  const lengthBudgetHint: string = `篇幅控制：本段原文约 ${target.originalTokensEstimate} tokens，摘要总篇幅务必精炼且明显短于原文（建议控制在约 ${targetMaxChars} 字以内），切勿逐段照抄原文或重复复述【既有记忆】中未变更的旧内容。\n`;
+
   if (target.scene === 'creative') {
     const anchorHint = isOpeningBlock
       ? '（完整提炼角色性格、称呼、口癖、文风要求与世界观规则）'
       : '（仅记录本段新增或变更的设定）';
     sections.push(
+      lengthBudgetHint +
       '请按以下结构输出整理后的记忆档案（无内容的条目可省略）：\n' +
       '### 0. 明确约束与创作意图（格式、字数、视角与禁忌原样保留。用短段落记录叙述口吻、氛围、情绪和节奏，不把偏好扩写为规则）\n- ...\n' +
       `### 1. 核心设定与人设锚点${anchorHint}\n- ...\n` +
@@ -1810,6 +1814,7 @@ export function formatTranscriptForNativeCompaction(
       ? '（提炼用户背景、核心需求、格式或风格要求）'
       : '（仅记录本段新增或变更的要求）';
     sections.push(
+      lengthBudgetHint +
       '请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：\n' +
       '### 0. 明确约束（原样保留格式模板、字数、次数和禁止项，仅在确有要求时填写，区分建议和强制要求）\n- ...\n' +
       `### 1. 核心目标与约束偏好${goalHint}\n- ...\n` +

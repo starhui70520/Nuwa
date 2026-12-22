@@ -550,8 +550,11 @@ object ContextCompaction {
     )
     private val CONTEXT_MEMORY_CLOSE = Regex("""</\s*context_memory\s*>""", RegexOption.IGNORE_CASE)
     private val DOC_CLASSIFY_EXCLUDED_EXTS = setOf("xlsx", "xls", "csv", "tsv", "jsonl", "log")
-    private val ORAL_RULE_HEADING = Regex("""^###\s+0\.""")
-    private val HARD_RULE_LEDGER_HEADING = Regex("""(?m)^###\s*0\.\s*硬性规则账本\s*$""")
+    private val LEADING_THINK_BLOCK = Regex("""^\s*<(think|thinking)>[\s\S]*?</\1>\s*""", RegexOption.IGNORE_CASE)
+    private val ORAL_RULE_HEADING = Regex("""^#{2,4}\s+0\s*[.、:：)\-]?\s*""")
+    private val HARD_RULE_LEDGER_HEADING = Regex(
+        """(?m)^(?:\*{0,2})#{2,4}\s*0\s*[.、:：)\-]?\s*(?:硬性规则账本|硬性格式[^\n]*|规则账本)(?:[（(][^\n）)]*[）)])?(?:\*{0,2})\s*$"""
+    )
     private val MARKDOWN_HEADING = Regex("""^###\s+""")
     private val ORAL_RULE_BULLET = Regex("""^(?:[-*•]\s+|\d+[.)、]\s+)""")
 
@@ -567,7 +570,8 @@ object ContextCompaction {
      * JSON 不合法或分类值不在约定集合里时，整段原文保持不动，避免误删用户正文。
      */
     internal fun parseCompactionModelText(raw: String): CompactionModelText {
-        val stripped = stripLeadingDocTypes(raw.trim())
+        val withoutThink = LEADING_THINK_BLOCK.replace(raw.trim(), "").trim()
+        val stripped = stripLeadingDocTypes(withoutThink)
         val (body, keywords) = extractSummaryAndKeywords(stripped.body)
         return CompactionModelText(body, keywords, stripped.docTypes)
     }

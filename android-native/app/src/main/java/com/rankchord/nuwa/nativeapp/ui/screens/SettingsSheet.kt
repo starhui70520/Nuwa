@@ -773,6 +773,22 @@ fun SettingsScreenDialog(
                             )
                             SettingsRowDivider()
                             SettingsSwitchRow(
+                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.History,
+                                title = if (locale == AppLocale.EN_US) "Include date & context" else "附带日期与环境上下文",
+                                subtitle = if (locale == AppLocale.EN_US)
+                                    "Send current date, weekday, and location to the model (turn off for fictional timelines)"
+                                else "向模型发送当前日期、星期与地区信息（创作或角色扮演可关闭，避免干扰架空时间线）",
+                                checked = s.includeTimeContext,
+                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(includeTimeContext = next) } },
+                            )
+                            SettingsRowDivider()
+                            MaxOutputTokensRow(
+                                value = s.maxOutputTokens,
+                                locale = locale,
+                                onSave = { next -> viewModel.updateSettings { it.copy(maxOutputTokens = next) } },
+                            )
+                            SettingsRowDivider()
+                            SettingsSwitchRow(
                                 icon = if (classicUi) ClassicWebViewIcons.ThinkOutline16 else Icons.Rounded.Psychology,
                                 title = if (locale == AppLocale.EN_US) "Always expand thinking" else "思考过程全程展开",
                                 checked = s.alwaysExpandThinking,
@@ -2965,5 +2981,114 @@ private fun SettingsFormField(
             )
             trailing?.invoke()
         }
+    }
+}
+
+/**
+ * 单次对话最大输出 Token 设置行与独立配置弹窗：抽离为小组件以控制 SettingsSheet 主函数 DEX 寄存器数量。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MaxOutputTokensRow(
+    value: Int?,
+    locale: AppLocale,
+    onSave: (Int?) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
+    val isEn = locale == AppLocale.EN_US
+    var showDialog by remember { mutableStateOf(false) }
+
+    SettingsNavRow(
+        icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.UnfoldMore,
+        title = if (isEn) "Max output tokens" else "最大输出 Token",
+        trailingValue = value?.toString() ?: if (isEn) "Default" else "跟随默认",
+        onClick = { showDialog = true },
+    )
+
+    if (showDialog) {
+        var text by remember(value) { mutableStateOf(value?.toString().orEmpty()) }
+        val parsed = text.trim().toIntOrNull()
+        val isBlank = text.isBlank()
+        val isValid = isBlank || (parsed != null && parsed in 256..131_072)
+        val presets = remember { listOf<Int?>(null, 4096, 8192, 16384, 32768, 65536) }
+
+        AlertDialog(
+            onDismissRequest = { showDialog = false },
+            title = {
+                Text(
+                    text = if (isEn) "Max output tokens" else "最大输出 Token",
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = if (isEn)
+                            "Set an explicit max output limit per reply (256–131072). Leave empty to follow the model default. Does not affect compaction or auto-title."
+                        else
+                            "限制模型单次回复的最大输出长度（256–131072）。留空则跟随模型默认上限；不影响记忆压缩与标题总结。",
+                        fontSize = 13.sp,
+                        color = palette.labelSecondary,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (preset in presets) {
+                            val selected = if (preset == null) isBlank else parsed == preset
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) palette.brand.copy(alpha = 0.14f) else palette.sheetBg)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (selected) palette.brand else palette.controlBorder,
+                                        shape = RoundedCornerShape(10.dp),
+                                    )
+                                    .clickable { text = preset?.toString().orEmpty() }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = preset?.toString() ?: if (isEn) "Default" else "默认",
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) palette.brandText else palette.labelPrimary,
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { raw ->
+                            text = raw.filter { it.isDigit() }.take(6)
+                        },
+                        singleLine = true,
+                        isError = !isValid,
+                        label = { Text(if (isEn) "Custom (256–131072, empty = default)" else "自定义（256–131072，留空为默认）") },
+                        supportingText = if (!isValid) {
+                            { Text(if (isEn) "Enter a number between 256 and 131072" else "请输入 256 到 131072 之间的整数") }
+                        } else null,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = isValid,
+                    onClick = {
+                        showDialog = false
+                        onSave(if (isBlank) null else parsed!!.coerceIn(256, 131_072))
+                    },
+                ) {
+                    Text(if (isEn) "Save" else "保存", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDialog = false }) {
+                    Text(if (isEn) "Cancel" else "取消")
+                }
+            },
+        )
     }
 }

@@ -113,6 +113,10 @@ class SettingsPrefs(context: Context) {
             autoGenerateTitle = if (prefs.contains("nuwa.autoGenerateTitle")) {
                 prefs.getBoolean("nuwa.autoGenerateTitle", false)
             } else null,
+            includeTimeContext = prefs.getBoolean("nuwa.includeTimeContext", true),
+            maxOutputTokens = if (prefs.contains("nuwa.maxOutputTokens")) {
+                prefs.getInt("nuwa.maxOutputTokens", 0).takeIf { it in 256..131_072 }
+            } else null,
             // A stale ordinary mirror may still hold the previous account’s balance.
             cachedBalance = if (authenticated) decodeBalance(profile.getString("nuwa.cachedBalance", null)) else null,
             legacyFreeNoticeDismissed = profile.getBoolean("nuwa.legacyFreeNoticeDismissed", false),
@@ -153,6 +157,10 @@ class SettingsPrefs(context: Context) {
             .apply {
                 settings.autoGenerateTitle?.let { putBoolean("nuwa.autoGenerateTitle", it) }
                     ?: remove("nuwa.autoGenerateTitle")
+                putBoolean("nuwa.includeTimeContext", settings.includeTimeContext)
+                settings.maxOutputTokens?.takeIf { it in 256..131_072 }
+                    ?.let { putInt("nuwa.maxOutputTokens", it) }
+                    ?: remove("nuwa.maxOutputTokens")
             }
             .putString("nuwa.cachedBalance", encodeBalance(settings.cachedBalance))
         if (!accounts.save(settings, prefsEditor, clear)) return false

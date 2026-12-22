@@ -52,6 +52,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   busy,
   versions,
   onSelectVersion,
+  onDeleteBranch,
+  onPruneOtherBranches,
 }: {
   sessionId: string
   message: AssistantMessageType
@@ -60,6 +62,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   busy: boolean
   versions: MessageVersions
   onSelectVersion: SelectMessageVersion
+  onDeleteBranch?: (messageId: string) => void
+  onPruneOtherBranches?: (messageId: string) => void
 }) {
   const t = useTranslate()
   const view = useReplyView(message, streaming)
@@ -221,7 +225,13 @@ export const AssistantMessage = memo(function AssistantMessage({
       ) : null}
       {streaming ? null : (
         <div className={styles.bottom}>
-          <BranchSwitcher versions={versions} disabled={busy} onSelect={onSelectVersion} />
+          <BranchSwitcher
+            versions={versions}
+            disabled={busy}
+            onSelect={onSelectVersion}
+            onDeleteCurrent={onDeleteBranch}
+            onPruneOthers={onPruneOtherBranches}
+          />
           <div className={clsx(styles.actions, isLast && styles.alwaysShow)}>
             {copyText ? <CopyButton text={copyText} /> : null}
             {responseText && !refused ? (

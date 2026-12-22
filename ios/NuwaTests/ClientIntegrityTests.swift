@@ -192,4 +192,83 @@ final class ClientIntegrityTests: XCTestCase {
         XCTAssertTrue(md.contains("<details><summary>深度思考</summary>"))
         XCTAssertTrue(md.contains("雨落青瓦，长街灯火初明。"))
     }
+
+    /// 验证关闭环境/时间上下文、自定义最大输出 Token 持久化、分支删除/裁剪树与压缩长度预算提示词。
+    @MainActor
+    func testBranchDeletionMaxOutputTokensAndTimeContextSettings() {
+        let suiteName = "nuwa.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let vault = CredentialVault(load: { _ in nil }, save: { _, _ in true })
+        let store = SettingsStore(defaults: defaults, vault: vault, balanceLoader: { _, _, _, _ in nil })
+        XCTAssertTrue(store.includeTimeContext)
+        XCTAssertNil(store.maxOutputTokens)
+
+        store.includeTimeContext = false
+        store.maxOutputTokens = 16384
+        let reloaded = SettingsStore(defaults: defaults, vault: vault, balanceLoader: { _, _, _, _ in nil })
+        XCTAssertFalse(reloaded.includeTimeContext)
+        XCTAssertEqual(reloaded.maxOutputTokens, 16384)
+
+        // TurnContext suppresses time reminder when nil
+        let q = ChatMessage(role: .user, content: "现在是架空历第 5 年")
+        let noRem = TurnContext.question(q, opening: nil, reminder: nil)
+        XCTAssertEqual(noRem.content, "现在是架空历第 5 年")
+
+        // Branch deletion & pruning
+        let shared = FileAttachment(name: "shared.png", size: 10, isImage: true, localFileName: "shared.png")
+        let orphan = FileAttachment(name: "orphan.png", size: 10, isImage: true, localFileName: "orphan.png")
+        let u1 = ChatMessage(role: .user, content: "q1", files: [shared])
+        let a1 = ChatMessage(parentId: u1.id, role: .assistant, content: "ans1")
+        let a2 = ChatMessage(parentId: u1.id, role: .assistant, content: "ans2")
+        let u2 = ChatMessage(parentId: a2.id, role: .user, content: "follow", files: [shared, orphan])
+        let a2b = ChatMessage(parentId: u2.id, role: .assistant, content: "follow-ans")
+        let a3 = ChatMessage(parentId: u1.id, role: .assistant, content: "ans3")
+        let now = Date()
+        var session = ChatSession(
+            rootMessageId: u1.id,
+            messages: [u1, a1, a2, u2, a2b, a3],
+            compactions: [
+                CompactionSpan(
+                    id: UUID(), startMessageId: u1.id, endMessageId: a1.id,
+                    title: "keep", summary: "s", keywords: nil, editedByUser: nil, disabled: nil,
+                    source: .manual, coveredRounds: 1, originalTokensEstimate: 100, summaryTokensEstimate: 20,
+                    model: nil, createdAt: now, updatedAt: now
+                ),
+                CompactionSpan(
+                    id: UUID(), startMessageId: u2.id, endMessageId: a2b.id,
+                    title: "drop", summary: "s", keywords: nil, editedByUser: nil, disabled: nil,
+                    source: .manual, coveredRounds: 1, originalTokensEstimate: 100, summaryTokensEstimate: 20,
+                    model: nil, createdAt: now, updatedAt: now
+                ),
+            ]
+        )
+
+        var deleted = session
+        let deletedOrphans = deleted.deleteBranch(targetMessageId: a2.id)
+        XCTAssertEqual(deleted.messages.map(\.id), [u1.id, a1.id, a3.id])
+        XCTAssertEqual(deleted.messages.first(where: { $0.id == u1.id })?.selectedChildId, a1.id)
+        XCTAssertEqual(deleted.compactions?.count, 1)
+        XCTAssertEqual(deletedOrphans, ["orphan.png"])
+
+        let prunedOrphans = session.pruneOtherBranches(keeping: a3.id)
+        XCTAssertEqual(session.messages.map(\.id), [u1.id, a3.id])
+        XCTAssertNil(session.compactions)
+        XCTAssertEqual(prunedOrphans, ["orphan.png"])
+
+        // Compaction prompt includes explicit target length budget
+        let target = CompactionTarget(
+            rounds: [(question: u1, reply: a1)],
+            startMessageId: u1.id,
+            endMessageId: a1.id,
+            startRoundNumber: 1,
+            endRoundNumber: 1,
+            scene: .creative,
+            title: "段1",
+            originalTokensEstimate: 500,
+            previousSummaries: []
+        )
+        let prompt = ContextCompaction.formatTranscriptForCompaction(target)
+        XCTAssertTrue(prompt.contains("篇幅控制"))
+    }
 }

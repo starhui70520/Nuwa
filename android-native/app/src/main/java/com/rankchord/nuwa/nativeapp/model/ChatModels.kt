@@ -755,6 +755,90 @@ data class ChatSession(
         return norm.copy(messages = mutable)
     }
 
+    /**
+     * 递归删除指定兄弟分支 [targetMessageId] 及其全部子孙消息，自动切换至相邻保留分支并清理失效压缩跨度。
+     * 仅在同级兄弟版本数 >= 2 时生效，返回 `(更新后的会话, 仅被已删消息引用的本地附件文件名列表)`。
+     */
+    fun deleteBranch(targetMessageId: String): Pair<ChatSession, List<String>> {
+        val norm = normalizedTree()
+        val validIds = norm.messages.map { it.id }.toHashSet()
+        val target = norm.messages.firstOrNull { it.id == targetMessageId } ?: return this to emptyList()
+        val resolvedParent = target.parentId?.takeIf { it in validIds }
+        val siblings = norm.messages.filter { it.parentId?.takeIf { p -> p in validIds } == resolvedParent }
+        if (siblings.size < 2) return this to emptyList()
+        val targetIdx = siblings.indexOfFirst { it.id == targetMessageId }
+        if (targetIdx < 0) return this to emptyList()
+        val fallbackId = if (targetIdx > 0) siblings[targetIdx - 1].id else siblings[targetIdx + 1].id
+        return removeSubtrees(norm, setOf(targetMessageId), resolvedParent, fallbackId)
+    }
+
+    /**
+     * 仅保留指定兄弟分支 [keepMessageId]（及其后代），批量裁剪同一父节点下所有其余冗余兄弟分支与失效压缩跨度。
+     * 返回 `(更新后的会话, 仅被已删消息引用的本地附件文件名列表)`。
+     */
+    fun pruneOtherBranches(keepMessageId: String): Pair<ChatSession, List<String>> {
+        val norm = normalizedTree()
+        val validIds = norm.messages.map { it.id }.toHashSet()
+        val keep = norm.messages.firstOrNull { it.id == keepMessageId } ?: return this to emptyList()
+        val resolvedParent = keep.parentId?.takeIf { it in validIds }
+        val otherRoots = norm.messages
+            .filter { it.parentId?.takeIf { p -> p in validIds } == resolvedParent && it.id != keepMessageId }
+            .mapTo(HashSet()) { it.id }
+        if (otherRoots.isEmpty()) return this to emptyList()
+        return removeSubtrees(norm, otherRoots, resolvedParent, keepMessageId)
+    }
+
+    private fun removeSubtrees(
+        norm: ChatSession,
+        rootIdsToRemove: Set<String>,
+        resolvedParent: String?,
+        nextSelectedId: String,
+    ): Pair<ChatSession, List<String>> {
+        val childrenByParent = HashMap<String, MutableList<String>>(norm.messages.size)
+        for (m in norm.messages) {
+            val pid = m.parentId
+            if (pid != null) {
+                childrenByParent.getOrPut(pid) { mutableListOf() }.add(m.id)
+            }
+        }
+        val removedIds = HashSet<String>(rootIdsToRemove)
+        val queue = ArrayDeque<String>(rootIdsToRemove)
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            for (child in childrenByParent[cur].orEmpty()) {
+                if (removedIds.add(child)) queue.addLast(child)
+            }
+        }
+        val surviving = ArrayList<ChatMessage>(norm.messages.size - removedIds.size)
+        val removedFiles = HashSet<String>()
+        val survivingFiles = HashSet<String>()
+        for (m in norm.messages) {
+            if (m.id in removedIds) {
+                for (f in m.files) f.localFileName?.takeIf { it.isNotBlank() }?.let(removedFiles::add)
+            } else {
+                for (f in m.files) f.localFileName?.takeIf { it.isNotBlank() }?.let(survivingFiles::add)
+                val updated = when {
+                    m.id == resolvedParent -> m.copy(selectedChildId = nextSelectedId)
+                    m.selectedChildId in removedIds -> m.copy(selectedChildId = null)
+                    else -> m
+                }
+                surviving.add(updated)
+            }
+        }
+        val nextRoot = if (resolvedParent == null || norm.rootMessageId in removedIds) nextSelectedId else norm.rootMessageId
+        val nextCompactions = norm.compactions
+            ?.filterNot { it.startMessageId in removedIds || it.endMessageId in removedIds }
+            ?.takeIf { it.isNotEmpty() }
+        val compactionsChanged = nextCompactions != norm.compactions
+        val updatedSession = norm.copy(
+            rootMessageId = nextRoot,
+            messages = surviving,
+            compactions = nextCompactions,
+            compactionsUpdatedAt = if (compactionsChanged) System.currentTimeMillis() else norm.compactionsUpdatedAt,
+        )
+        return updatedSession to (removedFiles - survivingFiles).toList()
+    }
+
     /** 深拷贝当前会话全部消息树与有效压缩区间，重映射全部 UUID 并生成不重名的独立分支会话。 */
     fun clonedAsBranch(
         existingTitles: Set<String>,
@@ -948,6 +1032,10 @@ data class AppSettings(
     val alwaysExpandThinking: Boolean = false,
     val pullUpNewChatEnabled: Boolean = true,
     val autoGenerateTitle: Boolean? = null,
+    /** 是否向模型注入当前日期、星期与所在地区等环境上下文（`latest_reminder` / `[Current context: ...]`）；创作/角色扮演可关闭。 */
+    val includeTimeContext: Boolean = true,
+    /** 用户自定义的模型最大输出 Token 上限（`null` 表示跟随模型默认）。 */
+    val maxOutputTokens: Int? = null,
     val cachedBalance: AccountBalance? = null,
     val legacyFreeNoticeDismissed: Boolean = false,
     val sponsoredSummaryScope: String = "",

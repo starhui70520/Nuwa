@@ -240,10 +240,15 @@ export const buildOpenAIChatBody = (
       : searchMode === 'openai-web-search-options'
         ? { web_search_options: {} }
         : {}
+  const maxTokens =
+    typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
+      ? Math.min(131_072, Math.max(256, Math.floor(body.max_tokens)))
+      : undefined
   return {
     model: body.model,
     messages,
     stream: true,
+    ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
     ...(options?.includeUsage !== false ? { stream_options: { include_usage: true } } : {}),
     ...(options?.includeThinking && body.thinking ? { thinking: body.thinking } : {}),
     ...searchPayload,

@@ -99,6 +99,10 @@ type Settings = RankChordSession & {
   autoCompactEnabled: boolean
   /** 首轮完成后自动生成对话标题开关（`null` 表示未显式设置：仅 DeepSeek 官方账号默认开启，其他渠道默认关闭以防额外扣费） */
   autoGenerateTitle: boolean | null
+  /** 是否向模型注入当前日期、星期与位置等环境上下文（`latest_reminder`）；默认开启，创作/角色扮演可关闭 */
+  includeTimeContext: boolean
+  /** 用户可选的单次回复最大输出 Token 上限（256–131072；`null` 表示跟随模型默认，不影响压缩与标题总结） */
+  maxOutputTokens: number | null
   platformCompactionScope: string | null
   thinking: boolean
   search: boolean
@@ -125,6 +129,8 @@ const KEYS = {
   icloudAutoBackup: 'chat-demo:icloud-auto-backup',
   autoCompactEnabled: 'chat-demo:auto-compact-enabled',
   autoGenerateTitle: 'chat-demo:auto-generate-title',
+  includeTimeContext: 'chat-demo:include-time-context',
+  maxOutputTokens: 'chat-demo:max-output-tokens',
   platformCompactionScope: 'chat-demo:platform-compaction-v1',
   thinking: 'chat-demo:thinking',
   search: 'chat-demo:search',
@@ -325,6 +331,25 @@ const initialAutoGenerateTitle = (): boolean | null => {
   return null
 }
 
+const normalizeMaxOutputTokens = (value: number | null | undefined): number | null => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return null
+  }
+  const rounded = Math.floor(value)
+  if (rounded < 256 || rounded > 131_072) {
+    return null
+  }
+  return rounded
+}
+
+const initialMaxOutputTokens = (): number | null => {
+  const saved = read(KEYS.maxOutputTokens)
+  if (!saved) {
+    return null
+  }
+  return normalizeMaxOutputTokens(Number.parseInt(saved, 10))
+}
+
 /** 全局客户端设置与鉴权状态 Zustand Store 实例。 */
 export const useSettings = create<Settings>(() => ({
   authMode: initialAuthMode(),
@@ -347,6 +372,8 @@ export const useSettings = create<Settings>(() => ({
   icloudAutoBackup: read(KEYS.icloudAutoBackup) === 'true',
   autoCompactEnabled: read(KEYS.autoCompactEnabled) === 'true',
   autoGenerateTitle: initialAutoGenerateTitle(),
+  includeTimeContext: read(KEYS.includeTimeContext) !== 'false',
+  maxOutputTokens: initialMaxOutputTokens(),
   platformCompactionScope: read(KEYS.platformCompactionScope),
   thinking: read(KEYS.thinking) === 'true',
   search: read(KEYS.search) === 'true',
@@ -851,4 +878,17 @@ export const effectiveAutoGenerateTitle = (state: Settings = useSettings.getStat
 export const setAutoGenerateTitle = (autoGenerateTitle: boolean) => {
   write(KEYS.autoGenerateTitle, String(autoGenerateTitle))
   useSettings.setState({ autoGenerateTitle })
+}
+
+/** 更新并持久化是否向模型注入当前日期、星期与环境上下文开关。 */
+export const setIncludeTimeContext = (includeTimeContext: boolean) => {
+  write(KEYS.includeTimeContext, String(includeTimeContext))
+  useSettings.setState({ includeTimeContext })
+}
+
+/** 更新并持久化模型单次回复最大输出 Token 上限（256–131072；传入 `null` 恢复跟随模型默认）。 */
+export const setMaxOutputTokens = (value: number | null) => {
+  const maxOutputTokens = normalizeMaxOutputTokens(value)
+  write(KEYS.maxOutputTokens, maxOutputTokens === null ? null : String(maxOutputTokens))
+  useSettings.setState({ maxOutputTokens })
 }

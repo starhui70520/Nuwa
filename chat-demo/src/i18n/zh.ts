@@ -562,6 +562,29 @@ export const zh = {
   settingsAutoGenerateTitleLabel: '自动生成对话标题',
   settingsAutoGenerateTitleHint:
     '首轮回复后自动总结对话标题；非 DeepSeek 官方账号渠道会额外发起一次轻量请求',
+  settingsIncludeTimeContextLabel: '附带日期与环境上下文',
+  settingsIncludeTimeContextHint:
+    '向模型发送当前日期、星期与位置信息（创作或角色扮演可关闭，避免干扰架空时间线）',
+  settingsMaxOutputTokensLabel: '最大输出 Token',
+  settingsMaxOutputTokensHint:
+    '限制单次回复的最大输出长度（256–131072），留空或选默认则跟随模型上限；不影响压缩与标题总结',
+  settingsMaxOutputTokensDefault: '跟随默认',
+  settingsMaxOutputTokensCustom: '自定义…',
+  settingsMaxOutputTokensPlaceholder: '256–131072，留空为默认',
+  settingsMaxOutputTokensInvalid: '请输入 256 到 131072 之间的整数',
+  settingsMaxOutputTokensApply: '应用',
+  branchManage: '清理分支',
+  branchDeleteCurrent: '删除当前分支',
+  branchPruneOthers: '仅保留当前分支（删其余 {count} 条）',
+  branchDeleteCurrentTitle: '删除当前分支？',
+  branchDeleteCurrentDesc:
+    '将永久删除该版本及其后续所有对话分支，并自动切换到相邻版本。此操作不可撤销。',
+  branchPruneOthersTitle: '仅保留当前分支？',
+  branchPruneOthersDesc:
+    '将永久删除同级的其余 {count} 条分支及其后续对话，仅保留当前正在查看的分支。此操作不可撤销。',
+  branchDeleteConfirm: '确认删除',
+  branchDeletedToast: '已删除当前分支',
+  branchPrunedToast: '已清理多余分支',
   settingsAutoCompactDescOn: '已允许按会话自动压缩（仅开启开关的对话会触发）',
   settingsAutoCompactDescOff: '已全局关闭，所有对话均不会自动压缩记忆',
   settingsAutoCompactOffToast: '已全局关闭所有对话的自动压缩',

@@ -1541,7 +1541,9 @@ class ChatViewModel @JvmOverloads internal constructor(
         }
         val visible = session.visibleMessages()
         val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
-        val reminder = LocationCatalog.createLatestReminder(settings.locale, settings.location)
+        val reminder = if (settings.includeTimeContext) {
+            LocationCatalog.createLatestReminder(settings.locale, settings.location)
+        } else null
         val nowMs = System.currentTimeMillis()
 
         // If starting a brand-new character conversation with a configured opening greeting,
@@ -1623,7 +1625,9 @@ class ChatViewModel @JvmOverloads internal constructor(
 
         speechService.stopSpeaking()
         val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
-        val reminder = LocationCatalog.createLatestReminder(settings.locale, settings.location)
+        val reminder = if (settings.includeTimeContext) {
+            LocationCatalog.createLatestReminder(settings.locale, settings.location)
+        } else null
         val editedUser = ChatMessage(
             role = "user",
             content = trimmed,
@@ -1684,7 +1688,9 @@ class ChatViewModel @JvmOverloads internal constructor(
 
         speechService.stopSpeaking()
         val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
-        val reminder = LocationCatalog.createLatestReminder(settings.locale, settings.location)
+        val reminder = if (settings.includeTimeContext) {
+            LocationCatalog.createLatestReminder(settings.locale, settings.location)
+        } else null
         val assistantMsg = ChatMessage(
             role = "assistant",
             content = "",
@@ -1747,7 +1753,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             history = history,
             question = question,
             prefixReply = target,
-            latestReminder = target.latestReminder,
+            latestReminder = if (st.settings.includeTimeContext) target.latestReminder else null,
             wantsTitle = false,
         )
     }
@@ -1763,6 +1769,36 @@ class ChatViewModel @JvmOverloads internal constructor(
         speechService.stopSpeaking()
         val updated = session.selectVersion(messageId)
         commitSessionUpdate(updated)
+    }
+
+    /** 删除当前选中的冗余兄弟分支及其全部子孙消息，自动切换至相邻保留分支并清理孤立本地附件。 */
+    fun deleteBranch(messageId: String) {
+        if (historyMutationBusy() || !requireStudioBindings()) return
+        val st = _uiState.value
+        if (st.isGenerating || st.activeSessionId?.let(::memoryWriteBusy) == true) return
+        val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
+        if (isCharacterSession(session.id) || session.id == streamingSessionId || streamingSessions.containsKey(session.id)) return
+        val (updated, orphanedFiles) = session.deleteBranch(messageId)
+        if (updated.messages.size == session.messages.size) return
+        speechService.stopSpeaking()
+        if (orphanedFiles.isNotEmpty()) mediaCleanup.request(orphanedFiles)
+        commitSessionUpdate(updated.copy(updatedAt = System.currentTimeMillis()))
+        showToast(if (st.settings.locale == AppLocale.EN_US) "Branch deleted" else "已删除当前分支")
+    }
+
+    /** 仅保留指定兄弟分支（及其后代），批量裁剪同一父节点下所有其余冗余兄弟分支并清理孤立本地附件。 */
+    fun pruneOtherBranches(keepMessageId: String) {
+        if (historyMutationBusy() || !requireStudioBindings()) return
+        val st = _uiState.value
+        if (st.isGenerating || st.activeSessionId?.let(::memoryWriteBusy) == true) return
+        val session = st.activeSession?.takeIf { it.hasLoadedMessages } ?: return
+        if (isCharacterSession(session.id) || session.id == streamingSessionId || streamingSessions.containsKey(session.id)) return
+        val (updated, orphanedFiles) = session.pruneOtherBranches(keepMessageId)
+        if (updated.messages.size == session.messages.size) return
+        speechService.stopSpeaking()
+        if (orphanedFiles.isNotEmpty()) mediaCleanup.request(orphanedFiles)
+        commitSessionUpdate(updated.copy(updatedAt = System.currentTimeMillis()))
+        showToast(if (st.settings.locale == AppLocale.EN_US) "Other branches removed" else "已清理多余分支")
     }
 
     private fun interruptInvocations(targetAid: String) {
@@ -2121,6 +2157,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                     wantsTitle = requestAiTitle,
                     latestReminder = latestReminder,
                     omitExtendedFor1M = route.omitExtended,
+                    maxOutputTokens = settings.maxOutputTokens,
                 )
                 val transport = turnTransport(params, generation, sessionId, settings)
                 val streamCommitSeq = persistence.currentCommitSeq(sessionId)
@@ -5379,6 +5416,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             wantsTitle = requestAiTitle,
             latestReminder = latestReminder,
             omitExtendedFor1M = route.omitExtended,
+            maxOutputTokens = settings.maxOutputTokens,
         )
         fun checkTurn() {
             if (activeStreamGeneration.get() != generation) throw CancellationException()

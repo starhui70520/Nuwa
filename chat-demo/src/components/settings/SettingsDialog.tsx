@@ -86,8 +86,10 @@ import {
   setAutoGenerateTitle,
   setChatFontSize,
   setIcloudAutoBackup,
+  setIncludeTimeContext,
   setLocale,
   setLocation,
+  setMaxOutputTokens,
   setSpeechEngine,
   setThemePreference,
   setTtsVoice,
@@ -541,6 +543,8 @@ const SettingsContent = ({
                   <span className={styles.rowLabel}>{t('settingsLocation')}</span>
                   <LocationInlineSelect />
                 </div>
+                <IncludeTimeContextRow />
+                <MaxOutputTokensRow />
                 <AutoGenerateTitleRow />
                 <GlobalAutoCompactRow />
                 <PlatformCompactionSwitch compact />
@@ -2128,6 +2132,139 @@ const PlatformCompactionSwitch = ({ compact = false }: { compact?: boolean }) =>
       status={null}
       action={action}
     />
+  )
+}
+
+/** 应用设置分组内的“附带日期与环境上下文”开关行组件 */
+const IncludeTimeContextRow = () => {
+  const t = useTranslate()
+  const enabled = useSettings((state) => state.includeTimeContext)
+
+  return (
+    <div className={styles.groupRow} title={t('settingsIncludeTimeContextHint')}>
+      <span className={styles.rowIcon}>
+        <IconSparkleOutline18 />
+      </span>
+      <span className={styles.rowLabel}>{t('settingsIncludeTimeContextLabel')}</span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={enabled}
+        aria-label={t('settingsIncludeTimeContextLabel')}
+        className={clsx(styles.switchTrack, enabled && styles.switchTrackOn)}
+        onClick={() => setIncludeTimeContext(!enabled)}
+      >
+        <span className={styles.switchThumb} />
+      </button>
+    </div>
+  )
+}
+
+const MAX_OUTPUT_TOKEN_PRESETS = ['4096', '8192', '16384', '32768', '65536', '131072'] as const
+
+/** 应用设置分组内的“最大输出 Token”预设与自定义配置行组件 */
+const MaxOutputTokensRow = () => {
+  const t = useTranslate()
+  const value = useSettings((state) => state.maxOutputTokens)
+  const [customOpen, setCustomOpen] = useState(false)
+  const [draft, setDraft] = useState(value ? String(value) : '')
+
+  const selectedValue =
+    value === null
+      ? 'default'
+      : (MAX_OUTPUT_TOKEN_PRESETS as readonly string[]).includes(String(value))
+        ? String(value)
+        : 'custom'
+
+  const options = [
+    { value: 'default', label: t('settingsMaxOutputTokensDefault') },
+    ...MAX_OUTPUT_TOKEN_PRESETS.map((preset) => ({ value: preset, label: preset })),
+    {
+      value: 'custom',
+      label:
+        selectedValue === 'custom' && value !== null
+          ? `${value} (${t('settingsMaxOutputTokensCustom')})`
+          : t('settingsMaxOutputTokensCustom'),
+    },
+  ]
+
+  const applyCustom = () => {
+    const trimmed = draft.trim()
+    if (!trimmed) {
+      setMaxOutputTokens(null)
+      setCustomOpen(false)
+      return
+    }
+    const parsed = Number.parseInt(trimmed, 10)
+    if (!Number.isFinite(parsed) || parsed < 256 || parsed > 131_072) {
+      showToast({ key: 'settingsMaxOutputTokensInvalid', type: 'error' })
+      return
+    }
+    setMaxOutputTokens(parsed)
+    setCustomOpen(false)
+  }
+
+  return (
+    <>
+      <div className={styles.groupRow} title={t('settingsMaxOutputTokensHint')}>
+        <span className={styles.rowIcon}>
+          <IconSparkleOutline18 />
+        </span>
+        <span className={styles.rowLabel}>{t('settingsMaxOutputTokensLabel')}</span>
+        <Select
+          variant="inline"
+          ariaLabel={t('settingsMaxOutputTokensLabel')}
+          value={selectedValue}
+          options={options}
+          onChange={(next) => {
+            if (next === 'default') {
+              setMaxOutputTokens(null)
+              setCustomOpen(false)
+              return
+            }
+            if (next === 'custom') {
+              setDraft(value ? String(value) : '')
+              setCustomOpen(true)
+              return
+            }
+            setMaxOutputTokens(Number.parseInt(next, 10))
+            setCustomOpen(false)
+          }}
+        />
+      </div>
+      {customOpen ? (
+        <div className={styles.groupRow} style={{ gap: 8 }}>
+          <input
+            type="text"
+            inputMode="numeric"
+            value={draft}
+            placeholder={t('settingsMaxOutputTokensPlaceholder')}
+            aria-label={t('settingsMaxOutputTokensLabel')}
+            style={{
+              flex: 1,
+              height: 32,
+              padding: '0 10px',
+              borderRadius: 8,
+              border: '1px solid var(--dsw-alias-border-l2)',
+              background: 'var(--dsw-alias-bg-base)',
+              color: 'var(--dsw-alias-label-primary)',
+              fontSize: '0.875rem',
+            }}
+            onChange={(event) => setDraft(event.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                applyCustom()
+              } else if (event.key === 'Escape') {
+                setCustomOpen(false)
+              }
+            }}
+          />
+          <Button size="s" onClick={applyCustom}>
+            {t('settingsMaxOutputTokensApply')}
+          </Button>
+        </div>
+      ) : null}
+    </>
   )
 }
 

@@ -25,7 +25,13 @@ import {
   useSettings,
 } from '../settings.js'
 import { isBillingSupportedSettings } from './billing.js'
-import { appendBranch, getVisibleMessages, selectVersion } from './branches.js'
+import {
+  appendBranch,
+  deleteBranch,
+  getVisibleMessages,
+  pruneOtherBranches,
+  selectVersion,
+} from './branches.js'
 import {
   deletingSessions,
   get,
@@ -270,6 +276,58 @@ export const selectMessageVersion = (sessionId: string, messageId: string) => {
   stopReadAloud()
   updateSession(sessionId, (session) => selectVersion(session, messageId))
   persist(sessionId)
+}
+
+/** 递归删除指定兄弟分支及其子孙消息，自动切换至相邻保留分支并持久化（生成或压缩期间幂等拒绝）。 */
+export const deleteMessageBranch = (sessionId: string, messageId: string): boolean => {
+  if (get().importingHistory || deletingSessions.has(sessionId)) {
+    return false
+  }
+  if (getStreamController(sessionId) || get().compacting[sessionId]) {
+    return false
+  }
+  let removed = false
+  updateSession(sessionId, (session) => {
+    const res = deleteBranch(session, messageId)
+    if (res.removedCount > 0) {
+      removed = true
+      return res.session
+    }
+    return session
+  })
+  if (!removed) {
+    return false
+  }
+  stopReadAloud()
+  persist(sessionId)
+  showToast({ key: 'branchDeletedToast' })
+  return true
+}
+
+/** 仅保留指定兄弟分支（及其后代），批量清理同级所有其余冗余分支并持久化。 */
+export const pruneOtherMessageBranches = (sessionId: string, keepMessageId: string): boolean => {
+  if (get().importingHistory || deletingSessions.has(sessionId)) {
+    return false
+  }
+  if (getStreamController(sessionId) || get().compacting[sessionId]) {
+    return false
+  }
+  let removed = false
+  updateSession(sessionId, (session) => {
+    const res = pruneOtherBranches(session, keepMessageId)
+    if (res.removedCount > 0) {
+      removed = true
+      return res.session
+    }
+    return session
+  })
+  if (!removed) {
+    return false
+  }
+  stopReadAloud()
+  persist(sessionId)
+  showToast({ key: 'branchPrunedToast' })
+  return true
 }
 
 /** 继续最后一条未完成的回答：保留原消息与开关，仅将新流的内容追加到原块之后。 */

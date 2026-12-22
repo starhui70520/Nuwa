@@ -2887,6 +2887,8 @@ internal fun ChatTimelinePane(
                                 viewModel.editUserMessage(row.message.id, updated)
                             },
                             onSelectVersion = viewModel::selectVersion,
+                            onDeleteBranch = viewModel::deleteBranch,
+                            onPruneOtherBranches = viewModel::pruneOtherBranches,
                             onPreviewImage = { att ->
                                 scope.launch {
                                     onPreviewBitmap(viewModel.attachmentStore.loadDisplayImage(att))
@@ -3092,6 +3094,8 @@ internal fun ChatTimelinePane(
                             },
                             onContinue = { viewModel.continueReply(row.message.id) },
                             onSelectVersion = viewModel::selectVersion,
+                            onDeleteBranch = viewModel::deleteBranch,
+                            onPruneOtherBranches = viewModel::pruneOtherBranches,
                             onOpenApiKeySettings = onOpenApiKeySettings,
                             onOpenTopUp = onOpenTopUp,
                             onCopyToast = { viewModel.showToast(L10n.t("copied", locale)) },
@@ -4148,6 +4152,8 @@ private fun UserMessageRow(
     onCancelEdit: () -> Unit,
     onSubmitEdit: (String) -> Unit,
     onSelectVersion: (String) -> Unit,
+    onDeleteBranch: (String) -> Unit = {},
+    onPruneOtherBranches: (String) -> Unit = {},
     onPreviewImage: (FileAttachment) -> Unit,
     onCopyToast: () -> Unit,
 ) {
@@ -4285,7 +4291,13 @@ private fun UserMessageRow(
                     horizontalArrangement = Arrangement.spacedBy(if (classicUi) 10.dp else 6.dp),
                 ) {
                     if (!classicUi && versionInfo != null && versionInfo.count > 1) {
-                        BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
+                        BranchSwitcherPill(
+                            versionInfo = versionInfo,
+                            onSelect = onSelectVersion,
+                            onDeleteCurrentBranch = if (allowEdit && !isGenerating) onDeleteBranch else null,
+                            onPruneOtherBranches = if (allowEdit && !isGenerating) onPruneOtherBranches else null,
+                            locale = locale,
+                        )
                     }
                     Box(
                         modifier = Modifier
@@ -4321,7 +4333,13 @@ private fun UserMessageRow(
                         }
                     }
                     if (classicUi && versionInfo != null && versionInfo.count > 1) {
-                        BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
+                        BranchSwitcherPill(
+                            versionInfo = versionInfo,
+                            onSelect = onSelectVersion,
+                            onDeleteCurrentBranch = if (allowEdit && !isGenerating) onDeleteBranch else null,
+                            onPruneOtherBranches = if (allowEdit && !isGenerating) onPruneOtherBranches else null,
+                            locale = locale,
+                        )
                     }
                 }
             }
@@ -4524,6 +4542,8 @@ private fun AssistantFooterRow(
     onRegenerate: () -> Unit,
     onContinue: () -> Unit,
     onSelectVersion: (String) -> Unit,
+    onDeleteBranch: (String) -> Unit = {},
+    onPruneOtherBranches: (String) -> Unit = {},
     onOpenApiKeySettings: () -> Unit,
     onOpenTopUp: () -> Unit,
     onCopyToast: () -> Unit,
@@ -4707,7 +4727,13 @@ private fun AssistantFooterRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (versionInfo != null && versionInfo.count > 1) {
-                        BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
+                        BranchSwitcherPill(
+                            versionInfo = versionInfo,
+                            onSelect = onSelectVersion,
+                            onDeleteCurrentBranch = if (allowBranching && !isGenerating) onDeleteBranch else null,
+                            onPruneOtherBranches = if (allowBranching && !isGenerating) onPruneOtherBranches else null,
+                            locale = locale,
+                        )
                     }
                     if (presentation.answer.isNotEmpty()) {
                         Box(
@@ -4852,7 +4878,13 @@ private fun AssistantFooterRow(
                     }
 
                     if (versionInfo != null && versionInfo.count > 1) {
-                        BranchSwitcherPill(versionInfo = versionInfo, onSelect = onSelectVersion)
+                        BranchSwitcherPill(
+                            versionInfo = versionInfo,
+                            onSelect = onSelectVersion,
+                            onDeleteCurrentBranch = if (allowBranching && !isGenerating) onDeleteBranch else null,
+                            onPruneOtherBranches = if (allowBranching && !isGenerating) onPruneOtherBranches else null,
+                            locale = locale,
+                        )
                     }
 
                     if (isLast && message.canContinueReply && !isGenerating) {

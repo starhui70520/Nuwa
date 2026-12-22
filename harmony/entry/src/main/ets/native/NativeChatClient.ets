@@ -90,6 +90,7 @@ export interface NativeChatConfig {
   openAIIncludeThinking?: boolean;
   geminiIncludeThinking?: boolean;
   geminiEnableSearch?: boolean;
+  maxOutputTokens?: number;
 }
 
 interface OpenAIImageUrl {
@@ -129,6 +130,7 @@ interface ChatRequestBody {
   model: string;
   messages: OpenAIChatMessage[];
   stream: boolean;
+  max_tokens?: number;
   /** DeepSeek 兼容网关的 Chat Prefix Completion 开关：仅当末尾为续写助手前缀时置 true。 */
   prefix?: boolean;
   thinking?: OpenAIThinkingOption;
@@ -158,6 +160,7 @@ interface GeminiThinkingConfig {
 
 interface GeminiGenerationConfig {
   thinkingConfig?: GeminiThinkingConfig;
+  maxOutputTokens?: number;
 }
 
 interface GeminiGoogleSearchTool {
@@ -254,6 +257,7 @@ interface AnthropicRequestBody {
   system: string;
   messages: AnthropicChatMessage[];
   stream: boolean;
+  max_tokens?: number;
   thinking: AnthropicThinking;
   safety_check: AnthropicSafetyCheck;
   tools?: AnthropicTool[];
@@ -983,6 +987,10 @@ export class NativeChatClient {
       else headers['authorization'] = `Bearer ${apiKey}`;
     }
     const wire = new NativeWireImages(protocol === 'gemini');
+    const clampedMaxOut: number | undefined = (typeof config.maxOutputTokens === 'number' &&
+      config.maxOutputTokens >= 256 && config.maxOutputTokens <= 131072)
+      ? Math.floor(config.maxOutputTokens)
+      : undefined;
     let body: ChatRequestBody | AnthropicRequestBody | GeminiRequestBody | NativeClaudeRequest<AnthropicChatMessage>;
     if (standardAnthropic) {
       const turns: AnthropicChatMessage[] = [];
@@ -1015,7 +1023,7 @@ export class NativeChatClient {
         turns.push({ role: 'user', content: [{ type: 'text', text: NATIVE_CONTINUATION_PROMPT }] });
       }
       body = buildNativeClaudeRequest<AnthropicChatMessage>(model, turns, config.system,
-        thinkingEnabled, config.search === true && !config.omitExtended);
+        thinkingEnabled, config.search === true && !config.omitExtended, clampedMaxOut);
     } else if (protocol === 'anthropic') {
       const tools: AnthropicTool[] = [
         { type: 'deepseek_read_url', name: 'deepseek_read_url' },
@@ -1032,7 +1040,7 @@ export class NativeChatClient {
       const prefill = config.prefill;
       const blocks = prefill ? anthropicPrefillContent(prefill, config.thinking === true) : [];
       if (blocks.length) anthropicMessages.push({ role: 'assistant', content: blocks });
-      body = {
+      const dsBody: AnthropicRequestBody = {
         model: model,
         system: config.system ?? DEFAULT_DEEPSEEK_SYSTEM,
         messages: anthropicMessages,
@@ -1041,7 +1049,9 @@ export class NativeChatClient {
         safety_check: { level: extended ? 'high' : 'low' },
         tools: extended ? tools : undefined,
         title: extended && config.requestTitle ? { enabled: true } : undefined,
-      } as AnthropicRequestBody;
+      };
+      if (clampedMaxOut !== undefined) dsBody.max_tokens = clampedMaxOut;
+      body = dsBody;
     } else if (protocol === 'gemini') {
       const contents: GeminiContent[] = [];
       for (const message of messages) {
@@ -1097,9 +1107,16 @@ export class NativeChatClient {
       const includeThinking = config.geminiIncludeThinking !== undefined
         ? config.geminiIncludeThinking
         : (config.thinking === true);
-      if (includeThinking) {
-        const thinkingCfg: GeminiThinkingConfig = { includeThoughts: true };
-        geminiBody.generationConfig = { thinkingConfig: thinkingCfg };
+      if (includeThinking || clampedMaxOut !== undefined) {
+        const genCfg: GeminiGenerationConfig = {};
+        if (includeThinking) {
+          const thinkingCfg: GeminiThinkingConfig = { includeThoughts: true };
+          genCfg.thinkingConfig = thinkingCfg;
+        }
+        if (clampedMaxOut !== undefined) {
+          genCfg.maxOutputTokens = clampedMaxOut;
+        }
+        geminiBody.generationConfig = genCfg;
       }
       const enableSearch = config.geminiEnableSearch !== undefined
         ? config.geminiEnableSearch
@@ -1186,6 +1203,7 @@ export class NativeChatClient {
         messages: openAIMessages,
         stream: true,
       };
+      if (clampedMaxOut !== undefined) chatBody.max_tokens = clampedMaxOut;
       if (openAIPrefixMode) chatBody.prefix = true;
       if (includeUsage) chatBody.stream_options = { include_usage: true };
       if (includeThinking) {

@@ -258,13 +258,19 @@ export const buildAnthropicBody = (body: CreateMessageRequest) => {
     appendUser([{ type: 'text', text: CONTINUATION_PROMPT }])
   }
   const search = body.tools?.some((tool) => tool.type === 'deepseek_web_search')
+  const budgetTokens = 1024
+  const configuredMax =
+    typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
+      ? Math.min(131_072, Math.max(256, Math.floor(body.max_tokens)))
+      : 8192
+  const maxTokens = thinkingEnabled ? Math.max(configuredMax, budgetTokens + 1024) : configuredMax
   return {
     model: body.model,
     ...(body.system.trim() ? { system: body.system } : {}),
     messages,
     stream: true,
-    max_tokens: 8192,
-    ...(thinkingEnabled ? { thinking: { type: 'enabled', budget_tokens: 1024 } } : {}),
+    max_tokens: maxTokens,
+    ...(thinkingEnabled ? { thinking: { type: 'enabled', budget_tokens: budgetTokens } } : {}),
     ...(search ? { tools: [{ type: 'web_search_20250305', name: 'web_search' }] } : {}),
   }
 }

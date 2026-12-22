@@ -47,6 +47,8 @@ export const UserMessage = memo(function UserMessage({
   busy,
   versions,
   onSelectVersion,
+  onDeleteBranch,
+  onPruneOtherBranches,
 }: {
   sessionId: string
   message: UserMessageType
@@ -57,6 +59,8 @@ export const UserMessage = memo(function UserMessage({
   busy: boolean
   versions: MessageVersions
   onSelectVersion: SelectMessageVersion
+  onDeleteBranch?: (messageId: string) => void
+  onPruneOtherBranches?: (messageId: string) => void
 }) {
   const t = useTranslate()
   const [editing, setEditing] = useState(false)
@@ -154,7 +158,13 @@ export const UserMessage = memo(function UserMessage({
                 }}
               />
             </div>
-            <BranchSwitcher versions={versions} disabled={busy} onSelect={onSelectVersion} />
+            <BranchSwitcher
+              versions={versions}
+              disabled={busy}
+              onSelect={onSelectVersion}
+              onDeleteCurrent={onDeleteBranch}
+              onPruneOthers={onPruneOtherBranches}
+            />
           </div>
         </>
       )}

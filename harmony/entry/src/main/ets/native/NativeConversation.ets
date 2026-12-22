@@ -370,6 +370,149 @@ export function selectMessageVersion(session: NativeConversation, messageId: str
   return next;
 }
 
+/** 分支裁剪操作结果，包含更新后的会话、被删节点数及仅被已删分支引用的本地文件路径。 */
+export interface NativeBranchDeletionResult {
+  session: NativeConversation;
+  removedCount: number;
+  orphanedLocalPaths: string[];
+}
+
+function removeConversationSubtrees(
+  session: NativeConversation,
+  rootIdsToRemove: Set<string>,
+  resolvedParent: string | null,
+  nextSelectedId: string,
+  now: number,
+): NativeBranchDeletionResult {
+  const childrenByParent = new Map<string, string[]>();
+  for (let i = 0; i < session.messages.length; i++) {
+    const msg = session.messages[i];
+    if (msg.parentId !== null) {
+      const list = childrenByParent.get(msg.parentId);
+      if (list) list.push(msg.id);
+      else childrenByParent.set(msg.parentId, [msg.id]);
+    }
+  }
+  const removedIds = new Set<string>();
+  const queue: string[] = [];
+  rootIdsToRemove.forEach((id: string): void => {
+    removedIds.add(id);
+    queue.push(id);
+  });
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head++];
+    const children = childrenByParent.get(cur);
+    if (!children) continue;
+    for (let i = 0; i < children.length; i++) {
+      const cid = children[i];
+      if (!removedIds.has(cid)) {
+        removedIds.add(cid);
+        queue.push(cid);
+      }
+    }
+  }
+  const surviving: NativeConversationMessage[] = [];
+  const removedPaths = new Set<string>();
+  const survivingPaths = new Set<string>();
+  for (let i = 0; i < session.messages.length; i++) {
+    const msg = session.messages[i];
+    const files = msg.files ?? [];
+    if (removedIds.has(msg.id)) {
+      for (let f = 0; f < files.length; f++) {
+        const p = files[f].localPath;
+        if (p) removedPaths.add(p);
+      }
+      continue;
+    }
+    for (let f = 0; f < files.length; f++) {
+      const p = files[f].localPath;
+      if (p) survivingPaths.add(p);
+    }
+    if (msg.id === resolvedParent) {
+      const parentCopy = copyMessage(msg);
+      parentCopy.selectedChildId = nextSelectedId;
+      surviving.push(parentCopy);
+    } else if (msg.selectedChildId && removedIds.has(msg.selectedChildId)) {
+      const cleared = copyMessage(msg);
+      cleared.selectedChildId = undefined;
+      surviving.push(cleared);
+    } else {
+      surviving.push(msg);
+    }
+  }
+  const next = copyConversation(session);
+  next.messages = surviving;
+  next.updatedAt = now;
+  if (resolvedParent === null || (next.rootMessageId !== null && removedIds.has(next.rootMessageId))) {
+    next.rootMessageId = nextSelectedId;
+  }
+  if (session.compactions && session.compactions.length > 0) {
+    const filtered: NativeCompactionSpan[] = [];
+    for (let i = 0; i < session.compactions.length; i++) {
+      const span = session.compactions[i];
+      if (!removedIds.has(span.startMessageId) && !removedIds.has(span.endMessageId)) {
+        filtered.push(copyCompactionSpan(span));
+      }
+    }
+    if (filtered.length !== session.compactions.length) {
+      next.compactions = filtered.length > 0 ? filtered : undefined;
+      next.compactionsUpdatedAt = now;
+    }
+  }
+  const orphanedLocalPaths: string[] = [];
+  removedPaths.forEach((p: string): void => {
+    if (!survivingPaths.has(p)) orphanedLocalPaths.push(p);
+  });
+  return { session: next, removedCount: removedIds.size, orphanedLocalPaths: orphanedLocalPaths };
+}
+
+/** 递归删除指定兄弟分支及其子孙节点，自动切换至相邻保留分支并清理失效压缩跨度（同级版本数 < 2 时无操作）。 */
+export function deleteConversationBranch(
+  session: NativeConversation,
+  targetMessageId: string,
+  now: number = Date.now(),
+): NativeBranchDeletionResult {
+  const siblings = messageVersions(session, targetMessageId);
+  if (siblings.length < 2) {
+    return { session: session, removedCount: 0, orphanedLocalPaths: [] };
+  }
+  const targetIdx = siblings.findIndex((item: NativeConversationMessage): boolean => item.id === targetMessageId);
+  if (targetIdx < 0) {
+    return { session: session, removedCount: 0, orphanedLocalPaths: [] };
+  }
+  const resolvedParent: string | null = siblings[targetIdx].parentId;
+  const fallbackId: string = targetIdx > 0 ? siblings[targetIdx - 1].id : siblings[targetIdx + 1].id;
+  const roots = new Set<string>();
+  roots.add(targetMessageId);
+  return removeConversationSubtrees(session, roots, resolvedParent, fallbackId, now);
+}
+
+/** 仅保留指定兄弟分支（及其后代），批量裁剪同一父节点下所有其余冗余兄弟分支并清理失效压缩跨度。 */
+export function pruneOtherConversationBranches(
+  session: NativeConversation,
+  keepMessageId: string,
+  now: number = Date.now(),
+): NativeBranchDeletionResult {
+  const siblings = messageVersions(session, keepMessageId);
+  if (siblings.length < 2) {
+    return { session: session, removedCount: 0, orphanedLocalPaths: [] };
+  }
+  const keepIdx = siblings.findIndex((item: NativeConversationMessage): boolean => item.id === keepMessageId);
+  if (keepIdx < 0) {
+    return { session: session, removedCount: 0, orphanedLocalPaths: [] };
+  }
+  const resolvedParent: string | null = siblings[keepIdx].parentId;
+  const otherRoots = new Set<string>();
+  for (let i = 0; i < siblings.length; i++) {
+    if (siblings[i].id !== keepMessageId) otherRoots.add(siblings[i].id);
+  }
+  if (otherRoots.size === 0) {
+    return { session: session, removedCount: 0, orphanedLocalPaths: [] };
+  }
+  return removeConversationSubtrees(session, otherRoots, resolvedParent, keepMessageId, now);
+}
+
 /** 不可变地更新会话中指定 ID 消息的内容、推理流、工具状态、用量及记忆回溯等字段。 */
 export function updateConversationMessage(session: NativeConversation, message: NativeConversationMessage,
   updatedAt: number = session.updatedAt): NativeConversation {

@@ -57,12 +57,16 @@ export type Request = {
   question: UserMessage
   prefix?: AssistantMessage
   latestReminder?: string
+  includeTimeContext?: boolean
 }
 
-const messageSequence = () => {
+const messageSequence = (includeReminders = true) => {
   const messages: MessageParam[] = []
   let previous: string | undefined
   const appendReminder = (text?: string) => {
+    if (!includeReminders) {
+      return
+    }
     if (text && text !== previous) {
       messages.push({ role: 'latest_reminder', content: text })
       previous = text
@@ -257,7 +261,7 @@ export const buildGeminiRequestMessages = async (
     historyTurnsByItem.set(i, built)
   }
 
-  const { messages, appendReminder } = messageSequence()
+  const { messages, appendReminder } = messageSequence(request.includeTimeContext !== false)
   for (let i = 0; i < projected.length; i++) {
     const item = projected[i]
     if (item.type === 'compaction') {
@@ -528,7 +532,7 @@ export const buildOpenAIRequestMessages = async (
     historyTurnsByItem.set(i, { blocks: built.blocks, text: built.text })
   }
 
-  const { messages, appendReminder } = messageSequence()
+  const { messages, appendReminder } = messageSequence(request.includeTimeContext !== false)
   for (let i = 0; i < projected.length; i++) {
     const item = projected[i]
     if (item.type === 'compaction') {
@@ -794,7 +798,7 @@ export const buildStandardAnthropicRequestMessages = async (
     historyTurnsByItem.set(i, built)
   }
 
-  const { messages, appendReminder } = messageSequence()
+  const { messages, appendReminder } = messageSequence(request.includeTimeContext !== false)
   for (let i = 0; i < projected.length; i++) {
     const item = projected[i]
     if (item.type === 'compaction') {

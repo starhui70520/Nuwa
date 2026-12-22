@@ -237,13 +237,20 @@ export const detectCompactionFormatFingerprint = (text: string): CompactionForma
   const lines = text.split(/\r?\n/)
   const heading = lines.some((line) => /^\s{0,3}#{1,6}\s+\S/.test(line))
   const list = lines.some((line) => /^\s{0,3}(?:[-*+]\s+|\d+[.)]\s+)\S/.test(line))
-  const table = lines.some((line) => {
+  const hasPipedRow = lines.some((line) => {
     const trimmed = line.trim()
     return trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.split('|').length >= 3
   })
+  const hasTableDivider = lines.some((line) =>
+    /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line)
+  )
+  const table = hasPipedRow && hasTableDivider
   const fencedCode = /```[A-Za-z0-9_+-]*\s*(?:\r?\n|$)/i.test(text)
   const mermaid = /```\s*mermaid\b/i.test(text)
-  const latex = /(?:\$\$?[\\\s\S]+?\$\$?|\\\((?:.|\r?\n)+?\\\)|\\\[(?:.|\r?\n)+?\\\]|\\begin\{[^}]+\})/.test(text)
+  const latex =
+    /(?:\$\$[\s\S]+?\$\$|(?<!\\)\$(?!\s)(?!\d+(?:[.,]\d+)?(?:\s|$|[,.;:!?)\]}，。；：！？）]))[^\r\n$]+?(?<!\s)(?<!\\)\$|\\\((?:.|\r?\n)+?\\\)|\\\[(?:.|\r?\n)+?\\\]|\\begin\{[^}]+\})/.test(
+      text
+    )
   return { heading, list, table, fencedCode, mermaid, latex }
 }
 
@@ -2006,9 +2013,12 @@ export const formatTranscriptForCompaction = (
     )
   }
 
+  const targetMaxChars = Math.min(3_200, Math.max(300, Math.floor(target.originalTokensEstimate * 0.55)))
+  const lengthBudgetHint = `篇幅控制：本段原文约 ${target.originalTokensEstimate} tokens，摘要总篇幅务必精炼且明显短于原文（建议控制在约 ${targetMaxChars} 字以内），切勿逐段照抄原文或重复复述【既有记忆】中未变更的旧内容。\n`
+
   if (target.scene === 'creative') {
     sections.push(
-      `请按以下结构输出整理后的记忆档案（无内容的条目可省略）：
+      `${lengthBudgetHint}请按以下结构输出整理后的记忆档案（无内容的条目可省略）：
 如有明确的硬性要求，请原样记下格式、次数、篇幅、视角与禁忌。文风与情感请用原文措辞自然描述，保留人物语气，不要将其固化为规则清单。没有硬性要求时省去该段。
 ### 1. 核心设定与人设锚点${isOpeningBlock ? '（完整提炼角色性格、称呼、口癖、文风要求与世界观规则）' : '（仅记录本段新增或变更的设定）'}
 - ...
@@ -2026,7 +2036,7 @@ export const formatTranscriptForCompaction = (
     )
   } else {
     sections.push(
-      `请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：
+      `${lengthBudgetHint}请按以下结构输出整理后的阶段记忆（无内容的条目可省略）：
 如有明确的格式模板、字数或次数限制、禁止项，按原文保留。没有硬性要求时省去该段。
 ### 1. 核心目标与约束偏好${isOpeningBlock ? '（提炼用户背景、核心需求、格式或风格要求）' : '（仅记录本段新增或变更的要求）'}
 - ...
@@ -2101,7 +2111,11 @@ const stripLeadingDocTypesJson = (
 const parseSummaryAndKeywords = (
   raw: string
 ): { summary: string; keywords: string[]; docTypes?: Record<string, string> } => {
-  const { body, docTypes } = stripLeadingDocTypesJson(raw.trim())
+  const withoutThink = raw
+    .trim()
+    .replace(/^<(?:think|thinking)>[\s\S]*?<\/(?:think|thinking)>\s*/i, '')
+    .trim()
+  const { body, docTypes } = stripLeadingDocTypesJson(withoutThink)
   const match = KEYWORDS_LINE_RE.exec(body)
   if (!match) {
     return { summary: body, keywords: [], ...(docTypes ? { docTypes } : {}) }

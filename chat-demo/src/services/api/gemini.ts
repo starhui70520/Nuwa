@@ -271,17 +271,22 @@ export const buildGeminiRequestBody = (
   const systemText = (options?.customSystemPrompt ?? body.system ?? '').trim()
   const includeThoughts = options?.enableThinking === true && body.thinking?.type === 'enabled'
   const enableSearch = options?.enableSearch === true
+  const maxOutputTokens =
+    typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
+      ? Math.min(131_072, Math.max(256, Math.floor(body.max_tokens)))
+      : undefined
+  const generationConfig =
+    includeThoughts || maxOutputTokens !== undefined
+      ? {
+          ...(includeThoughts ? { thinkingConfig: { includeThoughts: true } } : {}),
+          ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+        }
+      : undefined
 
   return {
     ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
     contents,
-    ...(includeThoughts
-      ? {
-          generationConfig: {
-            thinkingConfig: { includeThoughts: true },
-          },
-        }
-      : {}),
+    ...(generationConfig ? { generationConfig } : {}),
     ...(enableSearch
       ? {
           tools: [{ google_search: {} }],

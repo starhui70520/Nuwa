@@ -432,7 +432,7 @@ class AiStreamClient internal constructor(
         var hasFileBlocks = false
 
         fun maybeAddReminder(rawRem: String?) {
-            if (!isDeepSeekTarget || rawRem.isNullOrBlank()) return
+            if (!isDeepSeekTarget || params.latestReminder.isNullOrBlank() || rawRem.isNullOrBlank()) return
             val norm = LocationCatalog.normalizeLatestReminder(rawRem)
             if (norm != prevReminder) {
                 rawMessages.add(JSONObject().put("role", "latest_reminder").put("content", norm))
@@ -710,6 +710,7 @@ class AiStreamClient internal constructor(
             put("stream", true)
             if (systemText.isNotEmpty()) put("system", systemText)
             if (isDeepSeekTarget) {
+                params.maxOutputTokens?.coerceIn(256, 131_072)?.let { put("max_tokens", it) }
                 put("thinking", JSONObject().put("type", if (params.thinkingEnabled) "enabled" else "disabled"))
                 val hasDocWithoutSearch = !params.searchEnabled &&
                     params.question.files.any { !it.isImage } &&
@@ -728,7 +729,12 @@ class AiStreamClient internal constructor(
                 }
             } else {
                 val budgetTokens = 4096
-                val maxTokens = if (params.thinkingEnabled) maxOf(8192, budgetTokens + 4096) else 8192
+                val configuredMax = params.maxOutputTokens?.coerceIn(256, 131_072)
+                val maxTokens = if (configuredMax != null) {
+                    if (params.thinkingEnabled) maxOf(configuredMax, budgetTokens + 1024) else configuredMax
+                } else {
+                    if (params.thinkingEnabled) maxOf(8192, budgetTokens + 4096) else 8192
+                }
                 put("max_tokens", maxTokens)
                 if (params.thinkingEnabled) {
                     put("thinking", JSONObject().put("type", "enabled").put("budget_tokens", budgetTokens))
@@ -967,6 +973,7 @@ class AiStreamClient internal constructor(
             put("model", params.model)
             put("messages", msgArray)
             put("stream", true)
+            params.maxOutputTokens?.coerceIn(256, 131_072)?.let { put("max_tokens", it) }
             params.samplingTemperature?.let { value ->
                 require(value in 0.0..2.0) { "samplingTemperature must be between 0 and 2" }
                 put("temperature", value)
@@ -1260,8 +1267,13 @@ class AiStreamClient internal constructor(
                 put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
             }
             put("contents", contents)
+            val genConfig = JSONObject()
             if (includeThinking) {
-                put("generationConfig", JSONObject().put("thinkingConfig", JSONObject().put("includeThoughts", true)))
+                genConfig.put("thinkingConfig", JSONObject().put("includeThoughts", true))
+            }
+            params.maxOutputTokens?.coerceIn(256, 131_072)?.let { genConfig.put("maxOutputTokens", it) }
+            if (genConfig.length() > 0) {
+                put("generationConfig", genConfig)
             }
             if (includeSearch) {
                 put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
