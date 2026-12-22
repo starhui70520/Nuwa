@@ -8029,28 +8029,6 @@ struct NativeChat {
     this.compactToolsOpen = false;
     if (!this.wide()) this.getUIContext().getFocusController().clearFocus();
     this.jumpToNewestMessages();
-    if (config.requestTitle === true && !config.accountToken) {
-      const pathForTitle = visibleMessages(next);
-      let questionText = '';
-      for (let i = 0; i < pathForTitle.length; i++) {
-        const candidate = pathForTitle[i];
-        if (candidate.role === 'user') {
-          const trimmedText = candidate.content.trim();
-          if (trimmedText) {
-            questionText = trimmedText;
-            break;
-          }
-          const files = candidate.files ?? [];
-          if (files.length > 0) {
-            questionText = files.map((f: NativeAttachment): string => f.name).join(', ');
-            break;
-          }
-        }
-      }
-      if (questionText) {
-        void this.generateAsyncSessionTitle(this.host(), next.id, questionText, this.settings.attachmentBinding);
-      }
-    }
     reply.completion = this.receive(this.host(), config, next, reply);
     return true;
   }
