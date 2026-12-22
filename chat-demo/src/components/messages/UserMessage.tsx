@@ -29,6 +29,7 @@ import {
 } from './BranchSwitcher.js'
 import { MessageFile } from './MessageFile.js'
 import { CopyButton } from './CopyButton.js'
+import { SelectCopyButton } from './SelectCopyButton.js'
 import styles from './UserMessage.module.css'
 
 /** 检测当前主输入设备是否为触屏等粗指针（涵盖横屏平板与触屏设备） */
@@ -147,6 +148,7 @@ export const UserMessage = memo(function UserMessage({
           <div className={styles.bottom}>
             <div className={clsx(styles.actions, isLast && styles.alwaysShow)}>
               {message.content ? <CopyButton text={message.content} /> : null}
+              {message.content ? <SelectCopyButton text={message.content} /> : null}
               <IconButton
                 icon={<IconEditOutline16 />}
                 tooltip={t('editMessage')}

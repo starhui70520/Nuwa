@@ -180,6 +180,9 @@ import {
   resolveNativeBillingSource,
 } from '../native/NativeReplyBilling';
 import {
+  NativeSelectTextOutlineIcon, NativeTextSelectionSheet,
+} from '../native/NativeTextSelectionSheet';
+import {
   createSidebarRows, createSidebarSections, filterLargeSidebar, filterSidebarGroups, firstSidebarTitles,
   NativeSidebarPrefix, NativeSidebarRow, NativeSidebarSearch, NativeSidebarSection, NativeSidebarSession,
   normalizeSidebarQuery, SIDEBAR_FIRST_SCREEN, SIDEBAR_HISTORY_PAGE_SIZE, visibleSidebarRowIndex,
@@ -435,6 +438,8 @@ struct NativeChat {
   @State private contextSheetVisible: boolean = false;
   @State private billingSheetVisible: boolean = false;
   @State private billingSheetEstimate: NativeBillingEstimate | null = null;
+  @State private textSelectionVisible: boolean = false;
+  @State private textSelectionContent: string = '';
   @State private activeCompactSessionId: string = '';
   private liveBubbleCacheKey: string = '';
   private liveBubbleCache: StreamingCharacterBubbles = { committedBubbles: [], showTypingIndicator: false };
@@ -1096,6 +1101,9 @@ struct NativeChat {
       this.closeMigrationChoice();
     } else if (this.migrationPromptVisible) {
       if (!this.backupBusy) this.dismissMigrationPrompt();
+    } else if (this.textSelectionVisible) {
+      this.textSelectionVisible = false;
+      this.textSelectionContent = '';
     } else if (this.billingSheetVisible) {
       this.billingSheetVisible = false;
       this.billingSheetEstimate = null;
@@ -9780,6 +9788,19 @@ struct NativeChat {
           Row({ space: 10 }) {
             if (message.content) {
               NativeMessageCopyButton({ text: message.content, locale: this.settings.locale })
+              Button({ type: ButtonType.Circle }) {
+                NativeSelectTextOutlineIcon({
+                  iconColor: this.isDarkEffective() ? '#ADB2B8' : '#81858C',
+                  iconSize: 16,
+                })
+              }
+              .width(28).height(28).padding(0).backgroundColor(Color.Transparent)
+              .clickEffect(NATIVE_ICON_CLICK_EFFECT)
+              .accessibilityText(this.label('选择文本', 'Select Text'))
+              .onClick(() => {
+                triggerNativeHaptic('light');
+                this.openTextSelection(message.content);
+              })
             }
             this.iconButton($r('app.media.native_edit'), this.label('编辑消息', 'Edit message'), () => { this.openMessageEditor(message); },
               28, 16, $r('app.color.native_chat_action'), Color.Transparent, () => !this.reply() && this.canModifyHistory())
@@ -10217,6 +10238,35 @@ struct NativeChat {
     this.billingSheetVisible = true;
   }
 
+  private openTextSelection(content: string): void {
+    if (!content || content.trim().length === 0) {
+      return;
+    }
+    this.textSelectionContent = content;
+    this.textSelectionVisible = true;
+  }
+
+  @Builder
+  private textSelectionSheetPage() {
+    if (this.textSelectionContent.length > 0) {
+      NativeTextSelectionSheet({
+        text: this.textSelectionContent,
+        locale: this.settings.locale,
+        fontScale: this.appFontScale(),
+        dark: this.isDarkEffective(),
+        onCopied: (): void => {
+          this.getUIContext().getPromptAction().showToast({
+            message: this.label('已复制', 'Copied'),
+          });
+        },
+        onClose: (): void => {
+          this.textSelectionVisible = false;
+          this.textSelectionContent = '';
+        },
+      })
+    }
+  }
+
   @Builder
   private billingSheetPage() {
     if (this.billingSheetEstimate) {
@@ -10292,6 +10342,19 @@ struct NativeChat {
       Row({ space: 6 }) {
         if (this.copyableReply(message)) {
           NativeMessageCopyButton({ text: this.copyableReply(message), locale: this.settings.locale })
+          Button({ type: ButtonType.Circle }) {
+            NativeSelectTextOutlineIcon({
+              iconColor: this.isDarkEffective() ? '#ADB2B8' : '#81858C',
+              iconSize: 16,
+            })
+          }
+          .id(`nuwa-select-text-${message.id}`).width(28).height(28).padding(0).backgroundColor(Color.Transparent)
+          .clickEffect(NATIVE_ICON_CLICK_EFFECT)
+          .accessibilityText(this.label('选择文本', 'Select Text'))
+          .onClick(() => {
+            triggerNativeHaptic('light');
+            this.openTextSelection(this.copyableReply(message));
+          })
         }
         if (this.assistantResponseText(message)) {
           Button({ type: ButtonType.Circle }) {
@@ -14263,6 +14326,9 @@ struct NativeChat {
         Column()
           .width(0).height(0)
           .bindSheet($$this.billingSheetVisible, this.billingSheetPage(), this.billingSheetOptions())
+        Column()
+          .width(0).height(0)
+          .bindSheet($$this.textSelectionVisible, this.textSelectionSheetPage(), this.auxiliarySheetOptions(0.84))
         Column()
           .width(0).height(0)
           .bindSheet($$this.characterStudioSheetVisible, this.characterStudioSheetPage(), this.auxiliarySheetOptions(0.92))

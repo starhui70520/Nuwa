@@ -89,6 +89,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
@@ -179,7 +180,10 @@ import com.rankchord.nuwa.nativeapp.service.CompactionProgress
 import com.rankchord.nuwa.nativeapp.service.ReplyBilling
 import com.rankchord.nuwa.nativeapp.service.ReplyBillingEstimate
 import com.rankchord.nuwa.nativeapp.ui.components.CoinsOutlineIcon
+import com.rankchord.nuwa.nativeapp.ui.components.LocalOpenTextSelection
+import com.rankchord.nuwa.nativeapp.ui.components.MessageTextSelectionSheet
 import com.rankchord.nuwa.nativeapp.ui.components.ReplyBillingSheet
+import com.rankchord.nuwa.nativeapp.ui.components.SelectTextOutlineIcon
 import com.rankchord.nuwa.nativeapp.ui.components.ActivityShimmerText
 import com.rankchord.nuwa.nativeapp.ui.components.AdaptiveNuwaText
 import com.rankchord.nuwa.nativeapp.ui.components.NuwaThinkingSparkles
@@ -288,6 +292,7 @@ fun ChatScreen(
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
     var billingEstimateToShow by remember { mutableStateOf<ReplyBillingEstimate?>(null) }
+    var textSelectionTarget by remember { mutableStateOf<String?>(null) }
 
     // Standalone Character Card & Creation Group / Worldbook modal states
     var showCharacterSheet by remember { mutableStateOf(false) }
@@ -371,6 +376,17 @@ fun ChatScreen(
     fun openDrawer(initialVelocity: Float = 0f) = animateDrawer(1f, initialVelocity)
     fun closeDrawer(initialVelocity: Float = 0f) = animateDrawer(0f, initialVelocity)
 
+    val openTextSelectionHandler: (String) -> Unit = remember {
+        { raw ->
+            if (raw.isNotBlank()) {
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+                textSelectionTarget = raw
+            }
+        }
+    }
+
+    CompositionLocalProvider(LocalOpenTextSelection provides openTextSelectionHandler) {
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -514,6 +530,7 @@ fun ChatScreen(
             val swipeEnabled = editingMessageId == null &&
                 previewBitmap == null &&
                 billingEstimateToShow == null &&
+                textSelectionTarget == null &&
                 !showCharacterSheet &&
                 !showCreationGroupSheet &&
                 newInGroupChoiceTarget == null &&
@@ -701,6 +718,7 @@ fun ChatScreen(
             }
         }
     }
+    }
 
     searchSourcesToShow?.let { list ->
         SearchSourcesSheet(
@@ -724,6 +742,15 @@ fun ChatScreen(
             estimate = estimate,
             locale = locale,
             onDismiss = { billingEstimateToShow = null },
+        )
+    }
+
+    textSelectionTarget?.let { targetText ->
+        MessageTextSelectionSheet(
+            text = targetText,
+            locale = locale,
+            onCopied = { viewModel.showToast(L10n.t("copied", locale)) },
+            onDismiss = { textSelectionTarget = null },
         )
     }
 
@@ -4215,6 +4242,8 @@ private fun UserMessageRow(
                 onSubmit = onSubmitEdit,
             )
         } else {
+            val openTextSelection = LocalOpenTextSelection.current
+            var showMessengerUserActions by remember(message.id) { mutableStateOf(false) }
             if (message.content.isNotBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -4261,14 +4290,16 @@ private fun UserMessageRow(
                                 onClick = {
                                     bubbleFocusManager.clearFocus(force = true)
                                     bubbleKeyboard?.hide()
+                                    if (showMessengerUserActions) showMessengerUserActions = false
                                 },
-                                onLongClick = if (isCharacterMessengerMode) {
-                                    {
-                                        userHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        copyToClipboard(context, message.content)
-                                        onCopyToast()
+                                onLongClick = {
+                                    userHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    if (isCharacterMessengerMode) {
+                                        showMessengerUserActions = !showMessengerUserActions
+                                    } else {
+                                        openTextSelection?.invoke(message.content)
                                     }
-                                } else null,
+                                },
                             )
                             .padding(
                                 horizontal = if (isCharacterMessengerMode) 14.dp else 16.dp,
@@ -4281,6 +4312,41 @@ private fun UserMessageRow(
                             color = palette.labelPrimary,
                             selectable = false,
                         )
+                    }
+                }
+                if (isCharacterMessengerMode && showMessengerUserActions) {
+                    Row(
+                        modifier = Modifier
+                            .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    showMessengerUserActions = false
+                                    copyToClipboard(context, message.content)
+                                    onCopyToast()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = L10n.t("copy", locale), tint = palette.labelSecondary, modifier = Modifier.size(15.dp))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    showMessengerUserActions = false
+                                    openTextSelection?.invoke(message.content)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            SelectTextOutlineIcon(tint = palette.labelSecondary, modifier = Modifier.size(15.dp))
+                        }
                     }
                 }
             }
@@ -4299,6 +4365,7 @@ private fun UserMessageRow(
                             locale = locale,
                         )
                     }
+                    val openUserTextSelection = LocalOpenTextSelection.current
                     Box(
                         modifier = Modifier
                             .size(28.dp)
@@ -4315,6 +4382,22 @@ private fun UserMessageRow(
                             tint = if (classicUi) palette.labelSecondary else palette.labelTertiary,
                             modifier = Modifier.size(if (classicUi) 16.dp else 14.dp),
                         )
+                    }
+                    if (message.content.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    openUserTextSelection?.invoke(message.content)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            SelectTextOutlineIcon(
+                                tint = if (classicUi) palette.labelSecondary else palette.labelTertiary,
+                                modifier = Modifier.size(if (classicUi) 16.dp else 14.dp),
+                            )
+                        }
                     }
                     if (allowEdit && !isGenerating) {
                         Box(
@@ -4736,12 +4819,14 @@ private fun AssistantFooterRow(
                         )
                     }
                     if (presentation.answer.isNotEmpty()) {
+                        val openAssistantTextSelection = LocalOpenTextSelection.current
+                        val copyPayload = presentation.copyAnswer.ifBlank { presentation.answer }
                         Box(
                             modifier = Modifier
                                 .size(28.dp)
                                 .clip(CircleShape)
                                 .clickable {
-                                    copyToClipboard(context, presentation.copyAnswer.ifBlank { presentation.answer })
+                                    copyToClipboard(context, copyPayload)
                                     onCopyToast()
                                 },
                             contentAlignment = Alignment.Center,
@@ -4749,6 +4834,18 @@ private fun AssistantFooterRow(
                             Icon(
                                 imageVector = ClassicWebViewIcons.CopyOutline16,
                                 contentDescription = "复制",
+                                tint = palette.labelSecondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable { openAssistantTextSelection?.invoke(copyPayload) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            SelectTextOutlineIcon(
                                 tint = palette.labelSecondary,
                                 modifier = Modifier.size(16.dp),
                             )
@@ -4831,17 +4928,28 @@ private fun AssistantFooterRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     if (presentation.answer.isNotEmpty()) {
+                        val openAssistantTextSelection = LocalOpenTextSelection.current
+                        val copyPayload = presentation.copyAnswer.ifBlank { presentation.answer }
                         Box(
                             modifier = Modifier
                                 .size(30.dp)
                                 .clip(CircleShape)
                                 .clickable {
-                                    copyToClipboard(context, presentation.copyAnswer.ifBlank { presentation.answer })
+                                    copyToClipboard(context, copyPayload)
                                     onCopyToast()
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .clickable { openAssistantTextSelection?.invoke(copyPayload) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            SelectTextOutlineIcon(tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
                         }
                         if (!presentation.refused) {
                             val isSpeakingThis = speakingMessageId == message.id

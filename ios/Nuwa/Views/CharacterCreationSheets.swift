@@ -130,6 +130,7 @@ struct CharacterIMMessageRowView: View {
     let searchBlinkToken: Int
     let onTapAvatar: () -> Void
     let onCopyText: (String) -> Void
+    var onSelectText: (String) -> Void = { _ in }
     let onRetry: () -> Void
     let onOpenSources: ([WebSearchResultItem], Int?) -> Void
 
@@ -220,6 +221,11 @@ struct CharacterIMMessageRowView: View {
                             onCopyText(segment)
                         } label: {
                             Label(L10n.t("copy", locale: locale), systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            onSelectText(segment)
+                        } label: {
+                            Label(L10n.t("selectText", locale: locale), systemImage: "selection.pin.in.out")
                         }
                         if !isGenerating && message.parentId != nil {
                             Button {

@@ -31,6 +31,7 @@ import { toggleSearchPanel, useSearchPanel } from '../search/searchPanelState.js
 import { ReadAloudButton } from './ReadAloudButton.js'
 import { ReplyBillingButton } from './ReplyBillingModal.js'
 import { CopyButton } from './CopyButton.js'
+import { SelectCopyButton } from './SelectCopyButton.js'
 import { ReplyArea } from './ReplyArea.js'
 import { useReplyView } from './useReplyView.js'
 import {
@@ -234,6 +235,7 @@ export const AssistantMessage = memo(function AssistantMessage({
           />
           <div className={clsx(styles.actions, isLast && styles.alwaysShow)}>
             {copyText ? <CopyButton text={copyText} /> : null}
+            {copyText ? <SelectCopyButton text={copyText} /> : null}
             {responseText && !refused ? (
               <ReadAloudButton messageId={message.id} text={responseText} />
             ) : null}

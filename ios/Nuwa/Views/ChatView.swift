@@ -56,6 +56,7 @@ struct ChatView: View {
     @State private var editingMessageId: UUID?
     @State private var pendingHistoricalRegenerate: HistoricalRegeneratePrompt?
     @State private var billingSheetTarget: ReplyBillingEstimate?
+    @State private var textSelectionTarget: TextSelectionSheetItem?
     @State private var searchPanelResults: [WebSearchResultItem]?
     @State private var searchPanelHighlightIndex: Int?
     @State private var previewImage: UIImage?
@@ -132,7 +133,7 @@ struct ChatView: View {
                                 !showContextMemory && !showCharacterStudio && !showProjectWorldbookSheet &&
                                 exportingSessionTarget == nil && exportingBatchIds == nil &&
                                 exportingProjectGroupId == nil &&
-                                billingSheetTarget == nil && editingMessageId == nil && previewImage == nil,
+                                billingSheetTarget == nil && textSelectionTarget == nil && editingMessageId == nil && previewImage == nil,
                             hapticEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.hapticFeedbackEnabled,
                             dismissKeyboard: dismissKeyboardAndPanels
                         ) {
@@ -388,7 +389,7 @@ struct ChatView: View {
 
     private func attachSheetsAndImporters<V: View>(to content: V) -> some View {
         let incomingBinding = Binding<IncomingFileRequest?>(
-            get: { (showSettings || showMigrationWeb || showContextMemory || showCharacterStudio || showProjectWorldbookSheet || exportingSessionTarget != nil || exportingProjectGroupId != nil || billingSheetTarget != nil || searchPanelResults != nil) ? nil : chatStore.pendingIncomingFile },
+            get: { (showSettings || showMigrationWeb || showContextMemory || showCharacterStudio || showProjectWorldbookSheet || exportingSessionTarget != nil || exportingProjectGroupId != nil || billingSheetTarget != nil || textSelectionTarget != nil || searchPanelResults != nil) ? nil : chatStore.pendingIncomingFile },
             set: { if $0 == nil { chatStore.dismissPendingIncomingFile() } }
         )
         let searchResultsBinding = Binding<Bool>(
@@ -561,6 +562,18 @@ struct ChatView: View {
                 ReplyBillingSheetView(estimate: estimate, locale: settings.locale)
                     .environment(\.nuwaFontScale, fontScale)
                     .environment(\.nuwaVisualTier, visualTierValue)
+            }
+            .sheet(item: $textSelectionTarget) { item in
+                MessageTextSelectionSheetView(
+                    text: item.text,
+                    fontSize: settings.effectiveChatFontSize,
+                    locale: settings.locale,
+                    onCopied: {
+                        chatStore.showToast(L10n.t("copied", locale: settings.locale))
+                    }
+                )
+                .environment(\.nuwaFontScale, fontScale)
+                .environment(\.nuwaVisualTier, visualTierValue)
             }
             .sheet(
                 isPresented: Binding(
@@ -749,6 +762,7 @@ struct ChatView: View {
         if exportingSessionTarget != nil { exportingSessionTarget = nil }
         if exportingProjectGroupId != nil { exportingProjectGroupId = nil }
         if billingSheetTarget != nil { billingSheetTarget = nil }
+        if textSelectionTarget != nil { textSelectionTarget = nil }
         if searchPanelResults != nil { searchPanelResults = nil }
         if previewImage != nil { previewImage = nil }
     }
@@ -1556,6 +1570,11 @@ struct ChatView: View {
                                     } label: {
                                         Label(L10n.t("copy", locale: settings.locale), systemImage: "doc.on.doc")
                                     }
+                                    Button {
+                                        textSelectionTarget = TextSelectionSheetItem(text: message.content)
+                                    } label: {
+                                        Label(L10n.t("selectText", locale: settings.locale), systemImage: "selection.pin.in.out")
+                                    }
                                 }
                         }
                     }
@@ -1589,6 +1608,16 @@ struct ChatView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(NuwaTactileButtonStyle())
+
+                            Button {
+                                textSelectionTarget = TextSelectionSheetItem(text: message.content)
+                            } label: {
+                                SelectTextOutlineIcon(tint: Color.nuwaLabelTertiary, size: 13)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(NuwaTactileButtonStyle())
+                            .accessibilityLabel(L10n.t("selectText", locale: settings.locale))
                         }
 
                         if !chatStore.isActiveSessionGenerating {
@@ -1632,6 +1661,11 @@ struct ChatView: View {
                 onCopyText: { copied in
                     UIPasteboard.general.string = copied
                     chatStore.showToast(L10n.t("copied", locale: settings.locale))
+                },
+                onSelectText: { selected in
+                    if !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        textSelectionTarget = TextSelectionSheetItem(text: selected)
+                    }
                 },
                 onRetry: {
                     requestRegenerate(messageId: message.id, isLast: isLast)
@@ -1853,6 +1887,17 @@ struct ChatView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(NuwaTactileButtonStyle())
+
+                            Button {
+                                textSelectionTarget = TextSelectionSheetItem(text: plainAnswer)
+                            } label: {
+                                SelectTextOutlineIcon(tint: Color.nuwaLabelTertiary, size: 16)
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(NuwaTactileButtonStyle())
+                            .accessibilityIdentifier("nuwa.message.selectTextButton")
+                            .accessibilityLabel(L10n.t("selectText", locale: settings.locale))
 
                             if !refused {
                                 MessageReadAloudButton(

@@ -61,6 +61,8 @@ import com.rankchord.nuwa.nativeapp.service.ReplyBilling
 import com.rankchord.nuwa.nativeapp.service.ReplyBillingEstimate
 import com.rankchord.nuwa.nativeapp.ui.components.AdaptiveNuwaText
 import com.rankchord.nuwa.nativeapp.ui.components.CoinsOutlineIcon
+import com.rankchord.nuwa.nativeapp.ui.components.LocalOpenTextSelection
+import com.rankchord.nuwa.nativeapp.ui.components.SelectTextOutlineIcon
 import com.rankchord.nuwa.nativeapp.ui.components.RenderNuwaMdBlock
 import com.rankchord.nuwa.nativeapp.ui.components.SearchSourcesSummaryButton
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
@@ -295,17 +297,33 @@ internal fun CharacterBubbleRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                val openTextSelection = LocalOpenTextSelection.current
+                val cleanBubbleText = row.text.replace(CHARACTER_CITATION_TAG_REGEX, "")
                 Box(
                     modifier = Modifier
                         .size(28.dp)
                         .clip(CircleShape)
                         .clickable {
-                            copyToClipboard(context, row.text.replace(CHARACTER_CITATION_TAG_REGEX, ""))
+                            copyToClipboard(context, cleanBubbleText)
                             onCopyBubble()
                         },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(Icons.Rounded.ContentCopy, contentDescription = "复制气泡", tint = palette.labelSecondary, modifier = Modifier.size(15.dp))
+                }
+                if (cleanBubbleText.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                onTapBubble()
+                                openTextSelection?.invoke(cleanBubbleText)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        SelectTextOutlineIcon(tint = palette.labelSecondary, modifier = Modifier.size(15.dp))
+                    }
                 }
                 Box(
                     modifier = Modifier

@@ -271,4 +271,33 @@ final class ClientIntegrityTests: XCTestCase {
         let prompt = ContextCompaction.formatTranscriptForCompaction(target)
         XCTAssertTrue(prompt.contains("篇幅控制"))
     }
+
+    /// 验证消息自由裁剪复制工具的 UTF-16 代理对边界安全截取、字数统计与段落有序合并逻辑。
+    func testMessageTextSelectionHelperCropAndParagraphJoin() {
+        let sample = "你好😀世界"
+        XCTAssertEqual(MessageTextSelectionHelper.extractRange(source: sample, start: 0, end: 2), "你好")
+        XCTAssertEqual(MessageTextSelectionHelper.extractRange(source: sample, start: 2, end: 0), "你好")
+        XCTAssertEqual(MessageTextSelectionHelper.extractRange(source: sample, start: 2, end: 2), "")
+        XCTAssertEqual(MessageTextSelectionHelper.extractRange(source: sample, start: -5, end: 99), sample)
+        XCTAssertEqual(MessageTextSelectionHelper.extractRange(source: sample, location: 2, length: 1), "😀")
+        XCTAssertEqual(MessageTextSelectionHelper.extractRange(source: sample, start: 3, end: (sample as NSString).length), "😀世界")
+        XCTAssertEqual(MessageTextSelectionHelper.characterCount(sample), 5)
+
+        let multiPara = "第一段\r\n含续行\r\n\r\n第二段\n   \n第三段"
+        let blocks = MessageTextSelectionHelper.splitSelectableBlocks(multiPara)
+        XCTAssertEqual(blocks.items, ["第一段\n含续行", "第二段", "第三段"])
+        XCTAssertEqual(blocks.separator, "\n\n")
+        XCTAssertEqual(
+            MessageTextSelectionHelper.joinSelectedBlocks(blocks, selectedIndices: [2, 0, -1, 99]),
+            "第一段\n含续行\n\n第三段"
+        )
+
+        let lineBlocks = MessageTextSelectionHelper.splitSelectableBlocks("条目一\n条目二\n条目三")
+        XCTAssertEqual(lineBlocks.items, ["条目一", "条目二", "条目三"])
+        XCTAssertEqual(lineBlocks.separator, "\n")
+        XCTAssertEqual(
+            MessageTextSelectionHelper.joinSelectedBlocks(lineBlocks, selectedIndices: [2, 1]),
+            "条目二\n条目三"
+        )
+    }
 }

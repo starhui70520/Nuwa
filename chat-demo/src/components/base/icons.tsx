@@ -966,3 +966,22 @@ export const IconBranchOutline16 = () => (
     />
   </svg>
 )
+
+/** 选择文本/裁剪复制取景框图标（16px，四端 1:1 统一） */
+export const IconSelectTextOutline16 = () => (
+  <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <path
+      d="M2.25 5.25V3.25Q2.25 2.25 3.25 2.25H5.25M10.75 2.25H12.75Q13.75 2.25 13.75 3.25V5.25M2.25 10.75V12.75Q2.25 13.75 3.25 13.75H5.25M10.75 13.75H12.75Q13.75 13.75 13.75 12.75V10.75"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M5 5.75H11M5 8H11M5 10.25H8.75"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+    />
+  </svg>
+)
