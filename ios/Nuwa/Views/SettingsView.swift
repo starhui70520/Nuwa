@@ -333,7 +333,6 @@ struct SettingsView: View {
             ) { updated in
                 settings.maxOutputTokens = updated
             }
-            .presentationDetents([.medium])
             .environment(\.nuwaFontScale, fontScale)
         }
         .sheet(item: $migrationOptions) { opts in
@@ -2384,7 +2383,7 @@ private struct MaxOutputTokensSheetView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             VStack(alignment: .leading, spacing: 16) {
                 Text(
                     isEn
@@ -2453,5 +2452,6 @@ private struct MaxOutputTokensSheetView: View {
                 }
             }
         }
+        .navigationViewStyle(.stack)
     }
 }
