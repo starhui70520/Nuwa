@@ -138,6 +138,7 @@ final class SettingsStore: ObservableObject {
     /// The bundled credential funds sponsored compaction only.
     nonisolated static let rankAIBaseUrl = "https://api.rankai.rankchord.com/v1"
     nonisolated static let rankAIModel = "deepseek-v4.1-flash"
+    nonisolated static let rankAITitleModel = "MiniCPM-V-4.7-35B-A3B"
     nonisolated static let rankAIKey = "chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc"
     nonisolated static let rankChordAccountOrigin = "https://account.rankchord.com"
     nonisolated static let rankChordClientId = "nuwa-app"

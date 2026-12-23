@@ -663,3 +663,75 @@ test('NW-SWLCNR formatNativeSessionAsMarkdown & multi-session export formatting'
   assert.ok(multiEn.includes('# Untitled Chat'))
   assert.ok(multiEn.includes('## Round 1'))
 })
+
+test('RankAI title generation prefers MiniCPM-V-4.7-35B-A3B and falls back to active model on 404 model_not_available', async () => {
+  const { api } = sandbox()
+  const rankAiActive = {
+    baseUrl: 'https://api.rankai.rankchord.com/v1',
+    apiKey: 'sk-rankai',
+    model: 'deepseek-v4.1-flash',
+    protocol: 'openai',
+    accountToken: '',
+  }
+  const rankCandidates = api.nativeTitleRouteCandidates(rankAiActive, api.NATIVE_CHAT_TITLE_SYSTEM_PROMPT)
+  assert.equal(rankCandidates.length, 2)
+  assert.equal(rankCandidates[0].model, 'MiniCPM-V-4.7-35B-A3B')
+  assert.equal(rankCandidates[1].model, 'deepseek-v4.1-flash')
+  assert.equal(rankCandidates[0].openAIIncludeThinking, false)
+
+  const byokActive = {
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-openai',
+    model: 'gpt-4o-mini',
+    protocol: 'openai',
+    accountToken: '',
+  }
+  const byokCandidates = api.nativeTitleRouteCandidates(byokActive, api.NATIVE_CHAT_TITLE_SYSTEM_PROMPT)
+  assert.equal(byokCandidates.length, 1)
+  assert.equal(byokCandidates[0].model, 'gpt-4o-mini')
+
+  const dsAccount = {
+    baseUrl: '',
+    apiKey: '',
+    model: 'deepseek-flash',
+    protocol: 'anthropic',
+    accountToken: 'tok-ds',
+  }
+  assert.equal(api.nativeTitleRouteCandidates(dsAccount).length, 1)
+  assert.equal(api.nativeTitleRouteCandidates(dsAccount)[0].model, 'deepseek-flash')
+
+  const err404 = new api.NativeModelError('The model is not included in an active package.', 404, false, 'sk', '')
+  assert.equal(api.isNativeTitleModelUnavailableError(err404), true)
+  const err401 = new api.NativeModelError('Unauthorized', 401, false, 'sk', '')
+  assert.equal(api.isNativeTitleModelUnavailableError(err401), false)
+
+  // End-to-end fallback inside NativeChat.generateAsyncSessionTitle
+  const sentModels = []
+  const chat = api.createConversation(1700000000000)
+  const page = pageMethods({
+    ...api,
+    NativeChatClient: class {
+      async send(config, _messages, onDelta) {
+        sentModels.push(config.model)
+        if (config.model === 'MiniCPM-V-4.7-35B-A3B') {
+          throw new api.NativeModelError('The model is not included in an active package.', 404, false, 'sk', '')
+        }
+        onDelta('《月球上的花》')
+      }
+      cancel() {}
+    },
+  }, ['generateAsyncSessionTitle'])
+  Object.assign(page, {
+    settings: { ...managed, autoGenerateTitleMode: 'auto' },
+    history: { activeId: chat.id, sessions: [chat] },
+    deletingSessionIds: new Set(),
+    titleJobs: new Map(),
+    bindingForSession: () => undefined,
+    session: (id) => page.history.sessions.find(s => s.id === id),
+    requestConfig: () => rankAiActive,
+    save: async () => {},
+  })
+  await page.generateAsyncSessionTitle(context(), chat.id, '写一篇月球机器人的短篇小说', managed.attachmentBinding)
+  assert.deepEqual(sentModels, ['MiniCPM-V-4.7-35B-A3B', 'deepseek-v4.1-flash'])
+  assert.equal(page.history.sessions[0].title, '月球上的花')
+})

@@ -3079,6 +3079,31 @@ enum ChatTitleGenerator {
         return clamped.isEmpty ? nil : clamped
     }
 
+    /// 解析本次标题总结的主用模型与回退模型：RankAI 渠道优先调用 `MiniCPM-V-4.7-35B-A3B`，未开通返回 404/模型不可用时自动回退至当前聊天主模型；DeepSeek 与其他 BYOK 保持当前模型。
+    static func resolveModels(
+        useAccount: Bool,
+        apiProtocol: ApiProtocol,
+        baseUrl: String,
+        activeModel: String
+    ) -> (primary: String, fallback: String?) {
+        let trimmed = activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isRankAI = !useAccount && apiProtocol == .openai && AIClient.isRankAIHost(baseUrl)
+        if isRankAI && trimmed != SettingsStore.rankAITitleModel {
+            return (SettingsStore.rankAITitleModel, trimmed.isEmpty ? SettingsStore.rankAIModel : trimmed)
+        }
+        return (trimmed, nil)
+    }
+
+    static func isModelUnavailableError(_ error: Error) -> Bool {
+        guard case AIClientError.httpError(let status, let msg) = error else { return false }
+        if status == 404 { return true }
+        guard status == 400 || status == 403 || status == 422 else { return false }
+        return msg.range(
+            of: #"model_not_available|model_not_found|not included in an active package|model\s+(?:is\s+)?not\s+(?:available|found|supported|allowed|enabled)|unknown\s+model|invalid\s+model|does not exist.*model|model.*does not exist"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
     static func generate(
         useAccount: Bool,
         apiProtocol: ApiProtocol,
@@ -3088,34 +3113,47 @@ enum ChatTitleGenerator {
         locale: AppLocale,
         question: String
     ) async -> String? {
-        guard !secret.isEmpty, !model.isEmpty else { return nil }
+        guard !secret.isEmpty else { return nil }
         let qTrim = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !qTrim.isEmpty else { return nil }
+        let resolved = resolveModels(useAccount: useAccount, apiProtocol: apiProtocol, baseUrl: baseUrl, activeModel: model)
+        guard !resolved.primary.isEmpty else { return nil }
         let prompt = buildUserPrompt(question: qTrim, locale: locale)
-        let params = AIClient.StreamParams(
-            history: [],
-            compactions: nil,
-            question: ChatMessage(role: .user, content: prompt),
-            prefixReply: nil,
-            useAccount: useAccount,
-            apiProtocol: apiProtocol,
-            baseUrl: baseUrl,
-            secret: secret,
-            model: model,
-            customSystemPrompt: systemPrompt,
-            thinkingEnabled: false,
-            searchEnabled: false,
-            wantsTitle: false,
-            latestReminder: nil,
-            omitExtendedFor1M: true,
-            rejectedFileIds: [],
-            imageCap: 0,
-            openAISearchMode: .none,
-            openAIIncludeThinking: false
-        )
-        for attempt in 0...1 {
+
+        enum AttemptOutcome {
+            case title(String)
+            case modelUnavailable
+            case nonRetryable
+            case transient
+        }
+
+        var currentModel = resolved.primary
+        var fellBack = false
+        var attempt = 0
+        while attempt < 2 {
             if Task.isCancelled { return nil }
-            let result = await withTaskGroup(of: String?.self) { group in
+            let params = AIClient.StreamParams(
+                history: [],
+                compactions: nil,
+                question: ChatMessage(role: .user, content: prompt),
+                prefixReply: nil,
+                useAccount: useAccount,
+                apiProtocol: apiProtocol,
+                baseUrl: baseUrl,
+                secret: secret,
+                model: currentModel,
+                customSystemPrompt: systemPrompt,
+                thinkingEnabled: false,
+                searchEnabled: false,
+                wantsTitle: false,
+                latestReminder: nil,
+                omitExtendedFor1M: true,
+                rejectedFileIds: [],
+                imageCap: 0,
+                openAISearchMode: .none,
+                openAIIncludeThinking: false
+            )
+            let outcome: AttemptOutcome = await withTaskGroup(of: AttemptOutcome.self) { group in
                 group.addTask {
                     do {
                         var out = ""
@@ -3128,22 +3166,44 @@ enum ChatTitleGenerator {
                                 if out.count >= maxCollectedChars { break }
                             }
                         }
-                        return sanitize(out)
+                        if let cleaned = sanitize(out), !cleaned.isEmpty {
+                            return .title(cleaned)
+                        }
+                        return .transient
                     } catch {
-                        return nil
+                        if isModelUnavailableError(error) { return .modelUnavailable }
+                        if case AIClientError.httpError(let status, _) = error,
+                           status == 401 || status == 402 || status == 403 {
+                            return .nonRetryable
+                        }
+                        return .transient
                     }
                 }
                 group.addTask {
                     try? await Task.sleep(nanoseconds: 25_000_000_000)
-                    return nil
+                    return .transient
                 }
-                let first = await group.next() ?? nil
+                let first = await group.next() ?? .transient
                 group.cancelAll()
                 return first
             }
-            if let result, !result.isEmpty { return result }
-            if attempt == 0 {
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            switch outcome {
+            case .title(let cleaned):
+                return cleaned
+            case .modelUnavailable:
+                if !fellBack, let fallback = resolved.fallback, !fallback.isEmpty {
+                    fellBack = true
+                    currentModel = fallback
+                    continue
+                }
+                return nil
+            case .nonRetryable:
+                return nil
+            case .transient:
+                attempt += 1
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                }
             }
         }
         return nil

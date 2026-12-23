@@ -113,6 +113,69 @@ class ChatTitleAndMarkdownExportTest {
         assertTrue("Title request must force thinking disabled", capturedBody.contains("\"disabled\"") || !capturedBody.contains("\"enabled\""))
         assertTrue("Title prompt should summarize user request only", capturedBody.contains("用户需求："))
         assertFalse("Title prompt must not include assistant answer", capturedBody.contains("助手："))
+        assertTrue("Non-RankAI BYOK must keep active model", capturedBody.contains("\"gpt-4o-mini\""))
+    }
+
+    @Test
+    fun rankAiTitleUsesMiniCpmAndFallsBackToPrimaryModelOn404ModelNotAvailable() = runBlocking {
+        val requestedModels = mutableListOf<String>()
+        val client = AiStreamClient(null) {
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val buf = Buffer()
+                    req.body?.writeTo(buf)
+                    val body = buf.readUtf8()
+                    val model = org.json.JSONObject(body).optString("model")
+                    requestedModels.add(model)
+                    if (model == "MiniCPM-V-4.7-35B-A3B") {
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(404)
+                            .message("Not Found")
+                            .header("Content-Type", "application/json")
+                            .body("""{"error":{"code":"model_not_available","message":"The model is not included in an active package."}}""".toResponseBody("application/json".toMediaType()))
+                            .build()
+                    } else {
+                        val sse = "data: {\"choices\":[{\"delta\":{\"content\":\"月球上的花\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .header("Content-Type", "text/event-stream")
+                            .body(sse.toResponseBody("text/event-stream".toMediaType()))
+                            .build()
+                    }
+                }
+                .build()
+        }
+        val rankAiSettings = AppSettings(
+            authMode = AuthMode.API_KEY,
+            apiProtocol = ApiProtocol.OPENAI,
+            apiBaseUrl = "https://api.rankai.rankchord.com/v1",
+            apiModel = "deepseek-v4.1-flash",
+            apiKey = "sk-rankai-test",
+            autoGenerateTitle = true,
+            locale = AppLocale.ZH_CN,
+        )
+        assertEquals("MiniCPM-V-4.7-35B-A3B" to "deepseek-v4.1-flash", ChatTitleGenerator.resolveTitleModels(rankAiSettings))
+
+        val generated = ChatTitleGenerator.generate(
+            aiClient = client,
+            settings = rankAiSettings,
+            question = "写一篇关于月球上机器人的短篇小说",
+        )
+        assertEquals("月球上的花", generated)
+        assertEquals(listOf("MiniCPM-V-4.7-35B-A3B", "deepseek-v4.1-flash"), requestedModels)
+
+        val deepSeekSettings = AppSettings(
+            authMode = AuthMode.DEEPSEEK_ACCOUNT,
+            dshToken = "tok-ds",
+            autoGenerateTitle = true,
+        )
+        assertEquals("deepseek-flash" to null, ChatTitleGenerator.resolveTitleModels(deepSeekSettings))
     }
 
     @Test

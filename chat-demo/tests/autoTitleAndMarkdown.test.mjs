@@ -21,8 +21,15 @@ if (typeof globalThis.__APP_VERSION__ === 'undefined') {
   globalThis.__APP_VERSION__ = '0.4.2'
 }
 
-const { effectiveAutoGenerateTitle, setAutoGenerateTitle, useSettings } = await import('../src/services/settings.ts')
-const { buildAutoTitlePrompt, sanitizeGeneratedTitle } = await import('../src/services/chat/autoTitle.ts')
+const { effectiveAutoGenerateTitle, RANKAI_BASE_URL, RANKAI_MODEL, setAutoGenerateTitle, useSettings } = await import('../src/services/settings.ts')
+const { ApiError } = await import('../src/services/api/client.ts')
+const {
+  buildAutoTitlePrompt,
+  generateSessionTitleNow,
+  isAutoTitleModelUnavailableError,
+  resolveAutoTitleModels,
+  sanitizeGeneratedTitle,
+} = await import('../src/services/chat/autoTitle.ts')
 const { formatSessionAsMarkdown, formatSessionsAsMarkdown } = await import('../src/services/chat/backup.ts')
 
 test('NW-B8DTRZ Web auto-generate title defaults on across all channels and honors explicit off', () => {
@@ -143,4 +150,78 @@ test('NW-SWLCNR Web formatSessionAsMarkdown & formatSessionsAsMarkdown preserve 
   assert.ok(multi.includes('\n\n---\n\n'))
   assert.ok(multi.includes('# 未命名对话'))
   assert.ok(multi.includes('收到。'))
+})
+
+test('RankAI title generation prefers MiniCPM-V-4.7-35B-A3B and falls back to active model on 404 model_not_available', async () => {
+  localStorage.clear()
+  useSettings.setState({
+    authMode: 'api-key',
+    apiProtocol: 'openai',
+    apiBaseUrl: RANKAI_BASE_URL,
+    apiModel: RANKAI_MODEL,
+    apiKey: 'sk-rankai-title',
+    autoGenerateTitle: true,
+  })
+  assert.deepEqual(resolveAutoTitleModels(RANKAI_MODEL), {
+    primary: 'MiniCPM-V-4.7-35B-A3B',
+    fallback: RANKAI_MODEL,
+  })
+  assert.deepEqual(
+    resolveAutoTitleModels('gpt-4o-mini', {
+      ...useSettings.getState(),
+      apiBaseUrl: 'https://api.openai.com/v1',
+      apiModel: 'gpt-4o-mini',
+    }),
+    { primary: 'gpt-4o-mini', fallback: null }
+  )
+  assert.equal(
+    isAutoTitleModelUnavailableError(
+      new ApiError('http', 'The model is not included in an active package.', 404, 'model_not_available')
+    ),
+    true
+  )
+  assert.equal(isAutoTitleModelUnavailableError(new ApiError('http', 'Unauthorized', 401)), false)
+
+  // Verify rankai-free honors MiniCPM-V-4.7-35B-A3B without client.ts overwriting it, and falls back immediately on 404
+  useSettings.setState({
+    authMode: 'rankai-free',
+    rcAccessToken: 'tok',
+    rcUser: { id: 'u1', username: 'u1', nickname: 'u1', avatar_url: null, primary_email: 'u1@example.com' },
+    rcRankaiApiKey: 'sk-rankai-managed',
+    autoGenerateTitle: true,
+  })
+  const sentModels = []
+  const session = { id: 's-title', title: '', createdAt: 1, updatedAt: 1, messages: [] }
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init.body))
+    sentModels.push(body.model)
+    if (body.model === 'MiniCPM-V-4.7-35B-A3B') {
+      return new Response(
+        JSON.stringify({
+          error: { code: 'model_not_available', message: 'The model is not included in an active package.' },
+        }),
+        { status: 404, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    const sse = 'data: {"choices":[{"delta":{"content":"月球上的花"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+    return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  try {
+    const title = await generateSessionTitleNow({
+      sessionId: session.id,
+      question: '写一篇关于月球上机器人的短篇小说',
+      model: RANKAI_MODEL,
+      getSession: () => session,
+      updateSession: (_id, update) => Object.assign(session, update(session)),
+      persist: () => {},
+      isImporting: () => false,
+      isDeleted: () => false,
+    })
+    assert.equal(title, '月球上的花')
+    assert.equal(session.title, '月球上的花')
+    assert.deepEqual(sentModels, ['MiniCPM-V-4.7-35B-A3B', RANKAI_MODEL])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

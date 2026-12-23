@@ -181,6 +181,7 @@ object NuwaDefaults {
     const val RANKAI_ORIGIN = "https://api.rankai.rankchord.com"
     const val RANKAI_BASE_URL = "https://api.rankai.rankchord.com/v1"
     const val RANKAI_MODEL = "deepseek-v4.1-flash"
+    const val RANKAI_TITLE_MODEL = "MiniCPM-V-4.7-35B-A3B"
     const val RANKAI_FALLBACK_KEY = "chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc"
     const val DEFAULT_ANTHROPIC_MODEL = "deepseek-flash"
     const val DEFAULT_OPENAI_BASE_URL = "https://api.deepseek.com/v1"

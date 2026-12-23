@@ -39,6 +39,14 @@ private val openAIFilesEndpointUnsupportedPattern = Regex(
     """(?:files?\s+endpoint|/v\d+/files|file\s+upload|multipart).*(?:not\s+supported|unsupported|not\s+implemented|not\s+found|disabled)|unsupported\s+(?:endpoint|path|route).*/files""",
     RegexOption.IGNORE_CASE,
 )
+private val modelUnavailableCodes = setOf(
+    "model_not_available",
+    "model_not_found",
+)
+private val modelUnavailablePattern = Regex(
+    """model_not_available|model_not_found|not included in an active package|model\s+(?:is\s+)?not\s+(?:available|found|supported|allowed|enabled)|unknown\s+model|invalid\s+model|does not exist.*model|model.*does not exist""",
+    RegexOption.IGNORE_CASE,
+)
 
 /**
  * 解析 HTTP 状态码与上游错误 JSON，识别 32K 限制、图片超数、特定位置坏图、失效 `file_id`、单文件格式拒收及 OpenAI 工具/思考/文件块不支持等可协商类型，并映射为安全的中文提示。
@@ -70,6 +78,13 @@ internal fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtoc
             "当前渠道不支持该文件格式或无法解析，请确认文件编码与类型后重试",
             status,
             AiFailureKind.UnsupportedFileType,
+        )
+    }
+    if (status in setOf(400, 403, 404, 422) && (rawCode in modelUnavailableCodes || modelUnavailablePattern.containsMatchIn(rawMsg))) {
+        return AiStreamException(
+            "当前渠道暂未开通所选模型（HTTP $status）",
+            status,
+            AiFailureKind.ModelUnavailable,
         )
     }
     if (inputRejected) {

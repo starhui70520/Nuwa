@@ -348,4 +348,44 @@ final class ClientIntegrityTests: XCTestCase {
         XCTAssertFalse(AIClient.isUnsupportedFileTypeError(endpointErr))
         XCTAssertTrue(AIClient.isOpenAIFilesEndpointUnsupportedError(endpointErr))
     }
+
+    /// 验证 RankAI 标题生成路由优先使用 MiniCPM-V-4.7-35B-A3B 并支持未开通 404 回退主模型，而非 RankAI 渠道保持当前模型。
+    func testRankAITitleModelRoutingAndUnavailableFallback() {
+        let rankAi = ChatTitleGenerator.resolveModels(
+            useAccount: false,
+            apiProtocol: .openai,
+            baseUrl: SettingsStore.rankAIBaseUrl,
+            activeModel: SettingsStore.rankAIModel
+        )
+        XCTAssertEqual(rankAi.primary, "MiniCPM-V-4.7-35B-A3B")
+        XCTAssertEqual(rankAi.fallback, "deepseek-v4.1-flash")
+
+        let byok = ChatTitleGenerator.resolveModels(
+            useAccount: false,
+            apiProtocol: .openai,
+            baseUrl: "https://api.openai.com/v1",
+            activeModel: "gpt-4o-mini"
+        )
+        XCTAssertEqual(byok.primary, "gpt-4o-mini")
+        XCTAssertNil(byok.fallback)
+
+        let deepSeek = ChatTitleGenerator.resolveModels(
+            useAccount: true,
+            apiProtocol: .anthropic,
+            baseUrl: "https://api.deepseek.com",
+            activeModel: "deepseek-flash"
+        )
+        XCTAssertEqual(deepSeek.primary, "deepseek-flash")
+        XCTAssertNil(deepSeek.fallback)
+
+        XCTAssertTrue(ChatTitleGenerator.isModelUnavailableError(
+            AIClientError.httpError(404, "The model is not included in an active package.")
+        ))
+        XCTAssertTrue(ChatTitleGenerator.isModelUnavailableError(
+            AIClientError.httpError(400, "model_not_available")
+        ))
+        XCTAssertFalse(ChatTitleGenerator.isModelUnavailableError(
+            AIClientError.httpError(401, "Unauthorized")
+        ))
+    }
 }

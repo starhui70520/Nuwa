@@ -3,9 +3,12 @@ package com.rankchord.nuwa.nativeapp.service
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
+import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import com.rankchord.nuwa.nativeapp.network.AiFailureKind
 import com.rankchord.nuwa.nativeapp.network.AiStreamClient
 import com.rankchord.nuwa.nativeapp.network.AiStreamException
+import com.rankchord.nuwa.nativeapp.network.OpenAISearchMode
 import com.rankchord.nuwa.nativeapp.network.StreamChatParams
 import com.rankchord.nuwa.nativeapp.network.StreamEvent
 import kotlinx.coroutines.CancellationException
@@ -117,7 +120,24 @@ object ChatTitleGenerator {
         return cleaned.take(MAX_TITLE_CHARS).trim().ifEmpty { null }
     }
 
-    /** 使用调用方快照的 [settings] 仅依据用户输入需求 [question] 发起极短标题总结请求并返回清洗后的标题；瞬态失败自动重试一次，异常通过 [onFailure] 上报并静默返回 `null`。 */
+    /**
+     * 解析本次标题总结的主用模型与回退模型：
+     * - RankAI 渠道（`rankai-free` 及指向官方 RankAI 网关的 OpenAI API Key）优先使用 `MiniCPM-V-4.7-35B-A3B`，若套餐未开通则返回 404/模型不可用时自动回退至当前聊天主模型；
+     * - DeepSeek 账号及其他第三方 BYOK 渠道严格保持当前激活模型，不跨渠道改模型。
+     */
+    internal fun resolveTitleModels(settings: AppSettings): Pair<String, String?> {
+        val activeModel = settings.effectiveModel(thinking = false)
+        val isRankAi = settings.isUsingRankAIFree || AttachmentPolicy.isRankAI(settings)
+        if (isRankAi && activeModel != NuwaDefaults.RANKAI_TITLE_MODEL) {
+            return NuwaDefaults.RANKAI_TITLE_MODEL to activeModel.ifBlank { NuwaDefaults.RANKAI_MODEL }
+        }
+        return activeModel to null
+    }
+
+    internal fun isModelUnavailableFailure(error: AiStreamException): Boolean =
+        error.kind is AiFailureKind.ModelUnavailable || error.httpStatus == 404
+
+    /** 使用调用方快照的 [settings] 仅依据用户输入需求 [question] 发起极短标题总结请求并返回清洗后的标题；RankAI 优先调用 `MiniCPM-V-4.7-35B-A3B` 并在未开通 404 时立即回退主模型，瞬态失败自动重试一次，异常通过 [onFailure] 上报并静默返回 `null`。 */
     suspend fun generate(
         aiClient: AiStreamClient,
         settings: AppSettings,
@@ -127,12 +147,14 @@ object ChatTitleGenerator {
         if (!settings.hasActiveCredential) return null
         if (question.isBlank()) return null
         val prompt = buildUserPrompt(question, settings.locale)
-        val params = StreamChatParams(
+        val (primaryModel, fallbackModel) = resolveTitleModels(settings)
+        if (primaryModel.isBlank()) return null
+        val baseParams = StreamChatParams(
             protocol = settings.effectiveProtocol,
             baseUrl = settings.effectiveBaseUrl,
             secret = settings.effectiveSecret,
             useAccount = settings.isUsingDeepSeekAccount,
-            model = settings.effectiveModel(thinking = false),
+            model = primaryModel,
             systemPrompt = SYSTEM_PROMPT,
             history = emptyList(),
             compactions = null,
@@ -141,13 +163,18 @@ object ChatTitleGenerator {
             searchEnabled = false,
             wantsTitle = false,
             omitExtendedFor1M = true,
+            openAISearchModeOverride = OpenAISearchMode.NONE,
+            openAIIncludeThinkingOverride = false,
         )
+        var currentModel = primaryModel
+        var fellBack = false
         var lastReason: String? = null
-        for (attempt in 0..1) {
+        var attempt = 0
+        while (attempt < 2) {
             try {
                 val result = withTimeoutOrNull(TIMEOUT_MS) {
                     val out = StringBuilder()
-                    aiClient.streamChat(params).collect { ev ->
+                    aiClient.streamChat(baseParams.copy(model = currentModel)).collect { ev ->
                         if (ev is StreamEvent.TextDelta && out.length < MAX_COLLECTED_CHARS) {
                             val remain = MAX_COLLECTED_CHARS - out.length
                             out.append(ev.text.take(remain))
@@ -161,12 +188,18 @@ object ChatTitleGenerator {
                 throw e
             } catch (e: AiStreamException) {
                 lastReason = "http_${e.httpStatus}:${e.kind}"
+                if (!fellBack && fallbackModel != null && isModelUnavailableFailure(e)) {
+                    fellBack = true
+                    currentModel = fallbackModel
+                    continue
+                }
                 val nonRetryable = e.httpStatus in setOf(401, 402, 403)
                 if (nonRetryable) break
             } catch (e: Exception) {
                 lastReason = e.javaClass.simpleName
             }
-            if (attempt == 0) delay(RETRY_DELAY_MS)
+            attempt += 1
+            if (attempt < 2) delay(RETRY_DELAY_MS)
         }
         if (lastReason != null) onFailure?.invoke(lastReason)
         return null

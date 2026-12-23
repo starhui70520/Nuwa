@@ -10,9 +10,17 @@
  * - 默认全渠道开启：见 `effectiveAutoGenerateTitle`（未显式关闭时开启，可在设置中随时关闭）；
  * - 仅根据用户输入需求提炼且不阻塞主回复：发消息同时并行触发，强制关闭思考与联网搜索、截断输入前 800 字、限时 25 秒、瞬态异常退避重试 1 次。
  */
-import { streamMessage } from '../api/client.js'
+import { ApiError, streamMessage } from '../api/client.js'
+import { isRankAIHost } from '../api/openaiFiles.js'
 import { watchActiveProvider } from '../api/providerSession.js'
-import { effectiveAutoGenerateTitle, getActiveSecret } from '../settings.js'
+import {
+  effectiveAutoGenerateTitle,
+  getActiveSecret,
+  isUsingRankAIFree,
+  RANKAI_MODEL,
+  RANKAI_TITLE_MODEL,
+  useSettings,
+} from '../settings.js'
 import type { Session } from './types.js'
 
 const MAX_QUESTION_CHARS = 800
@@ -132,7 +140,47 @@ const requestTitleOnce = async (
   return sanitizeGeneratedTitle(raw)
 }
 
-/** 异步向当前激活模型发起轻量标题总结请求（瞬态失败退避重试 1 次），返回实际写回的标题或 `null`。 */
+const MODEL_UNAVAILABLE_CODES = new Set(['model_not_available', 'model_not_found'])
+const MODEL_UNAVAILABLE_PATTERN =
+  /model_not_available|model_not_found|not included in an active package|model\s+(?:is\s+)?not\s+(?:available|found|supported|allowed|enabled)|unknown\s+model|invalid\s+model|does not exist.*model|model.*does not exist/i
+
+/**
+ * 解析标题生成的主用模型与回退模型：
+ * - RankAI 渠道（`rankai-free` 及指向官方 RankAI 网关的 OpenAI API Key）优先调用 `MiniCPM-V-4.7-35B-A3B`，若返回 404/模型未开通则立即回退当前主模型；
+ * - DeepSeek 账号及其他第三方 BYOK 严格保持当前激活模型。
+ */
+export const resolveAutoTitleModels = (
+  activeModel: string,
+  state = useSettings.getState()
+): { primary: string; fallback: string | null } => {
+  const trimmed = activeModel.trim()
+  const isRankAI =
+    isUsingRankAIFree(state) ||
+    (state.authMode === 'api-key' && state.apiProtocol === 'openai' && isRankAIHost(state.apiBaseUrl))
+  if (isRankAI && trimmed !== RANKAI_TITLE_MODEL) {
+    return { primary: RANKAI_TITLE_MODEL, fallback: trimmed || RANKAI_MODEL }
+  }
+  return { primary: trimmed, fallback: null }
+}
+
+/** 判断标题请求失败是否属于模型未开通/不存在（用于从 `MiniCPM-V-4.7-35B-A3B` 立即回退主模型）。 */
+export const isAutoTitleModelUnavailableError = (error: unknown): boolean => {
+  if (!(error instanceof ApiError)) {
+    return false
+  }
+  if (error.status === 404) {
+    return true
+  }
+  if (error.errorCode && MODEL_UNAVAILABLE_CODES.has(error.errorCode.toLowerCase())) {
+    return true
+  }
+  if (error.status === 400 || error.status === 403 || error.status === 422) {
+    return MODEL_UNAVAILABLE_PATTERN.test(error.message)
+  }
+  return false
+}
+
+/** 异步向当前激活模型发起轻量标题总结请求（RankAI 优先调用 `MiniCPM-V-4.7-35B-A3B` 并在未开通 404 时立即回退主模型；瞬态失败退避重试 1 次），返回实际写回的标题或 `null`。 */
 export const generateSessionTitleNow = async (
   params: AsyncTitleParams
 ): Promise<string | null> => {
@@ -158,6 +206,10 @@ export const generateSessionTitleNow = async (
   if (!secret || !question.trim()) {
     return null
   }
+  const { primary, fallback } = resolveAutoTitleModels(model)
+  if (!primary) {
+    return null
+  }
   cancelAutoTitleJob(sessionId)
   const controller = new AbortController()
   activeTitleJobs.set(sessionId, controller)
@@ -169,19 +221,31 @@ export const generateSessionTitleNow = async (
   try {
     const prompt = buildAutoTitlePrompt(question)
     let title = ''
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    let activeModel = primary
+    let fellBack = false
+    let attempt = 0
+    while (attempt < 2) {
       if (controller.signal.aborted || activeTitleJobs.get(sessionId) !== controller) {
         return null
       }
       try {
-        title = await requestTitleOnce(secret, model, prompt, controller.signal)
+        title = await requestTitleOnce(secret, activeModel, prompt, controller.signal)
         if (title) {
           break
         }
-      } catch {
+      } catch (error) {
+        if (!fellBack && fallback && isAutoTitleModelUnavailableError(error)) {
+          fellBack = true
+          activeModel = fallback
+          continue
+        }
+        if (error instanceof ApiError && (error.status === 401 || error.status === 402 || error.status === 403)) {
+          break
+        }
         // Retry once on transient transport error unless aborted or auth/quota rejected.
       }
-      if (attempt === 0 && !controller.signal.aborted) {
+      attempt += 1
+      if (attempt < 2 && !controller.signal.aborted) {
         await new Promise((resolve) => setTimeout(resolve, AUTO_TITLE_RETRY_DELAY_MS))
       }
     }

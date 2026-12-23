@@ -7,8 +7,11 @@
  */
 import { secureNativeKeyEndpoint } from './NativeCredentialBoundary';
 import { allowsKeylessNativeApi } from './NativeApiCredential';
-import type { NativeChatConfig } from './NativeChatClient';
+import { isRankAINativeHost, NativeChatConfig, NativeModelError } from './NativeChatClient';
 import type { NativeSettings } from './NativeSettings';
+
+export const NATIVE_RANKAI_TITLE_MODEL: string = 'MiniCPM-V-4.7-35B-A3B';
+const NATIVE_RANKAI_FALLBACK_MODEL: string = 'deepseek-v4.1-flash';
 
 /** 判断当前设置中保存的自配 API 渠道是否凭据完整、绑定一致且满足 HTTPS（或局域网免密）传输要求。 */
 export function savedNativeApiAvailable(settings: NativeSettings): boolean {
@@ -63,6 +66,60 @@ export function nativeAuxiliaryRoute(active: NativeChatConfig, system?: string):
     accountToken: active.accountToken, system: system, thinking: false, search: false,
     openAIIncludeThinking: false, omitExtended: true, requestTitle: false,
   };
+}
+
+/**
+ * 解析标题生成候选路由列表：
+ * - RankAI 渠道（`rankai-free` 及指向官方 RankAI 网关的 OpenAI API Key）优先请求 `MiniCPM-V-4.7-35B-A3B`，若返回 404/模型未开通则立即回退当前主模型；
+ * - DeepSeek 账号及其他第三方 BYOK 严格保持当前激活模型。
+ */
+export function nativeTitleRouteCandidates(active: NativeChatConfig, system?: string): NativeChatConfig[] {
+  const aux = nativeAuxiliaryRoute(active, system);
+  const protocol = active.protocol ?? 'openai';
+  const isRankAI = !active.accountToken && protocol === 'openai' && isRankAINativeHost(active.baseUrl);
+  if (isRankAI && aux.model !== NATIVE_RANKAI_TITLE_MODEL) {
+    const primary: NativeChatConfig = {
+      baseUrl: aux.baseUrl,
+      apiKey: aux.apiKey,
+      model: NATIVE_RANKAI_TITLE_MODEL,
+      protocol: aux.protocol,
+      accountToken: aux.accountToken,
+      system: aux.system,
+      thinking: false,
+      search: false,
+      openAIIncludeThinking: false,
+      omitExtended: true,
+      requestTitle: false,
+    };
+    const fallback: NativeChatConfig = {
+      baseUrl: aux.baseUrl,
+      apiKey: aux.apiKey,
+      model: aux.model || NATIVE_RANKAI_FALLBACK_MODEL,
+      protocol: aux.protocol,
+      accountToken: aux.accountToken,
+      system: aux.system,
+      thinking: false,
+      search: false,
+      openAIIncludeThinking: false,
+      omitExtended: true,
+      requestTitle: false,
+    };
+    return [primary, fallback];
+  }
+  return [aux];
+}
+
+/** 判断标题请求错误是否属于模型未开通/不存在（用于从 `MiniCPM-V-4.7-35B-A3B` 立即回退主模型）。 */
+export function isNativeTitleModelUnavailableError(error: Error): boolean {
+  const pattern = /model_not_available|model_not_found|not included in an active package|model\s+(?:is\s+)?not\s+(?:available|found|supported|allowed|enabled)|unknown\s+model|invalid\s+model|does not exist.*model|model.*does not exist/i;
+  if (error instanceof NativeModelError) {
+    if (error.status === 404) return true;
+    if (error.status === 400 || error.status === 403 || error.status === 422) {
+      return pattern.test(error.message);
+    }
+    return false;
+  }
+  return /HTTP\s+404/i.test(error.message) || pattern.test(error.message);
 }
 
 /** 判断当前渠道在开启后台角色记忆提炼等可能产生费用的辅助请求前是否需要绑定级显式授权。 */

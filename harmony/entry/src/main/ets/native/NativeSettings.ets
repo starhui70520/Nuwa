@@ -28,6 +28,7 @@ export type NativeManualPreference = 'locale' | 'location';
 export const NATIVE_CHAT_FONT_SIZES: number[] = [12, 14, 16, 18, 20, 22];
 export const RANKAI_BASE_URL: string = 'https://api.rankai.rankchord.com/v1';
 export const RANKAI_MODEL: string = 'deepseek-v4.1-flash';
+export const RANKAI_TITLE_MODEL: string = 'MiniCPM-V-4.7-35B-A3B';
 export const RANKAI_API_KEY: string = 'chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc';
 
 /** 校验密钥是否为合法的个人 BYOK 密钥（非空可见 ASCII、长度 <= 1024 且不等于内置托管密钥）。 */

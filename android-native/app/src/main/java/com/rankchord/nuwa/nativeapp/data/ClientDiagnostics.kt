@@ -64,7 +64,7 @@ internal object ClientDiagnostics {
         "AiStreamException", "ArchiveImportUserException", "JSONException", "ZipException", "CancellationException",
         "MissingCurrentAttachments", "InterruptedStream", "InvalidatedFiles", "TooManyImages", "UnsupportedImage",
         "Input32kLimit", "OpenAIFileBlockRejected", "OpenAIFilesEndpointUnsupported", "UnsupportedFileType",
-        "OpenAIThinkingRejected", "OpenAISearchRejected",
+        "ModelUnavailable", "OpenAIThinkingRejected", "OpenAISearchRejected",
         "deferred", "unclassified",
     )
     private val secondsUtc = Regex("""\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z""")
@@ -88,6 +88,7 @@ internal object ClientDiagnostics {
         AiFailureKind.OpenAIFileBlockRejected -> "OpenAIFileBlockRejected"
         AiFailureKind.OpenAIFilesEndpointUnsupported -> "OpenAIFilesEndpointUnsupported"
         AiFailureKind.UnsupportedFileType -> "UnsupportedFileType"
+        AiFailureKind.ModelUnavailable -> "ModelUnavailable"
         is AiFailureKind.TooManyImages -> "TooManyImages"
         is AiFailureKind.UnsupportedImage -> "UnsupportedImage"
         is AiFailureKind.InvalidatedFiles -> "InvalidatedFiles"

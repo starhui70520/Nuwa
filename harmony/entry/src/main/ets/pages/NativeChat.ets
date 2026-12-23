@@ -204,10 +204,11 @@ import {
 } from '../native/NativeRankChordAccount';
 import {
   activeNativeModelRoute, buildNativeChatTitleUserPrompt, canRequestNativeModel,
-  NATIVE_CHAT_TITLE_SYSTEM_PROMPT, nativeAutoGenerateTitleEnabled, nativeAutomaticCompactionEnabled,
+  isNativeTitleModelUnavailableError, NATIVE_CHAT_TITLE_SYSTEM_PROMPT,
+  nativeAutoGenerateTitleEnabled, nativeAutomaticCompactionEnabled,
   nativeAutomaticMemoryEnabled, nativeLocationReminderEnabled,
-  nativeAuxiliaryRoute, nativeCompactionNeedsConsent, requiresNativeAuxiliaryConsent,
-  sanitizeNativeGeneratedTitle, savedNativeApiAvailable,
+  nativeAuxiliaryRoute, nativeCompactionNeedsConsent, nativeTitleRouteCandidates,
+  requiresNativeAuxiliaryConsent, sanitizeNativeGeneratedTitle, savedNativeApiAvailable,
 } from '../native/NativeModelRoute';
 import { readNativeRankChordAvatar } from '../native/NativeRankChordAvatar';
 import { NativeRankAIBalanceView } from '../native/NativeRankAIBalance';
@@ -4901,8 +4902,8 @@ struct NativeChat {
     const existing = this.session(sessionId);
     if (!existing || existing.title) return;
     if (!question.trim()) return;
-    const config = nativeAuxiliaryRoute(this.requestConfig(), NATIVE_CHAT_TITLE_SYSTEM_PROMPT);
-    if (!canRequestNativeModel(config)) return;
+    const candidates = nativeTitleRouteCandidates(this.requestConfig(), NATIVE_CHAT_TITLE_SYSTEM_PROMPT);
+    if (candidates.length === 0 || !canRequestNativeModel(candidates[0])) return;
     const previous = this.titleJobs.get(sessionId);
     const client = new NativeChatClient();
     this.titleJobs.set(sessionId, client);
@@ -4916,21 +4917,33 @@ struct NativeChat {
       }, 25000);
       const prompt = buildNativeChatTitleUserPrompt(question);
       let cleaned = '';
-      for (let attempt = 0; attempt < 2; attempt++) {
+      let activeConfig = candidates[0];
+      let fellBack = false;
+      let attempt = 0;
+      while (attempt < 2) {
         if (this.titleJobs.get(sessionId) !== client) return;
         let rawOutput = '';
         try {
-          await client.send(config, [{ role: 'user', content: prompt }], (delta: string): void => {
+          await client.send(activeConfig, [{ role: 'user', content: prompt }], (delta: string): void => {
             if (rawOutput.length < 2048) {
               rawOutput += delta.slice(0, 2048 - rawOutput.length);
             }
           });
           cleaned = sanitizeNativeGeneratedTitle(rawOutput);
           if (cleaned) break;
-        } catch {
+        } catch (err) {
+          if (err instanceof Error && !fellBack && candidates.length > 1 && isNativeTitleModelUnavailableError(err)) {
+            fellBack = true;
+            activeConfig = candidates[1];
+            continue;
+          }
+          if (err instanceof NativeModelError && (err.status === 401 || err.status === 402 || err.status === 403)) {
+            break;
+          }
           // Retry once on transient failure
         }
-        if (attempt === 0 && this.titleJobs.get(sessionId) === client) {
+        attempt += 1;
+        if (attempt < 2 && this.titleJobs.get(sessionId) === client) {
           await new Promise<void>((resolve: () => void): void => { setTimeout((): void => { resolve(); }, 1200); });
         }
       }
@@ -4958,8 +4971,8 @@ struct NativeChat {
       this.bindingForSession(sessionId)?.mode === 'character_chat') {
       return;
     }
-    const config = nativeAuxiliaryRoute(this.requestConfig(), NATIVE_CHAT_TITLE_SYSTEM_PROMPT);
-    if (!canRequestNativeModel(config)) {
+    const candidates = nativeTitleRouteCandidates(this.requestConfig(), NATIVE_CHAT_TITLE_SYSTEM_PROMPT);
+    if (candidates.length === 0 || !canRequestNativeModel(candidates[0])) {
       this.requestAccessRequired();
       return;
     }
@@ -5003,11 +5016,24 @@ struct NativeChat {
       }, 25000);
       const prompt = buildNativeChatTitleUserPrompt(qText);
       let rawOutput = '';
-      await client.send(config, [{ role: 'user', content: prompt }], (delta: string): void => {
-        if (rawOutput.length < 2048) {
-          rawOutput += delta.slice(0, 2048 - rawOutput.length);
+      try {
+        await client.send(candidates[0], [{ role: 'user', content: prompt }], (delta: string): void => {
+          if (rawOutput.length < 2048) {
+            rawOutput += delta.slice(0, 2048 - rawOutput.length);
+          }
+        });
+      } catch (err) {
+        if (err instanceof Error && candidates.length > 1 && isNativeTitleModelUnavailableError(err)) {
+          rawOutput = '';
+          await client.send(candidates[1], [{ role: 'user', content: prompt }], (delta: string): void => {
+            if (rawOutput.length < 2048) {
+              rawOutput += delta.slice(0, 2048 - rawOutput.length);
+            }
+          });
+        } else {
+          throw err as Error;
         }
-      });
+      }
       if (this.titleJobs.get(sessionId) !== client || binding !== this.settings.attachmentBinding ||
         this.deletingSessionIds.has(sessionId)) {
         return;

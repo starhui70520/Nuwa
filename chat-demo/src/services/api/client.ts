@@ -605,7 +605,7 @@ export async function* streamMessage(
   const useRankAIFree = isUsingRankAIFree()
   if (useRankAIFree) {
     const endpoint = resolveOpenAIEndpoint(RANKAI_BASE_URL, 'chat/completions')
-    yield* streamOpenAICompatible(endpoint, apiKey, { ...body, model: RANKAI_MODEL }, signal, {
+    yield* streamOpenAICompatible(endpoint, apiKey, { ...body, model: body.model || RANKAI_MODEL }, signal, {
       onRequest: options?.onRequest,
       includeThinking: options?.includeThinking ?? true,
       fileBlockStyle: options?.fileBlockStyle ?? 'deepseek-flat',

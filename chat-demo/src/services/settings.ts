@@ -43,6 +43,8 @@ export type ApiProvider = { apiProtocol: ApiProtocol; apiBaseUrl: string; apiMod
 export const RANKAI_BASE_URL = 'https://api.rankai.rankchord.com/v1'
 /** RankAI 托管渠道默认聊天与上下文压缩模型标识。 */
 export const RANKAI_MODEL = 'deepseek-v4.1-flash'
+/** RankAI 渠道默认对话标题生成模型标识（未开通返回 404 时自动回退主模型）。 */
+export const RANKAI_TITLE_MODEL = 'MiniCPM-V-4.7-35B-A3B'
 /** 平台承担费用的上下文记忆压缩专用内置凭据。 */
 export const RANKAI_API_KEY = 'chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc'
 
