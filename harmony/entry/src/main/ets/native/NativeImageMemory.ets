@@ -45,6 +45,7 @@ export interface NativeImageRow extends NativePhotoIndex {
 
 export interface NativeImagePlan {
   hidden: Set<string>;
+  trimmed?: Set<string>;
   hits: NativeImageRow[];
   ambiguous: boolean;
   missing: boolean;
@@ -168,7 +169,8 @@ function imageIndex(row: NativeImageRow): NativePhotoIndex {
 
 /** Recreate only the ephemeral request view. The source transcript and compaction spans stay intact. */
 export function nativeImagePlan(path: NativeConversationMessage[], question: NativeConversationMessage,
-  rows: NativeImageRow[], revision: number, continuing: boolean = false, carriedIds: string[] = []): NativeImagePlan {
+  rows: NativeImageRow[], revision: number, continuing: boolean = false, carriedIds: string[] = [],
+  openingOrigins?: Map<string, string>): NativeImagePlan {
   const hidden = new Set<string>();
   const local = new Set<string>();
   const current = new Set<string>();
@@ -201,6 +203,13 @@ export function nativeImagePlan(path: NativeConversationMessage[], question: Nat
         currentNames.has(file.name.trim().toLowerCase())) hidden.add(file.id);
     }
   }
+  // A neutral resend of an opening rule can share its protection, never its permission.
+  for (const id of carriedIds) {
+    const source = openingOrigins?.get(id);
+    if (!source || hidden.has(source) || hidden.has(id)) continue;
+    opening.add(id);
+    if (protectedIds.has(source)) protectedIds.add(id);
+  }
   const candidates = rows.filter((row: NativeImageRow): boolean => !row.excluded && row.visibility !== 'off' &&
     !hidden.has(row.file.id) && !current.has(row.file.id));
   const match = nativePhotoRecall(continuing ? '' : question.content,
@@ -221,16 +230,20 @@ export function nativeImagePlan(path: NativeConversationMessage[], question: Nat
   // A compressed carry is a convenience, not a new request for the old photo. A requested
   // original displaces a generic carry. Explicit opt-outs always override pinned rules.
   const trim = !continuing && !nativeHasImageCue(question.content);
-  const priority = (id: string): number => protectedIds.has(id) ? 2 : opening.has(id) ? 1 : 0;
+  const priority = (id: string): number => protectedIds.has(id) ? (opening.has(id) ? 3 : 2) : opening.has(id) ? 1 : 0;
   const carried = Array.from(new Set<string>(carriedIds)).reverse()
     .sort((a: string, b: string): number => priority(b) - priority(a));
   let slots = Math.max(0, MAX_CARRIED_COMPACTION_IMAGES - hits.length);
+  const trimmed = new Set<string>();
   for (const id of carried) {
     if (hidden.has(id)) continue;
-    if (slots === 0 || (trim && !protectedIds.has(id))) hidden.add(id);
+    if (slots === 0 || (trim && !protectedIds.has(id))) {
+      hidden.add(id);
+      trimmed.add(id);
+    }
     else slots--;
   }
-  return { hidden, hits, ambiguous: match.ambiguous, missing: false, revision };
+  return { hidden, trimmed, hits, ambiguous: match.ambiguous, missing: false, revision };
 }
 
 export function nativePhotoPrompt(row: NativeImageRow): string {

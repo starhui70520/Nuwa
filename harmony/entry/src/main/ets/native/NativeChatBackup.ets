@@ -1018,6 +1018,38 @@ export function importedAttachmentContentVersion(session: NativeConversation, it
   return '';
 }
 
+/** Only compare original bytes, never a thumbnail, excerpt, filename, CRC or file timestamp.
+ * The caller limits reads to same-size candidates in one already-filtered request. */
+export async function nativeRequestAttachmentDigest(context: common.UIAbilityContext,
+  session: NativeConversation, item: NativeAttachment, stopped: () => boolean): Promise<string> {
+  if (!Number.isSafeInteger(item.size) || item.size <= 0 || stopped()) return '';
+  try {
+    const digest = async (input: NativeBackupZipInput): Promise<string> => {
+      if (input.size !== item.size) return '';
+      const md = cryptoFramework.createMd('SHA256');
+      for (let offset = 0; offset < input.size; offset += ARCHIVE_TEXT_READ_CHUNK) {
+        if (stopped()) return '';
+        const length = Math.min(ARCHIVE_TEXT_READ_CHUNK, input.size - offset);
+        const bytes = await input.read(offset, length);
+        if (bytes.length !== length) return '';
+        md.updateSync({ data: bytes });
+      }
+      return base64.encodeToStringSync(md.digestSync().data);
+    };
+    if (item.local) return await withBackupInput<string>(new NativeChatAttachments().originalPath(context, item), digest);
+    const source = retainedOriginal(session, item);
+    if (source?.blobId) return await withBackupInput<string>(backupImagePath(context, source.blobId), digest);
+    if (source?.bytes && source.bytes.length <= Math.ceil(MAX_INLINE_IMAGE_BYTES / 3) * 4) {
+      const bytes = base64.decodeSync(source.bytes);
+      if (source.crc !== undefined && backupZipChecksum(bytes) !== source.crc) return '';
+      return await digest(memoryBackupInput(bytes));
+    }
+  } catch {
+    // A missing or unreadable original cannot prove a match. Keep normal preparation and fallback.
+  }
+  return '';
+}
+
 /** 结合磁盘 `stat` 校验归档原件的实时版本标识（文件被移除或修改时自动失效缓存）。 */
 export async function importedAttachmentLiveVersion(context: common.UIAbilityContext, session: NativeConversation,
   item: NativeAttachment): Promise<string> {

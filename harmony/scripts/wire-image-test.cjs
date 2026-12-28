@@ -84,17 +84,28 @@ test('HMY-03 documents, text, unknown paths, ambiguous responses and current ima
   }
 })
 
-test('HMY-03 a refused occurrence never suppresses the same image in a different message, current turn or next request', async () => {
+test('HMY-03 repeated history uses its newest occurrence, refusal never resurrects an older copy or persists', async () => {
   const repeated = image('shared')
-  const { env, ordinary, reply } = scenario([[repeated], [repeated]], [repeated])
-  const sent = fakeResponses(env.http, [failure(at(1, 0)), finished('first'), finished('again')])
+  const { env, ordinary, reply } = scenario([[repeated], [repeated]], [image('current')])
+  const sent = fakeResponses(env.http, [failure(at(3, 0)), finished('first'), finished('again')])
   await ordinary()
   reply.message.content = ''
   await ordinary()
   assert.equal(sent.length, 3)
   const appearances = sent.map(request => request.body.messages.flatMap(ids).length)
-  assert.deepEqual(appearances, [3, 2, 3])
-  assert.deepEqual(ids(sent[1].body.messages.at(-1)), [repeated.serverId])
+  assert.deepEqual(appearances, [2, 1, 2])
+  for (const request of sent) {
+    assert.deepEqual(ids(request.body.messages[1]), [])
+    assert.deepEqual(ids(request.body.messages.at(-1)), ['remote-current'])
+  }
+  assert.deepEqual(ids(sent[0].body.messages[3]), [repeated.serverId])
+  assert.deepEqual(ids(sent[2].body.messages[3]), [repeated.serverId])
+  const current = scenario([[repeated], [repeated]], [repeated])
+  const rejected = fakeResponses(current.env.http, [failure(at(5, 0)), finished('unexpected')])
+  await assert.rejects(current.ordinary())
+  assert.equal(rejected.length, 1)
+  assert.deepEqual(rejected[0].body.messages.flatMap(ids), [repeated.serverId])
+  assert.deepEqual(ids(rejected[0].body.messages.at(-1)), [repeated.serverId])
   assert.doesNotMatch(readFileSync(pageFile, 'utf8'), /nuwa_rejected_history_images|loadRejectedHistoryImages|markRejectedHistoryImage/)
 })
 

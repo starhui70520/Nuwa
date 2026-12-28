@@ -98,7 +98,8 @@ import {
   backupMergeByteLimit, backupMergeSessionLimit, NativeBackupFeed, NATIVE_BACKUP_EXPORT_CHANGED,
   NATIVE_BACKUP_MERGE_TOO_LARGE, commitChatBackup, readImportedCompactionDocumentResult, hydrateImportedAttachment, importedAttachmentLiveVersion, importedAttachmentOriginalPath, importedAttachmentOriginalUri,
   importedAttachmentPreview, mergeChatBackup, NativeBackupMergeResult,
-  NativeChatBackup, nativeArchivedReplyTemplate, NATIVE_BACKUP_UNREADABLE_CONVERSATION, resolveImportedAttachmentPreview,
+  NativeChatBackup, nativeArchivedReplyTemplate, nativeRequestAttachmentDigest,
+  NATIVE_BACKUP_UNREADABLE_CONVERSATION, resolveImportedAttachmentPreview,
 } from '../native/NativeChatBackup';
 import { NativeAvifImage } from '../native/NativeAvifImage';
 import { NATIVE_AVIF_PREVIEW_SUFFIX } from '../native/NativeAvifPreview';
@@ -136,12 +137,13 @@ import {
 } from '../native/NativeConversation';
 import { mergeNativeRequestUsage, NativeMessageUsage } from '../native/NativeRequestUsage';
 import type { NativeDocumentRequest } from '../native/NativeDocumentRecall';
+import { NativeRequestAttachments, nativeRuleSuspended } from '../native/NativeRequestAttachments';
 import {
   buildFilteredConversationForRounds, buildNativeSessionHandoffText, clearNativeCompactionDocTextCache, clearNativeTokenEstimateCache,
   disableAllNativeCompactionSpans,
   disableNativeCompactionSpan, emptyNativeContextStats, enableDisabledNativeCompactionSpans,
   estimateNativeTextTokens, exportSelectedNativeRoundsMarkdown, extractNativeContextRounds, inspectNativeContextStats,
-  invalidateNativeCompactionDocTextCache,
+  filterNativeRequestAnchors, groupNativeRequestMemories, invalidateNativeCompactionDocTextCache,
   NativeCompactionBlockResult, NativeCompactionCommitGuard, NativeCompactionFailure, NativeCompactionOutcome,
   NativeCompactionProgress, NativeCompactionRunner, NativeCompactionTarget, nativeContextDiagnostics, nativeRequestDiagnostics,
   MAX_COMPACTION_DOC_SOURCE_CHARS, NativeContextStats, nativeContextStatusColor, primeNativeCompactionRuleDocCache,
@@ -267,6 +269,7 @@ interface NativeReply {
   quotaCommitted?: boolean;
   wireBinding?: string;
   imagePlan?: NativeImagePlan;
+  requestAttachments?: NativeRequestAttachments;
   documentRequest?: NativeDocumentRequest;
   newPrompt?: boolean;
   imageNotified?: boolean;
@@ -6024,16 +6027,19 @@ struct NativeChat {
       (id: string): Promise<NativeImageSource | undefined> => this.imageSource(id), !reply.wireBinding && !config.prefill);
     if (!live()) throw new Error(this.label('账号或会话已切换', 'Account or conversation changed'));
     const carriedIds: string[] = [];
+    const openingOrigins = new Map<string, string>();
     if (session.compactions?.length) {
       const first = history[0];
       const opening = first?.role === 'assistant' && first.parentId === null && source.characterId &&
         usableNativeContextReply(session, first) ? first : undefined;
-      for (const item of projectNativeContextItems(session, history, prompt.files, opening, undefined, prompt.content)) {
+      for (const item of projectNativeContextItems(session, history, prompt.files, opening, undefined, prompt.content,
+        true, { origins: openingOrigins })) {
         if (item.kind !== 'compaction') continue;
         for (const file of item.carriedFiles ?? []) if (file.isImage) carriedIds.push(file.id);
       }
     }
-    reply.imagePlan = nativeImagePlan(history, prompt, rows, this.imageMemory.revision, !!config.prefill, carriedIds);
+    reply.imagePlan = nativeImagePlan(history, prompt, rows, this.imageMemory.revision, !!config.prefill,
+      carriedIds, openingOrigins);
     if (!reply.imageNotified && reply.imagePlan.ambiguous) {
       this.toast(this.label('有多张图片符合，请指定名称或第几张', 'Several images match. Specify a name or number.'));
       reply.imageNotified = true;
@@ -6047,7 +6053,7 @@ struct NativeChat {
     let inlineBytes = 0;
     for (const ref of prepared.values()) if (ref.dataUrl) inlineBytes += nativeDataUrlByteLength(ref.dataUrl);
     for (const hit of plan.hits) {
-      if (reply.stopped || prepared.has(hit.key)) continue;
+      if (reply.stopped || prepared.has(hit.key) || reply.requestAttachments?.skipHits.has(hit.key)) continue;
       let file = hit.file;
       let temp: NativeAttachment | null = null;
       try {
@@ -6170,7 +6176,8 @@ struct NativeChat {
       if (imageBudget <= 0 && inlineTextByteBudget <= 0 && (!allowGeminiBinary || binaryInlineByteBudget <= 0)) {
         break;
       }
-      await encodeOne(historyFiles[fileIndex]);
+      const item = historyFiles[fileIndex];
+      if (!reply.requestAttachments?.skipHistory(item, prepared)) await encodeOne(item);
     }
   }
 
@@ -6308,6 +6315,7 @@ struct NativeChat {
     const historyFiles = this.collectActiveHistoryFiles(session, path, reply);
     for (let fileIndex = historyFiles.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
       const item = historyFiles[fileIndex];
+      if (reply.requestAttachments?.skipHistory(item, prepared)) continue;
       if (item.isImage && imageBudget <= 0) continue;
       await encodeOne(item, false);
     }
@@ -6345,6 +6353,12 @@ struct NativeChat {
       reply.stopPreparing = (): void => { resolve(); };
     });
     try {
+      const files = new NativeRequestAttachments();
+      reply.requestAttachments = files;
+      await Promise.race([files.index(context, current, path, reply.wireBinding ?? reply.attachmentBinding,
+        this.bindingForSession(current.id)?.mode === 'character_chat', reply.imagePlan, reply.documentRequest,
+        (): boolean => reply.stopped || this.settings.attachmentBinding !== reply.attachmentBinding), stopped]);
+      if (reply.stopped || this.settings.attachmentBinding !== reply.attachmentBinding) return prepared;
       if (geminiMode) {
         await Promise.race([this.prepareOpenAIInlineFallbacks(context, current, reply, path, prepared, config, true), stopped]);
       } else if (standardAnthropicProxy) {
@@ -6424,6 +6438,7 @@ struct NativeChat {
         return;
       }
       const item = historyFiles[fileIndex];
+      if (reply.requestAttachments?.skipHistory(item, prepared)) continue;
       if (item.isImage) {
         if (imageBudget <= 0) continue;
         imageBudget -= 1;
@@ -6451,20 +6466,24 @@ struct NativeChat {
       usableNativeContextReply(session, rootCandidate) && this.bindingForSession(session.id)?.mode === 'character_chat' ?
       rootCandidate : undefined;
     const projected = projectNativeContextItems(session, historySlice, path[path.length - 2]?.files, opening,
-      reply?.documentRequest, path[path.length - 2]?.content);
+      reply?.documentRequest, path[path.length - 2]?.content, true, reply?.requestAttachments?.images);
     const out: NativeAttachment[] = [];
     const seen = new Set<string>();
     for (const file of path[path.length - 2]?.files ?? []) seen.add(file.id);
-    for (const item of projected) {
+    // Retain the last occurrence of a reused UUID. All transports consume this list backwards.
+    for (let i = projected.length - 1; i >= 0; i--) {
+      const item = projected[i];
       const files = item.kind === 'compaction' ? (item.carriedFiles ?? []) : (item.round?.question.files ?? []);
-      for (const f of files) {
-        if (f.isImage && reply?.imagePlan?.hidden.has(f.id)) continue;
+      for (let j = files.length - 1; j >= 0; j--) {
+        const f = files[j];
+        if (f.isImage && reply?.imagePlan?.hidden.has(f.id) && !reply.requestAttachments?.alternative(f.id)) continue;
         if (!f.excludeFromMemory && !seen.has(f.id)) {
           seen.add(f.id);
           out.push(f);
         }
       }
     }
+    out.reverse();
     // History is prepared backwards on every transport. Reserve inline budget for the requested original first.
     const requested = reply?.documentRequest?.file;
     if (requested) {
@@ -6566,19 +6585,25 @@ struct NativeChat {
       isCurrentPrompt: boolean): void => {
       const files: NativeChatFileRef[] = [];
       const origins: NativeFileOrigin[] = [];
+      let duplicate = '';
       if (message.role === 'user') {
         const attachments = message.files ?? [];
         for (let i = 0; i < attachments.length; i++) {
           const item = attachments[i];
           if (!isCurrentPrompt && (item.excludeFromMemory || (item.isImage && reply.imagePlan?.hidden.has(item.id)))) continue;
           const file = prepared.get(item.id);
-          if (!file) continue;
+          if (!file) {
+            if (!isCurrentPrompt && reply.requestAttachments?.preparedFor(item, prepared)) {
+              duplicate = item.isImage ? '[图片]' : '[附件]';
+            }
+            continue;
+          }
           const origin = nativeFileOrigin(isCurrentPrompt ? 'current' : 'history', message.id, i, item.id);
           files.push(file);
           origins.push(origin);
         }
       }
-      let content = message.content || '';
+      let content = message.content || duplicate;
       if (message.role === 'user') {
         const recalledBlock = isCurrentPrompt
           ? (reply.transientRecallBlock || reply.message.recalledMemory?.blockText)
@@ -6623,14 +6648,26 @@ struct NativeChat {
     };
 
     const requested = reply.documentRequest;
-    const projected = projectNativeContextItems(current, historySlice, prompt?.files, characterOpening, requested, prompt?.content);
+    const selection = reply.requestAttachments;
+    const projected = projectNativeContextItems(current, historySlice, prompt?.files, characterOpening, requested,
+      prompt?.content, true, selection?.images);
+    if (selection && projected[0]?.anchorFiles) {
+      const latest = new Map<string, NativeAttachment>();
+      for (const file of projected[0].anchorFiles) {
+        const key = selection.key(file);
+        if (selection.preparedFor(file, prepared)) continue;
+        if (!requested?.file || latest.get(key)?.id !== requested.file.id) latest.set(key, file);
+      }
+      filterNativeRequestAnchors(current, projected, requested,
+        (file: NativeAttachment): boolean => latest.get(selection.key(file)) === file);
+    }
     // Build attachment-specific descriptions only after all filters and the image cap.
     const descriptions = new Map<number, NativeCompactionSpan>();
     const carriedFiles = new Map<number, NativeAttachment[]>();
     for (const item of projected) {
       if (item.kind === 'compaction' && item.span) {
         const carried = (item.carriedFiles ?? []).filter((f: NativeAttachment): boolean =>
-          !f.excludeFromMemory && (!f.isImage || !reply.imagePlan?.hidden.has(f.id)));
+          !f.excludeFromMemory && (!f.isImage || !reply.imagePlan?.hidden.has(f.id) || selection?.alternative(f.id) === true));
         descriptions.set(messages.length, item.span);
         carriedFiles.set(messages.length, carried);
         const compFiles: NativeChatFileRef[] = [];
@@ -6666,8 +6703,10 @@ struct NativeChat {
     if (prompt && prompt.role === 'user') {
       appendTurnMessage(prompt, reply.message, true);
     }
+    selection?.filterHistory(messages, prepared);
     const limited = limitNativeRequestImages(messages, imageCap);
     omitRejectedNativeHistoryImages(limited, rejectedImages);
+    const summaries = new Map<number, NativeCompactionSpan>();
     descriptions.forEach((span: NativeCompactionSpan, index: number): void => {
       const sent = limited[index].files ?? [];
       const included = (carriedFiles.get(index) ?? []).filter((file: NativeAttachment): boolean => {
@@ -6675,11 +6714,12 @@ struct NativeChat {
         return ref !== undefined && sent.includes(ref);
       });
       const pair = toNativeCompactionMessagePair(span, included);
+      if (span.coveredRounds > 0 && !included.length) summaries.set(index, span);
       limited[index].content = pair.userText;
       limited[index + 1].content = pair.assistantText;
     });
     if (requested?.file && !projected.some((item: NativeProjectedContextItem): boolean => !!item.requestedAnchor)) {
-      const ref = prepared.get(requested.file.id);
+      const ref = selection?.preparedFor(requested.file, prepared) ?? prepared.get(requested.file.id);
       const row = ref ? limited.find((m: NativeChatMessage): boolean => !!m.files?.includes(ref)) : undefined;
       if (!row || !ref || !canSendNativeFileRef(config, ref)) {
         throw this.attachmentRequestError(reply, requested.file, this.label(
@@ -6708,7 +6748,13 @@ struct NativeChat {
         }
       }
     }
-    return limited;
+    const last = limited[limited.length - 1];
+    if (!config.prefill && last?.role === 'user' && selection?.hasStandingRules(limited, prepared, projected)) {
+      last.content = this.label('【此前用户约定】请逐项核对随附图文中仍有效的长期规则，以用户后续修改和本轮要求为准。',
+        '[Prior user agreement] Check the still-applicable rules in the supplied materials. Later user changes and this request take precedence.') +
+        '\n\n' + last.content;
+    }
+    return groupNativeRequestMemories(limited, summaries);
   }
 
   private async prepareReplyFiles(context: common.UIAbilityContext, session: NativeConversation, config: NativeChatConfig,
@@ -6746,6 +6792,7 @@ struct NativeChat {
     let imageBudget = Math.max(0, MAX_NATIVE_REQUEST_IMAGES - promptImages);
     for (let fileIndex = historyFiles.length - 1; fileIndex >= 0 && !reply.stopped; fileIndex--) {
       const item = historyFiles[fileIndex];
+      if (reply.requestAttachments?.skipHistory(item, prepared)) continue;
       if (item.isImage) {
         if (imageBudget <= 0) {
           continue;
@@ -6832,6 +6879,7 @@ struct NativeChat {
     invalidateNativeCompactionDocTextCache(sessionId, originalId);
     if (file.id !== originalId) {
       invalidateNativeCompactionDocTextCache(sessionId, file.id);
+      this.reply(sessionId)?.requestAttachments?.hydrated(originalId, file.id);
       const requested = this.reply(sessionId)?.documentRequest;
       if (requested?.file?.id === originalId) requested.file = file;
     }
@@ -7929,7 +7977,12 @@ struct NativeChat {
         this.attachments.localAttachmentContentVersion(context, file) :
         importedAttachmentLiveVersion(context, primeTarget, file));
     if (!permitted()) return;
-    const runner = new NativeCompactionRunner();
+    const runner = new NativeCompactionRunner({
+      session: (): NativeConversation | undefined => this.session(sessionId),
+      suspended: nativeRuleSuspended,
+      digest: (file: NativeAttachment, stopped: () => boolean): Promise<string> =>
+        nativeRequestAttachmentDigest(context, initial, file, stopped),
+    });
     const guard = new NativeCompactionCommitGuard(initial);
     const current = (): boolean => {
       const latest = this.session(sessionId);
