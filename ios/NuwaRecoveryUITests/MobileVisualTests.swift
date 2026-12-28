@@ -179,8 +179,20 @@ final class MobileVisualTests: XCTestCase {
 
         private func rotate(landscape: Bool, anchor: XCUIElement) throws {
             XCUIDevice.shared.orientation = landscape ? .landscapeLeft : .portrait
+            var previous = CGRect.null
             try wait("Simulator did not finish rotating", timeout: 12) {
-                self.oriented(landscape) && self.hittable(anchor)
+                guard self.oriented(landscape), anchor.exists else {
+                    previous = .null
+                    return false
+                }
+                let rect = anchor.frame
+                let centered = self.app.frame.contains(CGPoint(x: rect.midX, y: rect.midY))
+                guard !rect.isEmpty && centered else {
+                    previous = .null
+                    return false
+                }
+                defer { previous = rect }
+                return previous == rect && anchor.isHittable
             }
             settle(0.4)
         }
@@ -222,9 +234,10 @@ final class MobileVisualTests: XCTestCase {
         }
 
         private func hittable(_ element: XCUIElement) -> Bool {
-            guard element.exists, element.isHittable else { return false }
+            guard element.exists else { return false }
             let rect = element.frame
-            return !rect.isEmpty && app.frame.contains(CGPoint(x: rect.midX, y: rect.midY))
+            guard !rect.isEmpty, app.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) else { return false }
+            return element.isHittable
         }
 
         private func ready(_ element: XCUIElement, timeout: TimeInterval = 10) throws {
