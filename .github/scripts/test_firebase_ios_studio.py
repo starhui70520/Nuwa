@@ -1,7 +1,7 @@
 """iOS 角色工坊 (`Studio 300k`) 真机压测采集器离线契约单元测试。
 
 模块职责：
-- 验证 `firebase-ios-metrics.py` 对独立选跑的 `testStudioDrawer300kSessions270kBindings` 用例不会替代常规 10 用例矩阵。
+- 验证 `firebase-ios-metrics.py` 对独立选跑的 `testStudioDrawer300kSessions270kBindings` 用例不会替代常规 11 用例矩阵。
 - 验证 27 万角色绑定关系、分页偏移数学不变量、跨页检索跳转、`--recollect` 历史用例数校验及失败日志隐私脱敏。
 
 调用链与依赖：
@@ -38,12 +38,12 @@ def cases(status=""):
 
 class StudioCollectorTests(unittest.TestCase):
     """iOS Studio 30 万会话专项采集与校验规则测试套件。"""
-    def test_one_dedicated_case_does_not_replace_the_ten_case_matrix(self):
+    def test_one_dedicated_case_does_not_replace_the_regular_matrix(self):
         result = IOS["verify_studio"](cases(), "unrelated\n" + LOG + "\n" + LOG)
         self.assertEqual(result["project"]["session"], 9601)
         self.assertEqual(result["ordinary"]["session"], 2409)
         self.assertEqual(result["search"]["jump"], 1)
-        self.assertEqual(len(IOS["STRESS"]) + len(IOS["PROFILES"]), 10)
+        self.assertEqual(len(IOS["STRESS"]) + len(IOS["PROFILES"]), 11)
         with self.assertRaises(ValueError):
             IOS["verify"](cases(), [])
         for bad in ([], cases() * 2, cases("<skipped/>"), cases("<failure/>"), cases("<error/>")):
@@ -72,12 +72,13 @@ class StudioCollectorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             IOS["verify_studio"](cases(), LOG + "\n" + LOG.replace("open_ms=12", "open_ms=15"))
 
-    def test_recollection_keeps_the_original_ten_case_requirement(self):
+    def test_recollection_keeps_studio_separate_from_regular_suites(self):
         previous = IOS["previous_result"]
         for category, passed, expected in [
             ("studio", "1 test case passed", "studio"), ("studio", "1 test cases passed", "studio"),
-            ("1", "10 test cases passed", "tier1"), ("1", "1 test case passed", None),
-            ("studio", "10 test cases passed", None),
+            ("1", "11 test cases passed", "tier1"), ("1", "1 test case passed", None),
+            ("studio", "10 test cases passed", None), ("studio", "11 test cases passed", None),
+            ("1", "12 test cases passed", None), ("1", "11 test cases passed, 1 failed", None),
         ]:
             text = "Passed │ iphone16pro-18.3-zh_CN-portrait │ " + passed
             with self.subTest(category=category, passed=passed), patch.dict(
