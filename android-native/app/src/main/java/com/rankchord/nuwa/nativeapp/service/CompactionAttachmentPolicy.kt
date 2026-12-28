@@ -47,6 +47,9 @@ internal object CompactionAttachmentPolicy {
         val fileOrder: Int,
         val priority: Int,
         val file: FileAttachment,
+        val firstPriority: Int,
+        val firstRound: Int,
+        val firstOrder: Int,
     )
 
     /** 计算附件的跨轮次稳定去重键（内容哈希优先）。 */
@@ -109,6 +112,7 @@ internal object CompactionAttachmentPolicy {
         isReplacerAvailable: ((FileAttachment) -> Boolean)? = null,
         document: DocumentRecall.Selection = DocumentRecall.Selection(),
         reserveDocumentSlot: Boolean = false,
+        canSendImage: ((FileAttachment) -> Boolean)? = null,
     ): Map<Int, List<FileAttachment>> {
         if (active.isEmpty() || rounds.isEmpty()) return emptyMap()
         val dedupedDocs = LinkedHashMap<String, CarriedAttachmentCandidate>()
@@ -207,13 +211,23 @@ internal object CompactionAttachmentPolicy {
                     val map = if (f.isImage) dedupedImgs else dedupedDocs
                     val prev = map[key]
                     val mergedPriority = if (prev != null) max(prev.priority, filePriority) else filePriority
-                    // Keep the LATEST occurrence so updated/resent rules sit closest to the tail
+                    // Use the newest usable copy. A broken upload must not hide a readable
+                    // opening image. Only inspect copies already eligible in this projection.
+                    if (prev != null && f.isImage && canSendImage != null &&
+                        !canSendImage(f) && canSendImage(prev.file)) {
+                        map[key] = prev.copy(priority = mergedPriority)
+                        continue
+                    }
                     map[key] = CarriedAttachmentCandidate(
                         spanIndex = spanIdx,
                         roundIndex = rIdx,
                         fileOrder = fIdx,
                         priority = mergedPriority,
                         file = f,
+                        // A fresh ID does not make the user's opening illustration a late arrival.
+                        firstPriority = prev?.firstPriority ?: filePriority,
+                        firstRound = prev?.firstRound ?: rIdx,
+                        firstOrder = prev?.firstOrder ?: fIdx,
                     )
                 }
             }
@@ -228,11 +242,11 @@ internal object CompactionAttachmentPolicy {
         val chosenDocs = dedupedDocs.values.sortedWith(rankComparator).take(docSlots)
         val images = dedupedImgs.values.toList()
         // 前 3 轮的开场图按优先级、再按出现顺序保住最多 4 张，剩下的名额才按常规排序给后续图片。
-        val openingOrder = compareByDescending<CarriedAttachmentCandidate> { it.priority }
-            .thenBy { it.roundIndex }
-            .thenBy { it.fileOrder }
+        val openingOrder = compareByDescending<CarriedAttachmentCandidate> { it.firstPriority }
+            .thenBy { it.firstRound }
+            .thenBy { it.firstOrder }
         val protectedOpening = images
-            .filter { it.roundIndex < 3 && it.priority >= 2 }
+            .filter { it.firstRound < 3 && it.firstPriority >= 2 }
             .sortedWith(openingOrder)
             .take(minOf(MAX_PROTECTED_OPENING_RULE_IMAGES, MAX_CARRIED_COMPACTION_IMAGES))
         val protectedIds = protectedOpening.toSet()

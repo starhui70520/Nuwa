@@ -680,6 +680,7 @@ object ContextCompaction {
         readRuleText: ((FileAttachment) -> String?)? = null,
         documentQuery: String = "",
         currentFiles: List<FileAttachment> = emptyList(),
+        canSendImage: ((FileAttachment) -> Boolean)? = null,
         resolveMissingSize: ((FileAttachment) -> Long?)? = null,
     ): List<ProjectedContextItem> {
         val rounds = contextRounds(visibleMessages)
@@ -731,7 +732,7 @@ object ContextCompaction {
             active.any { hit.contextIndex in it.startRoundIndex..it.endRoundIndex }
         } == true
         val carriedBySpanIdx = CompactionAttachmentPolicy.retainedFiles(
-            rounds, active, resolveMissingSize, null, isReplacerAvailable, document, reserveSlot,
+            rounds, active, resolveMissingSize, null, isReplacerAvailable, document, reserveSlot, canSendImage,
         )
         val byStart = HashMap<Int, Pair<ResolvedCompactionSpan, Int>>(active.size * 2)
         active.forEachIndexed { sIdx, resolved ->
@@ -753,6 +754,7 @@ object ContextCompaction {
                         summaryTokensEstimate = tokens,
                         docTypes = null,
                     ),
+                    anchoredFileIds = anchored.mapTo(hashSetOf()) { it.fileId },
                 ),
             )
         }
@@ -954,6 +956,48 @@ object ContextCompaction {
             summaryTokensEstimate = tokens,
             docTypes = null,
         )
+    }
+
+    /**
+     * Don't turn an incremental summary into another copy of a standing document.
+     * Require a managed content identity AND the full text. Never rely on a filename,
+     * a similar excerpt, a later uncompressed source or a superseded rule.
+     */
+    internal fun repeatedAnchoredRules(
+        rounds: List<ContextRound>,
+        active: List<ResolvedCompactionSpan>,
+        target: CompactionTarget,
+        read: (FileAttachment) -> String?,
+    ): Set<String> {
+        if (target.startRoundIndex < 1 || active.isEmpty()) return emptySet()
+        val candidates = target.rounds.flatMap { round ->
+            round.question.files.filter { file ->
+                !file.isImage && !file.excludeFromMemory && attachmentDedupKey(file).startsWith("hash:")
+            }
+        }.groupBy(::attachmentDedupKey)
+        if (candidates.isEmpty()) return emptySet()
+        // A copy in the tail must not vouch for its own availability once compacted.
+        val anchors = resolveRuleProjection(rounds, active, read, excludeExplicitTail = false,
+            isTailFileDeliverable = { false }).anchored.associateBy { it.fileId }
+        if (anchors.isEmpty()) return emptySet()
+        val liveRules = ContextTransmission.standingRules(rounds.asSequence().map { it.question })
+        val verified = hashSetOf<String>()
+        for (part in active) {
+            if (part.endRoundIndex >= target.startRoundIndex || part.span.editedByUser == true) continue
+            for (index in part.startRoundIndex..part.endRoundIndex) {
+                for (old in rounds[index].question.files) {
+                    if (old.isImage || old.excludeFromMemory) continue
+                    if (old.id !in liveRules.fileIds) continue
+                    val anchor = anchors[old.id] ?: continue
+                    for (file in candidates[attachmentDedupKey(old)].orEmpty()) {
+                        if (file.id !in liveRules.fileIds || file.size != old.size || file.mimeType != old.mimeType) continue
+                        val text = read(file)?.trim() ?: continue
+                        if (text == anchor.text.trim() && isEligibleRuleOriginal(file, text)) verified.add(file.id)
+                    }
+                }
+            }
+        }
+        return verified
     }
 
     private fun collectAnchoredRuleDocs(

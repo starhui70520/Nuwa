@@ -113,6 +113,7 @@ import com.rankchord.nuwa.nativeapp.service.StudioInput
 import com.rankchord.nuwa.nativeapp.service.StudioPackageCodec
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.ContextTransmission
 import com.rankchord.nuwa.nativeapp.service.ContextRound
 import com.rankchord.nuwa.nativeapp.service.ContextStats
 import com.rankchord.nuwa.nativeapp.service.ContextRouting
@@ -2399,11 +2400,15 @@ class ChatViewModel @JvmOverloads internal constructor(
                 compactions,
                 documentQuery = question.content,
                 currentFiles = question.files,
+                canSendImage = { file -> file.canReferenceFrom(currentScope) || attachmentStore.localFile(file) != null },
                 readRuleText = { file -> attachmentStore.readTextForCompaction(file, 16_000) },
             ) { file ->
                 attachmentStore.localFile(file)?.length()
             }
-            imagePlan?.project(base,history,question.files) ?: base
+            val selected = imagePlan?.project(base, history, question.files) ?: base
+            ContextTransmission.distinctUploads(selected, question.files) { file ->
+                file.canReferenceFrom(currentScope) || attachmentStore.localFile(file) != null
+            }
         }
         for (item in projected) {
             when (item) {
@@ -2790,6 +2795,10 @@ class ChatViewModel @JvmOverloads internal constructor(
             if (!stored) {
                 showToast(if (locale == AppLocale.EN_US) "Summary not saved yet. Retrying local storage."
                     else "摘要尚未保存，正在重试写入。请检查设备存储空间")
+            } else if (!batch.paused && ok == 0 && batch.onlyNoSavings) {
+                // A short block may already be cheaper than the summary and its envelope.
+                // Keep the original, don't claim a successful merge or report a service failure.
+                if (!isAuto) showToast(L10n.t("compactMemoryNoSavings", locale))
             } else if (batch.paused || isAuto && !complete) {
                 val reason = batch.lastError?.takeIf { it.startsWith("HTTP ") }
                 val cause = reason?.let { " ($it)" }.orEmpty()

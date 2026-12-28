@@ -14,6 +14,7 @@ import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.AttachmentPolicy
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.ContextTransmission
 import com.rankchord.nuwa.nativeapp.service.DocumentRecall
 import com.rankchord.nuwa.nativeapp.service.PlainTextUploadNormalizer
 import com.rankchord.nuwa.nativeapp.service.ProjectedContextItem
@@ -456,6 +457,20 @@ class AiStreamClient internal constructor(
         }
     }.buffer(128)
 
+    private fun transmission(
+        base: List<ProjectedContextItem>,
+        params: StreamChatParams,
+        scope: String?,
+    ): ContextTransmission.Layout {
+        val selected = params.imageMemory?.project(base, params.history, params.question.files) ?: base
+        val files = ContextTransmission.distinctUploads(selected, params.question.files) { file ->
+            (scope != null && file.canReferenceFrom(scope)) || attachmentStore?.localFile(file) != null
+        }
+        return ContextTransmission.layout(files, params.history, params.documentQuery,
+            allowReminder = params.prefixReply == null && params.question.files.isEmpty() &&
+                params.imageMemory?.hits.isNullOrEmpty() && params.allowedHistoryImages == null)
+    }
+
     /** 组装 Anthropic / DeepSeek Anthropic 扩展协议请求报文（含压缩区间投影、`latest_reminder`、前缀续写、`read_link` 历史签名回传与内置搜索工具）并解码 SSE 流。 */
     private fun executeAnthropicStream(
         params: StreamChatParams,
@@ -479,11 +494,13 @@ class AiStreamClient internal constructor(
             params.compactions,
             documentQuery = params.documentQuery,
             currentFiles = params.question.files,
+            canSendImage = { file -> file.canReferenceFrom(currentScope) || attachmentStore?.localFile(file) != null },
             readRuleText = cachedAnthropicRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
         }
-        val projected = params.imageMemory?.project(baseProjection, params.history, params.question.files) ?: baseProjection
+        val layout = transmission(baseProjection, params, currentScope)
+        val projected = layout.items
         val trace = params.attachmentTrace()
         val rawMessages = mutableListOf<JSONObject>()
         var prevReminder: String? = null
@@ -524,7 +541,7 @@ class AiStreamClient internal constructor(
                 }
             }
             val currentTurnIdx = userTurns.size
-            userTurns.add(ProxyUserTurn(ProviderRequests.currentText(params), params.question.files))
+            userTurns.add(ProxyUserTurn(layout.question(ProviderRequests.currentText(params)), params.question.files))
 
             var totalImgBudget = params.imageCap.coerceAtLeast(0)
             var inlineImgBudget = min(MAX_OPENAI_INLINE_IMAGES, totalImgBudget)
@@ -630,8 +647,9 @@ class AiStreamClient internal constructor(
                 )
                 if (postBudgetAnchor != null) {
                     val (anchorUser, anchorAssistant) = ContextCompaction.toCompactionMessagePair(postBudgetAnchor)
-                    if (userTurns.firstOrNull()?.span?.id?.startsWith("rule-anchor-") == true) {
-                        builtUserContents[0] = anchorUser
+                    val anchorIndex = userTurns.indexOfFirst { it.span?.id?.startsWith("rule-anchor-") == true }
+                    if (anchorIndex >= 0) {
+                        builtUserContents[anchorIndex] = anchorUser
                     } else {
                         rawMessages.add(JSONObject().put("role", "user").put("content", anchorUser))
                         rawMessages.add(JSONObject().put("role", "assistant").put("content", anchorAssistant))
@@ -691,9 +709,10 @@ class AiStreamClient internal constructor(
                     isTailFileDelivered = { it.id in refDeliveredFileIds },
                 )
             } else null
-            val hasTopAnchorItem = (projected.firstOrNull() as? ProjectedContextItem.Compaction)
-                ?.span?.id?.startsWith("rule-anchor-") == true
-            if (refPostAnchor != null && !hasTopAnchorItem) {
+            val anchorIndex = projected.indexOfFirst {
+                it is ProjectedContextItem.Compaction && it.span.id.startsWith("rule-anchor-")
+            }
+            if (refPostAnchor != null && anchorIndex < 0) {
                 val (anchorUser, anchorAssistant) = ContextCompaction.toCompactionMessagePair(refPostAnchor)
                 rawMessages.add(JSONObject().put("role", "user").put("content", anchorUser))
                 rawMessages.add(JSONObject().put("role", "assistant").put("content", anchorAssistant))
@@ -702,7 +721,7 @@ class AiStreamClient internal constructor(
                 val files = selected[index]
                 when (item) {
                     is ProjectedContextItem.Compaction -> {
-                        val effectiveSpan = if (index == 0 && hasTopAnchorItem && refPostAnchor != null) refPostAnchor else item.span
+                        val effectiveSpan = if (index == anchorIndex && refPostAnchor != null) refPostAnchor else item.span
                         val (uText, aText) = ContextCompaction.toCompactionMessagePair(effectiveSpan, files)
                         if (files.isNotEmpty()) {
                             val (uContent, usedFile) = buildAnthropicUserContent(files, uText, trace, false)
@@ -734,7 +753,7 @@ class AiStreamClient internal constructor(
             }
 
             maybeAddReminder(params.latestReminder)
-            val currentText = if (isDeepSeekTarget) params.question.content else ProviderRequests.currentText(params)
+            val currentText = layout.question(if (isDeepSeekTarget) params.question.content else ProviderRequests.currentText(params))
             val (curUserContent, curUsedFile) = if (inlineVision != null) {
                 inlineVision.inlineContent(params.protocol, currentText, trace) to false
             } else buildAnthropicUserContent(currentFiles, currentText, trace, true)
@@ -864,11 +883,13 @@ class AiStreamClient internal constructor(
             params.compactions,
             documentQuery = params.documentQuery,
             currentFiles = params.question.files,
+            canSendImage = { file -> file.canReferenceFrom(currentScope) || attachmentStore?.localFile(file) != null },
             readRuleText = cachedOpenAIRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
         }
-        val projected = params.imageMemory?.project(baseProjection, params.history, params.question.files) ?: baseProjection
+        val layout = transmission(baseProjection, params, currentScope)
+        val projected = layout.items
         val trace = params.attachmentTrace()
         data class RawTurn(val role: String, val text: String, val files: List<FileAttachment>, val span: CompactionSpan? = null)
         val rawTurns = mutableListOf<RawTurn>()
@@ -894,7 +915,7 @@ class AiStreamClient internal constructor(
         val supportsOpenAIPrefix = params.useAccount || isDeepSeekHost(origin) || isRankAIHost(origin)
         var hasTrailingAssistantPrefix = false
         val currentIndex = rawTurns.size
-        rawTurns.add(RawTurn("user", ProviderRequests.currentText(params), params.question.files))
+        rawTurns.add(RawTurn("user", layout.question(ProviderRequests.currentText(params)), params.question.files))
         params.prefixReply?.takeIf { it.canContinueReply }?.let { pref ->
             if (pref.fullTextContent.isNotEmpty()) {
                 rawTurns.add(RawTurn("assistant", pref.fullTextContent, emptyList()))
@@ -1007,8 +1028,9 @@ class AiStreamClient internal constructor(
             )
             if (postBudgetAnchor != null) {
                 val pair = ContextCompaction.toCompactionMessagePair(postBudgetAnchor)
-                if (rawTurns.firstOrNull()?.span?.id?.startsWith("rule-anchor-") == true) {
-                    builtTurnContents[0] = pair.first
+                val anchorIndex = rawTurns.indexOfFirst { it.span?.id?.startsWith("rule-anchor-") == true }
+                if (anchorIndex >= 0) {
+                    builtTurnContents[anchorIndex] = pair.first
                 } else {
                     prependedAnchorPair = pair
                 }
@@ -1183,11 +1205,13 @@ class AiStreamClient internal constructor(
             params.compactions,
             documentQuery = params.documentQuery,
             currentFiles = params.question.files,
+            canSendImage = { file -> attachmentStore?.localFile(file) != null },
             readRuleText = cachedGeminiRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
         }
-        val projected = params.imageMemory?.project(baseProjection, params.history, params.question.files) ?: baseProjection
+        val layout = transmission(baseProjection, params, null)
+        val projected = layout.items
         val trace = params.attachmentTrace()
         data class GTurn(val role: String, val text: String, val files: List<FileAttachment>, val span: CompactionSpan? = null)
         val rawTurns = mutableListOf<GTurn>()
@@ -1210,7 +1234,7 @@ class AiStreamClient internal constructor(
             }
         }
         val currentIndex = rawTurns.size
-        rawTurns.add(GTurn("user", ProviderRequests.currentText(params), params.question.files))
+        rawTurns.add(GTurn("user", layout.question(ProviderRequests.currentText(params)), params.question.files))
         params.prefixReply?.takeIf { it.canContinueReply }?.let { pref ->
             if (pref.fullTextContent.isNotEmpty()) {
                 rawTurns.add(GTurn("model", pref.fullTextContent, emptyList()))
@@ -1298,8 +1322,9 @@ class AiStreamClient internal constructor(
             )
             if (postBudgetAnchor != null) {
                 val pair = ContextCompaction.toCompactionMessagePair(postBudgetAnchor)
-                if (rawTurns.firstOrNull()?.span?.id?.startsWith("rule-anchor-") == true) {
-                    partsByTurn[0] = JSONArray().put(JSONObject().put("text", pair.first))
+                val anchorIndex = rawTurns.indexOfFirst { it.span?.id?.startsWith("rule-anchor-") == true }
+                if (anchorIndex >= 0) {
+                    partsByTurn[anchorIndex] = JSONArray().put(JSONObject().put("text", pair.first))
                 } else {
                     prependedAnchorPair = pair
                 }

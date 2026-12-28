@@ -181,7 +181,14 @@ internal object DocumentRecall {
         }
         // Keep multi-document requests on the normal group path, never pick one sibling at random.
         if (pool.size > 1 && names.size > 1) return Selection()
-        val hit = pool.singleOrNull() ?: return Selection(blockedNames = names, unavailable = true)
+        // The same original can be uploaded many times under fresh IDs. Count every occurrence
+        // for ordinal lookups above, but don't force a disambiguation when the bytes are identical.
+        val hit = pool.singleOrNull() ?: pool.lastOrNull()?.takeIf { latest ->
+            latest.key.startsWith("hash:") && pool.all {
+                it.key == latest.key && it.file.size == latest.file.size && it.file.mimeType == latest.file.mimeType &&
+                    it.contextIndex >= 0 && !it.file.excludeFromMemory && !originalDeclined(it.caption)
+            }
+        } ?: return Selection(blockedNames = names, unavailable = true)
         val blocked = setOf(normalize(hit.file.name))
         if (hit.contextIndex < 0 || hit.file.excludeFromMemory || originalDeclined(hit.caption)) {
             return Selection(blockedNames = blocked, unavailable = true)

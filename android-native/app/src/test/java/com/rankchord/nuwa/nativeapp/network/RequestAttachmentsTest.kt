@@ -391,4 +391,38 @@ class RequestAttachmentsTest {
         val error = runCatching { trace.inlineText(f,false,complete=false) }.exceptionOrNull()
         assertEquals(AiFailureKind.MissingCurrentAttachments, (error as? AiStreamException)?.kind)
     }
+
+    @Test fun threeResendsOfTwoImagesAndTwoDocsConsumeOneBundleOnTheWire() {
+        for (protocol in listOf(ApiProtocol.OPENAI, ApiProtocol.ANTHROPIC)) {
+            fun bundle(i: Int) = (0..3).map { j ->
+                file("$i-$j", j < 2, protocol).copy(localFileName = (j + 1).toString().repeat(24) + "_$i.dat")
+            }
+            val history = (1..3).flatMap { n ->
+                listOf(ChatMessage(id = "q$n", role = "user", content = "以后按这些规则继续", files = bundle(n)),
+                    ChatMessage(id = "a$n", role = "assistant", content = "收到"))
+            }
+            val p = params(protocol).copy(history = history)
+            val result = capture(p)
+            val wire = checkNotNull(result.body).toString()
+            assertEquals(4, result.trace!!.referencedCount)
+            for (j in 0..3) {
+                assertFalse(wire.contains("file-1-$j"))
+                assertFalse(wire.contains("file-2-$j"))
+                assertEquals(1, wire.split("file-3-$j").size - 1)
+            }
+            // A new, unrelated document must cost an extra slot. The existing current-only
+            // safeguard still hides both old namesakes when the draft itself supplies same.pdf.
+            val next = bundle(4)[2].copy(localFileName = "b".repeat(24) + "_new.pdf")
+            val changed = capture(p.copy(question = p.question.copy(files = listOf(next.copy(name = "new.pdf")))))
+            assertEquals(5, changed.trace!!.referencedCount)
+            val namesake = capture(p.copy(question = p.question.copy(files = listOf(next))))
+            assertEquals(3, namesake.trace!!.referencedCount)
+            assertTrue(namesake.body.toString().contains("file-4-2"))
+            assertFalse(namesake.body.toString().contains("file-3-2"))
+            val same = bundle(4)[0]
+            val current = capture(p.copy(question = p.question.copy(files = listOf(same, same))))
+            assertEquals(5, current.trace!!.referencedCount)
+            assertEquals(2, current.trace.currentImages)
+        }
+    }
 }

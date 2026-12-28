@@ -161,6 +161,8 @@ internal class CompactionBatch(
     private val stateLock = Mutex()
     val failed get() = done - accepted
     val skipped get() = total - done
+    private var noSavings = 0
+    val onlyNoSavings get() = noSavings > 0 && noSavings == total && done == total
     @Volatile var inputCount = 0
         private set
     @Volatile var outputCount = 0
@@ -249,7 +251,15 @@ internal class CompactionBatch(
                             .ifEmpty { target.previousSummaries }
                     }
                     suppliedPrevious = previous.isNotEmpty()
-                    target.copy(previousSummaries = previous)
+                    val repeats = if (target.rounds.none { row -> row.question.files.any { !it.isImage } }) {
+                        emptySet()
+                    } else activeRuleCache?.let { cache ->
+                        val active = ContextCompaction.resolveActiveCompactions(visibleRounds, latest.compactions)
+                        ContextCompaction.repeatedAnchoredRules(visibleRounds, active, target) { file ->
+                            cache.getPrepared(file, ContextCompaction.MAX_COMPACTION_CLASSIFICATION_CHARS)
+                        }
+                    }.orEmpty()
+                    target.copy(previousSummaries = previous, repeatedRuleIds = repeats)
                 }
                 val response = generate(request)
                 currentCoroutineContext().ensureActive()
@@ -345,6 +355,7 @@ internal class CompactionBatch(
     ) {
         done++
         if (firstRejectedReply == null) firstRejectedReply = target.rounds.first().reply.id
+        if (reasonTag == "no_savings") noSavings++
         if (!paused) lastError = reason
         report()
         record(true, "range=$range result=failed original=${target.originalTokensEstimate}" +
