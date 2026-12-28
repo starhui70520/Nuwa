@@ -353,6 +353,7 @@ final class ChatStore: ObservableObject {
     let liveReply = LiveReplyStore()
     let studioStore = CharacterStudioStore()
     let imageMemory = ImageMemoryController()
+    private(set) var pendingBranchImages = [UUID: [ImageMemoryNote]]()
 
     private var activeTask: Task<Void, Never>?
     private var prepareDraftTask: Task<Void, Never>?
@@ -948,6 +949,13 @@ final class ChatStore: ObservableObject {
                 untitledFallback: L10n.t("untitledChat", locale: locale),
                 branchSuffix: L10n.t("sessionBranchSuffix", locale: locale)
             )
+            var inherited = [ImageMemoryNote]()
+            if !NuwaUITestMode.isStressTestEnabled, source.messages.contains(where: { $0.files.contains(where: \.isImage) }) {
+                flushPendingSave()
+                let sourceNotes = try await persistedImageNotes(session: id, owner: "", character: nil)
+                inherited = ImageMemoryNote.inherited(from: source, by: branched, notes: sourceNotes)
+                guard !committingImport, !importingHistory, sessionIndex(for: id) != nil else { return nil }
+            }
             if let role = studioStore.activeBinding(for: id) {
                 let binding = try await studioStore.persistBinding(branched.id, from: role)
                 guard !committingImport, !importingHistory, sessionIndex(for: id) != nil,
@@ -957,6 +965,7 @@ final class ChatStore: ObservableObject {
                 }
                 studioStore.publishBinding(binding, consumePending: false)
             }
+            if !inherited.isEmpty { pendingBranchImages[branched.id] = inherited }
             bumpSessionRevision(branched.id)
             sessions.insert(branched, at: 0)
             loadedSessionIds.insert(branched.id)
@@ -4866,6 +4875,7 @@ final class ChatStore: ObservableObject {
         let snapshot = sessionsToSave
         let revSnapshot = revisionsToSave
         let dirtySnapshot = forcedDirty
+        let inherited = pendingBranchImages
         let targetURL = Self.storageURL
         let selected = activeSessionId
         let token = UUID()
@@ -4876,6 +4886,7 @@ final class ChatStore: ObservableObject {
                     snapshot,
                     revisions: revSnapshot,
                     forcedDirtyIDs: dirtySnapshot,
+                    inheritedImages: inherited,
                     legacyURL: targetURL
                 )
                 Self.persistence.retainSavedRevision(for: selected)
@@ -4887,6 +4898,7 @@ final class ChatStore: ObservableObject {
                 }
                 switch result {
                 case .success:
+                    for id in inherited.keys { self?.pendingBranchImages.removeValue(forKey: id) }
                     self?.walNeedsCheckpoint = true
                     self?.saveRetryAttempt = 0
                     self?.saveRetryTask?.cancel()

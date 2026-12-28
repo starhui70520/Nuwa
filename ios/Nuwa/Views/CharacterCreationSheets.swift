@@ -522,13 +522,7 @@ struct CharacterStudioSheet: View {
     @State private var localNewMemories: [CharacterMemoryEntry] = []
 
     @State private var initializedEditor = false
-    @State private var memoryDrafts: [String: StudioMemoryDraft] = [:]
-    @State private var memorySaves: [String: StudioSubmission<StudioMemoryDraft>] = [:]
-
-    private var memoryInput: Binding<StudioMemoryDraft> {
-        let owner = draftId
-        return Binding(get: { memoryDrafts[owner] ?? StudioMemoryDraft() }, set: { memoryDrafts[owner] = $0 })
-    }
+    @State private var showCharacterMemories = false
 
     // Two-Tier Card Import State
     @State private var showAvatarPicker: Bool = false
@@ -654,6 +648,11 @@ struct CharacterStudioSheet: View {
                     }
                 }
         }
+        .sheet(isPresented: $showCharacterMemories) {
+            CharacterMemorySettings(studio: studioStore, owner: draftId, creating: isCreatingNew,
+                                    local: $localNewMemories, canExtract: hasActiveSessionMessages,
+                                    extract: onExtractMemories)
+        }
         .alert("删除角色卡", isPresented: Binding(
             get: { confirmDeleteCharacter != nil },
             set: { if !$0 { confirmDeleteCharacter = nil } }
@@ -674,7 +673,7 @@ struct CharacterStudioSheet: View {
                 confirmDeleteCharacter = nil
             }
         } message: {
-            Text("删除后将一并清除该角色的记忆与专属单聊记录，且不可恢复。")
+            Text("删除角色卡、全部角色记忆和单聊记录，项目创作会话会保留。此操作不可撤销。")
         }
     }
 
@@ -862,24 +861,11 @@ struct CharacterStudioSheet: View {
                 .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.92))
             }
 
-            Text(isCreatingNew ? "创建角色卡" : "编辑 · \(liveEditingCard?.name ?? draftName)")
+            Text(isCreatingNew ? "创建角色" : "角色设置")
                 .font(NuwaFont.navTitle(fontScale))
                 .foregroundStyle(Color.nuwaLabelPrimary)
                 .lineLimit(1)
             Spacer()
-
-            if !isCreatingNew, let live = liveEditingCard {
-                Button {
-                    confirmDeleteCharacter = live
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.red)
-                        .frame(width: 34, height: 34)
-                        .background(Color.red.opacity(0.11), in: Circle())
-                }
-                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
-            }
 
             let canSave = !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !cardImportRunning && avatarRead == nil
             Button(action: saveDraft) {
@@ -1054,15 +1040,15 @@ struct CharacterStudioSheet: View {
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.7))
 
             // 3. Name, Aliases, Unified Persona, Opening Greeting
-            fieldGroup(label: "角色名称（必填）") {
+            fieldGroup(label: "角色名称") {
                 StudioSingleLineInput(placeholder: "例如：林澈", text: $draftName, accessibilityId: "nuwa.characterEditor.nameField")
             }
 
-            fieldGroup(label: "别名 / 触发称呼（选填，顿号分隔）") {
+            fieldGroup(label: "别名 · 选填") {
                 StudioSingleLineInput(placeholder: "例如：小澈、阿澈", text: $draftAliases)
             }
 
-            fieldGroup(label: "角色设定（性格语气、口癖、身世背景、行为底线）") {
+            fieldGroup(label: "角色设定") {
                 StudioMultilineInput(
                     placeholder: "描述角色的性格底色、说话语气口癖、身份来历、人际关系与核心行为动机…",
                     text: $draftPersona,
@@ -1071,7 +1057,7 @@ struct CharacterStudioSheet: View {
                 )
             }
 
-            fieldGroup(label: "角色开场白（选填 · 新对话首次出现）") {
+            fieldGroup(label: "开场白 · 选填") {
                 StudioMultilineInput(
                     placeholder: "例如：这么晚了，怎么还没歇息？",
                     text: $draftGreeting,
@@ -1080,142 +1066,28 @@ struct CharacterStudioSheet: View {
                 )
             }
 
-            // 4. Dual-Track Character Memories
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("角色记忆（\(displayedMemories.count) 条）")
-                            .font(NuwaFont.controlMedium(fontScale))
-                            .foregroundStyle(Color.nuwaLabelPrimary)
-                        Text("使用当前模型提炼近期对话与角色资料，可能产生费用")
-                            .font(NuwaFont.badge(fontScale))
-                            .foregroundStyle(Color.nuwaLabelSecondary)
-                    }
+            Button { showCharacterMemories = true } label: {
+                HStack(spacing: 12) {
+                    Label("角色记忆", systemImage: "brain.head.profile")
                     Spacer()
-                    if !isCreatingNew && hasActiveSessionMessages {
-                        let busy = studioStore.extractingMemoryCharacterId == draftId
-                        Button {
-                            onExtractMemories(draftId)
-                        } label: {
-                            HStack(spacing: 4) {
-                                if busy {
-                                    ProgressView().controlSize(.mini).tint(.white)
-                                } else {
-                                    Image(systemName: "sparkles").font(.system(size: 11, weight: .semibold))
-                                }
-                                Text(busy ? "提炼中…" : "从会话提炼")
-                                    .font(NuwaFont.badge(fontScale))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.nuwaBrand, in: Capsule())
-                        }
-                        .disabled(busy)
-                    }
+                    Text("\(displayedMemories.count) 条").foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
                 }
-
-                // Quick add memory box
-                VStack(alignment: .leading, spacing: 8) {
-                    StudioMultilineInput(placeholder: "新增角色关键记忆（如忌口、约定、称呼或重要经历）", text: memoryInput.content, minLines: 2, maxLines: 4)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(CharacterMemoryEntry.categories, id: \.self) { cat in
-                                let selected = memoryInput.wrappedValue.category == cat
-                                Button(cat) { memoryInput.wrappedValue.category = cat }
-                                    .font(NuwaFont.badge(fontScale))
-                                    .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(selected ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(selected ? Color.nuwaBrand : Color.nuwaControlBorder, lineWidth: 0.7))
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        StudioSingleLineInput(placeholder: "检索关键词（选填）", text: memoryInput.keywords)
-                        Button {
-                            memoryInput.wrappedValue.pinned.toggle()
-                        } label: {
-                            Text(memoryInput.wrappedValue.pinned ? "常驻" : "按需")
-                                .font(NuwaFont.badge(fontScale))
-                                .foregroundStyle(memoryInput.wrappedValue.pinned ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(memoryInput.wrappedValue.pinned ? Color.nuwaBrand.opacity(0.14) : Color.nuwaControlFill, in: Capsule())
-                        }
-                        let canAdd = !memoryInput.wrappedValue.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        Button {
-                            addMemoryEntry()
-                        } label: {
-                            Text("添加")
-                                .font(NuwaFont.badge(fontScale))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(canAdd ? Color.nuwaBrand : Color.nuwaControlBorder, in: Capsule())
-                        }
-                        .disabled(!canAdd)
-                    }
-                }
-                .padding(10)
-                .background(sheetBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                ForEach(displayedMemories) { mem in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
-                            Text(mem.category)
-                                .font(NuwaFont.badge(fontScale))
-                                .foregroundStyle(Color.nuwaBrandText)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.nuwaBrand.opacity(0.12), in: Capsule())
-                            if !mem.slotKey.isEmpty {
-                                Text("槽位·\(mem.slotKey)")
-                                    .font(NuwaFont.badge(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelSecondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(Color.nuwaControlFill, in: Capsule())
-                            }
-                            Spacer()
-                            if mem.slotKey.isEmpty {
-                                Button {
-                                    toggleMemoryPinned(mem)
-                                } label: {
-                                    Image(systemName: mem.isPinned ? "pin.fill" : "pin")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(mem.isPinned ? Color.nuwaBrand : Color.nuwaLabelTertiary)
-                                }
-                            }
-                            Button {
-                                removeMemoryEntry(mem)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color.nuwaLabelTertiary)
-                            }
-                        }
-                        Text(mem.content)
-                            .font(NuwaFont.caption(fontScale))
-                            .foregroundStyle(Color.nuwaLabelPrimary)
-                        if !mem.keywords.isEmpty {
-                            Text("关键词：\(mem.keywords.joined(separator: "、"))")
-                                .font(NuwaFont.badge(fontScale))
-                                .foregroundStyle(Color.nuwaLabelTertiary)
-                        }
-                    }
-                    .padding(10)
-                    .background(sheetBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.6))
-                }
+                .font(NuwaFont.controlMedium(fontScale))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+                .padding(16)
+                .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
-            .padding(13)
-            .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.nuwaControlBorder, lineWidth: 0.7))
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("nuwa.characterEditor.memories")
 
+            if !isCreatingNew, let live = liveEditingCard {
+                Button(role: .destructive) { confirmDeleteCharacter = live } label: {
+                    Label("删除角色卡", systemImage: "trash")
+                        .frame(maxWidth: .infinity).padding(.vertical, 14)
+                }
+                .accessibilityIdentifier("nuwa.characterEditor.delete")
+            }
             Spacer(minLength: 24)
         }
     }
@@ -1347,56 +1219,6 @@ struct CharacterStudioSheet: View {
         }
     }
 
-    private func addMemoryEntry() {
-        let content = memoryInput.wrappedValue.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !content.isEmpty else { return }
-        let kws = memoryInput.wrappedValue.keywords.components(separatedBy: CharacterSet(charactersIn: "、,，/｜| \n\t"))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let entry = CharacterMemoryEntry(
-            characterId: draftId,
-            content: content,
-            keywords: kws,
-            category: memoryInput.wrappedValue.category,
-            isPinned: memoryInput.wrappedValue.pinned
-        )
-        let owner = draftId
-        if isCreatingNew {
-            localNewMemories.insert(entry, at: 0)
-            memoryDrafts[owner]?.clearSavedText()
-            return
-        }
-        guard let snapshot = memoryDrafts[owner],
-              let ticket = memorySaves[owner, default: StudioSubmission()].begin(snapshot) else { return }
-        studioStore.saveCharacterMemory(entry, onFailure: {
-            memorySaves[owner]?.failed(ticket)
-        }) {
-            guard let current = memoryDrafts[owner],
-                  memorySaves[owner]?.committed(ticket, current: current) == true else { return }
-            memoryDrafts[owner]?.clearSavedText()
-        }
-    }
-
-    private func toggleMemoryPinned(_ mem: CharacterMemoryEntry) {
-        var copy = mem
-        copy.isPinned.toggle()
-        if isCreatingNew {
-            if let idx = localNewMemories.firstIndex(where: { $0.id == mem.id }) {
-                localNewMemories[idx] = copy
-            }
-        } else {
-            studioStore.saveCharacterMemory(copy)
-        }
-    }
-
-    private func removeMemoryEntry(_ mem: CharacterMemoryEntry) {
-        if isCreatingNew {
-            localNewMemories.removeAll { $0.id == mem.id }
-        } else {
-            studioStore.deleteCharacterMemory(characterId: draftId, memoryId: mem.id)
-        }
-    }
-
     private func saveDraft() {
         let cleanName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty, !savingCard, !cardImportRunning, avatarRead == nil else { return }
@@ -1468,6 +1290,9 @@ struct CreationGroupWorldbookSheet: View {
     @State private var groupName: String = ""
     @State private var groupDesc: String = ""
     @State private var selectedCharIds: Set<String> = []
+    @State private var confirmDeleteProject = false
+    @State private var pendingLoreDelete: WorldbookEntry?
+    @State private var castSearch = ""
 
     // Worldbook editor
     @State private var selectedCategory: String? = nil
@@ -1501,7 +1326,7 @@ struct CreationGroupWorldbookSheet: View {
                 Picker("", selection: $activeTab) {
                     Text("项目与角色").tag(0)
                     Text("世界书 (\(entries.count))").tag(1)
-                    Text("检索沙盒").tag(2)
+                    Text("知识库实测").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
@@ -1509,21 +1334,44 @@ struct CreationGroupWorldbookSheet: View {
             }
             Divider().opacity(0.35)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch activeTab {
-                    case 0: projectInfoTab
-                    case 1: worldbookTab
-                    default: sandboxTab
+            GeometryReader { proxy in
+                let split = proxy.size.width >= 720 && fontScale <= 1.20
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        switch activeTab {
+                        case 0: projectInfoTab(split: split)
+                        case 1: worldbookTab
+                        default: sandboxTab
+                        }
                     }
+                    .frame(maxWidth: split ? 1040 : 620, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .clipped()
+                .nuwaScrollDismissesKeyboardInteractively()
             }
-            .clipped()
-            .nuwaScrollDismissesKeyboardInteractively()
         }
         .background(sheetBg.ignoresSafeArea())
+        .alert("删除项目「\(liveGroup?.name ?? groupName)」？", isPresented: $confirmDeleteProject) {
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                if liveGroup != nil { studioStore.deleteCreationGroup(groupId, onCommit: onDismiss) }
+            }
+        } message: {
+            Text("删除项目和全部世界书词条，保留已有角色和聊天记录。")
+        }
+        .alert("删除世界书词条？", isPresented: Binding(
+            get: { pendingLoreDelete != nil }, set: { if !$0 { pendingLoreDelete = nil } }
+        ), presenting: pendingLoreDelete) { item in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                studioStore.deleteWorldbookEntry(groupId: groupId, entryId: item.id)
+            }
+        } message: { item in
+            Text("确认删除《\(item.title)》？暂时不用的词条也可以先停用。")
+        }
         .onAppear {
             guard !initializedProject else { return }
             initializedProject = true
@@ -1561,97 +1409,121 @@ struct CreationGroupWorldbookSheet: View {
             .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
             .accessibilityIdentifier("nuwa.projectSheet.closeButton")
 
-            Text(liveGroup == nil ? "新建创作项目" : liveGroup!.name)
+            Text(liveGroup?.name ?? "创建项目")
                 .font(NuwaFont.navTitle(fontScale))
                 .foregroundStyle(Color.nuwaLabelPrimary)
                 .lineLimit(1)
             Spacer()
-
-            if liveGroup != nil {
-                Button {
+            let editing = activeTab == 0
+            let enabled = !editing || !groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            Button {
+                if editing { saveProject(switchToWorldbook: true) }
+                else if liveGroup != nil {
                     onDismiss()
                     onStartCreationSession(groupId)
-                } label: {
-                    Text("新建会话")
-                        .font(NuwaFont.captionMedium(fontScale))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 7)
-                        .background(Color.nuwaBrand, in: Capsule())
                 }
-                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+            } label: {
+                Text(editing ? (liveGroup == nil ? "创建" : "保存") : "开始创作")
+                    .font(NuwaFont.captionMedium(fontScale))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 9)
+                    .background(enabled ? Color.nuwaBrand : Color.nuwaControlBorder, in: Capsule())
             }
+            .disabled(!enabled)
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.94))
+            .accessibilityIdentifier(editing ? "nuwa.projectEditor.saveButton" : "nuwa.projectEditor.start")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
     }
 
-    private var projectInfoTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Button {
-                    showJsonImporter = true
-                } label: {
-                    Label("导入项目/世界书 JSON", systemImage: "square.and.arrow.up")
-                        .font(NuwaFont.badge(fontScale))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(Color.nuwaControlFill, in: Capsule())
-                }
-                if liveGroup != nil {
-                    Button {
-                        onExportProjectPackage(groupId)
-                    } label: {
-                        Label("导出本项目 JSON", systemImage: "square.and.arrow.down")
-                            .font(NuwaFont.badge(fontScale))
-                            .foregroundStyle(Color.nuwaLabelPrimary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(Color.nuwaControlFill, in: Capsule())
-                    }
-                }
+    @ViewBuilder
+    private func projectInfoTab(split: Bool) -> some View {
+        if split {
+            HStack(alignment: .top, spacing: 18) {
+                VStack(spacing: 16) { projectFields; projectFiles }
+                    .frame(maxWidth: .infinity)
+                projectCast.frame(maxWidth: .infinity)
             }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("项目名称（必填）")
-                    .font(NuwaFont.captionMedium(fontScale))
-                    .foregroundStyle(Color.nuwaLabelSecondary)
-                StudioSingleLineInput(placeholder: "例如：我的长篇创作项目", text: $groupName, accessibilityId: "nuwa.projectEditor.nameField")
+        } else {
+            projectFields
+            projectCast
+            projectFiles
+        }
+        if liveGroup != nil {
+            Button(role: .destructive) { confirmDeleteProject = true } label: {
+                Label("删除项目", systemImage: "trash")
+                    .frame(maxWidth: .infinity).padding(.vertical, 14)
             }
+            .accessibilityIdentifier("nuwa.projectEditor.delete")
+        }
+    }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("世界观基调 / 企划简介")
-                    .font(NuwaFont.captionMedium(fontScale))
-                    .foregroundStyle(Color.nuwaLabelSecondary)
-                StudioMultilineInput(placeholder: "简述故事时代背景、核心冲突或文风基调…", text: $groupDesc, minLines: 2, maxLines: 5)
-            }
-
+    private var projectFields: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("项目名称").font(NuwaFont.controlMedium(fontScale))
+            StudioSingleLineInput(placeholder: "给项目起个名字", text: $groupName, accessibilityId: "nuwa.projectEditor.nameField")
             HStack {
-                Text("挂载至本项目的角色卡")
+                Text("项目简介").font(NuwaFont.controlMedium(fontScale))
+                Text("选填").font(NuwaFont.badge(fontScale)).foregroundStyle(.secondary)
+            }
+            StudioMultilineInput(placeholder: "介绍故事背景、核心冲突或文风基调…", text: $groupDesc, minLines: 2, maxLines: 5)
+        }
+        .padding(15)
+        .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var projectFiles: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { showJsonImporter = true } label: {
+                Label("导入项目或世界书", systemImage: "square.and.arrow.down")
+                    .frame(maxWidth: .infinity, minHeight: 49, alignment: .leading)
+            }
+            if liveGroup != nil {
+                Divider()
+                Button { onExportProjectPackage(groupId) } label: {
+                    Label("导出项目 JSON", systemImage: "square.and.arrow.up")
+                        .frame(maxWidth: .infinity, minHeight: 49, alignment: .leading)
+                }
+            }
+        }
+        .font(NuwaFont.controlMedium(fontScale))
+        .foregroundStyle(Color.nuwaLabelPrimary)
+        .padding(.horizontal, 15)
+        .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var castCandidates: [CharacterCard] {
+        let search = castSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return studioStore.characters.filter {
+            search.isEmpty || ([$0.name] + $0.aliases).joined(separator: " ").localizedCaseInsensitiveContains(search)
+        }
+    }
+
+    private var projectCast: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("项目角色 · \(selectedCharIds.count)")
                     .font(NuwaFont.controlMedium(fontScale))
                     .foregroundStyle(Color.nuwaLabelPrimary)
                 Spacer()
-                Button("+ 新建角色卡") {
-                    if !groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && liveGroup == nil {
-                        saveProject(switchToWorldbook: false) { onRequestCreateCharacterForGroup(groupId) }
-                        return
-                    }
-                    onRequestCreateCharacterForGroup(groupId)
+                Button {
+                    saveProject(switchToWorldbook: false) { onRequestCreateCharacterForGroup(groupId) }
+                } label: {
+                    Label("新建角色", systemImage: "plus").font(NuwaFont.captionMedium(fontScale))
                 }
-                .font(NuwaFont.badge(fontScale))
-                .foregroundStyle(Color.nuwaBrandText)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.nuwaBrand.opacity(0.13), in: Capsule())
+                .disabled(groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("nuwa.projectEditor.addCharacter")
             }
-
+            if studioStore.characters.count > 5 || !castSearch.isEmpty {
+                StudioSingleLineInput(placeholder: "搜索角色名称或别名", text: $castSearch)
+            }
             if studioStore.characters.isEmpty {
-                Text("暂无角色卡，保存项目后可随时新建角色并挂载。")
+                Text("还没有角色，填写项目名称后即可新建。")
                     .font(NuwaFont.caption(fontScale))
                     .foregroundStyle(Color.nuwaLabelTertiary)
             } else {
-                ForEach(studioStore.characters) { c in
+                ForEach(castCandidates) { c in
                     let checked = selectedCharIds.contains(c.id)
                     Button {
                         if checked { selectedCharIds.remove(c.id) } else { selectedCharIds.insert(c.id) }
@@ -1685,20 +1557,9 @@ struct CreationGroupWorldbookSheet: View {
                 }
             }
 
-            let canSave = !groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            Button {
-                saveProject(switchToWorldbook: liveGroup == nil)
-            } label: {
-                Text(liveGroup == nil ? "创建项目并进入世界书配置" : "保存项目设置")
-                    .font(NuwaFont.controlMedium(fontScale))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(canSave ? Color.nuwaBrand : Color.nuwaControlBorder, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .disabled(!canSave)
-            .accessibilityIdentifier("nuwa.projectEditor.saveButton")
         }
+        .padding(15)
+        .background(Color.nuwaDrawerCardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     @ViewBuilder
@@ -1893,7 +1754,7 @@ struct CreationGroupWorldbookSheet: View {
                                     .foregroundStyle(Color.nuwaLabelSecondary)
                             }
                             Button {
-                                studioStore.deleteWorldbookEntry(groupId: groupId, entryId: item.id)
+                                pendingLoreDelete = item
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 13))

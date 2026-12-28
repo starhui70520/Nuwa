@@ -518,6 +518,25 @@ extension ProviderSelectionTests {
         XCTAssertFalse(fixture.open().automaticImageDescriptions)
     }
 
+    @MainActor
+    func testEditingBackupDoesNotRevokeCurrentConsentOrReuseAnOldRoute() throws {
+        let fixture = Fixture()
+        let settings = try fixture.configureAll()
+        settings.setAutoUseOtherQuotas(true)
+        settings.setAutomaticImageDescriptions(true)
+        let oldBackup = try XCTUnwrap(settings.quotaRoutes().last)
+        try settings.installAPIKey(UUID().uuidString, api: .gemini,
+                                   baseURL: "https://test.invalid/v1beta", model: "fixture")
+        XCTAssertEqual(settings.authMode, .rankaiFree)
+        XCTAssertTrue(settings.automaticImageDescriptions)
+        XCTAssertFalse(oldBackup.current(settings))
+        settings.signOutDeepSeekAccount()
+        XCTAssertTrue(fixture.open().automaticImageDescriptions)
+        settings.clearRankChordAuthLocal()
+        XCTAssertEqual(settings.authMode, .apiKey)
+        XCTAssertFalse(settings.automaticImageDescriptions)
+    }
+
     func testQuotaCannotAdvanceAfterAnyServerEventOrAmbiguousFailure() {
         let rejected = AIClientError.httpError(402, "quota")
         let rejectedBeforeStream = ChatQuotaAttempt()

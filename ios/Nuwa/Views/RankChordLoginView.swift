@@ -14,8 +14,13 @@ struct RankChordAvatarImage: View {
     let size: CGFloat
     var useDeepSeekDefault: Bool = false
 
-    private var defaultAssetName: String {
-        useDeepSeekDefault ? "DeepSeekLogo" : "NuwaLogo"
+    @ViewBuilder
+    private var fallback: some View {
+        if useDeepSeekDefault {
+            NuwaProviderMark(mode: .deepseekAccount, size: size)
+        } else {
+            Image("NuwaLogo").resizable().scaledToFill()
+        }
     }
 
     var body: some View {
@@ -28,11 +33,11 @@ struct RankChordAvatarImage: View {
                     case .success(let image):
                         image.resizable().scaledToFill()
                     default:
-                        Image(defaultAssetName).resizable().scaledToFill()
+                        fallback
                     }
                 }
             } else {
-                Image(defaultAssetName).resizable().scaledToFill()
+                fallback
             }
         }
         .frame(width: size, height: size)

@@ -501,12 +501,16 @@ final class CharacterStudioStore: ObservableObject {
         }
     }
 
-    func deleteCharacterMemory(characterId: String, memoryId: String) {
-        submit({ try $0.deleteCharacterMemory(characterId: characterId, memoryId: memoryId) }) { [self] in
+    func deleteCharacterMemory(
+        characterId: String, memoryId: String, onFailure: (@MainActor @Sendable () -> Void)? = nil,
+        onCommit: (() -> Void)? = nil
+    ) {
+        submit({ try $0.deleteCharacterMemory(characterId: characterId, memoryId: memoryId) }, onFailure: onFailure) { [self] in
             if let cIdx = characters.firstIndex(where: { $0.id == characterId }) {
                 characters[cIdx].memories.removeAll { $0.id == memoryId }
             }
             studioRevision &+= 1
+            onCommit?()
         }
     }
 
@@ -659,13 +663,14 @@ final class CharacterStudioStore: ObservableObject {
         }
     }
 
-    func deleteCreationGroup(_ groupId: String) {
+    func deleteCreationGroup(_ groupId: String, onCommit: (() -> Void)? = nil) {
         submit({ try $0.deleteCreationGroup(groupId: groupId) }) { [self] in
             creationGroups.removeAll { $0.id == groupId }
             worldbookByGroupId.removeValue(forKey: groupId)
             bindingsBySessionId = bindingsBySessionId.filter { $0.value.groupId != groupId }
             if pendingNewSessionBinding?.groupId == groupId { pendingNewSessionBinding = nil }
             studioRevision &+= 1
+            onCommit?()
         }
     }
 

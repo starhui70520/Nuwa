@@ -290,31 +290,43 @@ struct OnboardingScreenView: View {
             List {
                 if menu == .saved {
                     ForEach(settings.savedChannels, id: \.rawValue) { mode in
-                        Button(settings.savedChannelLabel(mode)) {
+                        Button {
                             methodMenu = nil
                             _ = settings.selectSavedChannel(mode)
+                        } label: {
+                            HStack {
+                                NuwaProviderMark(mode: mode, size: 32,
+                                                 officialAPI: AIClient.isDeepSeekHost(settings.apiBaseUrl))
+                                Text(settings.savedChannelLabel(mode))
+                            }
                         }
                         .accessibilityIdentifier("nuwa.onboarding.saved.\(mode.rawValue)")
                     }
                 } else {
                     Button { methodMenu = nil; choose(.rankchordAccount) } label: {
                         HStack {
-                            Image("RankChordMark").resizable().frame(width: 24, height: 24)
+                            NuwaProviderMark(mode: .rankaiFree, size: 32)
                             Text("RankChord")
                             RankChordRecommendation(english: en)
                         }
                     }
                     Button { pendingDeepSeek = true; methodMenu = nil } label: {
                         HStack {
-                            Image("DeepSeekLogo").resizable().scaledToFit().frame(width: 24, height: 24)
+                            NuwaProviderMark(mode: .deepseekAccount, size: 32)
                             Text(en ? "DeepSeek account" : "DeepSeek 账号")
                         }
                     }
                     Button { methodMenu = nil; choose(.deepseekKey) } label: {
-                        Label("DeepSeek API Key", systemImage: "key")
+                        HStack {
+                            NuwaProviderMark(mode: .apiKey, size: 32, officialAPI: true)
+                            Text("DeepSeek API Key")
+                        }
                     }
                     Button { methodMenu = nil; choose(.thirdParty) } label: {
-                        Label(en ? "Custom API" : "自定义 API", systemImage: "link")
+                        HStack {
+                            NuwaProviderMark(mode: .apiKey, size: 32)
+                            Text(en ? "Custom API" : "自定义 API")
+                        }
                     }
                     .accessibilityIdentifier("nuwa.onboarding.customApi")
                 }

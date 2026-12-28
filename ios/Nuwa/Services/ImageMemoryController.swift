@@ -128,18 +128,32 @@ extension ChatStore {
         return binding.characterId
     }
 
+    /// The first send can race a newly cloned chat's first disk write. Missing owner
+    /// records must fail closed, never turn a protected original into a legacy attachment.
+    func persistedImageNotes(session: UUID, owner: String, character: String?, claim: ChatMessage? = nil) async throws -> [ImageMemoryNote] {
+        let url = Self.storageURL
+        let pending = pendingBranchImages[session] ?? []
+        return try await onPersistenceQueue { db in
+            if !pending.isEmpty {
+                let saved = try db.imageNotes(session: session, owner: "", character: nil, legacyURL: url)
+                guard pending.allSatisfy({ expected in saved.contains(where: {
+                    $0.key == expected.key && $0.owner == expected.owner
+                }) }) else { throw ImageMemoryError.changed }
+            }
+            if let claim { try db.claimImages(claim, session: session, owner: owner, legacyURL: url) }
+            return try db.imageNotes(session: session, owner: owner, character: character, legacyURL: url)
+        }
+    }
+
     func imageCatalog(session: UUID, history: [ChatMessage], question: ChatMessage? = nil, settings: SettingsStore,
                       includeShared: Bool, checkAvailability: Bool = true) async throws -> ImageMemory.Catalog {
         let owner = settings.imageMemoryOwner
         let generation = settings.providerGeneration
         let character = imageCharacter(session)
-        let url = Self.storageURL
         let hasCurrent = question?.files.contains(where: \.isImage) == true
-        if hasCurrent { flushPendingSave() }
-        let notes = try await onPersistenceQueue { db in
-            if let question, hasCurrent { try db.claimImages(question, session: session, owner: owner, legacyURL: url) }
-            return try db.imageNotes(session: session, owner: includeShared ? owner : "", character: character, legacyURL: url)
-        }
+        if hasCurrent || pendingBranchImages[session] != nil { flushPendingSave() }
+        let notes = try await persistedImageNotes(session: session, owner: includeShared || hasCurrent ? owner : "",
+                                                  character: character, claim: hasCurrent ? question : nil)
         try Task.checkCancellation()
         var shared = [ImageMemoryKey: FileAttachment]()
         if includeShared {

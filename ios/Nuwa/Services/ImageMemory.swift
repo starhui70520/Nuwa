@@ -32,6 +32,25 @@ struct ImageMemoryNote: Codable, Equatable {
     var visibility: ImageVisibility = .session
     var revision = UUID()
 
+    /// A cloned chat receives a new occurrence and keeps the same owner. Never duplicate
+    /// a cross-chat grant: removing the original must also remove its only grant.
+    static func inherited(from source: ChatSession, by branch: ChatSession,
+                          notes: [ImageMemoryNote]) -> [ImageMemoryNote] {
+        guard source.messages.count == branch.messages.count, source.id != branch.id else { return [] }
+        let pairs = zip(source.messages, branch.messages).map { old, new in (old.id, new) }
+        let messages = Dictionary(pairs, uniquingKeysWith: { first, _ in first })
+        return notes.compactMap { note in
+            guard note.key.session == source.id, let message = messages[note.key.message], message.role == .user,
+                  message.files.contains(where: note.matches) else { return nil }
+            let key = ImageMemoryKey(session: branch.id, message: message.id, attachment: note.key.attachment)
+            var copy = ImageMemoryNote(key: key, owner: note.owner, localName: note.localName)
+            copy.alias = note.alias
+            copy.description = note.description
+            copy.visibility = note.visibility == .off ? .off : .session
+            return copy
+        }
+    }
+
     func matches(_ file: FileAttachment) -> Bool {
         file.isImage && file.id == key.attachment && file.localFileName == localName
     }
@@ -155,7 +174,7 @@ enum ImageMemory {
                 let label = note?.alias ?? ""
                 result.rows.append(ImageMemoryRow(id: key, owner: owner, revision: note?.revision, file: file,
                     round: complete ? round : 0, ordinal: ordinal, slot: slot, count: images.count,
-                    alias: label.isEmpty && names.indices.contains(slot) ? names[slot] : label,
+                    alias: note?.visibility == .off ? "" : (label.isEmpty && names.indices.contains(slot) ? names[slot] : label),
                     caption: String(question.content.prefix(1200)), description: note?.description ?? "",
                     visibility: note?.visibility ?? .session, external: false, available: isReadable(file), character: character))
             }

@@ -714,7 +714,7 @@ final class SettingsStore: ObservableObject {
         let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty, vault.save(value, Keys.dshTokenAccount) else { return false }
         defaults.removeObject(forKey: Keys.deepSeekSignedOut)
-        invalidateProvider()
+        invalidateProvider(resetPermissions: authMode == .deepseekAccount)
         dshToken = value
         dshAccountLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "DeepSeek API 账号"
         dshAccountEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -728,7 +728,7 @@ final class SettingsStore: ObservableObject {
         clearBrowserSession()
         defaults.set(true, forKey: Keys.deepSeekSignedOut)
         _ = vault.save("", Keys.dshTokenAccount)
-        invalidateProvider()
+        invalidateProvider(resetPermissions: authMode == .deepseekAccount)
         dshToken = ""
         dshAccountLabel = ""
         dshAccountEmail = ""
@@ -737,13 +737,16 @@ final class SettingsStore: ObservableObject {
         defaults.removeObject(forKey: Keys.cachedBalance)
     }
 
-    /// 递增 `providerGeneration`、撤销跨通道外部压缩/自动记忆隐私开关并取消所有在途余额查询任务。
-    private func invalidateProvider() {
+    /// Rotate request generation even for a backup credential. Revoke permissions only
+    /// if the primary provider changes. Priority changes also pass through authMode.
+    private func invalidateProvider(resetPermissions: Bool = true) {
         providerGeneration = UUID()
-        setAutomaticImageDescriptions(false)
-        allowExternalCompaction = false
-        allowCompactionImageText = false
-        allowAutomaticCharacterMemory = false
+        if resetPermissions {
+            setAutomaticImageDescriptions(false)
+            allowExternalCompaction = false
+            allowCompactionImageText = false
+            allowAutomaticCharacterMemory = false
+        }
         balanceRequest = UUID()
         postReplyBalanceTask?.cancel()
         postReplyBalanceTask = nil
@@ -862,13 +865,13 @@ final class SettingsStore: ObservableObject {
         return selectSavedChannel(.rankaiFree)
     }
 
-    /// 退出并抹除本地所有通道（RankChord、DeepSeek 账号及自定义 API Key）的登录凭据，回到 `.unselected` 状态。
+    /// 移除已保存的 API 凭据，自动模式下继续使用其他已配置的渠道。
     func removeAPIKey() {
         defaults.set(true, forKey: Keys.providerSignedOut)
         _ = vault.save("", Keys.apiKeyAccount)
         _ = vault.save("", Keys.profile)
         providerProfile.key = ""
-        invalidateProvider()
+        invalidateProvider(resetPermissions: authMode == .apiKey)
         preferAvailableQuota()
     }
 
@@ -895,7 +898,7 @@ final class SettingsStore: ObservableObject {
         defaults.set(true, forKey: Keys.providerRecordStored)
         defaults.removeObject(forKey: Keys.providerSignedOut)
         _ = vault.save("", Keys.apiKeyAccount)
-        invalidateProvider()
+        invalidateProvider(resetPermissions: authMode == .apiKey)
         providerProfile = profile
         if autoUseOtherQuotas { preferAvailableQuota() } else { authMode = .apiKey }
         dismissLegacyRankAIFreeNotice()

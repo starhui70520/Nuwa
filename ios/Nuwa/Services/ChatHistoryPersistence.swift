@@ -287,6 +287,7 @@ final class ChatHistoryPersistence {
         _ sessions: [ChatSession],
         revisions: [UUID: UInt64],
         forcedDirtyIDs: Set<UUID> = [],
+        inheritedImages: [UUID: [ImageMemoryNote]] = [:],
         legacyURL: URL,
         archivePayload: ((UUID) throws -> Data?)? = nil
     ) throws {
@@ -305,6 +306,21 @@ final class ChatHistoryPersistence {
             let db = try Database(url: Self.databaseURL(for: legacyURL))
             try db.transaction {
                 try write(changed, removing: removed, to: db, updateCatalog: true, archivePayload: archivePayload)
+                // The branch and its owner records become visible together. A subsequent
+                // checkpoint must never restore an old grant, alias, or deleted photograph.
+                if !inheritedImages.isEmpty {
+                    for branch in changed where savedMetadata[branch.id] == nil {
+                        guard let notes = inheritedImages[branch.id] else { continue }
+                        let byMessage = Dictionary(branch.messages.map { ($0.id, $0) },
+                                                   uniquingKeysWith: { first, _ in first })
+                        for note in notes where note.key.session == branch.id {
+                            guard let source = byMessage[note.key.message], source.role == .user,
+                                  source.files.contains(where: note.matches) else { continue }
+                            guard !note.owner.isEmpty, !note.visibility.shared else { throw ImageMemoryError.changed }
+                            try Self.writeImageNote(note, in: db)
+                        }
+                    }
+                }
             }
         }
         savedMetadata = next

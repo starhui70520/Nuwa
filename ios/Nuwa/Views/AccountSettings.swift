@@ -48,7 +48,9 @@ struct NuwaAccountHeader: View {
         let identity = NuwaAccountIdentity(settings)
         Button(action: open) {
             HStack(spacing: 14) {
-                if identity.avatar == .apiKey || identity.avatar == .unselected {
+                if identity.avatar == .apiKey, !settings.apiKey.isEmpty, AIClient.isDeepSeekHost(settings.apiBaseUrl) {
+                    NuwaProviderMark(mode: .apiKey, size: 50, officialAPI: true)
+                } else if identity.avatar == .apiKey || identity.avatar == .unselected {
                     NuwaWelcomeProfile(size: 51)
                 } else {
                     RankChordAvatarImage(urlString: identity.avatarURL, size: 50,
@@ -116,8 +118,7 @@ struct NuwaBalanceCarousel: View {
         let label = free ? L10n.t("apiBalanceFree", locale: settings.locale) : balance?.formatted
         return Button { open(mode) } label: {
             HStack(spacing: 12) {
-                Image(systemName: "creditcard").foregroundStyle(Color.nuwaBrandText)
-                    .frame(width: 39, height: 39).background(Color.nuwaBrand.opacity(0.10), in: Circle())
+                NuwaProviderMark(mode: mode, size: 39, officialAPI: AIClient.isDeepSeekHost(settings.apiBaseUrl))
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 7) {
                         Text(mode.quotaName(english: en)).lineLimit(1)
@@ -207,12 +208,9 @@ struct NuwaQuotaSettings: View {
                 Group {
                     if mode == .rankaiFree && saved {
                         RankChordAvatarImage(urlString: identity.avatarURL, size: 42)
-                    } else if mode == .rankaiFree {
-                        Image("RankChordMark").resizable().scaledToFit().padding(5)
-                    } else if mode == .deepseekAccount {
-                        Image("DeepSeekLogo").resizable().scaledToFit()
                     } else {
-                        Image(systemName: "link").font(.title3).foregroundStyle(Color.nuwaBrandText)
+                        NuwaProviderMark(mode: mode, size: 42,
+                                         officialAPI: saved && AIClient.isDeepSeekHost(settings.apiBaseUrl))
                     }
                 }
                 .frame(width: 42, height: 42)
