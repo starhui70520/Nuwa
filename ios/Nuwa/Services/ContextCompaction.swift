@@ -150,6 +150,9 @@ enum ContextCompaction {
         pattern: #"明白|收到|好的|严格遵守|严格按照|遵循|按照.{0,8}格式|记住|规则|要求|设定|环境描写|已了解"#,
         options: []
     )
+    private static let ruleReplacementSignal = try? NSRegularExpression(
+        pattern: #"替换|取代|覆盖|改用|更新规则|作废|replace|supersede"#, options: [.caseInsensitive]
+    )
 
     private static let hashPrefixRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"^([0-9a-fA-F]{24,64})(?:_|\.)"#,
@@ -588,13 +591,18 @@ enum ContextCompaction {
                     if f.excludeFromMemory == true || excludedFileIds.contains(f.id) { continue }
                     let requested = !f.isImage && document.hit?.matches(f, roundIndex: rIdx) == true
                     var filePriority = matchesRegex(ruleAttachmentSignalRegex, in: f.name) ? 3 : roundPriority
-                    if let cls = lookupDocType(resolved.span.docTypes, file: f) {
+                    let docType = lookupDocType(resolved.span.docTypes, file: f)
+                    if let cls = docType {
                         // one_off is a summary model's classification, not a user's opt-out.
                         if cls == "one_off" && !requested { continue }
                         if cls == "rule_or_persona" || cls.hasPrefix("rule_replace:") { filePriority = 3 }
                     }
                     if !f.isImage {
-                        if document.blocks(f, roundIndex: rIdx) { continue }
+                        if document.focusOnSource && !requested {
+                            // Carry order differs from upload order. A focused request still
+                            // needs active rules, including those without a text anchor.
+                            guard filePriority >= 3, docType != "reference" else { continue }
+                        } else if document.blocks(f, roundIndex: rIdx) { continue }
                         if !requested && !isEligibleCarriedDoc(f, priority: filePriority) { continue }
                     }
                     guard let key = attachmentDedupKey(f),
@@ -712,11 +720,39 @@ enum ContextCompaction {
     ) -> [ProjectedContextItem] {
         var rounds = AIClient.contextRounds(history)
         let decline = documentRequest?.declinesDocuments == true
-        if decline {
-            for i in rounds.indices { rounds[i].question.files.removeAll { !$0.isImage } }
+        let declineImages = documentRequest.map { ImageRecallRanker.declinesHistoryImages($0.query) } == true
+        if decline || declineImages {
+            for i in rounds.indices { rounds[i].question.files.removeAll { $0.isImage ? declineImages : decline } }
         }
         let rawActive = resolveActiveCompactions(rounds: rounds, compactions: compactions)
         var document = documentRequest?.select(history: history, rounds: rounds, compacted: !rawActive.isEmpty) ?? .init()
+        let currentOnly = documentRequest?.currentOnlyNames ?? []
+        document.blockedNames.formUnion(currentOnly)
+
+        // In raw turns the order refers to the original upload list, even when only
+        // one of those files is sent. Keep the original messages and image positions.
+        func focusUncoveredDocuments(ruleCopies: Set<String> = []) {
+            guard document.focusOnSource, let hit = document.hit else { return }
+            let covered = Set(rawActive.flatMap { $0.startRoundIndex...$0.endRoundIndex })
+            let ruleTurns = Set(history.lazy.filter {
+                $0.role == .user && !$0.files.isEmpty && matchesRegex(ruleAttachmentSignalRegex, in: $0.content)
+            }.map(\.id))
+            for i in rounds.indices where !covered.contains(i) && !rounds[i].question.files.isEmpty {
+                var question = rounds[i].question
+                if !ruleTurns.contains(question.id) {
+                    question.files.removeAll { file in
+                        !file.isImage && !hit.matches(file, roundIndex: i) && !ruleCopies.contains(file.id)
+                            && !matchesRegex(ruleAttachmentSignalRegex, in: file.name)
+                    }
+                }
+                if i == hit.contextIndex {
+                    question.content = hit.label + "\n" + question.content
+                } else if question.files.isEmpty && question.content.isEmpty {
+                    question.content = "（其他历史文档已省略）"
+                }
+                rounds[i].question = question
+            }
+        }
         if rawActive.isEmpty {
             if let hit = document.hit {
                 if documentRequest?.canAttempt(hit.file) == true {
@@ -726,6 +762,7 @@ enum ContextCompaction {
                 }
             }
             if document.missing { onDocumentOmitted?() }
+            focusUncoveredDocuments()
             if !document.blockedNames.isEmpty {
                 for i in rounds.indices {
                     rounds[i].question.files.removeAll { document.blocks($0, roundIndex: i) }
@@ -755,6 +792,7 @@ enum ContextCompaction {
                     onDocumentSelected?(hit.file)
                 }
             }
+            focusUncoveredDocuments(ruleCopies: ruleResolution.tailRuleIds)
             carriedBySpanIdx = selectCarriedAttachmentsBySpan(
                 rounds: rounds,
                 active: active,
@@ -773,7 +811,8 @@ enum ContextCompaction {
                 carriedBySpanIdx: initialCarried,
                 readRuleText: nil
             )
-            if ruleResolution.supersededIds.isEmpty && ruleResolution.supersededDedupKeys.isEmpty {
+            focusUncoveredDocuments(ruleCopies: ruleResolution.tailRuleIds)
+            if !document.focusOnSource && ruleResolution.supersededIds.isEmpty && ruleResolution.supersededDedupKeys.isEmpty {
                 carriedBySpanIdx = initialCarried
             } else {
                 carriedBySpanIdx = selectCarriedAttachmentsBySpan(
@@ -785,7 +824,7 @@ enum ContextCompaction {
                 )
             }
         }
-        let anchored = ruleResolution.anchored
+        let anchored = ruleResolution.anchored.filter { !currentOnly.contains(DocumentRecall.normalized($0.name)) }
         let excludedCarriedIds = Set(anchored.map(\.fileId)).union(ruleResolution.supersededIds)
         var byStart = [Int: (ResolvedCompaction, Int)](minimumCapacity: active.count)
         for (sIdx, item) in active.enumerated() {
@@ -852,6 +891,7 @@ enum ContextCompaction {
     static func buildAnchoredRuleSpan(
         history: [ChatMessage],
         compactions: [CompactionSpan]?,
+        excludingNames: Set<String> = [],
         readRuleText: @escaping (FileAttachment) -> String?,
         isTailFileDelivered: @escaping (FileAttachment) -> Bool
     ) -> CompactionSpan? {
@@ -866,8 +906,9 @@ enum ContextCompaction {
             readRuleText: readRuleText,
             isTailFileDeliverable: isTailFileDelivered
         )
-        guard !resolution.anchored.isEmpty else { return nil }
-        return makeAnchoredRuleSpan(resolution.anchored, first: first)
+        let anchored = resolution.anchored.filter { !excludingNames.contains(DocumentRecall.normalized($0.name)) }
+        guard !anchored.isEmpty else { return nil }
+        return makeAnchoredRuleSpan(anchored, first: first)
     }
 
     /// 将单个压缩跨度包装为注入模型上下文的合成用户 `<context_memory>` 消息与助手确认回复对。
@@ -954,6 +995,7 @@ enum ContextCompaction {
         let anchored: [AnchoredRuleDoc]
         let supersededIds: Set<String>
         let supersededDedupKeys: Set<String>
+        var tailRuleIds: Set<String> = []
     }
 
     private struct SeenRuleDoc {
@@ -963,7 +1005,7 @@ enum ContextCompaction {
         let keys: Set<String>
     }
 
-    static func isEligibleRuleOriginal(_ file: FileAttachment, text: String) -> Bool {
+    static func isEligibleRuleOriginal(_ file: FileAttachment, text: String, allowShortReplacement: Bool = false) -> Bool {
         if file.isImage || file.excludeFromMemory == true { return false }
         let ext = (file.name as NSString).pathExtension.lowercased()
         if docClassifyExcludedExts.contains(ext) { return false }
@@ -973,7 +1015,7 @@ enum ContextCompaction {
             return false
         }
         let nonWs = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
-        return (50...15_000).contains(nonWs)
+        return ((allowShortReplacement ? 1 : 50)...15_000).contains(nonWs)
     }
 
     private static func resolveRuleDocuments(
@@ -993,7 +1035,7 @@ enum ContextCompaction {
             covered.formUnion(item.startRoundIndex...end)
         }
         var explicitByKey: [String: [FileAttachment]] = [:]
-        var explicitEligibleTexts = Set<String>()
+        var explicitByText = [String: [String]]()
         for index in rounds.indices where !covered.contains(index) {
             for file in rounds[index].question.files where !file.isImage && file.excludeFromMemory != true {
                 guard isTailFileDeliverable(file) else { continue }
@@ -1003,8 +1045,8 @@ enum ContextCompaction {
                 }
                 if let readRuleText,
                    let text = readRuleText(file)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   isEligibleRuleOriginal(file, text: text) {
-                    explicitEligibleTexts.insert(text)
+                   isEligibleRuleOriginal(file, text: text, allowShortReplacement: true) {
+                    explicitByText[text, default: []].append(file.id)
                 }
             }
         }
@@ -1015,6 +1057,8 @@ enum ContextCompaction {
         var seenDocs: [SeenRuleDoc] = []
         var supersededIds = Set<String>()
         var supersededDedupKeys = Set<String>()
+        // A reattached copy can be the only reason an active rule is not anchored.
+        var tailCopiesByRule = [String: [String]]()
 
         func removeReplaced(_ target: String, replacingFileId: String, replacingDedupKey: String?) {
             let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1053,6 +1097,7 @@ enum ContextCompaction {
             for doc in previous {
                 if !aliasKeys.isDisjoint(with: doc.keys) {
                     supersededIds.insert(doc.fileId)
+                    tailCopiesByRule.removeValue(forKey: doc.fileId)
                     if let dKey = doc.dedupKey, dKey != replacingDedupKey {
                         supersededDedupKeys.insert(dKey)
                     }
@@ -1093,11 +1138,12 @@ enum ContextCompaction {
 
                     let explicitMatches = matchingExplicitFiles(for: file, dedup: dedup)
                     if !explicitMatches.isEmpty {
+                        tailCopiesByRule[file.id] = explicitMatches.map(\.id)
                         let tailDeliverable: Bool
                         if let readRuleText {
                             tailDeliverable = explicitMatches.contains { candidate in
                                 let text = (readRuleText(candidate) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                                return isEligibleRuleOriginal(candidate, text: text)
+                                return isEligibleRuleOriginal(candidate, text: text, allowShortReplacement: replaceTarget != nil)
                             }
                         } else {
                             tailDeliverable = true
@@ -1110,11 +1156,14 @@ enum ContextCompaction {
 
                     if let readRuleText {
                         let text = (readRuleText(file) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard isEligibleRuleOriginal(file, text: text) else { continue }
+                        // A readable, complete replacement can be a single sentence. The
+                        // normal minimum for inferring a standalone rule still applies.
+                        guard isEligibleRuleOriginal(file, text: text, allowShortReplacement: replaceTarget != nil) else { continue }
                         if let replaceTarget {
                             removeReplaced(replaceTarget, replacingFileId: file.id, replacingDedupKey: dedup)
                         }
-                        if explicitEligibleTexts.contains(text) {
+                        if let copies = explicitByText[text] {
+                            tailCopiesByRule[file.id] = copies
                             supersededIds.insert(file.id)
                             continue
                         }
@@ -1135,7 +1184,8 @@ enum ContextCompaction {
         return RuleDocumentResolution(
             anchored: order.compactMap { anchored[$0] },
             supersededIds: supersededIds,
-            supersededDedupKeys: supersededDedupKeys
+            supersededDedupKeys: supersededDedupKeys,
+            tailRuleIds: Set(tailCopiesByRule.values.joined())
         )
     }
 
@@ -1810,7 +1860,9 @@ enum ContextCompaction {
                    let extracted = resolver(file)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !extracted.isEmpty {
                     let ext = (file.name as NSString).pathExtension.lowercased()
-                    if !file.isImage && isEligibleRuleOriginal(file, text: extracted) && seenClassifiable.insert(file.id).inserted {
+                    let replacement = matchesRegex(ruleReplacementSignal, in: rawUser)
+                    if !file.isImage && isEligibleRuleOriginal(file, text: extracted, allowShortReplacement: replacement)
+                        && seenClassifiable.insert(file.id).inserted {
                         classifiable.append((file.id, file.name))
                     } else if !file.isImage && docClassifyExcludedExts.contains(ext) {
                         // 表格和日志不要求模型输出 doc_types。
