@@ -545,6 +545,20 @@ jobs:
           fi
           xcodegen generate
 
+      - name: Check portrait and landscape layouts on a fresh simulator
+        if: inputs.run_mode == 'ios-regression' && github.ref == 'refs/heads/qa/v0.6.0-ios-layout'
+        shell: bash
+        run: bash scripts/ci/ios-layout-probe.sh
+
+      - name: Keep only the synthetic test screenshots
+        if: always() && inputs.run_mode == 'ios-regression' && github.ref == 'refs/heads/qa/v0.6.0-ios-layout'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuwa-ios-visuals
+          path: ${{ runner.temp }}/nuwa-ios-visuals/nuwa060-*
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Run XCTest on a fresh simulator
         shell: bash
         env:
