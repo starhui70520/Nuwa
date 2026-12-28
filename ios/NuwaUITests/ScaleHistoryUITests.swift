@@ -128,8 +128,15 @@ final class ScaleHistoryUITests: XCTestCase {
                   "open_ui_ms=\(Int((opened - found) * 1000)) title_hits=300000 " +
                   "title_search_ms=\(Int((titleFound - titleTyped) * 1000)) \(runner) \(appPhases) " +
                   "profile=\(profile) full_chats=\(fullChats)\(searchMetrics)")
+            // Match the recovery suite's device teardown budget. This is outside
+            // all measured intervals. Never relaunch while the old process is alive.
+            let terminating = ProcessInfo.processInfo.systemUptime
             app.terminate()
-            XCTAssertTrue(app.wait(for: .notRunning, timeout: 5), "Previous app process did not terminate before relaunch")
+            guard app.wait(for: .notRunning, timeout: 20) else {
+                return XCTFail("Previous app process did not terminate before relaunch")
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - terminating
+            print("[NUWA_PROCESS_EXIT] elapsed_ms=\(Int(elapsed * 1000))")
         }
     }
 
