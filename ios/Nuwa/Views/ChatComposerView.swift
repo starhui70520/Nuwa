@@ -222,6 +222,8 @@ struct ChatComposerView: View {
                 .padding(.bottom, 5.5)
             }
             .background {
+                // The card is decorative. On iOS 26 a contentShape on the whole stack
+                // becomes the attachment button's accessibility frame when the action changes.
                 // Keep the text editor's hit area and selection geometry stationary.
                 Color.clear
                     .nuwaGlassCard(cornerRadius: 24, tint: colorScheme == .dark ? .white.opacity(0.08) : nil)
@@ -234,7 +236,6 @@ struct ChatComposerView: View {
                     )
                     .allowsHitTesting(false)
             }
-            .contentShape(RoundedRectangle(cornerRadius: 24))
 
             if isInlineCameraOpen {
                 InlineCameraTrayView(

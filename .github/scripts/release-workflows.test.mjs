@@ -196,6 +196,15 @@ test('group membership is read back after a conflict or uncertain write, without
   await assert.rejects(attachBuildToGroups(client, 'build', groups), /HTTP 409/)
 })
 
+test('Beta Review distinguishes a submission receipt from an explicit review decision', async () => {
+  for (const state of ['APPROVED', 'WAITING_FOR_REVIEW', 'IN_REVIEW', undefined]) {
+    const { client, calls } = simulated([[404], one({ betaReviewState: state })])
+    assert.equal(await submitBetaAppReview(client, 'build'), state ?? 'SUBMITTED')
+    assert.deepEqual(calls.map(([method]) => method), ['GET', 'POST'])
+  }
+  await assert.rejects(submitBetaAppReview(simulated([[404], one({ betaReviewState: 'REJECTED' })]).client, 'build'), /did not accept/)
+})
+
 test('Beta Review conflicts require an accepted state and unrelated failures stay failures', async () => {
   for (const state of ['APPROVED', 'WAITING_FOR_REVIEW', 'IN_REVIEW']) {
     const { client } = simulated([[404], conflict(), one({ betaReviewState: state })])
