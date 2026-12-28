@@ -192,7 +192,8 @@ extension AIClient.StreamParams {
         let context = AttachmentRequestContext(apiProtocol: apiProtocol, useAccount: useAccount,
             baseURL: baseUrl, secret: secret, model: model)
         let inline = context.isOpenAI && (openAIForceInlineFallback || AIClient.openAIFileCapability(for: baseUrl) == .unsupported)
-        return DocumentRecall(query: originalDocumentQuery ?? question.content, context: context, inlineOnly: inline)
+        return DocumentRecall(query: originalDocumentQuery ?? question.content, context: context,
+                              inlineOnly: inline, currentFiles: question.files)
     }
 
     func projectedItems(onDocumentOmitted: (() -> Void)? = nil,

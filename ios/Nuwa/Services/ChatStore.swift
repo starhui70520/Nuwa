@@ -1709,12 +1709,13 @@ final class ChatStore: ObservableObject {
         let latestCap = isOpenAIMode ? AIClient.openAIFileCapability(for: baseUrl) : .deepseekFlat
         let activeCompactions = sessions.first(where: { $0.id == sessionId })?.compactions
         let namedOnly = isOpenAIMode && latestCap == .unknown
-        if latestCap != .unsupported && (!namedOnly || activeCompactions?.isEmpty == false) {
+        if latestCap != .unsupported && (!namedOnly || liveHistory.contains(where: { !$0.files.isEmpty })) {
             var requestedDocument: FileAttachment?
             let originalProjection = ContextCompaction.projectContextItems(
                 history: liveHistory,
                 compactions: activeCompactions,
-                documentRequest: DocumentRecall(query: liveQuestion.content, context: context, preparingUpload: true),
+                documentRequest: DocumentRecall(query: liveQuestion.content, context: context,
+                                                preparingUpload: true, currentFiles: liveQuestion.files),
                 onDocumentSelected: { requestedDocument = $0 },
                 readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
             )
@@ -1794,7 +1795,8 @@ final class ChatStore: ObservableObject {
         let standard = ContextCompaction.projectContextItems(
             history: prepared.history,
             compactions: sessions[idx].compactions,
-            documentRequest: DocumentRecall(query: originalDocumentQuery ?? prepared.question.content, context: context),
+            documentRequest: DocumentRecall(query: originalDocumentQuery ?? prepared.question.content,
+                                            context: context, currentFiles: prepared.question.files),
             readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
         )
         let projected = imageMemory?.project(standard, history: prepared.history, current: prepared.question.files,
@@ -2186,7 +2188,8 @@ final class ChatStore: ObservableObject {
                         if !hasUrlInQuestion {
                             let historySnapshot = prepared.history
                             let questionText = requestQuestion.content
-                            let documentRequest = DocumentRecall(query: prepared.question.content, context: attachmentContext)
+                            let documentRequest = DocumentRecall(query: prepared.question.content,
+                                context: attachmentContext, currentFiles: prepared.question.files)
                             let currentFiles = requestQuestion.files
                             let compactionsUpdatedAt = latestSessionForStats?.compactionsUpdatedAt
                             let isCurrently1M = sessionsRequiring1M.contains(sessionId)

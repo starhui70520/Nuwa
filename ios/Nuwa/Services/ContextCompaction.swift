@@ -586,12 +586,13 @@ enum ContextCompaction {
                 }
                 for (fIdx, f) in files.enumerated() {
                     if f.excludeFromMemory == true || excludedFileIds.contains(f.id) { continue }
+                    let requested = !f.isImage && document.hit?.matches(f, roundIndex: rIdx) == true
                     var filePriority = matchesRegex(ruleAttachmentSignalRegex, in: f.name) ? 3 : roundPriority
                     if let cls = lookupDocType(resolved.span.docTypes, file: f) {
-                        if cls == "one_off" { continue }
+                        // one_off is a summary model's classification, not a user's opt-out.
+                        if cls == "one_off" && !requested { continue }
                         if cls == "rule_or_persona" || cls.hasPrefix("rule_replace:") { filePriority = 3 }
                     }
-                    let requested = !f.isImage && document.hit?.matches(f, roundIndex: rIdx) == true
                     if !f.isImage {
                         if document.blocks(f, roundIndex: rIdx) { continue }
                         if !requested && !isEligibleCarriedDoc(f, priority: filePriority) { continue }
@@ -715,11 +716,24 @@ enum ContextCompaction {
             for i in rounds.indices { rounds[i].question.files.removeAll { !$0.isImage } }
         }
         let rawActive = resolveActiveCompactions(rounds: rounds, compactions: compactions)
+        var document = documentRequest?.select(history: history, rounds: rounds, compacted: !rawActive.isEmpty) ?? .init()
         if rawActive.isEmpty {
+            if let hit = document.hit {
+                if documentRequest?.canAttempt(hit.file) == true {
+                    onDocumentSelected?(hit.file)
+                } else {
+                    document = .init(blockedNames: [DocumentRecall.normalized(hit.file.name)], missing: true)
+                }
+            }
+            if document.missing { onDocumentOmitted?() }
+            if !document.blockedNames.isEmpty {
+                for i in rounds.indices {
+                    rounds[i].question.files.removeAll { document.blocks($0, roundIndex: i) }
+                }
+            }
             return rounds.map { .round(question: $0.question, reply: $0.reply) }
         }
         let active = deduplicateOralRuleSections(rawActive)
-        var document = documentRequest?.select(history: history, rounds: rounds) ?? .init()
         let ruleResolution: RuleDocumentResolution
         let carriedBySpanIdx: [Int: [FileAttachment]]
         if readRuleText != nil {
@@ -735,9 +749,10 @@ enum ContextCompaction {
                 let replaced = ruleResolution.supersededIds.contains(hit.file.id)
                     || attachmentDedupKey(hit.file).map(ruleResolution.supersededDedupKeys.contains) == true
                 let anchored = ruleResolution.anchored.contains { $0.fileId == hit.file.id }
-                let once = lookupDocType(source?.span.docTypes, file: hit.file) == "one_off"
-                if replaced || once || (!anchored && !request.canAttempt(hit.file)) {
+                if replaced || (!anchored && !request.canAttempt(hit.file)) {
                     document = .init(blockedNames: [DocumentRecall.normalized(hit.file.name)], missing: true)
+                } else if source == nil {
+                    onDocumentSelected?(hit.file)
                 }
             }
             carriedBySpanIdx = selectCarriedAttachmentsBySpan(

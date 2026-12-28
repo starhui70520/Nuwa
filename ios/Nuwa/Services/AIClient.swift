@@ -1273,7 +1273,8 @@ enum AIClient {
                                               readRuleText: cachedAnthropicRuleText)
 
         let currentEffectiveQuestion = TurnContext.current(
-            params, hasRounds: !projected.isEmpty, includeReminder: !isDeepSeekTarget
+            params, hasRounds: !projected.isEmpty, includeReminder: !isDeepSeekTarget,
+            documentUnavailable: omittedByProjection > 0
         )
         _ = try buildCurrentAnthropicTurn(
             currentEffectiveQuestion,
@@ -1946,7 +1947,8 @@ enum AIClient {
         var fullyDeliveredFileIds = Set<String>()
 
         let currentTurn = try buildOpenAIUserTurn(
-            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true),
+            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true,
+                                documentUnavailable: omittedHistory > 0),
             isHistory: false,
             currentScope: currentScope,
             allowFileBlocks: allowFileBlocks,
@@ -2631,7 +2633,8 @@ enum AIClient {
         var remainingBytes = maxGeminiInlineFileBytes
 
         let currentGeminiTurn = try buildGeminiUserTurnDetails(
-            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true),
+            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true,
+                                documentUnavailable: omittedHistory > 0),
             isHistory: false,
             remainingImages: &remainingImages,
             remainingBytes: &remainingBytes
