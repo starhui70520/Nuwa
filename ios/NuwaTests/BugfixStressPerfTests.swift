@@ -406,7 +406,7 @@ final class BugfixStressPerfTests: XCTestCase {
     }
 
     /// 验证单遍提前退出式 Word XML 纯文本提取、200 轮角色扮演会话跨 8 段压缩后的唯一规则文档/截图携带上限、增量自动压缩防抖、1M 模式滞回释放及投影吞吐量。
-    func testCompactionRuleAttachmentRetentionAndDocxExtractionPerf() {
+    func testCompactionRuleAttachmentRetentionAndDocxExtractionPerf() async throws {
         // 1. Verify single-pass early-exit Word XML extraction (paragraphs, tabs, XML entities, clamp)
         let sampleXml = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -420,8 +420,21 @@ final class BugfixStressPerfTests: XCTestCase {
         XCTAssertTrue(extracted?.contains("规则一：每轮必须包含环境描写 & 心理细节") == true)
         XCTAssertTrue(extracted?.contains("规则二：单次回复不超过 1200 字\t禁止「突然」<硬性>") == true)
 
-        // The first rule document and screenshot have unique hashes. Every other hash is
-        // repeated in the uncovered tail, where it already appears in the outgoing request.
+        // The first rule document and screenshot have unique bytes. Every other eligible
+        // source occurs again under a different local path in the uncovered tail. A shared
+        // filename prefix, an equal size or a text file with a similar name proves nothing.
+        let folder = AttachmentStore.filesDirectory
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let namespace = UUID().uuidString
+        var originals = [URL]()
+        defer { for url in originals { try? FileManager.default.removeItem(at: url) } }
+        func fixture(index: Int, media: String, content: UInt8, bytes: Int) throws -> String {
+            let name = "perf-\(namespace)-\(index).\(media)"
+            let url = folder.appendingPathComponent(name)
+            try Data(repeating: content, count: bytes).write(to: url, options: .withoutOverwriting)
+            originals.append(url)
+            return name
+        }
         // 2. Build 200-round heavy RP session with 8 spans + 200 mixed rule/casual files & images
         var msgs: [ChatMessage] = []
         msgs.reserveCapacity(400)
@@ -437,7 +450,9 @@ final class BugfixStressPerfTests: XCTestCase {
                         size: isRuleDoc ? 24_000 : 220_000,
                         isImage: false,
                         mimeType: isRuleDoc ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document" : "text/plain",
-                        localFileName: String(format: "%024x_%08x.dat", i == 1 ? 80 : (i % 6) + 1, i)
+                        localFileName: try fixture(index: i, media: isRuleDoc ? "docx" : "txt",
+                            content: i == 1 ? 80 : UInt8(isRuleDoc ? 1 + (i / 20) % 2 : 10 + i % 6),
+                            bytes: isRuleDoc ? 24_000 : 220_000)
                     )
                 )
             }
@@ -450,7 +465,8 @@ final class BugfixStressPerfTests: XCTestCase {
                         size: 180_000,
                         isImage: true,
                         mimeType: "image/png",
-                        localFileName: String(format: "%024x_%08x.png", i == 16 ? 180 : (i % 12) + 100, i)
+                        localFileName: try fixture(index: i, media: "png",
+                            content: i == 16 ? 180 : UInt8(i % 12 + 100), bytes: 180_000)
                     )
                 )
             }
@@ -496,7 +512,11 @@ final class BugfixStressPerfTests: XCTestCase {
         }
 
         // Verify rule files + screenshots survive compaction with strict caps & Prefix Cache immutability
-        let projected1 = ContextCompaction.projectContextItems(history: msgs, compactions: spans)
+        XCTAssertEqual(originals.count, 150)
+        XCTAssertEqual(Set(originals).count, originals.count)
+        let projected1 = await Task.detached { [msgs, spans] in
+            ContextCompaction.projectContextItems(history: msgs, compactions: spans)
+        }.value
         var docsCount = 0
         var imgsCount = 0
         var hasGiantTxt = false
@@ -515,6 +535,8 @@ final class BugfixStressPerfTests: XCTestCase {
         }
         XCTAssertTrue(docsCount >= 1 && docsCount <= ContextCompaction.maxCarriedCompactionDocs)
         XCTAssertTrue(imgsCount >= 1 && imgsCount <= ContextCompaction.maxCarriedCompactionImages)
+        XCTAssertEqual(docsCount, 1, "Only the unique first document belongs in carried files")
+        XCTAssertEqual(imgsCount, 1, "Only the unique screenshot belongs in carried files")
         XCTAssertFalse(hasGiantTxt)
 
         // Verify incremental auto-compact suppresses 6-round churn when active spans exist
