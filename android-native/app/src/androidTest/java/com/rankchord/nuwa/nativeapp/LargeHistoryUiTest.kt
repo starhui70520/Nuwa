@@ -239,19 +239,27 @@ class LargeHistoryUiTest {
         val driver = DrawerDrag(activity, list.bounds())
         val firstTitle = "目录 第" + first.first().removePrefix("scale-") + " 卷"
         frames.mark("prefetchOlder")
+        val started = clock
+        var olderDrags = 0
+        var newerDrags = 0
         for (step in 0 until 48) {
             driver.drag(older = true)
+            olderDrags++
             if (model.drawerState.value.snapshot.visibleSessionCount >= PAGE_SIZE * 2) break
         }
         await("older history prefetch") {
             model.drawerState.value.snapshot.visibleSessionCount >= PAGE_SIZE * 2
         }
         val loaded = ids()
-        assertTrue("Prefetched rows replaced the resident window", loaded.size >= PAGE_SIZE * 2)
-        assertTrue(first.all { it in loaded })
+        val loadedMs = clock - started
+        assertTrue("Unexpected prefetch window", loaded.size in (PAGE_SIZE * 2)..(PAGE_SIZE * 4))
+        assertEquals(0, loaded.size % PAGE_SIZE)
+        assertEquals(first, loaded.take(first.size))
+        assertEquals(loaded.size, loaded.toSet().size)
         frames.mark("prefetchOlderLoaded")
         for (step in 0 until 48) {
             driver.drag(older = false)
+            newerDrags++
             if (find { it.text?.toString() == firstTitle } != null) {
                 break
             }
@@ -259,8 +267,14 @@ class LargeHistoryUiTest {
         await("return to latest history") {
             find { it.text?.toString() == firstTitle } != null
         }
-        assertEquals(first.first(), ids().first())
-        report("stage=scrollPrefetch first=${first.size} loaded=${loaded.size} resident=${ids().size} restored=true")
+        val restoredMs = clock - started
+        val resident = ids()
+        assertTrue("Unbounded history after scrolling back", resident.size <= PAGE_SIZE * 4)
+        assertEquals(0, resident.size % PAGE_SIZE)
+        assertEquals(loaded, resident.take(loaded.size))
+        assertEquals(resident.size, resident.toSet().size)
+        report("stage=scrollPrefetch first=${first.size} loaded=${loaded.size} resident=${resident.size} restored=true" +
+            " olderDrags=$olderDrags newerDrags=$newerDrags loadedMs=$loadedMs restoredMs=$restoredMs")
     }
 
     /** 向侧边栏搜索框填入查询词，等待首帧命中与完整搜索结束，核对标题/正文高亮切片坐标并返回渲染出的命中节点。 */
@@ -540,6 +554,7 @@ class LargeHistoryUiTest {
             frames.mark("continuousScroll")
             probe.start("ContinuousScroll", 0)
             scrollAndPrefetchOlder(activity, first, frames)
+            probe.finish(completed = true)
             if (scroll) {
                 frames.mark("scrollSetup")
                 scrollDrawer(activity, first, frames)

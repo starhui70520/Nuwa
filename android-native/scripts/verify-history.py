@@ -33,7 +33,7 @@ def arguments():
     parser.add_argument("--seed", action="store_true", help="Recreate only the two synthetic scalelab databases")
     parser.add_argument("--studio", action="store_true", help="Add 270000 synthetic links on a fresh pairs install")
     parser.add_argument("--timeline", action="store_true", help="Traverse 2,000 rounds and verify a live reply jump")
-    parser.add_argument("--scroll", action="store_true", help="Require drag frames and navigation from the bottom")
+    parser.add_argument("--scroll", action="store_true", help="Require drag frames and return to the original first row")
     parser.add_argument("--samples", type=int, default=24)
     parser.add_argument("--max-ram-mib", type=int, help="Fail if the emulator silently inflated RAM")
     parser.add_argument("--max-cores", type=int)
@@ -121,7 +121,7 @@ def main():
     params = dict(sessions=300000, samples=args.samples, shape=args.shape, phase=phase,
                   runUi="true", uiRepeats=3, verifyAtomic="true", checkCoverage="true", verifyStudio=str(args.studio).lower(),
                   verifyTimeline=str(args.timeline).lower(), timelineRounds=2000,
-                  uiScroll=str(args.scroll).lower(), uiBottomPage=str(args.scroll).lower())
+                  uiScroll=str(args.scroll).lower())
     flags = [value for name, data in params.items() for value in ("-e", name, str(data))]
     begin = time.monotonic()
     records = []

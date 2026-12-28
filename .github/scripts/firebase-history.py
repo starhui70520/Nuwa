@@ -29,8 +29,15 @@ CASE = "diskHistorySearchAndOpen"
 TEST = "com.rankchord.nuwa.nativeapp.LargeHistoryDeviceTest"
 STAGES = {
     "device", "seeded", "cold", "rare", "hot", "detail", "integrity", "finished",
-    "uiCold", "uiDrawer", "uiSearch", "uiPage", "uiJump", "nearMiss", "indexState",
+    "uiCold", "uiDrawer", "uiSearch", "uiJump", "nearMiss", "indexState",
 }
+PREFETCH_TIMINGS = {"olderDrags", "newerDrags", "loadedMs", "restoredMs"}
+# HistoryFrameSampler starts before the first LargeHistoryUiTest mark.
+SCROLL_PHASES = (
+    "startup", "drawer", "continuousScroll", "prefetchOlder", "prefetchOlderLoaded",
+    "scrollSetup", "scrollOlder", "checkOlder", "scrollNewer", "checkNewer",
+    "titleSearch", "bodySearch", "jump", "jumpVisibility", "teardown",
+)
 MODES = ("android-scale", "android-compat", "android-recovery", "android-backup",
          "android-profile", "android-scroll")
 
@@ -183,6 +190,10 @@ def diagnostics(xml):
                                             "History failed to open", "Drawer button", "No visible rendered hit",
                                             "No visible search field", "No visible Next first row",
                                             "No visible Previous first row", "No visible Latest first row",
+                                            "older history prefetch", "return to latest history",
+                                            "first session before prefetch", "expanded history list for prefetch",
+                                            "Unexpected prefetch window", "Unbounded history after scrolling back",
+                                            "original first row at the same position", "Missing frame metrics",
                                             "Last session and bottom page link", "Timed out waiting for", "Could not set drawer query",
                                             "Instrumentation run failed", "Process crashed", "ANR")
                            if name.lower() in message.lower()],
@@ -275,20 +286,25 @@ def inspect_previous_job(job):
     (out / "android.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def required_stages():
+def required_stages(*, legacy_pages=False):
     """根据当前环境变量标志组合计算本次运行必须出现的 `NW_SCALE` 阶段集合。"""
     if os.environ.get("RECOVERY") == "true":
         return {"device", "fixture", "restoreReady", "restoreCommitted", "restored", "restoreRepeated"}
+    stages = STAGES | ({"uiPage"} if legacy_pages else {"scrollPrefetch", "uiObserve", "uiFrames"})
     if os.environ.get("ROUND_TRIP") == "true":
-        return STAGES | {"exportChecked", "restoreReady", "restoreCommitted", "restored"}
+        return stages | {"exportChecked", "restoreReady", "restoreCommitted", "restored"}
     if os.environ.get("PROFILE") == "true":
-        return STAGES | {
+        stages |= {
             "uiFrames", "atomicRead", "payloadChecked", "adjacentMiss",
             "spread", "spreadDetail", "shortQuery", "catalogSweep",
-        } | ({"studio"} if os.environ.get("STUDIO") == "true" and os.environ["SHAPE"] == "pairs" else set()) | (
-            {"uiScroll", "uiPhase", "uiBottomPage"} if os.environ.get("SCROLL") == "true" else set()
-        )
-    return STAGES
+        }
+        if os.environ.get("STUDIO") == "true" and os.environ["SHAPE"] == "pairs":
+            stages.add("studio")
+        if os.environ.get("SCROLL") == "true":
+            stages |= {"uiScroll", "uiPhase"}
+            if legacy_pages:
+                stages.add("uiBottomPage")
+    return stages
 
 
 def collect(path):
@@ -346,7 +362,8 @@ def collect_prefix(prefix):
                 print("UI interval event counts", json.dumps(signals))
                 return max(streams, key=len, default=[]), []
             records = single_stream(streams)
-            if required_stages() <= {x["stage"] for x in records} or attempt == 3:
+            seen = {x["stage"] for x in records}
+            if required_stages(legacy_pages="uiPage" in seen) <= seen or attempt == 3:
                 return records, passed
         except (ET.ParseError, subprocess.SubprocessError, OSError) as error:
             print("Artifacts still incomplete:", type(error).__name__)
@@ -406,9 +423,123 @@ def validate_studio(records):
         raise RuntimeError("Incomplete project fixture, unbounded resident links or an unverified UI selection")
 
 
+def counter(row, key):
+    """Read one nonnegative integer emitted by the Android instrumentation."""
+    value = row.get(key, "")
+    if not isinstance(value, str) or not re.fullmatch(r"0|[1-9][0-9]*", value):
+        raise RuntimeError(f"Missing or invalid {row['stage']}.{key}")
+    return int(value)
+
+
+def validate_prefetch(row, timed):
+    """The 300k fixture grows by full pages up to ChatViewModel's four-page limit."""
+    loaded, resident = counter(row, "loaded"), counter(row, "resident")
+    if (row.get("first") != "256" or row.get("restored") != "true"
+            or not 512 <= loaded <= resident <= 1024 or loaded % 256 or resident % 256):
+        raise RuntimeError("Invalid continuous history prefetch or return to origin")
+    if timed and (not all(1 <= counter(row, key) <= 48 for key in ("olderDrags", "newerDrags"))
+                  or not 0 < counter(row, "loadedMs") <= counter(row, "restoredMs")):
+        raise RuntimeError("Invalid continuous history drag counts or timings")
+
+
+def validate_observation(row, previous):
+    """The delayed semantics probe is diagnostic. The actual UI action must complete."""
+    opening = previous["stage"] == "uiDrawer"
+    elapsed = counter(row, "elapsedMs")
+    if (row.get("action") != ("Open" if opening else "ContinuousScroll")
+            or row.get("ordinal") != "0" or row.get("completed") != "true"
+            or elapsed < counter(previous, "visibleMs" if opening else "restoredMs")):
+        raise RuntimeError("Incomplete or inconsistent drawer observation")
+    if counter(row, "draws") == 0:
+        if row.get("firstDrawMs") != "-1":
+            raise RuntimeError("Unexpected first draw without any draws")
+    elif counter(row, "firstDrawMs") > elapsed:
+        raise RuntimeError("First draw outside observation window")
+    flags = {"nextInLayout", "targetKnown", "targetInLayout"}
+    if row.get("probed") == "true":
+        if ("detached" in row or not 750 <= counter(row, "sampleMs") <= elapsed
+                or any(row.get(k) not in {"true", "false"} for k in flags)
+                or (row["targetKnown"] == "false" and row["targetInLayout"] == "true")):
+            raise RuntimeError("Invalid delayed drawer probe")
+        counter(row, "roots")
+        counter(row, "rowLabels")
+    elif (row.get("probed") != "false" or row.get("detached", "true") != "true"
+          or (flags | {"sampleMs", "roots", "rowLabels"}).intersection(row)):
+        raise RuntimeError("Missing or inconsistent drawer probe state")
+
+
+def validate_continuous(records, rounds):
+    """Check one ordered stream, including window boundaries and both search targets."""
+    rows = [r for r in records if r["stage"] == "scrollPrefetch"
+            or (r["stage"].startswith("ui") and r["stage"] not in {"uiTrim", "uiInput"})]
+    # Early 0.6 captures only closed the Open probe and had no drag counters.
+    # A single new counter requires all four and a completed probe in every pass.
+    timed = any(PREFETCH_TIMINGS.intersection(r) for r in rows if r["stage"] == "scrollPrefetch")
+    scroll = os.environ.get("SCROLL") == "true"
+    sequence = ["uiCold", "uiDrawer", "uiObserve", "scrollPrefetch"]
+    if timed:
+        sequence.append("uiObserve")
+    if scroll:
+        sequence.append("uiScroll")
+    sequence.extend(["uiSearch", "uiSearch", "uiJump", "uiFrames"])
+    if scroll:
+        sequence.extend(["uiPhase"] * len(SCROLL_PHASES))
+    if len(rows) != len(rounds) * len(sequence):
+        raise RuntimeError("Missing or duplicated continuous UI measurements")
+    for index, iteration in enumerate(rounds):
+        window = rows[index * len(sequence):(index + 1) * len(sequence)]
+        if [(r.get("iteration"), r["stage"]) for r in window] != [(iteration, stage) for stage in sequence]:
+            raise RuntimeError(f"Unexpected continuous UI sequence in pass {iteration}")
+    if [r.get("target") for r in rows if r["stage"] == "uiSearch"] != ["scale-41", "scale-1"] * len(rounds):
+        raise RuntimeError("Unexpected continuous UI search sequence")
+    for index, row in enumerate(rows):
+        if row["stage"] == "scrollPrefetch":
+            validate_prefetch(row, timed)
+        elif row["stage"] == "uiObserve":
+            validate_observation(row, rows[index - 1])
+        elif row["stage"] == "uiFrames":
+            counter(row, "observedTrim")
+        elif row["stage"] == "uiDrawer" and row.get("wide") not in {"true", "false"}:
+            raise RuntimeError("Missing drawer layout measurement")
+
+
+def validate_frame_stats(row):
+    """Validate the common HistoryFrameSampler histogram fields."""
+    if (not 0 <= counter(row, "over100") <= counter(row, "over50") <= counter(row, "frames")
+            or not 0 <= counter(row, "p50Ms") <= counter(row, "p95Ms") <= counter(row, "maxMs")):
+        raise RuntimeError("Invalid frame timing sample")
+
+
+def validate_phases(phases, total):
+    """Verify the chronological VSYNC buckets. Brief setup steps may have no frames."""
+    if tuple(row.get("phase") for row in phases) != SCROLL_PHASES:
+        raise RuntimeError("Missing, duplicated or unordered scroll phases")
+    timings = {"p50Ms", "p95Ms", "maxMs", "over50", "over100", "layoutP95Ms", "drawP95Ms"}
+    for row in phases:
+        duration, frames = counter(row, "durationMs"), counter(row, "frames")
+        counter(row, "droppedBefore")
+        if row["phase"] in {"prefetchOlder", "prefetchOlderLoaded", "scrollOlder", "scrollNewer"}:
+            if not duration or not frames:
+                raise RuntimeError("Missing gesture duration or frame samples")
+        if not frames:
+            if row.get("unavailable") != "true" or timings.intersection(row):
+                raise RuntimeError("Inconsistent empty scroll phase")
+        else:
+            if "unavailable" in row or counter(row, "maxMs") > counter(total, "maxMs"):
+                raise RuntimeError("Inconsistent sampled scroll phase")
+            validate_frame_stats(row)
+            counter(row, "layoutP95Ms")
+            counter(row, "drawP95Ms")
+    # A VSYNC before the first phase belongs only to the overall window.
+    for key in ("frames", "droppedBefore", "over50", "over100"):
+        if sum(int(r.get(key, 0)) for r in phases) > counter(total, "dropped" if key == "droppedBefore" else key):
+            raise RuntimeError("Scroll phase counts exceed the frame summary")
+
+
 def validate_scroll(records):
-    """Both directions and a real bottom-page action must pass in each window."""
-    rows = [r for r in records if r["stage"] in {"uiScroll", "uiPhase", "uiBottomPage"}]
+    """Check the actual drag protocol, retaining bottom-page checks for old captures."""
+    continuous = any(r["stage"] == "scrollPrefetch" for r in records)
+    rows = [r for r in records if r["stage"] in {"uiScroll", "uiPhase", "uiBottomPage", "uiFrames"}]
     if {r.get("iteration") for r in rows} != {"1", "2", "3"}:
         raise RuntimeError("Missing scroll windows")
     for i in ("1", "2", "3"):
@@ -421,11 +552,16 @@ def validate_scroll(records):
             return samples[0]
 
         drag = only("uiScroll")
-        bottom = only("uiBottomPage")
-        if any(r.get("restored") != "true" or r.get("rows") != "256" for r in (drag, bottom)):
+        if drag.get("restored") != "true" or drag.get("rows") != "256":
             raise RuntimeError("Scroll did not restore the original page")
-        if (not 5 <= int(drag.get("reachedIndex", -1)) < 256 or int(drag.get("viewportPx", 0)) <= 0
-                or [drag.get(key) for key in ("olderDrags", "newerDrags", "homeDrags")] != ["4", "4", "1"]
+        if (not 5 <= counter(drag, "reachedIndex") < 256 or counter(drag, "viewportPx") <= 0
+                or [drag.get(key) for key in ("olderDrags", "newerDrags", "homeDrags")] != ["4", "4", "1"]):
+            raise RuntimeError("Incomplete scroll sequence")
+        if continuous:
+            validate_phases([r for r in window if r["stage"] == "uiPhase"], only("uiFrames"))
+            continue
+        bottom = only("uiBottomPage")
+        if (bottom.get("restored") != "true" or bottom.get("rows") != "256"
                 or bottom.get("direct") not in {"true", "false"} or int(bottom.get("accessibilityScrolls", -1)) < 0):
             raise RuntimeError("Incomplete scroll sequence")
         for name in ("scrollOlder", "scrollNewer", "bottomNext", "bottomLatest"):
@@ -435,15 +571,21 @@ def validate_scroll(records):
             if name.startswith("scroll"):
                 if (int(phase["durationMs"]) <= 0 or int(phase.get("frames", 0)) <= 0
                         or int(phase.get("droppedBefore", -1)) < 0
-                        or int(phase.get("layoutP95Ms", -1)) < 0 or int(phase.get("drawP95Ms", -1)) < 0
-                        or not 0 <= int(phase["over100"]) <= int(phase["over50"]) <= int(phase["frames"])
-                        or not 0 <= int(phase["p50Ms"]) <= int(phase["p95Ms"]) <= int(phase["maxMs"])):
+                        or int(phase.get("layoutP95Ms", -1)) < 0 or int(phase.get("drawP95Ms", -1)) < 0):
                     raise RuntimeError("Missing or invalid drag frame data")
+                validate_frame_stats(phase)
 
 
 def page_evidence(records):
-    """标识 `uiPage` 记录的翻页证据等级（带严格序号 `ordered`、旧版动作集合 `legacy_actions_only` 或 `unavailable`）。"""
+    """Identify continuous prefetch evidence separately from the two button protocols."""
     pages = [row for row in records if row["stage"] == "uiPage"]
+    prefetch = [row for row in records if row["stage"] == "scrollPrefetch"]
+    if prefetch:
+        if pages:
+            return "mixed"
+        if any(PREFETCH_TIMINGS.intersection(r) for r in prefetch):
+            return "scroll_prefetch_timed" if all(PREFETCH_TIMINGS <= r.keys() for r in prefetch) else "incomplete"
+        return "scroll_prefetch"
     if not pages:
         return "unavailable"
     return "ordered" if all("ordinal" in row for row in pages) else "legacy_actions_only"
@@ -470,13 +612,18 @@ def validate_pages(records):
 
 def validate_iterations(records, required, profile=True):
     """校验独立 UI 观测窗口（Profile 模式 3 轮、普通云测 1 轮）内各阶段完整性、唯一性与帧采样有效性。"""
-    stages = {"uiCold", "uiDrawer", "uiPage", "uiSearch", "uiJump", "uiFrames"}
+    continuous = any(r["stage"] == "scrollPrefetch" for r in records)
+    rounds = ("1", "2", "3") if profile else ("1",)
+    if continuous:
+        validate_continuous(records, rounds)
+    stages = {"uiCold", "uiDrawer", "uiSearch", "uiJump", "uiFrames"}
+    if not continuous:
+        stages.add("uiPage")
     if not profile and not any(r["stage"] == "uiFrames" for r in records):
         stages.remove("uiFrames")
-    rounds = {row.get("iteration") for row in records if row["stage"] in stages}
-    if rounds != ({"1", "2", "3"} if profile else {"1"}):
+    if {row.get("iteration") for row in records if row["stage"] in stages} != set(rounds):
         raise RuntimeError("Unexpected number of independent UI windows")
-    for iteration in sorted(rounds):
+    for iteration in rounds:
         rows = [r for r in records if r.get("iteration") == iteration and r["stage"] in stages]
         if {r["stage"] for r in rows} != stages:
             raise RuntimeError(f"Incomplete UI pass {iteration}")
@@ -488,13 +635,13 @@ def validate_iterations(records, required, profile=True):
         for row in rows:
             if any(row.get(k) != v for k, v in required.get(row["stage"], {}).items()):
                 raise RuntimeError(f"Incorrect UI pass {iteration}")
-            if profile and row["stage"] == "uiFrames" and int(row["frames"]) <= 0:
+            if profile and row["stage"] == "uiFrames" and counter(row, "frames") <= 0:
                 raise RuntimeError(f"Missing frame samples in UI pass {iteration}")
         for stage, key, expected in (
             ("uiPage", "action", {"Next", "Previous", "Latest"}),
             ("uiSearch", "target", {"scale-41", "scale-1"}),
         ):
-            if {r.get(key) for r in rows if r["stage"] == stage} != expected:
+            if stage in stages and {r.get(key) for r in rows if r["stage"] == stage} != expected:
                 raise RuntimeError(f"Incomplete {stage} in UI pass {iteration}")
 
 
@@ -532,7 +679,7 @@ def selected_devices(mode, model=""):
     return selected
 
 
-def validate(records, passed, *, reuse_fixture=False, samples=24):
+def validate(records, passed, *, reuse_fixture=False, samples=24, allow_legacy_pages=True):
     """Cloud runs always validate their own seed. Local AVDs can explicitly reuse a seeded DB."""
     if not 3 <= samples <= 100:
         raise ValueError("Invalid sample count")
@@ -542,7 +689,11 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
     seen = {row["stage"] for row in records}
     if os.environ.get("LAB_TIMELINE") == "true" or {"timeline", "timelineLive"} & seen:
         validate_timeline(records)
-    missing = required_stages() - seen
+    legacy_pages = "uiPage" in seen
+    if legacy_pages and (not allow_legacy_pages or "scrollPrefetch" in seen or any(
+            r["stage"] == "uiObserve" and r.get("action") == "ContinuousScroll" for r in records)):
+        raise RuntimeError("Unexpected legacy UI page measurements")
+    missing = required_stages(legacy_pages=legacy_pages) - seen
     if reuse_fixture:
         missing.discard("seeded")
     if not passed or missing:
@@ -586,7 +737,8 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
         raise RuntimeError("Missing or invalid cold history timing")
     if any(int(results["finished"].get(k, 0)) <= 0 for k in ("heapHighKiB", "pssKiB")):
         raise RuntimeError("Missing final Android memory sample")
-    validate_pages(records)
+    if legacy_pages:
+        validate_pages(records)
     dense = shape == "pairs"
     required = {
         "device": {"phase": "all", "sessions": "300000", "shape": shape, "sdk": os.environ["DEVICE_API"]},
@@ -623,7 +775,7 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
             validate_scroll(records)
         if os.environ.get("PROFILE") == "true" or "catalogSweep" in results:
             validate_coverage(records, results, samples)
-    elif os.environ.get("LAB_MODE"):
+    elif os.environ.get("LAB_MODE") or not legacy_pages:
         validate_iterations(records, required, profile=False)
     if os.environ.get("ROUND_TRIP") == "true":
         required.update({
@@ -640,6 +792,8 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
                 raise RuntimeError(f"Missing archive timings in {stage}")
     validate_misses(records, "nearMiss")
     for stage, keys in (("uiPage", {"Next", "Previous", "Latest"}), ("uiSearch", {"scale-41", "scale-1"})):
+        if stage == "uiPage" and not legacy_pages:
+            continue
         values = {r.get("action", r.get("target")) for r in records if r["stage"] == stage}
         if values != keys:
             raise RuntimeError(f"Unexpected {stage} coverage: {values}")
@@ -649,23 +803,22 @@ def validate(records, passed, *, reuse_fixture=False, samples=24):
             raise RuntimeError(f"Invalid percentiles for {stage}")
     # Diagnostics may load earlier revisions without frame metrics. A zero-frame
     # sample is reported as unavailable, never as evidence of smooth rendering.
+    strict_timings = bool(os.environ.get("LAB_MODE")) or not legacy_pages
     for row in records:
         if row["stage"] == "uiCold":
             ready = int(row.get("readyMs", -1))
-            if ready < 0 or (("historyMs" in row or os.environ.get("LAB_MODE"))
+            if ready < 0 or (("historyMs" in row or strict_timings)
                              and not 0 <= int(row.get("historyMs", -1)) <= ready):
                 raise RuntimeError("Missing or invalid history-to-ready timing")
-        if row["stage"] == "uiSearch" and ("firstVisibleMs" in row or os.environ.get("LAB_MODE")):
+        if row["stage"] == "uiSearch" and ("firstVisibleMs" in row or strict_timings):
             if not 0 <= int(row.get("resultMs", -1)) <= int(row.get("firstVisibleMs", -1)) <= int(row["visibleMs"]):
                 raise RuntimeError("Missing or invalid search visibility timings")
-        if row["stage"] == "uiJump" and ("consumedMs" in row or os.environ.get("LAB_MODE")):
+        if row["stage"] == "uiJump" and ("consumedMs" in row or strict_timings):
             if not 0 <= int(row.get("consumedMs", -1)) <= int(row["visibleMs"]) or int(row.get("pssKiB", 0)) <= 0:
                 raise RuntimeError("Missing or invalid jump timing or memory")
         if row["stage"] == "uiFrames":
-            frames, dropped, over50, over100 = (int(row[k]) for k in ("frames", "dropped", "over50", "over100"))
-            median, p95, maximum = (int(row[k]) for k in ("p50Ms", "p95Ms", "maxMs"))
-            if not (0 <= over100 <= over50 <= frames and dropped >= 0 and 0 <= median <= p95 <= maximum):
-                raise RuntimeError("Invalid frame timing sample")
+            counter(row, "dropped")
+            validate_frame_stats(row)
         if row["stage"] in {"uiDrawer", "uiSearch", "uiPage", "uiJump"} and int(row["visibleMs"]) < 0:
             raise RuntimeError("Missing UI timing")
     for stage, values in required.items():
@@ -689,7 +842,7 @@ def main():
                     or not any((d["id"], d["api"], d["shape"]) == (os.environ["DEVICE_ID"],
                                 os.environ["DEVICE_API"], os.environ["SHAPE"]) for d in matrix(mode))):
                 raise RuntimeError("Android job does not match the requested workload matrix")
-        validate(records, passed)
+        validate(records, passed, allow_legacy_pages=False)
         if outcome != "success":
             raise RuntimeError("Android Test Lab step did not report success. Check LAB_OUTCOME.")
     except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError, ET.ParseError) as exc:

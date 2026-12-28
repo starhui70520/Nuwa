@@ -15,6 +15,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -73,6 +74,42 @@ def ordered_pages(rows, scroll=False):
         for i in ("1", "2", "3") for j, action in enumerate(actions, 1)]
 
 
+def continuous_profile(*, timed=True, scroll=False):
+    """Replay the UI stream in device order, including the original four-field A10 format."""
+    source = sample_profile()
+    rows = [r for r in source if "iteration" not in r]
+    for i in ("1", "2", "3"):
+        window = [r for r in source if r.get("iteration") == i]
+        by_stage = {r["stage"]: r for r in window}
+        opened = dict(stage="uiObserve", iteration=i, action="Open", ordinal="0", completed="true",
+                      elapsedMs="5", draws="2", firstDrawMs="1", probed="false")
+        prefetch = dict(stage="scrollPrefetch", iteration=i, first="256", loaded="512",
+                        resident="512", restored="true")
+        rows.extend([by_stage["uiCold"], dict(by_stage["uiDrawer"], wide="false"), opened, prefetch])
+        if timed:
+            prefetch.update(olderDrags="26", newerDrags="25", loadedMs="10500", restoredMs="21000")
+            rows.append(dict(opened, action="ContinuousScroll", elapsedMs="21001", draws="1250", firstDrawMs="21",
+                             probed="true", sampleMs="753", roots="1", rowLabels="9", nextInLayout="false",
+                             targetKnown="false", targetInLayout="false"))
+        if scroll:
+            rows.append(dict(stage="uiScroll", iteration=i, restored="true", rows="256", reachedIndex="28",
+                             viewportPx="1100", olderDrags="4", newerDrags="4", homeDrags="1"))
+        rows.extend(r for r in window if r["stage"] == "uiSearch")
+        rows.extend([by_stage["uiJump"], dict(by_stage["uiFrames"], observedTrim="0")])
+        if scroll:
+            for name in ("startup", "drawer", "continuousScroll", "prefetchOlder", "prefetchOlderLoaded",
+                         "scrollSetup", "scrollOlder", "checkOlder", "scrollNewer", "checkNewer",
+                         "titleSearch", "bodySearch", "jump", "jumpVisibility", "teardown"):
+                phase = dict(stage="uiPhase", iteration=i, phase=name, durationMs="0", frames="0", droppedBefore="0")
+                if name in {"continuousScroll", "scrollSetup", "teardown"}:
+                    phase.update(unavailable="true")
+                else:
+                    phase.update(durationMs="1650", frames="2", over100="0", over50="0", p50Ms="2",
+                                 p95Ms="5", maxMs="5", layoutP95Ms="2", drawP95Ms="3")
+                rows.append(phase)
+    return rows
+
+
 def fake_storage(files):
     """基于内存字典构造 `gcloud storage` (`ls` / `cat`) 模拟函数。"""
     def storage(operation, path):
@@ -125,6 +162,124 @@ class AndroidProfileTest(unittest.TestCase):
 
     def test_complete_workload(self):
         ANDROID["validate"](sample_profile(), [True])
+
+    def test_scroll_phase_contract_matches_device_instrumentation(self):
+        # Catch a stale collector before the long device run. The two drag helpers
+        # emit marks at their call sites, not in declaration order.
+        source = ROOT.parents[1] / "android-native/app/src/androidTest/java/com/rankchord/nuwa/nativeapp"
+        ui = (source / "LargeHistoryUiTest.kt").read_text(encoding="utf-8")
+        sampler = (source / "HistoryFrameSampler.kt").read_text(encoding="utf-8")
+
+        def marks(method):
+            body = ui.split(f"private fun {method}(", 1)[1].split("\n    }", 1)[0]
+            for name, helper in re.findall(r'frames\.mark\("(\w+)"\)|\b(scrollAndPrefetchOlder|scrollDrawer)\(', body):
+                if helper:
+                    yield from marks(helper)
+                else:
+                    yield name
+
+        startup = sampler.split("fun start(", 1)[1].split("\n    }", 1)[0]
+        phases = [*re.findall(r'mark\("(\w+)"\)', startup), *marks("exerciseOnce")]
+        self.assertEqual(tuple(phases), ANDROID["SCROLL_PHASES"])
+
+    @patch.dict("os.environ", LAB_MODE="android-profile")
+    def test_continuous_prefetch_and_initial_a10_capture(self):
+        validate = ANDROID["validate"]
+        for timed in (False, True):
+            rows = continuous_profile(timed=timed)
+            self.assertEqual(ANDROID["page_evidence"](rows), "scroll_prefetch_timed" if timed else "scroll_prefetch")
+            validate(ANDROID["extract_markers"](android_log(rows)), [True], allow_legacy_pages=False)
+            for row in rows:
+                if row["stage"] == "scrollPrefetch":
+                    row.update(loaded="768", resident="1024")
+            validate(rows, [True])
+            # A single missing, repeated, or reordered stage cannot be supplied by another iteration.
+            for index, row in enumerate(rows):
+                if row.get("iteration") != "2":
+                    continue
+                for broken in (rows[:index] + rows[index + 1:], rows[:index + 1] + rows[index:],
+                               rows[:index] + rows[index:index + 2][::-1] + rows[index + 2:]):
+                    with self.subTest(timed=timed, stage=row["stage"]), self.assertRaises(RuntimeError):
+                        validate(broken, [True])
+        legacy = ordered_pages(sample_profile())
+        validate(legacy, [True])
+        with self.assertRaisesRegex(RuntimeError, "legacy"):
+            validate(legacy, [True], allow_legacy_pages=False)
+        with self.assertRaisesRegex(RuntimeError, "legacy"):
+            validate([*legacy, next(r for r in rows if r.get("action") == "ContinuousScroll")], [True])
+        for old in (legacy[-1], dict(stage="uiBottomPage", iteration="2"), dict(stage="uiUnavailable", iteration="2")):
+            with self.assertRaises(RuntimeError):
+                validate([*rows, old], [True])
+
+    def test_prefetch_is_bounded_and_timing_evidence_is_all_or_nothing(self):
+        for key, bad in (("first", "255"), ("loaded", "256"), ("loaded", "513"), ("resident", "513"),
+                         ("resident", "1280"), ("resident", "256"), ("loaded", "768"), ("restored", "false"),
+                         ("olderDrags", "49"), ("newerDrags", "0"), ("loadedMs", "0"), ("restoredMs", "10499"),
+                         ("loadedMs", "bad"), ("iteration", "3")):
+            rows = continuous_profile()
+            sample = next(r for r in rows if r["stage"] == "scrollPrefetch" and r["iteration"] == "2")
+            sample[key] = bad
+            with self.subTest(key=key, bad=bad), self.assertRaises(RuntimeError):
+                ANDROID["validate"](rows, [True])
+        for field in ("olderDrags", "newerDrags", "loadedMs", "restoredMs"):
+            for timed in (False, True):
+                rows = continuous_profile(timed=timed)
+                sample = next(r for r in rows if r["stage"] == "scrollPrefetch")
+                if timed:
+                    del sample[field]
+                else:
+                    sample[field] = "2"
+                self.assertEqual(ANDROID["page_evidence"](rows), "incomplete")
+                with self.subTest(field=field, timed=timed), self.assertRaises(RuntimeError):
+                    ANDROID["validate"](rows, [True])
+        # One original four-field window cannot fill a hole in a newer run.
+        mixed = [r for r in continuous_profile(timed=False) if r.get("iteration") in (None, "1")]
+        mixed.extend(r for r in continuous_profile() if r.get("iteration") in ("2", "3"))
+        with self.assertRaises(RuntimeError):
+            ANDROID["validate"](mixed, [True])
+
+    def test_continuous_probes_must_close_and_match_the_observed_action(self):
+        for action, key, bad in (("Open", "ordinal", "1"), ("Open", "completed", "false"),
+                                 ("Open", "elapsedMs", "4"), ("Open", "firstDrawMs", "6"),
+                                 ("Open", "draws", "0"), ("Open", "probed", "true"),
+                                 ("ContinuousScroll", "action", "Latest"), ("ContinuousScroll", "completed", "false"),
+                                 ("ContinuousScroll", "probed", "false"), ("ContinuousScroll", "detached", "true"),
+                                 ("ContinuousScroll", "sampleMs", "749"), ("ContinuousScroll", "elapsedMs", "20999"),
+                                 ("ContinuousScroll", "roots", "-1"), ("ContinuousScroll", "targetInLayout", "true")):
+            rows = continuous_profile()
+            next(r for r in rows if r.get("action") == action)[key] = bad
+            with self.subTest(action=action, key=key), self.assertRaises(RuntimeError):
+                ANDROID["validate"](rows, [True])
+        rows = continuous_profile()
+        next(r for r in rows if r["stage"] == "uiDrawer")["wide"] = "true"
+        next(r for r in rows if r.get("action") == "Open").update(draws="0", firstDrawMs="-1")
+        ANDROID["validate"](rows, [True])
+
+    @patch.dict("os.environ", SCROLL="true", LAB_MODE="android-scroll")
+    def test_continuous_scroll_requires_ordered_vsync_buckets_and_real_drags(self):
+        validate = ANDROID["validate"]
+        validate(continuous_profile(scroll=True, timed=False), [True])
+        rows = continuous_profile(scroll=True)
+        validate(rows, [True], allow_legacy_pages=False)
+        for stage, key, bad in (("uiScroll", "restored", "false"), ("uiScroll", "newerDrags", "3"),
+                                ("uiScroll", "rows", "512"), ("uiScroll", "reachedIndex", "256"),
+                                ("uiFrames", "frames", "20"), ("uiFrames", "observedTrim", "-1"),
+                                ("scrollNewer", "durationMs", "0"), ("scrollOlder", "layoutP95Ms", "-1"),
+                                ("prefetchOlder", "drawP95Ms", "-1"), ("prefetchOlderLoaded", "frames", "0"),
+                                ("checkNewer", "phase", "bottomLatest"), ("scrollSetup", "unavailable", "false"),
+                                ("jump", "over50", "1"), ("jump", "droppedBefore", "1"),
+                                ("checkOlder", "maxMs", "9"), ("bodySearch", "p95Ms", "6")):
+            broken = [dict(r) for r in rows]
+            next(r for r in broken if r.get("iteration") == "2" and r.get("phase", r["stage"]) == stage)[key] = bad
+            with self.subTest(stage=stage, key=key), self.assertRaises(RuntimeError):
+                validate(broken, [True])
+        index = next(j for j, r in enumerate(rows) if r.get("phase") == "scrollOlder")
+        for broken in (rows[:index] + rows[index + 1:], rows[:index + 1] + rows[index:],
+                       rows[:index] + rows[index:index + 2][::-1] + rows[index + 2:]):
+            with self.assertRaises(RuntimeError):
+                validate(broken, [True])
+        with patch.dict(os.environ, SCROLL="false"), self.assertRaises(RuntimeError):
+            validate(rows, [True])
 
     @patch.dict("os.environ", SCROLL="true")
     def test_scroll_must_move_restore_and_sample_both_directions(self):
@@ -396,7 +551,7 @@ class AndroidProfileTest(unittest.TestCase):
     def test_current_debug_workflow_and_recovered_timeout_have_distinct_status(self):
         prefix = "gs://test-lab-offline/nuwa-scale/777777-1/shiba-pairs/"
         url = "https://console.cloud.google.com/storage/browser/" + prefix[5:]
-        rows = [r for r in ordered_pages(sample_profile()) if r["stage"] in ANDROID["STAGES"] | {"uiFrames"}
+        rows = [r for r in continuous_profile() if r["stage"] in ANDROID["STAGES"] | {"uiFrames", "uiObserve", "scrollPrefetch"}
                 and r.get("iteration", "1") == "1"]
         rows[0].update(sdk="34", build="debug", debuggable="true")
         data = {prefix + "test_result.xml": android_xml(), prefix + "logcat": android_log(rows)}
@@ -411,8 +566,12 @@ class AndroidProfileTest(unittest.TestCase):
             fn()
             result = json.loads(write.call_args.args[0])
             self.assertEqual(result["status"], "passed")
-            self.assertEqual(result["page_evidence"], "ordered")
+            self.assertEqual(result["page_evidence"], "scroll_prefetch_timed")
             self.assertEqual(len(result["passed"]), 1)
+        legacy = [r for r in ordered_pages(sample_profile()) if r["stage"] in ANDROID["STAGES"] | {"uiFrames", "uiPage"}
+                  and r.get("iteration", "1") == "1"]
+        legacy[0].update(sdk="34", build="debug", debuggable="true")
+        data[prefix + "logcat"] = android_log(legacy)
         for job_name in ("Android / Pixel 8 / API 34 / pairs", "Android 300k / Pixel 8 / API 34 / pairs"):
             meta = dict(head_branch="test", name=job_name,
                         workflow_name="Nuwa Firebase Test Lab Stress Tests", run_id=777777, run_attempt=1,
@@ -426,6 +585,7 @@ class AndroidProfileTest(unittest.TestCase):
                 recovered("888888")
                 result = json.loads(write.call_args.args[0])
                 self.assertEqual(result["status"], "recovered")
+                self.assertEqual(result["page_evidence"], "ordered")
                 self.assertEqual(result["sourceConclusion"], "timed_out")
                 self.assertEqual(result["lab_outcome"], "unknown")
                 self.assertTrue(result["target_xml_passed"])
@@ -453,7 +613,7 @@ class AndroidProfileTest(unittest.TestCase):
         fn = ANDROID["main"]
         for outcome, complete, should_pass in (("success", False, False), ("failure", True, False),
                                                ("unknown", True, False), ("success", True, True)):
-            data = [r for r in sample_profile() if complete or r["stage"] != "indexState"]
+            data = [r for r in continuous_profile() if complete or r["stage"] != "indexState"]
             with patch.dict(os.environ, DEVICE_ID="synthetic", GITHUB_SHA="a" * 40, LAB_OUTCOME=outcome), \
                  patch.object(sys, "argv", ["collector", "synthetic"]), patch.object(Path, "mkdir"), \
                  patch.object(Path, "glob", return_value=[]), patch.object(Path, "write_text") as write, \
