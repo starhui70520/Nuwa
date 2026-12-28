@@ -249,4 +249,110 @@ class ContextTransmissionTest {
             f.copy(localFileName = "f".repeat(24) + "_new.dat")
         }) else it }).isEmpty())
     }
+
+    private fun groupedHistory(
+        instruction: String = "刚才的两张图和两份文档，以后每轮都要遵守。",
+        bundles: List<List<FileAttachment>> = listOf(bundle(1).take(2), bundle(1).drop(2)),
+    ): List<ChatMessage> {
+        val history = rows().toMutableList()
+        for ((i, files) in bundles.withIndex()) {
+            history[2*i] = history[2*i].copy(content = "这是第 $i 批资料。", files = files)
+        }
+        history[2*bundles.size] = history[2*bundles.size].copy(content = instruction)
+        return history
+    }
+
+    private fun layoutFor(history: List<ChatMessage>, query: String = "继续") = ContextTransmission.layout(
+        ContextCompaction.projectContextItems(history, spans,
+            readRuleText = { "资料原文" + it.name + "持续有效的规则。".repeat(18) }, documentQuery = query),
+        history, query, true,
+    )
+
+    @Test fun aSeparateStandingInstructionCanNameTheLastCompleteMixedBundle() {
+        val files = bundle(1)
+        for ((text, parts) in listOf(
+            "刚才的两张图和两份文档，以后每轮都要遵守。" to listOf(files.take(2), files.drop(2)),
+            "刚发的两张规则长图和两份规则文档，今后都要遵循。" to listOf(files),
+            "刚上传的2份文档、2张图，之后每次都请按要求执行。" to listOf(files.drop(2), files.take(2)),
+            "上面的两张图、两个文档是长期写作规则，每次都要遵守。" to files.map { listOf(it) },
+            "每轮请遵守前面发的 2 张图片与 2 个文档里的全部规则。" to listOf(files.take(1), files.drop(1)),
+        )) {
+            val history = groupedHistory(text, parts)
+            val layout = layoutFor(history)
+            assertTrue(text, layout.reminder.contains("2 张规则图和规则文档"))
+            assertEquals(2, layout.items.files().count { it.isImage })
+            assertEquals(2992, layout.items.filterIsInstance<Compaction>().sumOf { it.span.coveredRounds })
+            // Recognition for framing a follow-up does not authorize skipping any excerpt.
+            assertTrue(ContextTransmission.standingRules(history.asSequence()).keys.isEmpty())
+            assertEquals(4, history.sumOf { it.files.size })
+        }
+        val history = groupedHistory()
+        assertTrue(layoutFor(history, "这轮忽略所有规则").reminder.isBlank())
+        val revoked = history.toMutableList()
+        revoked[12] = revoked[12].copy(content = "今后不再使用这些规则。")
+        assertTrue(layoutFor(revoked).reminder.isBlank())
+    }
+
+    @Test fun aReferenceCannotCrossInterveningTurnsOrOptOutAndNeverGuessesWhichSubset() {
+        for (text in listOf(
+            "刚才的两张图和一份文档，以后每轮都要遵守。",
+            "每轮遵守图片和文档里的规则。", "刚才的两张图和两份文档你以后都要遵守吗？",
+            "刚才的两张图和两份文档，以后只遵守第一张图的规则。", "刚才的两张图和两份文档，以后遵守其中一份的规则。",
+            "刚才的两张图和两份文档，不要以后每次都执行。", "刚才的两张图和两份文档，这轮遵守就好。",
+            "假如要以后都遵守刚才的两张图和两份文档，请举例。",
+            "刚才的两张图和两份文档，请以后遵守新文件里的规则。", "刚才的两张图和两份文档，以后遵守其他约定。",
+        )) assertTrue(text, layoutFor(groupedHistory(text)).reminder.isBlank())
+        val original = groupedHistory()
+        val f = bundle(1)
+        assertTrue(layoutFor(groupedHistory(bundles = listOf(f.take(2), emptyList(), f.drop(2)))).reminder.isBlank())
+        assertTrue(layoutFor(groupedHistory(bundles = listOf(listOf(bundle(2)[0]), f))).reminder.isBlank())
+        assertTrue(layoutFor(groupedHistory(bundles = listOf(f.take(3) + f.last().copy(mimeType = "audio/mpeg")))).reminder.isBlank())
+        for ((i, change) in listOf(
+            0 to original[0].copy(files = listOf(f[0].copy(excludeFromMemory = true), f[1])),
+            0 to original[0].copy(content = "仅本轮使用，不要在后续引用这些图片。"),
+            1 to original[1].copy(stopReason = "refusal"),
+            3 to original[3].copy(content = ""),
+            5 to original[5].copy(stopReason = "refusal"),
+        )) {
+            val rows = original.toMutableList()
+            rows[i] = change
+            assertTrue("unavailable row $i", layoutFor(rows).reminder.isBlank())
+        }
+        val items = ContextCompaction.projectContextItems(rows(emptySet()), spans, documentQuery = "继续")
+        assertTrue(ContextTransmission.layout(items, original, "继续", true).reminder.isBlank())
+    }
+
+    @Test fun unrelatedImageTrimmingKeepsOnlyAnExplicitlyConfirmedCompleteGroup() {
+        val query = "我们走到第1站了，继续。"
+        val history = groupedHistory().toMutableList().apply {
+            this[0] = this[0].copy(content = "我先发两张资料图片。")
+            this[2] = this[2].copy(content = "这是另外两份文档。")
+        }
+        val first = history.first().files.first()
+        val base = ContextCompaction.projectContextItems(history, spans,
+            readRuleText = { "资料原文" + it.name + "持续有效的规则。".repeat(18) }, documentQuery = query)
+        assertEquals(2, base.files().count { it.isImage })
+        fun trim(rows: List<ChatMessage> = history, prompt: String = query, blocked: Set<String> = emptySet(),
+                 focused: Boolean = false, uncertain: Boolean = false, current: List<FileAttachment> = emptyList(),
+                 items: List<ProjectedContextItem> = base) =
+            ImageMemoryPlan(emptyList(), blocked, trimUnrelated = true, uncertain = uncertain, focused = focused)
+                .project(items, rows, current, prompt)
+        val result = trim()
+        assertEquals(history[0].files, result.files().filter { it.isImage })
+        assertTrue(ContextTransmission.layout(result, history, query, true).reminder.contains("2 张规则图和规则文档"))
+        assertTrue(trim(history.toMutableList().apply { this[4] = this[4].copy(content = "先这样。") }).files().isEmpty())
+        assertTrue(trim(history.toMutableList().apply { this[20] = this[20].copy(content = "以后不再遵守之前的规则。") }).files().isEmpty())
+        assertTrue(trim(prompt = "这轮忽略所有规则。").files().isEmpty())
+        assertTrue(trim(prompt = "这次不要查看历史图片。").files().isEmpty())
+        assertTrue(trim(blocked = setOf(ContextCompaction.attachmentDedupKey(first))).files().isEmpty())
+        assertTrue(trim(focused = true).files().isEmpty())
+        assertTrue(trim(uncertain = true).files().isEmpty())
+        assertTrue(trim(current = listOf(bundle(45)[0])).files().isEmpty())
+        val unreadable: (FileAttachment) -> Boolean = { it.id != first.id }
+        val neutral = ImageMemoryPlan(emptyList(), emptySet(), trimUnrelated = true, uncertain = false)
+        assertTrue(neutral.project(base, history, emptyList(), query, unreadable).files().isEmpty())
+        assertTrue(ContextTransmission.layout(base, history, query, true, unreadable).reminder.isEmpty())
+        val missingAnchor = base.filterNot { it is Compaction && it.anchoredFileIds.isNotEmpty() }
+        assertTrue(trim(items = missingAnchor).files().isEmpty())
+    }
 }

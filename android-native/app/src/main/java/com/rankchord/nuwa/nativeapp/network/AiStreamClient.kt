@@ -462,13 +462,16 @@ class AiStreamClient internal constructor(
         params: StreamChatParams,
         scope: String?,
     ): ContextTransmission.Layout {
-        val selected = params.imageMemory?.project(base, params.history, params.question.files) ?: base
-        val files = ContextTransmission.distinctUploads(selected, params.question.files) { file ->
+        val available: (FileAttachment) -> Boolean = { file ->
             (scope != null && file.canReferenceFrom(scope)) || attachmentStore?.localFile(file) != null
         }
+        val selected = params.imageMemory?.project(base, params.history, params.question.files,
+            params.documentQuery, available) ?: base
+        val files = ContextTransmission.distinctUploads(selected, params.question.files, available)
         return ContextTransmission.layout(files, params.history, params.documentQuery,
             allowReminder = params.prefixReply == null && params.question.files.isEmpty() &&
-                params.imageMemory?.hits.isNullOrEmpty() && params.allowedHistoryImages == null)
+                params.imageMemory?.hits.isNullOrEmpty() && params.allowedHistoryImages == null,
+            available = available)
     }
 
     /** 组装 Anthropic / DeepSeek Anthropic 扩展协议请求报文（含压缩区间投影、`latest_reminder`、前缀续写、`read_link` 历史签名回传与内置搜索工具）并解码 SSE 流。 */

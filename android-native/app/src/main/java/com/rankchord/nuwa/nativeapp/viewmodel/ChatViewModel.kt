@@ -2405,10 +2405,11 @@ class ChatViewModel @JvmOverloads internal constructor(
             ) { file ->
                 attachmentStore.localFile(file)?.length()
             }
-            val selected = imagePlan?.project(base, history, question.files) ?: base
-            ContextTransmission.distinctUploads(selected, question.files) { file ->
+            val available: (FileAttachment) -> Boolean = { file ->
                 file.canReferenceFrom(currentScope) || attachmentStore.localFile(file) != null
             }
+            val selected = imagePlan?.project(base, history, question.files, question.content, available) ?: base
+            ContextTransmission.distinctUploads(selected, question.files, available)
         }
         for (item in projected) {
             when (item) {
