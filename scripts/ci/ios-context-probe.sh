@@ -60,11 +60,34 @@ s=s.replace(key,key+"""
             print("NUWA_CONTEXT hittable=\\(characterContext.isHittable) frame=\\(characterContext.frame) screen=\\(app.frame)")
         }
 """)
+beforeFailure='return XCTFail("Character image memory is unreachable after the first reply.'
+assert s.count(beforeFailure)==1
+s=s.replace(beforeFailure, r'''if exists && !tappable && !frame.isEmpty {
+                print("NUWA_CONTEXT failed frame: header=\(headerTitle.frame) tts=\(tts.frame) enabled=\(characterContext.isEnabled)")
+                let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+                    .withOffset(CGVector(dx: frame.midX - app.frame.minX, dy: frame.midY - app.frame.minY))
+                center.tap()
+                let actuallyOpened = app.buttons["nuwa.contextSheet.closeButton"].waitForExistence(timeout: 3)
+                print("NUWA_CONTEXT direct center opened=\(actuallyOpened)")
+                let qaShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                qaShot.name = "nuwa060-08_after_hit_failure"
+                qaShot.lifetime = .keepAlways
+                add(qaShot)
+            }
+            '''+beforeFailure)
+opened='XCTAssertTrue(memory.waitForExistence(timeout: 5), "Missing image memory control in character session")'
+assert s.count(opened)==1
+s=s.replace(opened,opened+'''
+        let qaOpened = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        qaOpened.name = "nuwa060-08_opened_character_memory"
+        qaOpened.lifetime = .keepAlways
+        add(qaOpened)
+''')
 s=s.replace('name = "08_', 'name = "nuwa060-08_')
 p.write_text(s)
 PY
 rc=0
-xcodebuild test -project Nuwa.xcodeproj -scheme Nuwa -configuration Release \
+xcodebuild test -project Nuwa.xcodeproj -scheme Nuwa -configuration Debug \
   -derivedDataPath "$work/DerivedData" -resultBundlePath "$work/layout.xcresult" \
   -destination "platform=iOS Simulator,id=$sim" -parallel-testing-enabled NO \
   CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
