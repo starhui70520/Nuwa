@@ -1166,16 +1166,6 @@ object ContextCompaction {
         return user to assistant
     }
 
-    /** 插入或按 ID 更新单段压缩摘要，可选一并清除所有已禁用的历史摘要。 */
-    fun upsertSpan(
-        span: CompactionSpan,
-        existing: List<CompactionSpan>?,
-        purgeDisabled: Boolean = false,
-    ): List<CompactionSpan> {
-        val base = existing.orEmpty().filterNot { (purgeDisabled && it.disabled == true) || it.id == span.id }
-        return base + span
-    }
-
     fun disableSpan(spanId: String, existing: List<CompactionSpan>?): Pair<List<CompactionSpan>, Boolean> {
         var changed = false
         val now = System.currentTimeMillis()
@@ -1341,6 +1331,7 @@ object ContextCompaction {
         query: String,
         visibleMessages: List<ChatMessage>,
         compactions: List<CompactionSpan>?,
+        pairedImageRounds: Set<Int> = emptySet(),
     ): RecallResult? {
         if (query.isBlank() || compactions.isNullOrEmpty()) return null
         val rounds = contextRounds(visibleMessages)
@@ -1409,7 +1400,7 @@ object ContextCompaction {
         val scored = mutableListOf<Triple<Int, CompactionSpan, Double>>()
         coveredIndices.forEachIndexed { listPos, (roundIdx, span) ->
             val roundNum = roundIdx + 1
-            if (roundNum in alreadyRecalled) return@forEachIndexed
+            if (roundNum in alreadyRecalled || roundNum in pairedImageRounds) return@forEachIndexed
             val txt = roundLowerTexts[listPos]
             var score = 0.0
             for ((term, weight) in weightedTerms) {

@@ -10,6 +10,7 @@ import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.ToolStepStatus
 import com.rankchord.nuwa.nativeapp.ui.components.NuwaMdBlock
+import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocks
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -187,6 +188,24 @@ class ChatTimelineRowsTest {
             static.filterIsInstance<ChatListRow.AssistantBlock>(),
             live.stableBlockRows + live.tailBlockRows.map { it.copy(isStreamingTail = false) },
         )
+    }
+
+    @Test fun unsplittableTailIsParsedOnlyOncePerChangedFrame() {
+        for (body in listOf("```" + "kotlin\n" + "x".repeat(65_000), "**" + "文字。".repeat(400))) {
+            val parsed = mutableListOf<String>()
+            val live = LiveReplyRows(isCharacterSession = false) {
+                parsed.add(it)
+                parseMarkdownBlocks(it)
+            }
+            val streaming = reply.copy(status = ReplyStatus.STREAMING, content = body)
+            live.frame(streaming)
+            live.frame(streaming)
+            assertEquals(listOf(body), parsed)
+            assertTrue(live.stableBlockRows.isEmpty())
+            assertEquals(parseMarkdownBlocks(body), live.tailBlockRows.map { it.block })
+            live.frame(streaming.copy(content = body + "x"))
+            assertEquals(listOf(body, body + "x"), parsed)
+        }
     }
 
     /**

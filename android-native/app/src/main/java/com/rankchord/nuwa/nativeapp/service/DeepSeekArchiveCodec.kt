@@ -357,31 +357,57 @@ object DeepSeekArchiveCodec {
         return true
     }
 
-    /** 将用户勾选的若干对话轮次渲染为带折叠深度思考块（`<details>`）的 Markdown 文本。 */
-    fun exportSelectedRoundsToMarkdown(title: String, rounds: List<ContextRound>): String {
+    /**
+     * 将用户勾选的若干对话轮次渲染为 Markdown 文本：文档头带「导出时间 · 共 N 轮对话」摘要（N = [rounds] 数量），
+     * 每轮顺序与四端统一：`**用户：**` → 可选发送时间行 → 可选 `> 附件：…` → 提问正文 → `**助手：**` →
+     * 可选折叠深度思考块（`<details>`，置于 `**助手：**` 标签之后、正文之前）→ 回答正文 → `---`；
+     * 可按 [options] 省略深度思考并在每轮 `**用户：**` 标签后输出发送时间行。
+     */
+    fun exportSelectedRoundsToMarkdown(
+        title: String,
+        rounds: List<ContextRound>,
+        options: MarkdownExportOptions = MarkdownExportOptions(),
+    ): String {
+        val exportedAt = formatMarkdownExportTime(System.currentTimeMillis())
         val sb = StringBuilder()
         sb.append("# ").append(title.ifBlank { "Nuwa 对话记录" }).append("\n\n")
+        appendMarkdownExportHeader(sb, exportedAt, rounds.size)
         rounds.forEachIndexed { idx, r ->
             sb.append("## 第 ").append(idx + 1).append(" 轮\n\n")
-            sb.append("**用户：**\n\n").append(r.question.content.trim()).append("\n\n")
-            val think = r.reply.fullThinkingContent.trim()
-            if (think.isNotEmpty()) {
-                sb.append("<details><summary>深度思考</summary>\n\n").append(think).append("\n\n</details>\n\n")
+            sb.append("**用户：**\n\n")
+            appendMarkdownExportUserTime(sb, r.question, options)
+            appendMarkdownExportAttachments(sb, r.question)
+            val questionText = r.question.content.trim()
+            if (questionText.isNotEmpty()) {
+                sb.append(questionText).append("\n\n")
             }
-            sb.append("**助手：**\n\n").append(r.reply.fullTextContent.trim()).append("\n\n---\n\n")
+            sb.append("**助手：**\n\n")
+            if (options.includeThinking) {
+                val think = r.reply.fullThinkingContent.trim()
+                if (think.isNotEmpty()) {
+                    sb.append("<details><summary>深度思考</summary>\n\n").append(think).append("\n\n</details>\n\n")
+                }
+            }
+            sb.append(r.reply.fullTextContent.trim()).append("\n\n---\n\n")
         }
         return sb.toString()
     }
 
     /**
      * 将单条或多条会话按当前可见主分支流式写出为 UTF-8 Markdown 文档（恒定 O(1) 内存，支持上万条历史无 OOM）。
-     * 自动保留开场白、每轮问答正文、`<details>` 深度思考折叠块以及附件文件名清单。
+     * 每条会话文档头带「导出时间 · 共 N 轮对话」摘要（N = 当前可见主分支中的用户消息数，与 `## 第 k 轮` 编号一致）；
+     * 每轮顺序与四端统一（见 [exportSelectedRoundsToMarkdown]），自动保留开场白、每轮问答正文、
+     * `<details>` 深度思考折叠块（置于 `**助手：**` 标签之后）以及附件文件名清单，
+     * 可按 [options] 省略深度思考并在每轮 `**用户：**` 标签后输出发送时间行。
      */
     fun writeSessionsToMarkdown(
         output: java.io.OutputStream,
         sessions: Iterable<ChatSession>,
+        options: MarkdownExportOptions = MarkdownExportOptions(),
     ): Int {
         val writer = output.bufferedWriter(Charsets.UTF_8)
+        // 一次导出内所有会话共享同一「导出时刻」，文档头时间取自此刻而非各会话自身时间戳。
+        val exportedAt = formatMarkdownExportTime(System.currentTimeMillis())
         var exported = 0
         for (session in sessions) {
             val visible = session.visibleMessages()
@@ -390,6 +416,7 @@ object DeepSeekArchiveCodec {
             writer.write("# ")
             writer.write(session.title.ifBlank { "Nuwa 对话记录" })
             writer.write("\n\n")
+            appendMarkdownExportHeader(writer, exportedAt, visible.count { it.role == "user" })
             var roundIndex = 0
             for (msg in visible) {
                 val isUser = msg.role == "user"
@@ -399,24 +426,23 @@ object DeepSeekArchiveCodec {
                     writer.write(roundIndex.toString())
                     writer.write(" 轮\n\n")
                     writer.write("**用户：**\n\n")
+                    appendMarkdownExportUserTime(writer, msg, options)
+                    appendMarkdownExportAttachments(writer, msg)
                     val text = msg.content.trim()
                     if (text.isNotEmpty()) {
                         writer.write(text)
                         writer.write("\n\n")
                     }
-                    if (msg.files.isNotEmpty()) {
-                        writer.write("> 附件：")
-                        writer.write(msg.files.joinToString("、") { it.name.ifBlank { it.id } })
-                        writer.write("\n\n")
-                    }
                 } else {
-                    val think = msg.fullThinkingContent.trim()
-                    if (think.isNotEmpty()) {
-                        writer.write("<details><summary>深度思考</summary>\n\n")
-                        writer.write(think)
-                        writer.write("\n\n</details>\n\n")
-                    }
                     writer.write("**助手：**\n\n")
+                    if (options.includeThinking) {
+                        val think = msg.fullThinkingContent.trim()
+                        if (think.isNotEmpty()) {
+                            writer.write("<details><summary>深度思考</summary>\n\n")
+                            writer.write(think)
+                            writer.write("\n\n</details>\n\n")
+                        }
+                    }
                     val body = msg.fullTextContent.trim()
                     if (body.isNotEmpty()) {
                         writer.write(body)
@@ -429,6 +455,37 @@ object DeepSeekArchiveCodec {
         }
         writer.flush()
         return exported
+    }
+
+    /**
+     * 写出紧随标题之后的文档头摘要行 `> 导出时间：yyyy-MM-DD HH:mm · 共 N 轮对话`（含其后空行）。
+     * [exportedAt] 为已格式化的导出时刻文本，[totalRounds] 为该会话（或自选轮次集合）的可见轮数。
+     */
+    private fun appendMarkdownExportHeader(target: Appendable, exportedAt: String, totalRounds: Int) {
+        target.append("> 导出时间：")
+        target.append(exportedAt)
+        target.append(" · 共 ")
+        target.append(totalRounds.toString())
+        target.append(" 轮对话\n\n")
+    }
+
+    /** 在用户消息的发送时间行之后、正文之前写出附件名清单行 `> 附件：a、b`（空文件名回退为附件 ID；无附件时不输出）。 */
+    private fun appendMarkdownExportAttachments(target: Appendable, message: ChatMessage) {
+        if (message.files.isEmpty()) return
+        target.append("> 附件：")
+        target.append(message.files.joinToString("、") { it.name.ifBlank { it.id } })
+        target.append("\n\n")
+    }
+
+    /**
+     * 在每轮 `**用户：**` 标签行之后按 [MarkdownExportOptions.includeTimestamps] 追加发送时间行 `*yyyy-MM-dd HH:mm*` 及其后空行。
+     * 仅用户消息输出时间（助手消息省略以避免同轮重复）；`createdAt <= 0` 视为未知时间而跳过该行。
+     */
+    private fun appendMarkdownExportUserTime(target: Appendable, question: ChatMessage, options: MarkdownExportOptions) {
+        if (!options.includeTimestamps || question.createdAt <= 0L) return
+        target.append('*')
+        target.append(formatMarkdownExportTime(question.createdAt))
+        target.append("*\n\n")
     }
 
     /** 将用户勾选的若干对话轮次重新编号并串联为一条全新的独立线性 [ChatSession]，供单会话 ZIP 导出。 */

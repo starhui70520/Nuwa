@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -91,6 +92,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
@@ -319,6 +321,8 @@ private class NuwaMemCache<K : Any, V : Any>(
     }
 }
 
+private const val MAX_CACHED_MARKDOWN_CHARS = 64_000
+
 // Strict character-budgeted LRU caches so 100k+ char novels can never quietly bloat Java heap!
 private val markdownBlocksCache = NuwaMemCache<String, List<NuwaMdBlock>>(
     maxEntries = 128,
@@ -349,14 +353,19 @@ fun trimMarkdownMemoryCaches(aggressive: Boolean) {
     }
 }
 
+/** 预热只处理能实际进入缓存的正文，免去超长正文的首次无效解析。 */
+internal fun prewarmMarkdownBlocks(rawInput: String) {
+    if (rawInput.length <= MAX_CACHED_MARKDOWN_CHARS) parseMarkdownBlocksCached(rawInput)
+}
+
 /** 带线程安全字符权重 LRU 缓存的块级 Markdown 解析入口（超过 64,000 字符的超长文档不入缓存直接解析）。 */
 fun parseMarkdownBlocksCached(rawInput: String): List<NuwaMdBlock> {
     if (rawInput.isEmpty()) return emptyList()
-    if (rawInput.length <= 64_000) {
+    if (rawInput.length <= MAX_CACHED_MARKDOWN_CHARS) {
         markdownBlocksCache.get(rawInput)?.let { return it }
     }
     val parsed = parseMarkdownBlocks(rawInput)
-    if (rawInput.length <= 64_000) {
+    if (rawInput.length <= MAX_CACHED_MARKDOWN_CHARS) {
         markdownBlocksCache.put(rawInput, parsed)
     }
     return parsed
@@ -555,14 +564,18 @@ internal class StreamingMarkdownPrefixSplitter {
     }
 }
 
+private const val STREAMING_CHUNK_MIN_CHARS = 480
+private const val STREAMING_SPLIT_LOOKAHEAD = 64
+internal const val STREAMING_SPLIT_MIN_LENGTH = STREAMING_CHUNK_MIN_CHARS + STREAMING_SPLIT_LOOKAHEAD
+
 /**
  * Finds a safe sentence/line split offset within `[minChars, maxChars]` of an ultra-long streaming plain paragraph
  * so `LiveReplyRows` can freeze completed chunks into `LazyColumn` without breaking inline Markdown delimiters.
  * Returns `0` if no balanced boundary exists in that window.
  */
-internal fun findSafeStreamingParagraphSplit(text: String, minChars: Int = 480, maxChars: Int = 640): Int {
+internal fun findSafeStreamingParagraphSplit(text: String, minChars: Int = STREAMING_CHUNK_MIN_CHARS, maxChars: Int = 640): Int {
     val n = text.length
-    if (n < minChars + 64) return 0
+    if (n < minChars + STREAMING_SPLIT_LOOKAHEAD) return 0
     val limit = minOf(maxChars, n - 32)
     if (limit < minChars) return 0
 
@@ -745,9 +758,6 @@ private fun matchInlineBrLength(text: String, start: Int): Int {
     while (j < n && (text[j] == ' ' || text[j] == '\t')) j += 1
     return if (j < n && text[j] == '>') (j - start + 1) else 0
 }
-
-internal fun cleanCitationTags(raw: String): String =
-    CITATION_TAG_REGEX.replace(raw) { m -> " [${m.groupValues[1]}]" }
 
 internal fun parseMarkdownBlocks(rawInput: String): List<NuwaMdBlock> {
     if (rawInput.isEmpty()) return emptyList()
@@ -1372,12 +1382,15 @@ fun ClassicAndroidText(
     lineSpacingMultiplier: Float = 1.56f,
     onCitationClick: ((Int) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
+    selectionRow: Int = 0,
+    selectionColumn: Int = 0,
 ) {
+    val selectionNode = rememberSelectionNode(text, selectionRow, selectionColumn)
     val scale = LocalNuwaFontScale.current
     val argb = color.toArgb()
     val sizeDp = baseTextSizeSp * scale
     AndroidView(
-        modifier = modifier,
+        modifier = modifier.messageSelection(selectionNode),
         factory = { ctx ->
             TextView(ctx).apply {
                 setTypeface(Typeface.DEFAULT, if (bold) Typeface.BOLD else Typeface.NORMAL)
@@ -1400,6 +1413,7 @@ fun ClassicAndroidText(
             }
         },
         update = { tv ->
+            selectionNode?.view = tv
             val st = (tv.tag as? ClassicTextState) ?: ClassicTextState().also { tv.tag = it }
             st.onCitationClick = onCitationClick
             st.onOpenUrl = onOpenUrl
@@ -1513,6 +1527,7 @@ fun AdaptiveNuwaText(
     selectable: Boolean = false,
     maxLines: Int = Int.MAX_VALUE,
     lineSpacingMultiplier: Float = 1.42f,
+    balanceLines: Boolean = false,
 ) {
     if (useClassicTextView) {
         ClassicAndroidText(
@@ -1526,10 +1541,13 @@ fun AdaptiveNuwaText(
             lineSpacingMultiplier = lineSpacingMultiplier,
         )
     } else {
+        val selectionNode = rememberSelectionNode(text)
         val node: @Composable () -> Unit = {
             Text(
                 text = text,
-                modifier = modifier,
+                modifier = modifier.messageSelection(selectionNode),
+                onTextLayout = { selectionNode?.layout = it },
+                style = if (balanceLines) LocalTextStyle.current.copy(lineBreak = LineBreak.Heading) else LocalTextStyle.current,
                 color = color,
                 fontSize = baseTextSizeSp.sp,
                 lineHeight = (baseTextSizeSp * lineSpacingMultiplier).sp,
@@ -1602,6 +1620,7 @@ fun RenderNuwaMdBlock(
     validCitationCount: Int = 0,
     onCitationClick: ((Int) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
+    fitTextWidth: Boolean = false,
 ) {
     val palette = LocalNuwaPalette.current
     when (block) {
@@ -1614,6 +1633,7 @@ fun RenderNuwaMdBlock(
             }
             InlineMarkdownText(
                 raw = block.text,
+                fitTextWidth = fitTextWidth,
                 useClassicTextView = useClassicTextView,
                 baseTextSizeSp = baseTextSizeSp * mult,
                 textColor = textColor,
@@ -1629,6 +1649,7 @@ fun RenderNuwaMdBlock(
         is NuwaMdBlock.Paragraph -> {
             InlineMarkdownText(
                 raw = block.text,
+                fitTextWidth = fitTextWidth,
                 useClassicTextView = useClassicTextView,
                 baseTextSizeSp = baseTextSizeSp,
                 textColor = textColor,
@@ -1766,7 +1787,11 @@ internal fun InlineMarkdownText(
     onCitationClick: ((Int) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
+    fitTextWidth: Boolean = false,
+    selectionRow: Int = 0,
+    selectionColumn: Int = 0,
 ) {
+    val textModifier = if (fitTextWidth) modifier else modifier.fillMaxWidth()
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
     val visualTier = LocalNuwaVisualTier.current
@@ -1793,7 +1818,9 @@ internal fun InlineMarkdownText(
         }
         ClassicAndroidText(
             text = spanned,
-            modifier = modifier.fillMaxWidth(),
+            selectionRow = selectionRow,
+            selectionColumn = selectionColumn,
+            modifier = textModifier,
             baseTextSizeSp = baseTextSizeSp,
             color = textColor,
             bold = bold,
@@ -1877,7 +1904,7 @@ internal fun InlineMarkdownText(
             Text(
                 text = displayText,
                 inlineContent = inlineContentMap,
-                modifier = modifier.fillMaxWidth(),
+                modifier = textModifier,
                 color = textColor,
                 fontSize = baseTextSizeSp.sp,
                 lineHeight = (baseTextSizeSp * effectiveLineHeightMult).sp,
@@ -1892,12 +1919,14 @@ internal fun InlineMarkdownText(
         val inlineContentMap = remember(built.citationNumbers, palette.isDark, classicUi, onCitationClick) {
             buildCitationInlineContentMap(built.citationNumbers, palette, classicUi, onCitationClick)
         }
+        val selectionNode = rememberSelectionNode(built.annotated.text, selectionRow, selectionColumn)
         val textNode: @Composable () -> Unit = {
             CompositionLocalProvider(LocalUriHandler provides safeUriHandler) {
                 Text(
                     text = built.annotated,
                     inlineContent = inlineContentMap,
-                    modifier = modifier.fillMaxWidth(),
+                    modifier = textModifier.messageSelection(selectionNode),
+                    onTextLayout = { selectionNode?.layout = it },
                     color = textColor,
                     fontSize = baseTextSizeSp.sp,
                     lineHeight = (baseTextSizeSp * effectiveLineHeightMult).sp,
@@ -2274,9 +2303,12 @@ private fun CodeBlockCard(
                     vertical = if (classicUi) 14.dp else 12.dp,
                 ),
         ) {
+            val selectionNode = rememberSelectionNode(highlighted.text)
             val codeText: @Composable () -> Unit = {
                 Text(
                     text = highlighted,
+                    modifier = Modifier.messageSelection(selectionNode),
+                    onTextLayout = { selectionNode?.layout = it },
                     fontSize = codeFontSizeSp.sp,
                     lineHeight = (codeFontSizeSp * if (classicUi) 1.65f else 1.45f).sp,
                     fontFamily = FontFamily.Monospace,
@@ -2295,6 +2327,7 @@ private fun LatexBlockCard(formula: String, baseTextSizeSp: Float, selectable: B
     val colorbox = remember(formula) { LatexFormatter.extractColorboxCard(formula) }
     val rendered = remember(formula, colorbox) { colorbox?.body ?: LatexFormatter.toReadableMath(formula) }
 
+    val selectionNode = rememberSelectionNode(rendered)
     if (classicUi && colorbox == null) {
         // v0.1.39 `.ds-markdown-math.katex-display`: centered borderless math on bgBase (padding 4dp)
         Box(
@@ -2307,6 +2340,8 @@ private fun LatexBlockCard(formula: String, baseTextSizeSp: Float, selectable: B
             val mathText: @Composable () -> Unit = {
                 Text(
                     text = rendered,
+                    modifier = Modifier.messageSelection(selectionNode),
+                    onTextLayout = { selectionNode?.layout = it },
                     fontSize = (baseTextSizeSp * 1.05f).sp,
                     lineHeight = (baseTextSizeSp * 1.55f).sp,
                     fontFamily = FontFamily.Serif,
@@ -2334,6 +2369,8 @@ private fun LatexBlockCard(formula: String, baseTextSizeSp: Float, selectable: B
         val mathText: @Composable () -> Unit = {
             Text(
                 text = rendered,
+                modifier = Modifier.messageSelection(selectionNode),
+                onTextLayout = { selectionNode?.layout = it },
                 fontSize = (baseTextSizeSp * if (colorbox != null) 0.96f else 1.05f).sp,
                 lineHeight = (baseTextSizeSp * 1.55f).sp,
                 fontFamily = if (colorbox != null) NuwaSystemThemeFonts.regular else FontFamily.Serif,
@@ -2382,6 +2419,7 @@ private fun MarkdownTableView(
                         ) {
                             InlineMarkdownText(
                                 raw = headers.getOrElse(c) { "" },
+                                selectionColumn = c,
                                 useClassicTextView = useClassicTextView,
                                 baseTextSizeSp = fontSizeSp,
                                 textColor = palette.labelPrimary,
@@ -2395,7 +2433,7 @@ private fun MarkdownTableView(
                     }
                 }
                 HorizontalDivider(thickness = 1.dp, color = headerRule)
-                rows.forEachIndexed { _, row ->
+                rows.forEachIndexed { rIdx, row ->
                     Row {
                         for (c in 0 until colCount) {
                             Box(
@@ -2410,6 +2448,8 @@ private fun MarkdownTableView(
                             ) {
                                 InlineMarkdownText(
                                     raw = row.getOrElse(c) { "" },
+                                    selectionRow = rIdx + 1,
+                                    selectionColumn = c,
                                     useClassicTextView = useClassicTextView,
                                     baseTextSizeSp = fontSizeSp,
                                     textColor = palette.labelPrimary,
@@ -2447,6 +2487,7 @@ private fun MarkdownTableView(
                     ) {
                         InlineMarkdownText(
                             raw = headers.getOrElse(c) { "" },
+                            selectionColumn = c,
                             useClassicTextView = useClassicTextView,
                             baseTextSizeSp = fontSizeSp,
                             textColor = palette.labelPrimary,
@@ -2471,6 +2512,8 @@ private fun MarkdownTableView(
                         ) {
                             InlineMarkdownText(
                                 raw = row.getOrElse(c) { "" },
+                                selectionRow = rIdx + 1,
+                                selectionColumn = c,
                                 useClassicTextView = useClassicTextView,
                                 baseTextSizeSp = fontSizeSp,
                                 textColor = palette.labelPrimary,
@@ -2863,6 +2906,41 @@ private fun AnnotatedString.Builder.appendStyledWithNestedCitations(
         val segStart = length
         append(text.substring(cursor))
         addStyle(style, segStart, length)
+    }
+}
+
+/** Resolve off-screen blocks only on request. Visible pieces use their exact on-screen text. */
+internal fun NuwaMdBlock.selectionPieces(
+    blockIndex: Int,
+    destination: MutableMap<MessagePiece, String>,
+    palette: NuwaPalette,
+    classicText: Boolean,
+    citations: Int,
+) {
+    val piece = MessagePiece(blockIndex)
+    if (this !is NuwaMdBlock.Table && piece in destination) return
+    fun render(raw: String) = if (classicText) {
+        buildInlineSpanned(raw, palette, palette.labelPrimary, false, citations).toString()
+    } else {
+        buildInlineAnnotatedWithCitations(raw, palette, false, citations).annotated.text
+    }
+    destination[piece] = when (this) {
+        is NuwaMdBlock.Paragraph -> render(text)
+        is NuwaMdBlock.Heading -> render(text)
+        is NuwaMdBlock.Blockquote -> render(text)
+        is NuwaMdBlock.ListItem -> render(text)
+        is NuwaMdBlock.Code -> code
+        is NuwaMdBlock.MathBlock -> LatexFormatter.extractColorboxCard(formula)?.body
+            ?: LatexFormatter.toReadableMath(formula)
+        is NuwaMdBlock.Table -> {
+            (listOf(headers) + rows).forEachIndexed { row, columns ->
+                columns.forEachIndexed { column, raw ->
+                    destination.getOrPut(MessagePiece(blockIndex, row, column)) { render(raw) }
+                }
+            }
+            return
+        }
+        NuwaMdBlock.Divider -> return
     }
 }
 

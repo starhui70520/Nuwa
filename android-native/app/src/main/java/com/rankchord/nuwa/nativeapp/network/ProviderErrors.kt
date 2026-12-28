@@ -39,6 +39,14 @@ private val openAIFilesEndpointUnsupportedPattern = Regex(
     """(?:files?\s+endpoint|/v\d+/files|file\s+upload|multipart).*(?:not\s+supported|unsupported|not\s+implemented|not\s+found|disabled)|unsupported\s+(?:endpoint|path|route).*/files""",
     RegexOption.IGNORE_CASE,
 )
+private val quotaCodes = setOf(
+    "insufficient_quota", "insufficient_balance", "insufficient_credits", "balance_insufficient",
+    "quota_exceeded", "daily_quota_exceeded", "credit_balance_too_low", "billing_hard_limit_reached",
+)
+private val quotaMessage = Regex(
+    """insufficient (?:account )?(?:balance|credits|quota)|credit balance is too low|daily quota (?:is )?(?:exhausted|exceeded)|余额不足|(?:今日|每日|账户|剩余)(?:赠金|额度|配额)(?:不足|已用完|已耗尽)""",
+    RegexOption.IGNORE_CASE,
+)
 private val modelUnavailableCodes = setOf(
     "model_not_available",
     "model_not_found",
@@ -111,9 +119,11 @@ internal fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtoc
         }
     }
 
+    val quotaRejected = status == 402 || (status in setOf(400, 403, 409, 422) &&
+        (rawCode in quotaCodes || quotaMessage.containsMatchIn(rawMsg)))
     val friendly = when {
         status == 401 -> "API Key 无效或已过期，请检查后重试"
-        status == 402 -> "账户余额不足，请充值后重试"
+        quotaRejected -> "账户余额不足，请充值后重试"
         status == 413 || rawCode == "file_too_large" -> "文件体积超过服务端限制（HTTP $status），请压缩或精简后重试"
         status == 429 -> "请求过于频繁（HTTP 429），请稍后再试"
         status >= 500 -> "服务器繁忙（HTTP $status），请稍后再试"
@@ -134,7 +144,8 @@ internal fun classifyHttpError(status: Int, rawBody: String, protocol: ApiProtoc
         inputRejected -> "服务端拒绝了请求参数，请检查模型和附件（HTTP $status）"
         else -> "请求失败（HTTP $status）"
     }
-    return AiStreamException(friendly, status, sizeRejected = InputRejections.rejectsSize(status, rawMsg))
+    return AiStreamException(friendly, status, sizeRejected = InputRejections.rejectsSize(status, rawMsg),
+        quotaRejected = quotaRejected)
 }
 
 private fun extractRawErrorMessage(raw: String): String {
@@ -158,6 +169,7 @@ private fun extractRawErrorCode(raw: String): String {
         val errObj = obj.optJSONObject("error")
         errObj?.optNullable("code")?.takeIf { it.isNotBlank() }
             ?: obj.optNullable("code")?.takeIf { it.isNotBlank() }
+            ?: errObj?.optNullable("type")?.takeIf { it.isNotBlank() }
             ?: ""
     }.getOrDefault("")
 }

@@ -32,6 +32,42 @@ import org.junit.Test
  *   3. 同时展开的企划窗口数严格限制在 `MAX_EXPANDED`（4 个），单窗口行更新按时间倒序封顶 48 条并置 `older = true`，支持按会话 ID 定向剔除或全量清空。
  */
 class ProjectHistoryControllerTest {
+    @Test fun pagingRetainsExistingRowsAndOnlyReopensTheOppositeEdgeAfterEviction() = runBlocking {
+        val batch = 48
+        val limit = ProjectHistoryWindow.MAX_RESIDENT_ROWS
+        val history = (1..(limit + batch * 2)).map { row("id-$it", 1000L - it) }
+        val controller = ProjectHistoryController(this, state, { _, anchor, dir ->
+            val cursor = history.indexOfFirst { it.id == anchor?.id }
+            val start = when (dir) {
+                CatalogDirection.FIRST -> 0
+                CatalogDirection.OLDER -> cursor + 1
+                CatalogDirection.NEWER -> (cursor - batch).coerceAtLeast(0)
+            }
+            val end = if (dir == CatalogDirection.NEWER) cursor else minOf(start + batch, history.size)
+            BoundHistoryPage(CatalogPage(history.subList(start, end), start > 0, end < history.size), emptyMap())
+        }, { null }, {}, { throw it })
+        controller.expand(setOf("1"))
+        yield()
+        controller.page("1", true)
+        yield()
+        assertFalse(state.value.projectWindows.getValue("1").newer)
+        assertEquals(history.take(batch * 2), controller.rows)
+        controller.updateRow("1", history.first())
+        assertEquals(history.take(batch * 2), controller.rows)
+        repeat(limit / batch - 1) {
+            controller.page("1", true)
+            yield()
+        }
+        assertTrue(state.value.projectWindows.getValue("1").newer)
+        assertEquals(history.take((limit / batch + 1) * batch).takeLast(limit), controller.rows)
+        controller.page("1", false)
+        yield()
+        val top = state.value.projectWindows.getValue("1")
+        assertFalse(top.newer)
+        assertTrue(top.older)
+        assertEquals(history.take(limit), top.rows)
+    }
+
     private val groups = (1..8).map { CreationGroup("$it", "project $it") }
     private val state = MutableStateFlow(CreationStudioUiState(creationGroups = groups))
     /** 构造指定 ID 与更新时间戳的最小会话摘要测试行。 */

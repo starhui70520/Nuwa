@@ -78,25 +78,26 @@ internal class ProjectHistoryController(
                 if (requests[group] !== coroutineContext[Job] || group !in windows) return@launch
                 val page = result.page
                 val incoming = page.rows.map { latest(it.id) ?: it }
-                val rows = if (dir == CatalogDirection.FIRST || old.rows.isEmpty()) {
+                val merged = if (dir == CatalogDirection.FIRST || old.rows.isEmpty()) {
                     incoming
                 } else {
-                    val merged = (old.rows + incoming)
+                    (old.rows + incoming)
                         .associateBy { it.id }
                         .values
                         .sortedWith(order)
-                    when {
-                        dir == CatalogDirection.OLDER && merged.size > ProjectHistoryWindow.MAX_RESIDENT_ROWS ->
-                            merged.takeLast(ProjectHistoryWindow.MAX_RESIDENT_ROWS)
-                        dir == CatalogDirection.NEWER && merged.size > ProjectHistoryWindow.MAX_RESIDENT_ROWS ->
-                            merged.take(ProjectHistoryWindow.MAX_RESIDENT_ROWS)
-                        else -> merged
-                    }
                 }
+                val clipped = merged.size > ProjectHistoryWindow.MAX_RESIDENT_ROWS
+                val rows = when {
+                    !clipped -> merged
+                    dir == CatalogDirection.OLDER -> merged.takeLast(ProjectHistoryWindow.MAX_RESIDENT_ROWS)
+                    else -> merged.take(ProjectHistoryWindow.MAX_RESIDENT_ROWS)
+                }
+                // The query's anchor is already in the merged window. Only an actual
+                // eviction (or an existing gap) justifies loading the opposite edge.
                 val window = ProjectHistoryWindow(
                     rows = rows,
-                    newer = if (dir == CatalogDirection.OLDER) old.newer || page.hasNewer else page.hasNewer,
-                    older = if (dir == CatalogDirection.NEWER) old.older || page.hasOlder else page.hasOlder,
+                    newer = if (dir == CatalogDirection.OLDER) old.newer || clipped else page.hasNewer,
+                    older = if (dir == CatalogDirection.NEWER) old.older || clipped else page.hasOlder,
                 )
                 studio.update { cur ->
                     cur.copy(
@@ -154,15 +155,16 @@ internal class ProjectHistoryController(
         }
     }
 
-    /** 在项目内新建或更新单条会话摘要后，实时维护当前窗口行排序与 `StudioHistory.PROJECT_SIZE` 容量截断。 */
+    /** 更新单条摘要要保留已经加载的分页，避免流式回复将已滚动的窗口截回第一页。 */
     fun updateRow(group: String, row: SessionSummary) {
         val old = windows[group] ?: return
         val wasVisible = old.rows.any { it.id == row.id }
         if (!wasVisible && old.newer) return
         val rows = (old.rows.filterNot { it.id == row.id } + row).sortedWith(order)
+        val capacity = old.rows.size.coerceIn(StudioHistory.PROJECT_SIZE, ProjectHistoryWindow.MAX_RESIDENT_ROWS)
         val window = old.copy(
-            rows = rows.take(StudioHistory.PROJECT_SIZE),
-            older = old.older || rows.size > StudioHistory.PROJECT_SIZE,
+            rows = rows.take(capacity),
+            older = old.older || rows.size > capacity,
         )
         studio.update { it.copy(projectWindows = it.projectWindows + (group to window)) }
     }

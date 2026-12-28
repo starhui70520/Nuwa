@@ -16,6 +16,55 @@ import org.junit.Test
  *   2. 无论选项多少或字体放大（如 `1.15f`），菜单高度上限不超过 `310dp`，且上下左右四边始终保持至少 `16dp` 屏幕安全内边距。
  */
 class SettingsDropdownPlacementTest {
+    @Test
+    fun fontGridShowsSystemAndSixSizesInThreeRows() {
+        val p = computeSettingsDropdownPlacement(140f, 192f, 372f, 390f, 790f, 7, 1f, fontGrid = true)
+        assertEquals(p.rowHeightDp * 3 + 28f, p.heightDp, .01f)
+        assertTrue(p.widthDp >= 220f)
+        assertEquals(372f, p.leftDp + p.widthDp, .01f)
+        assertTrue(p.heightDp < 190f)
+    }
+
+    @Test
+    fun menuChoosesRoomierSideAndFitsShortOrNarrowWindows() {
+        val p = computeSettingsDropdownPlacement(188f, 240f, 200f, 210f, 340f, 7, 1.5f, fontGrid = true)
+        assertFalse(p.openBelow)
+        assertEquals(16f, p.leftDp, .01f)
+        assertEquals(16f, p.topDp, .01f)
+        assertTrue(p.topDp + p.heightDp < 188f)
+        assertEquals(178f, p.widthDp, .01f)
+        val small = computeSettingsDropdownPlacement(42f, 80f, 131f, 144f, 126f, 10, 1.8f)
+        assertTrue(small.widthDp <= 112f)
+        assertTrue(small.heightDp <= 94f)
+    }
+
+    @Test
+    fun shortLandscapeMenuUsesTheOtherPaneInsteadOfHidingTheSecondRow() {
+        for ((left, right) in listOf(20f to 392f, 408f to 780f)) {
+            val p = computeSettingsDropdownPlacement(
+                111f, 163f, right, 800f, 305f, 7, 1f, fontGrid = true, anchorLeftDp = left,
+            )
+            assertTrue(p.beside)
+            assertEquals(172f, p.heightDp, .01f)
+            assertTrue(p.leftDp + p.widthDp <= left - 6f || p.leftDp >= right + 6f)
+            assertTrue(p.topDp >= 16f && p.topDp + p.heightDp <= 289f)
+        }
+        val singlePane = computeSettingsDropdownPlacement(105f, 157f, 584f, 600f, 280f, 7, 1f,
+            fontGrid = true, anchorLeftDp = 16f)
+        assertFalse(singlePane.beside)
+        assertEquals(172f, singlePane.heightDp, .01f)
+        assertTrue(singlePane.topDp + singlePane.heightDp <= 264f)
+    }
+
+    @Test
+    fun shortAndLongMenuLabelsUseDifferentWidths() {
+        val short = computeSettingsDropdownPlacement(40f, 96f, 390f, 412f, 810f, 3, 1f, 45f)
+        val long = computeSettingsDropdownPlacement(40f, 96f, 390f, 412f, 810f, 3, 1f, 225f)
+        assertTrue(short.widthDp < 190f)
+        assertTrue(long.widthDp > short.widthDp)
+        assertTrue(long.widthDp <= 310f)
+    }
+
 
     /**
      * 验证位于屏幕上半部的下拉触发器向下展开（间距 `6dp`），且菜单右边缘与触发器右边缘精确齐平。

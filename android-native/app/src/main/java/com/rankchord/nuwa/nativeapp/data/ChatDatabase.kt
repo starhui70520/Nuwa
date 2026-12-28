@@ -51,6 +51,7 @@ class ChatDatabase(
     internal val catalog = HistoryCatalog(this)
     internal val searchJournal = SearchJournal(this)
     internal val media = HistoryMediaIndex(this)
+    internal val imageMemories = ImageMemoryStore(this)
 
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
@@ -62,6 +63,7 @@ class ChatDatabase(
             CatalogCounts.install(db)
             SearchJournal.install(db)
             HistoryMediaIndex.install(db)
+            ImageMemoryStore.install(db)
         }
     }
 
@@ -308,25 +310,6 @@ class ChatDatabase(
         }
     }
 
-    fun loadAllSessions(): List<ChatSession> {
-        val ids = mutableListOf<String>()
-        readableDatabase.rawQuery(
-            "SELECT id FROM sessions ORDER BY COALESCE(pinned_at, 0) DESC, updated_at DESC",
-            null
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                cursor.getString(0)?.let { ids.add(it) }
-            }
-        }
-        val result = ArrayList<ChatSession>(ids.size)
-        val db = readableDatabase
-        for (id in ids) {
-            val raw = db.readSessionPayload(id) ?: continue
-            runCatching { decodeSession(raw) }.getOrNull()?.let { result.add(it) }
-        }
-        return result
-    }
-
     private fun hasSessionRow(db: SQLiteDatabase, id: String): Boolean =
         db.rawQuery("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", arrayOf(id)).use { it.moveToFirst() }
 
@@ -376,7 +359,9 @@ class ChatDatabase(
                 "Failed to write session body"
             }
         }
-        HistoryMediaIndex.recorded(db, resolved.durableSnapshot())
+        val durable = resolved.durableSnapshot()
+        HistoryMediaIndex.recorded(db, durable)
+        ImageMemoryStore.reconcile(db, durable)
         upsertCatalogRow(db, resolved)
         return resolved
     }
@@ -491,6 +476,7 @@ class ChatDatabase(
                 val args = ids.toTypedArray()
                 if (hasJournal) db.delete(journal, "session_id IN ($placeholders)", args)
                 HistoryCleanup.enqueueSessionPage(db, ids)
+                db.delete(ImageMemoryStore.TABLE, "session_id IN ($placeholders)", args)
                 deleted += db.delete("sessions", where, args)
                 summaries += db.delete("session_catalog", where, args)
                 db.delete("session_search", where, args)
@@ -515,6 +501,7 @@ class ChatDatabase(
                 db, emptyList(), storedFileNames, clear = true, includeAllChatIds = links == null,
             )
             links?.forEach { HistoryCleanup.enqueueSessionPage(db, it) }
+            db.delete(ImageMemoryStore.TABLE, null, null)
             db.delete("sessions", null, null)
             db.delete("session_catalog", null, null)
             db.delete("session_search", null, null)
@@ -626,6 +613,13 @@ class ChatDatabase(
     }
 
     companion object {
+        // JSON 键名、标点和元数据的近似字符开销，仅作 StringBuilder 初始容量提示。
+        private const val SESSION_OVERHEAD_CHARS = 512
+        private const val MESSAGE_OVERHEAD_CHARS = 256
+        private const val ATTACHMENT_OVERHEAD_CHARS = 180
+        private const val AUXILIARY_BLOCK_CHARS = 128
+        private const val MAX_INITIAL_JSON_CHARS = 16 * 1024 * 1024
+
         private const val EXPORT_PAGE_ROWS = 64
         private const val EXPORT_PAYLOAD_BYTES = 8 * 1024
         private const val MAX_SEARCH_BODY_CHARS = 2_000_000
@@ -774,18 +768,18 @@ class ChatDatabase(
         /** 使用零 DOM 树分配的 [FastJsonWriter] 将 [ChatSession] 序列化为紧凑持久化 JSON（自动对未决重试取 `durableSnapshot()`）。 */
         internal fun encodeSession(session: ChatSession): String {
             if (session.retryOriginal != null) return encodeSession(session.durableSnapshot())
-            var estimatedBytes = 512 + session.messages.size * 256
+            var estimatedChars = SESSION_OVERHEAD_CHARS + session.messages.size * MESSAGE_OVERHEAD_CHARS
             for (m in session.messages) {
-                estimatedBytes += m.content.length + m.reasoning.length + m.files.size * 180
+                estimatedChars += m.content.length + m.reasoning.length + m.files.size * ATTACHMENT_OVERHEAD_CHARS
                 for (b in m.blocks) {
                     when (b) {
-                        is ReplyBlock.Text -> estimatedBytes += b.text.length
-                        is ReplyBlock.Thinking -> estimatedBytes += b.text.length
-                        else -> estimatedBytes += 128
+                        is ReplyBlock.Text -> estimatedChars += b.text.length
+                        is ReplyBlock.Thinking -> estimatedChars += b.text.length
+                        else -> estimatedChars += AUXILIARY_BLOCK_CHARS
                     }
                 }
             }
-            val w = FastJsonWriter(estimatedBytes.coerceIn(512, 16_777_216))
+            val w = FastJsonWriter(estimatedChars.coerceIn(SESSION_OVERHEAD_CHARS, MAX_INITIAL_JSON_CHARS))
             w.beginObject()
             w.prop("id", session.id)
             w.prop("title", session.title)

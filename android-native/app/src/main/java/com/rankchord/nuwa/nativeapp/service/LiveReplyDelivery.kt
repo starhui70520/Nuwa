@@ -27,10 +27,31 @@ internal class LiveReplyDelivery(
     private var checkpointAt = clock()
     private var checkpointChars = reply.characters
 
-    private fun interval(): Long = when {
-        reply.characters > 10_000 -> if (smooth) 75L else 60L
-        reply.characters > 4_000 -> if (smooth) 55L else 42L
-        else -> if (smooth) 36L else 24L
+    companion object {
+        private class FrameInterval(val normalMs: Long, val smoothMs: Long)
+        private val SHORT_FRAME = FrameInterval(normalMs = 24L, smoothMs = 36L)
+        private val LONG_FRAME = FrameInterval(normalMs = 42L, smoothMs = 55L)
+        private val VERY_LONG_FRAME = FrameInterval(normalMs = 60L, smoothMs = 75L)
+        private const val LONG_REPLY_CHARS = 4_000
+        private const val VERY_LONG_REPLY_CHARS = 10_000
+        private const val MIN_FRAME_DELAY_MS = 16L
+        private const val CHECKPOINT_MAX_INTERVAL_MS = 3_000L
+        private const val CHECKPOINT_MIN_INTERVAL_MS = 1_500L
+        private const val CHECKPOINT_MIN_CHARS = 600
+
+        /** 普通回复和导演模式共用同一检查点策略，独立记录各自的上次落盘时间和字符数。 */
+        fun checkpointDue(elapsedMs: Long, addedChars: Int): Boolean =
+            elapsedMs >= CHECKPOINT_MAX_INTERVAL_MS ||
+                (elapsedMs >= CHECKPOINT_MIN_INTERVAL_MS && addedChars >= CHECKPOINT_MIN_CHARS)
+
+        fun frameIntervalMs(chars: Int, smooth: Boolean): Long {
+            val interval = when {
+                chars > VERY_LONG_REPLY_CHARS -> VERY_LONG_FRAME
+                chars > LONG_REPLY_CHARS -> LONG_FRAME
+                else -> SHORT_FRAME
+            }
+            return if (smooth) interval.smoothMs else interval.normalMs
+        }
     }
 
     private fun flush(now: Long) {
@@ -40,7 +61,7 @@ internal class LiveReplyDelivery(
         publishedAt = now
         publish(value)
         val since = now - checkpointAt
-        val due = since >= 3000L || (reply.characters - checkpointChars >= 600 && since >= 1500L)
+        val due = checkpointDue(since, reply.characters - checkpointChars)
         if (due && isCurrent()) {
             checkpointAt = now
             checkpointChars = reply.characters
@@ -56,14 +77,14 @@ internal class LiveReplyDelivery(
                 if (isCurrent()) {
                     reply.accept(event)
                     val now = clock()
-                    val wait = publishedAt?.let { interval() - (now - it) } ?: 0L
+                    val wait = publishedAt?.let { frameIntervalMs(reply.characters, smooth) - (now - it) } ?: 0L
                     if (wait <= 0L) {
                         pending?.cancel()
                         pending = null
                         flush(now)
                     } else if (pending == null) {
                         pending = launch {
-                            delay(wait.coerceAtLeast(16L))
+                            delay(wait.coerceAtLeast(MIN_FRAME_DELAY_MS))
                             pending = null
                             flush(clock())
                         }

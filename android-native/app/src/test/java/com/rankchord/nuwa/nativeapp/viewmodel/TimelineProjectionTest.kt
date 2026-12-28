@@ -20,6 +20,79 @@ import org.junit.Test
  *   3. 并发导入与会话切换调用 `build` 时，每次产出的 `ActiveTimeline.version` 必须全局互异（原子递增），杜绝 UI 状态缓存版本号碰撞。
  */
 class TimelineProjectionTest {
+    @Test fun oneProjectionRepairsLegacyChainsAndDoesNotReuseSameSizeBranches() {
+        val projection = TimelineProjection()
+        val legacy = ChatSession(id = "legacy", messages = listOf(
+            ChatMessage(id = "q", role = "user", content = "Q"),
+            ChatMessage(id = "a", role = "assistant", content = "A"),
+        ))
+        val linear = projection.build(legacy)
+        assertEquals("a", linear.messages.first().selectedChildId)
+        assertEquals("q", linear.messages.last().parentId)
+        assertTrue(linear.versions.isEmpty())
+        assertNull(legacy.messages.first().selectedChildId)
+
+        val tree = legacy.copy(rootMessageId = "gone", messages = listOf(
+            legacy.messages[0].copy(selectedChildId = "missing"),
+            legacy.messages[1].copy(parentId = "q"),
+            legacy.messages[1].copy(id = "b", parentId = "q", selectedChildId = "q"),
+            legacy.messages[0].copy(id = "other", parentId = "unknown"),
+        ))
+        val before = projection.build(tree)
+        assertEquals(listOf("q", "b"), before.messages.map { it.id }) // missing child and cycle
+        assertEquals(listOf("q", "other"), before.versions.getValue("other").ids)
+        assertEquals(listOf("a", "b"), before.versions.getValue("a").ids)
+        assertEquals(1, before.versions.getValue("b").index)
+        val switched = tree.selectVersion("a")
+        val after = projection.build(switched)
+        assertEquals(listOf("q", "a"), after.messages.map { it.id })
+        assertEquals(switched.visibleMessages(), after.messages)
+        assertEquals(switched.messageVersions(), after.versions)
+    }
+
+    @Test fun duplicateIdsKeepFirstMessageAndDoNotChangeLastChildFallback() {
+        val first = ChatMessage(id = "a", parentId = "root", role = "assistant", content = "first")
+        val root = ChatMessage(id = "root", role = "user", content = "Q")
+        val tree = ChatSession(id = "s", rootMessageId = "root", messages = listOf(
+            root, first, first.copy(id = "b"), first.copy(content = "duplicate"),
+        ))
+        val projection = TimelineProjection()
+        assertEquals(listOf("root", "b"), projection.build(tree).messages.map { it.id })
+        val selected = tree.copy(messages = listOf(root.copy(selectedChildId = "a")) + tree.messages.drop(1))
+        assertSame(first, projection.build(selected).messages.last())
+
+        // A malformed legacy import can reuse a child ID under two parents. The group
+        // first encountered later still wins, even when its second child arrived first.
+        val mixed = tree.copy(messages = listOf(
+            root, root.copy(id = "other"), first,
+            first.copy(id = "b", parentId = "other"), first.copy(parentId = "other"),
+            first.copy(id = "c"),
+        ))
+        assertEquals(listOf("b", "a"), projection.build(mixed).versions.getValue("a").ids)
+    }
+
+    @Test fun indexingAndVersionExtractionShareTheNormalizedTree() {
+        val linear = List(1_000) { i ->
+            ChatMessage(id = "m$i", role = if (i % 2 == 0) "user" else "assistant", content = "text",
+                parentId = if (i == 0) null else "m${i - 1}")
+        }
+        var reads = 0
+        val counted = object : AbstractList<ChatMessage>() {
+            override val size get() = linear.size
+            override fun get(index: Int): ChatMessage {
+                reads++
+                return linear[index]
+            }
+        }
+        val session = ChatSession(id = "large", rootMessageId = "m0", messages = counted)
+        val result = TimelineProjection().build(session)
+        assertEquals(linear, result.messages)
+        assertTrue(result.versions.isEmpty())
+        // One root probe, one ID indexing pass and one sibling pass. Extra full scans
+        // for normalizing the same tree or rebuilding the set of valid IDs regress here.
+        assertTrue("source reads = $reads", reads <= 1 + 2 * linear.size)
+    }
+
     /**
      * 验证多回复分支会话仅预热当前选中的 `"second"` 分支，准备现代 UI 风格时不加载经典图标，准备经典 UI 风格时触发一次图标预热与活跃时间线 Markdown 预热。
      */

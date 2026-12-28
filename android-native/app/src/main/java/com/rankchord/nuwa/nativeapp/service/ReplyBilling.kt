@@ -74,6 +74,9 @@ object ReplyBilling {
     const val SOURCE_DEEPSEEK = "deepseek"
 
     private const val CONTEXT_WINDOW_TOKENS = 1_000_000
+    // 与 Web billing.ts、iOS ReplyBilling.swift、Harmony NativeReplyBilling.ets 对齐。
+    private val MORNING_PEAK_HOURS = 9 until 12
+    private val AFTERNOON_PEAK_HOURS = 14 until 18
     private val BEIJING_TZ: TimeZone = TimeZone.getTimeZone("GMT+08:00")
 
     private val PEAK_RATES: Map<BillingTier, TierPriceRates> = mapOf(
@@ -123,7 +126,7 @@ object ReplyBilling {
         }
 
         val hour = cal.get(Calendar.HOUR_OF_DAY)
-        val isPeakHour = (hour in 9 until 12) || (hour in 14 until 18)
+        val isPeakHour = hour in MORNING_PEAK_HOURS || hour in AFTERNOON_PEAK_HOURS
         return if (isPeakHour) BillingPeriod.PEAK else BillingPeriod.OFF_PEAK
     }
 
@@ -154,6 +157,15 @@ object ReplyBilling {
         settings.effectiveProtocol != ApiProtocol.GEMINI && AiStreamClient.isRankAIHost(settings.effectiveBaseUrl) -> SOURCE_RANKAI_BILLED
         isBillingSupportedSettings(settings) -> SOURCE_DEEPSEEK
         else -> null
+    }
+
+    /** Use the authorized route, including any quota mode learned during key exchange.
+     * A continuation aggregates usage. No single rate describes a mixed or unknown prefix. */
+    internal fun forAttempt(draft: ChatMessage, settings: AppSettings, continuing: Boolean): ChatMessage {
+        val model = settings.effectiveModel()
+        val source = resolveBillingSource(settings)
+        val mixed = continuing && (draft.billingSource != source || draft.model != model)
+        return draft.copy(model = model, billingSource = if (mixed) null else source)
     }
 
     /** Format CNY amount trimming trailing zeros, up to 8 decimal places (e.g. 0.01247408 / 0.000778 / 0). */

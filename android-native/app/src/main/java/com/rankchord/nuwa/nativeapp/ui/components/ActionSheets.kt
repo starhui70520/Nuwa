@@ -35,6 +35,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -58,6 +60,7 @@ import com.rankchord.nuwa.nativeapp.model.IncomingFileRequest
 import com.rankchord.nuwa.nativeapp.network.AppUpdateInfo
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.ContextRound
+import com.rankchord.nuwa.nativeapp.service.MarkdownExportOptions
 import com.rankchord.nuwa.nativeapp.ui.screens.SegmentedCapsuleTabs
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
@@ -65,19 +68,25 @@ import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 
 /**
- * 模块职责：通用导出菜单、外部传入文件分流菜单、自选对话轮次导出弹窗及应用内版本更新对话框集合。
+ * 模块职责：通用导出菜单、外部传入文件分流菜单、自选对话轮次导出弹窗及应用内版本更新对话框集合；
+ * 两个导出弹窗在格式为 Markdown 时额外提供「包含深度思考 / 包含消息时间」开关（[MarkdownExportOptionsCard]）。
  *
  * 状态流与事件调用链：
  * - 上游调用方：`ChatScreen` 与 `SettingsSheet` 根据导出意图、`ChatUiState.pendingIncomingFile` 或 `ChatUiState.pendingUpdate` 弹出对应组件。
- * - 下游回调：将用户操作回传至 `ChatViewModel`（如 `exportSessionsToTempZip`、`acceptPendingIncomingAsImport`、`installPendingUpdate`）。
+ * - 下游回调：将用户操作回传至 `ChatViewModel`（如 `exportSessionsToTempZip`、`acceptPendingIncomingAsImport`、`installPendingUpdate`）；
+ *   Markdown 选项开关值来自 `ChatUiState.settings`，切换后经 `updateMarkdownExportOptions` 一并持久化两个开关并回写状态。
  *
  * UI线程、手势阻尼与重组性能约束：
  * - 所有 `ModalBottomSheet` 与 `AlertDialog` 子树均包裹 [NuwaProvideFontScale]，确保独立窗口字号严格遵循应用内字号设置。
  * - [SelectiveRoundsExportSheet] 的轮次列表挂载 [nuwaSheetTopDetent] 二段吸顶阻尼，避免多轮长列表滚回顶部时误触下拉关闭。
  * - 导出打包或 APK 下载进行中（`busyMode != null` 或 `downloading == true`）时锁定遮罩点击关闭按钮，防止中途销毁状态。
+ * - Markdown 选项卡片仅在当前格式为 `.md` 时渲染，`.zip` 备份路径不显示、不受其影响。
  */
 
-/** 对话或历史归档导出方式选择半屏弹窗（支持系统分享、保存到本机 SAF 以及可选的含原件与压缩摘要私有完整备份）。 */
+/**
+ * 对话或历史归档导出方式选择半屏弹窗（支持系统分享、保存到本机 SAF 以及可选的含原件与压缩摘要私有完整备份）。
+ * [markdownOptions] 为提升自设置层的受控 Markdown 导出选项，仅 `isMarkdown` 时显示并通过 [onMarkdownOptionsChange] 回传新值。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExportActionSheet(
@@ -93,6 +102,8 @@ fun ExportActionSheet(
     markdownSubtitle: String? = null,
     onShareMarkdown: (() -> Unit)? = null,
     onSaveMarkdown: (() -> Unit)? = null,
+    markdownOptions: MarkdownExportOptions = MarkdownExportOptions(),
+    onMarkdownOptionsChange: ((MarkdownExportOptions) -> Unit)? = null,
 ) {
     val palette = LocalNuwaPalette.current
     val english = locale == AppLocale.EN_US
@@ -129,6 +140,14 @@ fun ExportActionSheet(
                     },
                     selectedKey = formatTab,
                     onSelect = { if (busyMode == null) formatTab = it },
+                )
+            }
+            if (isMarkdown) {
+                MarkdownExportOptionsCard(
+                    locale = locale,
+                    options = markdownOptions,
+                    enabled = busyMode == null,
+                    onChange = { onMarkdownOptionsChange?.invoke(it) },
                 )
             }
 
@@ -263,7 +282,10 @@ fun IncomingFileActionSheet(
     }
 }
 
-/** 自选对话轮次导出半屏弹窗：支持全选/清空、逐轮勾选并切换导出为 Markdown 文本（`.md`）或 Nuwa 备份包（`.zip`）。 */
+/**
+ * 自选对话轮次导出半屏弹窗：支持全选/清空、逐轮勾选并切换导出为 Markdown 文本（`.md`）或 Nuwa 备份包（`.zip`）。
+ * 仅当前格式为 Markdown 时显示 [MarkdownExportOptionsCard] 两行开关，选项值取自设置并经 [onMarkdownOptionsChange] 即时持久化。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SelectiveRoundsExportSheet(
@@ -271,6 +293,9 @@ fun SelectiveRoundsExportSheet(
     onShare: (List<ContextRound>, Boolean) -> Unit,
     onSave: (List<ContextRound>, Boolean) -> Unit,
     onDismiss: () -> Unit,
+    locale: AppLocale = AppLocale.ZH_CN,
+    markdownOptions: MarkdownExportOptions = MarkdownExportOptions(),
+    onMarkdownOptionsChange: ((MarkdownExportOptions) -> Unit)? = null,
 ) {
     val palette = LocalNuwaPalette.current
     var formatTab by remember { mutableStateOf("md") } // "md" | "zip"
@@ -310,6 +335,14 @@ fun SelectiveRoundsExportSheet(
                 selectedKey = formatTab,
                 onSelect = { formatTab = it },
             )
+            if (formatTab == "md") {
+                MarkdownExportOptionsCard(
+                    locale = locale,
+                    options = markdownOptions,
+                    enabled = true,
+                    onChange = { onMarkdownOptionsChange?.invoke(it) },
+                )
+            }
 
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("全选", fontSize = 13.sp, color = palette.brandText, modifier = Modifier.clickable { selectedIndices = rounds.indices.toSet() })
@@ -467,5 +500,69 @@ private fun ActionOptionCard(
             Text(description, fontSize = 12.5.sp, color = palette.labelSecondary)
         }
         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(18.dp))
+    }
+}
+
+/**
+ * Markdown 导出选项卡片：「包含深度思考」「包含消息时间」两行品牌色开关，文案经 [L10n] 中英双语。
+ * [options] 为受控值（来源于设置持久化层），每次切换通过 [onChange] 回传整份新选项，不在本地缓存状态；
+ * [enabled] 为 `false`（导出进行中）时整卡禁用，避免中途改变正在生成的文档选项。
+ */
+@Composable
+private fun MarkdownExportOptionsCard(
+    locale: AppLocale,
+    options: MarkdownExportOptions,
+    enabled: Boolean,
+    onChange: (MarkdownExportOptions) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(palette.cardBg)
+            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(16.dp))
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+    ) {
+        MarkdownExportOptionSwitchRow(
+            label = L10n.t("exportMarkdownIncludeThinking", locale),
+            checked = options.includeThinking,
+            enabled = enabled,
+            onCheckedChange = { onChange(options.copy(includeThinking = it)) },
+        )
+        MarkdownExportOptionSwitchRow(
+            label = L10n.t("exportMarkdownIncludeTimestamps", locale),
+            checked = options.includeTimestamps,
+            enabled = enabled,
+            onCheckedChange = { onChange(options.copy(includeTimestamps = it)) },
+        )
+    }
+}
+
+/** 单行「标签 + 品牌 Switch」选项行；整行可点击切换，排版沿用导出面板卡片的 12dp 横向间距与 15sp 字号。 */
+@Composable
+private fun MarkdownExportOptionSwitchRow(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .padding(horizontal = 2.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary, modifier = Modifier.weight(1f))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
+        )
     }
 }

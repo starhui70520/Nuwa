@@ -3,6 +3,7 @@ package com.rankchord.nuwa.nativeapp.network
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
+import com.rankchord.nuwa.nativeapp.service.ImageMemoryPlan
 
 /**
  * 模块职责：单次流式对话推理请求的完整不可变输入参数契约（[StreamChatParams]）。
@@ -43,6 +44,7 @@ data class StreamChatParams(
     // Non-null only for sponsored summaries. Includes the JSON envelope and escaped text.
     val sponsoredByteLimitExclusive: Long? = null,
     val onAttachmentsBuilt: ((RequestAttachments) -> Unit)? = null,
+    val imageMemory: ImageMemoryPlan? = null,
 ) {
     /** 创建当次请求附件位置与去重追踪构建器。 */
     internal fun attachmentTrace() = RequestAttachments.Builder(question.files, allowedHistoryImages, onAttachmentsBuilt)

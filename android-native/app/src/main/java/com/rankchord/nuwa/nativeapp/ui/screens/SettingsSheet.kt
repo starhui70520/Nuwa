@@ -1,6 +1,5 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
-import com.rankchord.nuwa.nativeapp.viewmodel.MemoryAccess
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -18,7 +17,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,7 +33,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -56,31 +54,42 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ShortText
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.outlined.Api
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Bookmarks
+import androidx.compose.material.icons.outlined.CheckCircleOutline
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CloudQueue
+import androidx.compose.material.icons.outlined.CollectionsBookmark
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DateRange
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Feedback
+import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.LocationCity
+import androidx.compose.material.icons.outlined.LocationOn
+import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material.icons.outlined.Restore
+import androidx.compose.material.icons.outlined.SettingsVoice
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CreditCard
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Feedback
-import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.LightMode
-import androidx.compose.material.icons.rounded.LocationOn
-import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.PrivacyTip
-import androidx.compose.material.icons.rounded.Psychology
-import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.SystemUpdate
-import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -90,7 +99,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -103,9 +111,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -126,14 +136,15 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -141,24 +152,19 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
-import androidx.core.view.WindowCompat
 import com.rankchord.nuwa.nativeapp.BuildConfig
-import com.rankchord.nuwa.nativeapp.R
 import com.rankchord.nuwa.nativeapp.data.AppLogStore
 import com.rankchord.nuwa.nativeapp.data.LocationCatalog
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
-import com.rankchord.nuwa.nativeapp.model.ProviderDraft
-import com.rankchord.nuwa.nativeapp.ui.components.ApiVerification
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.NuwaVisualTier
+import com.rankchord.nuwa.nativeapp.model.ProviderDraft
 import com.rankchord.nuwa.nativeapp.model.ProviderPreset
 import com.rankchord.nuwa.nativeapp.model.SpeechEngine
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
@@ -167,6 +173,7 @@ import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.model.UserLocation
 import com.rankchord.nuwa.nativeapp.model.VisualEffectMode
 import com.rankchord.nuwa.nativeapp.network.ReleaseHistoryItem
+import com.rankchord.nuwa.nativeapp.ui.components.ApiVerification
 import com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
 import com.rankchord.nuwa.nativeapp.ui.theme.DeepSeekLogoImage
@@ -174,19 +181,18 @@ import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaVisualTier
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaGesturePhysics
-import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
-import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaTactileClickable
+import com.rankchord.nuwa.nativeapp.viewmodel.ChatUiState
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
+import com.rankchord.nuwa.nativeapp.viewmodel.MemoryAccess
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * 模块职责：全功能 iOS 风格底部抽屉式设置中心，统一承载根设置页与六大水平推入子页面（账号与自定义 API 渠道、
- * RankAI 额度账单、数据迁移与备份导入导出、位置上下文选择、版本更新日志、脱敏运行日志上报与问题反馈），并内置自适应毛玻璃悬浮下拉菜单系统。
+ * 设置中心包含账号、数据、显示、交互、对话、语音和支持。宽屏按内容分栏，文章和选择器限制阅读宽度。
  *
  * 状态流与事件调用链：
  * - 上游状态：订阅 `ChatViewModel.uiState`、`creationStudioState`、`toastState` 以及 `AppLogStore.logs`。
@@ -200,21 +206,8 @@ import kotlinx.coroutines.launch
  *   消除移动容器逆变换导致的位移减半与 `VelocityTracker` 速度坍缩。
  * - 凭据防泄漏不变量：`AccountSettingsSubpage` 修改 Base URL 或切换协议时通过 `ProviderDraft.canCarryKeyTo` 校验主机归属，跨提供商自动清空草稿 `apiKey`。
  * - 自适应排版与弹层定位：`SettingsDropdownHost` 基于 `localBoundingBoxOf` 与 `computeSettingsDropdownPlacement` 实现右对齐及上下空间翻转；
- *   `SettingsVisualEffectRow` 在窄屏（`< 340.dp`）或放大字号（`fontScale > 1.15f`）下自动降级为双行堆叠以防截断。
+ *   模板、协议、动效和反馈分类共用同一菜单，长文本由 SettingsLabels 换行显示。
  */
-
-/**
- * 设置抽屉内部导航页面枚举，驱动 `AnimatedContent` 水平推入/弹出转场与返回键栈回退。
- */
-enum class SettingsPage {
-    ROOT,
-    ACCOUNT,
-    BALANCE,
-    DATA,
-    LOCATION,
-    CHANGELOG,
-    FEEDBACK,
-}
 
 /**
  * 设置中心全屏抽屉式宿主视图。
@@ -246,7 +239,12 @@ fun SettingsScreenDialog(
     val scope = rememberCoroutineScope()
     val locale = state.settings.locale
 
-    var page by remember(initialPage) { mutableStateOf(initialPage) }
+    var page by rememberSaveable(initialPage) { mutableStateOf(initialPage) }
+    val english = locale == AppLocale.EN_US
+    val homeScroll = rememberScrollState()
+    val chatScroll = rememberScrollState()
+    val aboutScroll = rememberScrollState()
+    var requestedStyle by rememberSaveable { mutableStateOf<UiStyle?>(null) }
     var showAutoCompactCaution by remember { mutableStateOf(false) }
     var showSignOutConfirm by remember { mutableStateOf(false) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
@@ -262,15 +260,7 @@ fun SettingsScreenDialog(
         dropdownHost.close()
     }
 
-    val pageTitle = when (page) {
-        SettingsPage.ROOT -> L10n.t("settings", locale)
-        SettingsPage.ACCOUNT -> L10n.t("accountManage", locale)
-        SettingsPage.BALANCE -> L10n.t("balanceManage", locale)
-        SettingsPage.DATA -> L10n.t("dataManage", locale)
-        SettingsPage.LOCATION -> L10n.t("location", locale)
-        SettingsPage.CHANGELOG -> L10n.t("releaseNotes", locale)
-        SettingsPage.FEEDBACK -> L10n.t("feedbackReport", locale)
-    }
+    val pageTitle = page.title(locale)
 
     // Authentic iOS-style bottom sheet drawer progress (0f = fully open, 1f = dismissed off-bottom)
     val sheetDismissProgress = remember { Animatable(1f) }
@@ -323,12 +313,16 @@ fun SettingsScreenDialog(
     BackHandler(enabled = !closing) {
         when {
             dropdownHost.active != null -> dropdownHost.close()
-            page != SettingsPage.ROOT -> page = SettingsPage.ROOT
+            page != SettingsPage.ROOT -> page = page.parent ?: SettingsPage.ROOT
             else -> dismissSmoothly()
         }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val compactHeader = maxHeight < 500.dp && maxWidth > maxHeight
+        val about = remember(maxWidth, maxHeight, density.fontScale) {
+            aboutLayout(maxWidth.value, maxHeight.value, density.fontScale)
+        }
         val fullHeightPx = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
         val detentLatchPx = with(density) { 16.dp.toPx() }
         val sheetShape = remember(classicUi) { RoundedCornerShape(topStart = if (classicUi) 24.dp else 28.dp, topEnd = if (classicUi) 24.dp else 28.dp) }
@@ -493,7 +487,7 @@ fun SettingsScreenDialog(
                 .align(Alignment.BottomCenter)
                 .fillMaxSize()
                 .statusBarsPadding()
-                .padding(top = 14.dp)
+                .padding(top = if (compactHeader) 6.dp else 14.dp)
                 .graphicsLayer {
                     translationY = fullHeightPx * sheetDismissProgress.value
                 }
@@ -522,6 +516,8 @@ fun SettingsScreenDialog(
             ) {
                 val sheetContainerWidth = maxWidth
                 val sheetContainerHeight = maxHeight
+                val twoColumns = useTwoSettingsColumns(maxWidth.value, density.fontScale)
+                LaunchedEffect(sheetContainerWidth) { dropdownHost.close() }
                 CompositionLocalProvider(LocalSettingsDropdownHost provides dropdownHost) {
             Column(modifier = Modifier.fillMaxSize()) {
                 // Draggable Top Handle + Sheet Navigation Header (passive tag tells stationary outer Box this touch started in header)
@@ -539,7 +535,7 @@ fun SettingsScreenDialog(
                     // iOS Sheet Grabber Capsule
                     Box(
                         modifier = Modifier
-                            .padding(top = 9.dp, bottom = 2.dp)
+                            .padding(top = if (compactHeader) 5.dp else 9.dp, bottom = if (compactHeader) 0.dp else 2.dp)
                             .width(38.dp)
                             .height(4.dp)
                             .clip(CircleShape)
@@ -550,7 +546,7 @@ fun SettingsScreenDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
-                            .padding(top = 6.dp, bottom = 10.dp),
+                            .padding(top = if (compactHeader) 0.dp else 6.dp, bottom = if (compactHeader) 5.dp else 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -561,13 +557,13 @@ fun SettingsScreenDialog(
                                     .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
                                     .clickable {
                                         dropdownHost.close()
-                                        page = SettingsPage.ROOT
+                                        page = page.parent ?: SettingsPage.ROOT
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
                                     if (classicUi) ClassicWebViewIcons.ChevronLeftOutline18 else Icons.AutoMirrored.Rounded.ArrowBack,
-                                    contentDescription = "返回",
+                                    contentDescription = if (english) "Back" else "返回",
                                     tint = palette.labelPrimary,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -578,6 +574,8 @@ fun SettingsScreenDialog(
 
                         Text(
                             text = pageTitle,
+                            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                            textAlign = TextAlign.Center,
                             fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.labelPrimary,
@@ -594,7 +592,7 @@ fun SettingsScreenDialog(
                         ) {
                             Icon(
                                 if (classicUi) ClassicWebViewIcons.CloseOutline16 else Icons.Rounded.Close,
-                                contentDescription = "关闭",
+                                contentDescription = L10n.t("close", locale),
                                 tint = palette.labelPrimary,
                                 modifier = Modifier.size(if (classicUi) 16.dp else 18.dp),
                             )
@@ -606,7 +604,7 @@ fun SettingsScreenDialog(
                 AnimatedContent(
                     targetState = page,
                     transitionSpec = {
-                        if (targetState != SettingsPage.ROOT) {
+                        if (initialState.parent != targetState) {
                             (slideInHorizontally { it / 3 } + fadeIn()) togetherWith (slideOutHorizontally { -it / 4 } + fadeOut())
                         } else {
                             (slideInHorizontally { -it / 4 } + fadeIn()) togetherWith (slideOutHorizontally { it / 3 } + fadeOut())
@@ -615,9 +613,15 @@ fun SettingsScreenDialog(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     label = "settingsPageTransition",
                 ) { activePage ->
-                    val pageScrollState = rememberScrollState()
+                    val pageScrollState = when (activePage) {
+                        SettingsPage.ROOT -> homeScroll
+                        SettingsPage.CHAT -> chatScroll
+                        SettingsPage.ABOUT -> aboutScroll
+                        else -> rememberScrollState()
+                    }
+                    val isBalance = activePage == SettingsPage.BALANCE
                     SideEffect {
-                        if (activePage == page) {
+                        if (activePage == page && !isBalance) {
                             screenTrack.activeScrollPxProvider = { pageScrollState.value }
                         }
                     }
@@ -633,360 +637,298 @@ fun SettingsScreenDialog(
                         HorizontalDivider(thickness = 0.6.dp, color = palette.rowDivider)
                     }
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    val split = twoColumns && activePage.canSplit()
+                    val isAbout = activePage == SettingsPage.ABOUT
+                    val maxBodyWidth = when {
+                        split -> 1040.dp
+                        isAbout && about.split -> 864.dp
+                        else -> 640.dp
+                    }
                     Column(
                         modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .widthIn(max = maxBodyWidth)
                             .fillMaxSize()
-                            .verticalScroll(pageScrollState)
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp)
-                            .padding(bottom = 36.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                            .then(if (isBalance) Modifier else Modifier.verticalScroll(pageScrollState))
+                            .padding(horizontal = if (split || (isAbout && about.split)) 20.dp else 16.dp)
+                            .padding(
+                                top = when {
+                                    isAbout -> 0.dp
+                                    compactHeader -> 5.dp
+                                    else -> 8.dp
+                                },
+                                bottom = when {
+                                    isBalance -> 0.dp
+                                    isAbout -> 18.dp
+                                    else -> 32.dp
+                                },
+                            ),
+                        verticalArrangement = when {
+                            !isAbout -> Arrangement.spacedBy(SettingsGroupGap)
+                            about.split -> Arrangement.Center
+                            else -> Arrangement.spacedBy(0.dp, BiasAlignment.Vertical(-.22f))
+                        },
                     ) {
                         when (activePage) {
                     SettingsPage.ROOT -> {
-                        val s = state.settings
-                        // Group 1: Account
-                        SettingsGroupTitle(L10n.t("groupAccount", locale))
-                        SettingsGroupCard {
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.UserOutline18 else Icons.Rounded.Person,
-                                title = L10n.t("accountManage", locale),
-                                trailingValue = s.profileDisplayName,
-                                onClick = { page = SettingsPage.ACCOUNT },
-                            )
-                            SettingsRowDivider()
-                            val balDisplay = when {
-                                s.isUsingRankAIFree && !s.shouldShowRankAIGiftUi -> L10n.t("apiBalanceFree", locale)
-                                s.visibleBalanceText != null -> s.visibleBalanceText!!
-                                else -> L10n.t("topUp", locale)
-                            }
-                            val balColor = when {
-                                s.isUsingRankAIFree && !s.shouldShowRankAIGiftUi -> palette.brandText
-                                s.cachedBalance?.isLow == true -> palette.error
-                                s.visibleBalanceText != null -> palette.brandText
-                                else -> palette.labelSecondary
-                            }
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.WalletOutline18 else Icons.Rounded.CreditCard,
-                                title = L10n.t("apiBalance", locale),
-                                trailingValue = balDisplay,
-                                trailingColor = balColor,
-                                onClick = {
-                                    if (s.isUsingRankAIFree) page = SettingsPage.BALANCE
-                                    else onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
-                                },
-                            )
-                            SettingsRowDivider()
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.DataOutline16 else Icons.Rounded.Storage,
-                                title = L10n.t("dataManage", locale),
-                                trailingValue = "${state.sessionCount} 条对话",
-                                onClick = { page = SettingsPage.DATA },
-                            )
-                        }
+                        SettingsHome(
+                            state = state,
+                            viewModel = viewModel,
+                            twoColumns = split,
+                            onNavigate = { page = it },
+                            onOpenUrl = onOpenUrl,
+                            onSignOut = { showSignOutConfirm = true },
+                        )
+                    }
 
-                        // Group 2: App
-                        SettingsGroupTitle(L10n.t("groupApp", locale))
-                        SettingsGroupCard {
-                            SettingsDropdownRow(
-                                icon = if (classicUi) ClassicWebViewIcons.GlobeOutline18 else Icons.Rounded.Language,
-                                title = L10n.t("language", locale),
-                                selectedValue = s.locale,
-                                selectedLabel = s.locale.label,
-                                options = AppLocale.entries.map { it to it.label },
-                                onSelect = { loc -> viewModel.updateSettings { it.copy(locale = loc) } },
-                            )
-                            SettingsRowDivider()
-                            SettingsDropdownRow(
-                                icon = if (classicUi) ClassicWebViewIcons.SunOutline18 else Icons.Rounded.LightMode,
-                                title = L10n.t("appearance", locale),
-                                selectedValue = s.themeMode,
-                                selectedLabel = s.themeMode.label(locale),
-                                options = ThemeMode.entries.map { it to it.label(locale) },
-                                onSelect = { m -> viewModel.updateSettings { it.copy(themeMode = m) } },
-                            )
-                            SettingsRowDivider()
-                            SettingsDropdownRow(
-                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.History,
-                                title = if (locale == AppLocale.EN_US) "App version" else "版本切换",
-                                selectedValue = state.switchingUiStyleTarget ?: s.uiStyle,
-                                selectedLabel = if (state.switchingUiStyleTarget != null) {
-                                    if (locale == AppLocale.EN_US) "Switching…" else "切换中…"
-                                } else {
-                                    s.uiStyle.label(locale)
-                                },
-                                options = UiStyle.entries.map { it to it.label(locale) },
-                                onSelect = { style -> viewModel.switchUiStyle(style) },
-                            )
-                            SettingsRowDivider()
-                            SettingsVisualEffectRow(
-                                mode = s.visualEffectMode,
-                                locale = locale,
-                                onSelect = { nextMode ->
-                                    if (nextMode != s.visualEffectMode) {
-                                        viewModel.updateSettings { it.copy(visualEffectMode = nextMode) }
-                                        val label = L10n.t(nextMode.displayNameKey(), locale)
-                                        viewModel.showToast(
-                                            if (locale == AppLocale.EN_US) "Motion & Visuals: $label"
-                                            else "动效与视效已切换为：$label"
+                    SettingsPage.CHAT -> {
+                        val s = state.settings
+                        SettingsPanes(
+                            split = split,
+                            first = {
+                                SettingsSection(if (english) "Replies" else "回复设置") {
+                                    MaxOutputTokensRow(
+                                        value = s.maxOutputTokens,
+                                        locale = locale,
+                                        onSave = { next -> viewModel.updateSettings { it.copy(maxOutputTokens = next) } },
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsSwitchRow(
+                                        icon = if (classicUi) ClassicWebViewIcons.ThinkOutline16 else Icons.Outlined.Psychology,
+                                        title = if (english) "Always show reasoning" else "始终展开思考过程",
+                                        checked = s.alwaysExpandThinking,
+                                        onCheckedChange = { next -> viewModel.updateSettings { it.copy(alwaysExpandThinking = next) } },
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsSwitchRow(
+                                        icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Outlined.AutoAwesome,
+                                        title = if (english) "Auto-generate chat titles" else "自动生成对话标题",
+                                        subtitle = if (locale == AppLocale.EN_US)
+                                            "Uses the first message. All channels except DeepSeek accounts make one extra request."
+                                        else "根据首条消息生成标题。除 DeepSeek 账号外，其他渠道会额外发起一次请求。",
+                                        checked = s.effectiveAutoGenerateTitle,
+                                        onCheckedChange = { next -> viewModel.updateSettings { it.copy(autoGenerateTitle = next) } },
+                                    )
+                                }
+                            },
+                            second = {
+                                SettingsSection(if (english) "Context & memory" else "上下文与记忆") {
+                                    SettingsNavRow(
+                                        icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Outlined.LocationOn,
+                                        title = L10n.t("location", locale),
+                                        trailingValue = LocationCatalog.displayName(s.location, locale),
+                                        onClick = { page = SettingsPage.LOCATION },
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsSwitchRow(
+                                        icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Outlined.DateRange,
+                                        title = if (english) "Include date & location" else "附带日期与位置",
+                                        subtitle = if (locale == AppLocale.EN_US)
+                                            "Send current date, weekday, and location to the model (turn off for fictional timelines)"
+                                        else "向模型发送日期、星期和地区。使用虚构时间线时可关闭。",
+                                        checked = s.includeTimeContext,
+                                        onCheckedChange = { next -> viewModel.updateSettings { it.copy(includeTimeContext = next) } },
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsSwitchRow(
+                                        icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Outlined.Description,
+                                        title = if (english) "Compress context automatically" else "自动压缩上下文",
+                                        checked = s.autoCompactEnabled,
+                                        onCheckedChange = { next ->
+                                            if (next) showAutoCompactCaution = true
+                                            else viewModel.setGlobalAutoCompact(false)
+                                        },
+                                    )
+                                }
+                                if (s.hasActiveCredential) {
+                                    SettingsSection(if (english) "Memory permissions" else "记忆授权") {
+                                        if (!s.isUsingRankAIFree) {
+                                            SettingsSwitchRow(
+                                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Outlined.CloudQueue,
+                                                title = if (english) "Allow summaries via RankAI" else "允许 RankAI 自动压缩",
+                                                subtitle = if (locale == AppLocale.EN_US)
+                                                    "Share dialogue, previous summaries and document excerpts from this channel, including character chats. Nuwa pays for summaries."
+                                                else "允许将当前渠道的对话、前序摘要和文档摘录发给 RankAI，包含角色会话。压缩由平台付费。关闭后仍可单次确认。",
+                                                toggleFromRow = false,
+                                                checked = MemoryAccess.allowsSummary(s),
+                                                onCheckedChange = { enabled -> viewModel.updateSettings { MemoryAccess.setSummary(it, enabled) } },
+                                            )
+                                            SettingsRowDivider()
+                                        }
+                                        SettingsSwitchRow(
+                                            icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Outlined.Bookmarks,
+                                            title = if (english) "Extract character memories automatically" else "自动提炼角色记忆",
+                                            subtitle = if (locale == AppLocale.EN_US)
+                                                "Send profile, memories and dialogue to this model. May consume personal balance or quota."
+                                            else "将角色信息、已有记忆和对话片段发送到当前模型，可能消耗个人余额或额度。",
+                                            toggleFromRow = false,
+                                            checked = MemoryAccess.allowsExtraction(s),
+                                            onCheckedChange = { enabled -> viewModel.updateSettings { MemoryAccess.setExtraction(it, enabled) } },
                                         )
                                     }
-                                },
-                            )
-                            SettingsRowDivider()
-                            SettingsDropdownRow(
-                                icon = if (classicUi) ClassicWebViewIcons.FontSizeOutline18 else Icons.Rounded.FormatSize,
-                                title = L10n.t("fontSize", locale),
-                                selectedValue = if (s.followSystemFontScale) -1f else s.chatFontSize,
-                                selectedLabel = if (s.followSystemFontScale) {
-                                    "跟随系统"
-                                } else {
-                                    val px = s.chatFontSize.toInt()
-                                    if (px == 16) "16px（默认）" else "${px}px"
-                                },
-                                options = listOf(-1f to "跟随系统字体大小") + NuwaDefaults.FONT_SIZE_OPTIONS.map { sz ->
-                                    val px = sz.toInt()
-                                    sz to (if (px == 16) "16px（默认）" else "${px}px")
-                                },
-                                onSelect = { chosen ->
-                                    if (chosen < 0f) {
-                                        viewModel.updateSettings { it.copy(followSystemFontScale = true) }
-                                    } else {
-                                        viewModel.updateSettings { it.copy(followSystemFontScale = false, chatFontSize = chosen) }
-                                    }
-                                },
-                            )
-                            SettingsRowDivider()
-                            SettingsSwitchRow(
-                                icon = if (classicUi) ClassicWebViewIcons.FontSizeOutline18 else Icons.Rounded.FormatSize,
-                                title = "传统 TextView 字体兼容",
-                                subtitle = "仅系统主题字体未生效时开启",
-                                checked = s.useClassicTextViewForThemeFont,
-                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(useClassicTextViewForThemeFont = next) } },
-                            )
-                            SettingsRowDivider()
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.LocationOn,
-                                title = L10n.t("location", locale),
-                                trailingValue = LocationCatalog.displayName(s.location, locale),
-                                onClick = { page = SettingsPage.LOCATION },
-                            )
-                            SettingsRowDivider()
-                            SettingsSwitchRow(
-                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.History,
-                                title = if (locale == AppLocale.EN_US) "Include date & context" else "附带日期与环境上下文",
-                                subtitle = if (locale == AppLocale.EN_US)
-                                    "Send current date, weekday, and location to the model (turn off for fictional timelines)"
-                                else "向模型发送当前日期、星期与地区信息（创作或角色扮演可关闭，避免干扰架空时间线）",
-                                checked = s.includeTimeContext,
-                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(includeTimeContext = next) } },
-                            )
-                            SettingsRowDivider()
-                            MaxOutputTokensRow(
-                                value = s.maxOutputTokens,
-                                locale = locale,
-                                onSave = { next -> viewModel.updateSettings { it.copy(maxOutputTokens = next) } },
-                            )
-                            SettingsRowDivider()
-                            SettingsSwitchRow(
-                                icon = if (classicUi) ClassicWebViewIcons.ThinkOutline16 else Icons.Rounded.Psychology,
-                                title = if (locale == AppLocale.EN_US) "Always expand thinking" else "思考过程全程展开",
-                                checked = s.alwaysExpandThinking,
-                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(alwaysExpandThinking = next) } },
-                            )
-                            SettingsRowDivider()
-                            SettingsSwitchRow(
-                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
-                                title = if (locale == AppLocale.EN_US) "Auto-generate chat title" else "自动生成对话标题",
-                                subtitle = if (locale == AppLocale.EN_US)
-                                    "Concurrently summarize a concise title from your first message when sent (on by default; custom API channels send one tiny extra request)"
-                                else "发送首条消息时并行根据输入需求提炼简短标题（默认开启，非 DeepSeek 账号渠道会额外发起一次轻量请求，可随时关闭）",
-                                checked = s.effectiveAutoGenerateTitle,
-                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(autoGenerateTitle = next) } },
-                            )
-                            SettingsRowDivider()
-                            SettingsSwitchRow(
-                                icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.Vibration,
-                                title = if (locale == AppLocale.EN_US) "Haptic feedback" else "触感反馈",
-                                checked = s.hapticFeedbackEnabled,
-                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(hapticFeedbackEnabled = next) } },
-                            )
-                            SettingsRowDivider()
-                            SettingsSwitchRow(
-                                icon = if (classicUi) ClassicWebViewIcons.NewChatBubble20 else Icons.Rounded.AddComment,
-                                title = if (locale == AppLocale.EN_US) "Pull up for new chat" else "上滑创建新会话",
-                                checked = s.pullUpNewChatEnabled,
-                                onCheckedChange = { next -> viewModel.updateSettings { it.copy(pullUpNewChatEnabled = next) } },
-                            )
-                            SettingsRowDivider()
-                            SettingsSwitchRow(
-                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
-                                title = if (locale == AppLocale.EN_US) "Auto Context Compaction" else "自动上下文压缩",
-                                checked = s.autoCompactEnabled,
-                                onCheckedChange = { next ->
-                                    if (next) showAutoCompactCaution = true
-                                    else viewModel.setGlobalAutoCompact(false)
-                                },
-                            )
-                            if (s.hasActiveCredential && !s.isUsingRankAIFree) {
-                                SettingsRowDivider()
-                                SettingsSwitchRow(
-                                    icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
-                                    title = if (locale == AppLocale.EN_US) "Allow automatic summaries via RankAI" else "允许使用 RankAI 自动压缩",
-                                    subtitle = if (locale == AppLocale.EN_US)
-                                        "Share dialogue, previous summaries and document excerpts from this channel, including character chats. Nuwa pays for summaries."
-                                    else "允许将当前渠道的对话、前序摘要和文档摘录发给 RankAI，包含角色会话。压缩由平台付费。关闭后仍可单次确认。",
-                                    checked = MemoryAccess.allowsSummary(s),
-                                    onCheckedChange = { enabled -> viewModel.updateSettings { MemoryAccess.setSummary(it, enabled) } },
-                                )
-                            }
-                            if (s.hasActiveCredential) {
-                                SettingsRowDivider()
-                                SettingsSwitchRow(
-                                    icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
-                                    title = if (locale == AppLocale.EN_US) "Extract character memories automatically" else "自动提炼角色记忆",
-                                    subtitle = if (locale == AppLocale.EN_US)
-                                        "Send profile, memories and dialogue to this model. May consume personal balance or quota."
-                                    else "将角色信息、已有记忆和对话片段发送到当前模型，可能消耗个人余额或额度。",
-                                    checked = MemoryAccess.allowsExtraction(s),
-                                    onCheckedChange = { enabled -> viewModel.updateSettings { MemoryAccess.setExtraction(it, enabled) } },
-                                )
-                            }
-                        }
-
-                        // Group 3: Voice
-                        SettingsGroupTitle(L10n.t("groupVoice", locale))
-                        SettingsGroupCard {
-                            SettingsDropdownRow(
-                                icon = if (classicUi) ClassicWebViewIcons.VolumeOutline18 else Icons.AutoMirrored.Rounded.VolumeUp,
-                                title = L10n.t("ttsVoice", locale),
-                                selectedValue = s.ttsVoice,
-                                selectedLabel = s.ttsVoice.label(locale),
-                                options = TtsVoice.entries.map { it to it.label(locale) },
-                                onSelect = { v -> viewModel.updateSettings { it.copy(ttsVoice = v) } },
-                            )
-                            SettingsRowDivider()
-                            SettingsDropdownRow(
-                                icon = if (classicUi) ClassicWebViewIcons.VoiceWaveCircle22 else Icons.Rounded.GraphicEq,
-                                title = L10n.t("speechEngine", locale),
-                                selectedValue = s.speechEngine,
-                                selectedLabel = s.speechEngine.label(locale),
-                                options = SpeechEngine.entries.map { it to it.label(locale) },
-                                onSelect = { eng -> viewModel.updateSettings { it.copy(speechEngine = eng) } },
-                            )
-                            SettingsRowDivider()
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.VolumeOutline18 else Icons.AutoMirrored.Rounded.VolumeUp,
-                                title = "系统语音引擎",
-                                trailingValue = remember { viewModel.speechService.detectSystemSpeechEngineLabel() },
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent("com.android.settings.TTS_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                    }
-                                },
-                            )
-                        }
-                        Text(
-                            text = "自动模式在配置 API Key 时优先云端朗读，否则无缝使用系统原生语音服务",
-                            fontSize = 12.sp,
-                            color = palette.labelTertiary,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                }
+                            },
                         )
+                    }
 
-                        // Group 4: About
-                        SettingsGroupTitle(L10n.t("groupAbout", locale))
-                        SettingsGroupCard {
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.InfoCircleOutline18 else Icons.Rounded.Info,
-                                title = L10n.t("version", locale),
-                                trailingValue = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                                showChevron = false,
-                                onClick = null,
-                            )
-                            SettingsRowDivider()
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.DownloadOutline16 else Icons.Rounded.SystemUpdate,
-                                title = if (state.checkingUpdate) L10n.t("checkingUpdate", locale) else L10n.t("checkUpdate", locale),
-                                onClick = { viewModel.checkForUpdates(silent = false) },
-                            )
-                            SettingsRowDivider()
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Description,
-                                title = L10n.t("releaseNotes", locale),
-                                onClick = { page = SettingsPage.CHANGELOG },
-                            )
-                            SettingsRowDivider()
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.Feedback,
-                                title = L10n.t("feedbackReport", locale),
-                                onClick = { page = SettingsPage.FEEDBACK },
-                            )
-                            SettingsRowDivider()
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.AutoMirrored.Rounded.MenuBook,
-                                title = L10n.t("docs", locale),
-                                onClick = { onOpenUrl(NuwaDefaults.API_DOCS_URL) },
-                            )
-                            SettingsRowDivider()
-                            SettingsNavRow(
-                                icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.PrivacyTip,
-                                title = L10n.t("privacyPolicy", locale),
-                                onClick = { onOpenUrl(NuwaDefaults.PRIVACY_POLICY_URL) },
-                            )
-                        }
+                    SettingsPage.INTERFACE -> {
+                        val s = state.settings
+                        val switchingStyle = state.savingUiStyle || state.pendingUiStyle != null
+                        SettingsPanes(
+                            split = split,
+                            first = {
+                                SettingsSection(if (english) "Interface" else "界面显示") {
+                                    SettingsDropdownRow(
+                                        icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Outlined.Palette,
+                                        title = if (locale == AppLocale.EN_US) "Interface style" else "界面风格",
+                                        selectedValue = s.uiStyle,
+                                        selectedLabel = if (switchingStyle) {
+                                            if (english) "Switching…" else "切换中…"
+                                        } else s.uiStyle.label(locale),
+                                        options = UiStyle.entries.map { it to it.label(locale) },
+                                        onSelect = { style ->
+                                            if (!switchingStyle && style != s.uiStyle) requestedStyle = style
+                                        },
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsVisualEffectRow(
+                                        mode = s.visualEffectMode,
+                                        locale = locale,
+                                        onSelect = { nextMode ->
+                                            if (nextMode != s.visualEffectMode) {
+                                                viewModel.updateSettings { it.copy(visualEffectMode = nextMode) }
+                                                val label = L10n.t(nextMode.displayNameKey(), locale)
+                                                viewModel.showToast(
+                                                    if (locale == AppLocale.EN_US) "Motion & Visuals: $label"
+                                                    else "动效与视效已切换为：$label"
+                                                )
+                                            }
+                                        },
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsSwitchRow(
+                                        icon = ClassicWebViewIcons.FontSizeOutline18,
+                                        title = if (english) "Font compatibility" else "字体兼容模式",
+                                        subtitle = if (english) "Use only if the system theme font is missing." else "系统主题字体未生效时开启",
+                                        checked = s.useClassicTextViewForThemeFont,
+                                        onCheckedChange = { next -> viewModel.updateSettings { it.copy(useClassicTextViewForThemeFont = next) } },
+                                    )
+                                }
+                            },
+                            second = {
+                                SettingsSection(if (english) "Gestures & haptics" else "手势与触感") {
+                                    SettingsSwitchRow(
+                                        icon = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.Vibration,
+                                        title = if (english) "Haptic feedback" else "触感反馈",
+                                        checked = s.hapticFeedbackEnabled,
+                                        onCheckedChange = { next -> viewModel.updateSettings { it.copy(hapticFeedbackEnabled = next) } },
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsSwitchRow(
+                                        icon = ClassicWebViewIcons.NewChatBubble20,
+                                        title = if (english) "Swipe up for a new chat" else "上滑新建对话",
+                                        checked = s.pullUpNewChatEnabled,
+                                        onCheckedChange = { next -> viewModel.updateSettings { it.copy(pullUpNewChatEnabled = next) } },
+                                    )
+                                }
+                            },
+                        )
+                    }
 
-                        // Sign out standalone card
-                        Spacer(modifier = Modifier.height(14.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = if (classicUi) 50.dp else 52.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(palette.cardBg)
-                                .clickable { showSignOutConfirm = true }
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Icon(
-                                if (classicUi) ClassicWebViewIcons.LogoutOutline18 else Icons.AutoMirrored.Rounded.Logout,
-                                contentDescription = null,
-                                tint = palette.error,
-                                modifier = Modifier.size(if (classicUi) 18.dp else 22.dp),
-                            )
-                            Text(L10n.t("signOut", locale), fontSize = if (classicUi) 15.sp else 16.sp, fontWeight = FontWeight.Medium, color = palette.error)
-                        }
+                    SettingsPage.VOICE -> {
+                        val s = state.settings
+                        SettingsPanes(
+                            split = split,
+                            first = {
+                                SettingsSection(if (english) "Read aloud" else "朗读偏好") {
+                                    SettingsDropdownRow(
+                                        icon = if (classicUi) ClassicWebViewIcons.VolumeOutline18 else Icons.AutoMirrored.Rounded.VolumeUp,
+                                        title = L10n.t("ttsVoice", locale),
+                                        selectedValue = s.ttsVoice,
+                                        selectedLabel = s.ttsVoice.label(locale),
+                                        options = TtsVoice.entries.map { it to it.label(locale) },
+                                        onSelect = { v -> viewModel.updateSettings { it.copy(ttsVoice = v) } },
+                                    )
+                                }
+                            },
+                            second = {
+                                SettingsSection(
+                                    title = if (english) "Speech service" else "语音服务",
+                                    note = if (english) "Auto uses cloud speech when an API key is set. Otherwise it uses the system voice."
+                                        else "自动模式优先使用云端朗读。未配置 API Key 时使用系统语音。",
+                                ) {
+                                    SettingsDropdownRow(
+                                        icon = if (classicUi) ClassicWebViewIcons.VoiceWaveCircle22 else Icons.Rounded.GraphicEq,
+                                        title = L10n.t("speechEngine", locale),
+                                        selectedValue = s.speechEngine,
+                                        selectedLabel = s.speechEngine.label(locale),
+                                        options = SpeechEngine.entries.map { it to it.label(locale) },
+                                        onSelect = { eng -> viewModel.updateSettings { it.copy(speechEngine = eng) } },
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsNavRow(
+                                        icon = if (classicUi) ClassicWebViewIcons.VolumeOutline18 else Icons.Outlined.SettingsVoice,
+                                        external = true,
+                                        title = if (english) "System speech engine" else "系统语音引擎",
+                                        trailingValue = remember { viewModel.speechService.detectSystemSpeechEngineLabel() },
+                                        onClick = {
+                                            runCatching {
+                                                context.startActivity(Intent("com.android.settings.TTS_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                            }
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                    }
 
-                        // Compliance ICP Footer
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 18.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = NuwaDefaults.ICP_NUMBER,
-                                fontSize = 12.sp,
-                                color = palette.labelTertiary,
-                                modifier = Modifier.clickable { onOpenUrl(NuwaDefaults.ICP_URL) },
-                            )
-                            Text("内容由 AI 生成，请仔细甄别，并合法使用", fontSize = 12.sp, color = palette.labelTertiary)
-                        }
+                    SettingsPage.ABOUT -> {
+                        NuwaAboutPage(
+                            layout = about,
+                            locale = locale,
+                            checking = state.checkingUpdate,
+                            onCheckUpdate = { viewModel.checkForUpdates(silent = false) },
+                            onChangelog = { page = SettingsPage.CHANGELOG },
+                            onOpenUrl = onOpenUrl,
+                        )
                     }
 
                     SettingsPage.ACCOUNT -> {
                         AccountSettingsSubpage(
-                            viewModel = viewModel,
+                            settings = state.settings,
+                            split = split,
                             onOpenRankChordLogin = onOpenRankChordLogin,
                             onOpenRankChordProfile = onOpenRankChordProfile,
                             onLaunchDeepSeekOAuth = onLaunchDeepSeekOAuth,
+                            onOpenApiEditor = { page = SettingsPage.API_EDITOR },
+                            onSwitch = viewModel::switchAuthMode,
+                            onAutoQuotaChange = viewModel::setAutoUseOtherQuotas,
+                            onSignOut = { mode ->
+                                when (mode) {
+                                    AuthMode.RANKAI_FREE -> viewModel.logoutRankChordAccount()
+                                    AuthMode.DEEPSEEK_ACCOUNT -> viewModel.logoutDeepSeekAccount()
+                                    else -> Unit
+                                }
+                            },
+                        )
+                    }
+
+                    SettingsPage.API_EDITOR -> {
+                        ApiSettingsEditor(
+                            viewModel = viewModel,
+                            split = split,
+                            active = page == SettingsPage.API_EDITOR && !closing,
+                            onSaved = { if (page == SettingsPage.API_EDITOR && !closing) page = SettingsPage.ACCOUNT },
                         )
                     }
 
                     SettingsPage.BALANCE -> {
                         RankAIBalanceSection(
                             viewModel = viewModel,
+                            onActiveScroll = { provider ->
+                                if (page == SettingsPage.BALANCE) screenTrack.activeScrollPxProvider = provider
+                            },
+                            split = split,
                             onOpenUrl = onOpenUrl,
                             onSharePdf = onSharePdf,
                             onSavePdf = onSavePdf,
@@ -996,6 +938,7 @@ fun SettingsScreenDialog(
                     SettingsPage.DATA -> {
                         DataManagementSubpage(
                             viewModel = viewModel,
+                            split = split,
                             onTriggerMigration = {
                                 if (state.sessionCount > 0 || state.settings.oneClickMigrationUsed) {
                                     showMigrationChooser = true
@@ -1022,7 +965,7 @@ fun SettingsScreenDialog(
                     }
 
                     SettingsPage.FEEDBACK -> {
-                        FeedbackReportSubpage(viewModel = viewModel, onOpenUrl = onOpenUrl)
+                        FeedbackReportSubpage(viewModel = viewModel, split = split)
                     }
                 }
                     }
@@ -1241,6 +1184,43 @@ fun SettingsScreenDialog(
         }
     }
 
+    requestedStyle?.let { target ->
+        AlertDialog(
+            onDismissRequest = { requestedStyle = null },
+            containerColor = palette.cardBg,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                val title = when {
+                    english -> "Switch to ${target.label(locale)}?"
+                    target == UiStyle.CLASSIC -> "切换到经典旧版？"
+                    else -> "切换到最新版？"
+                }
+                Text(title, fontSize = 18.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+            },
+            text = {
+                val message = if (english) {
+                    "Nuwa will restart automatically to apply this style. Your account and chats will stay intact."
+                } else {
+                    "确认后将自动重启 Nuwa。\n账号和聊天记录会保留。"
+                }
+                Text(message, fontSize = 15.sp, lineHeight = 22.sp, color = palette.labelSecondary)
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    requestedStyle = null
+                    viewModel.switchUiStyle(target)
+                }) {
+                    Text(if (english) "Confirm" else "确认切换", color = palette.brandText)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { requestedStyle = null }) {
+                    Text(L10n.t("cancel", locale), color = palette.labelSecondary)
+                }
+            },
+        )
+    }
+
     if (showAutoCompactCaution) {
         AlertDialog(
             onDismissRequest = { showAutoCompactCaution = false },
@@ -1347,501 +1327,351 @@ fun SettingsScreenDialog(
     }
 }
 
-// MARK: - Subpage: Account Management
-
-/**
- * 账号与自定义 API 渠道管理子页面。
- *
- * 并列管理 RankChord 平台账号、DeepSeek 开放平台账号与自定义 API（OpenAI / Anthropic / Gemini 协议），
- * 编辑草稿在点击验证通过前不会污染当前生效路由，跨站点切换 Base URL 时自动清空草稿密钥。
- */
 @Composable
-private fun AccountSettingsSubpage(
+private fun SettingsHome(
+    state: ChatUiState,
     viewModel: ChatViewModel,
-    onOpenRankChordLogin: () -> Unit,
-    onOpenRankChordProfile: () -> Unit,
-    onLaunchDeepSeekOAuth: () -> Unit,
+    twoColumns: Boolean,
+    onNavigate: (SettingsPage) -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onSignOut: () -> Unit,
 ) {
-    val state by viewModel.uiState.collectAsState()
-    val palette = LocalNuwaPalette.current
-    val scope = rememberCoroutineScope()
     val s = state.settings
     val locale = s.locale
+    val english = locale == AppLocale.EN_US
+    val palette = LocalNuwaPalette.current
+    val classicUi = LocalNuwaClassicUi.current
+    val billing = settingsBilling(s)
+    val fontLabel: (Float) -> String = { size ->
+        when {
+            size < 0f -> if (english) "System" else "跟随系统"
+            size == 16f -> if (english) "16 px (default)" else "16 px（默认）"
+            else -> "${size.toInt()} px"
+        }
+    }
 
+    val primary: @Composable () -> Unit = {
+        SettingsGroupCard {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .nuwaTactileClickable(pressedScale = .985f) { onNavigate(SettingsPage.ACCOUNT) }
+                    .padding(horizontal = 16.dp, vertical = if (twoColumns) 9.dp else 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                val header = settingsAccountHeader(s)
+                val avatarSize = if (twoColumns) 42.dp else 46.dp
+                when (header.avatar) {
+                    SettingsAvatar.RANKCHORD -> RankChordAvatarImage(header.avatarUrl, avatarSize)
+                    SettingsAvatar.DEEPSEEK -> LoginMark(LoginMethod.HARNESS, size = avatarSize)
+                    SettingsAvatar.WELCOME -> Canvas(Modifier.size(avatarSize).clip(CircleShape).background(Color(0x1657AEFF))) {
+                        drawWelcomeProfile(center, size.minDimension * .92f)
+                    }
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        header.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary,
+                    )
+                    Text(
+                        text = header.subtitle, fontSize = 13.sp, lineHeight = 18.sp,
+                        color = palette.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(ClassicWebViewIcons.ChevronRightOutline14, null, tint = palette.labelTertiary, modifier = Modifier.size(14.dp))
+            }
+            val balance = s.visibleBalanceText
+            if (billing != SettingsBilling.EXTERNAL || balance != null) {
+                SettingsRowDivider()
+                val free = s.isUsingRankAIFree && !s.shouldShowRankAIGiftUi
+                SettingsNavRow(
+                    icon = ClassicWebViewIcons.WalletOutline18,
+                    title = SettingsPage.BALANCE.title(locale),
+                    trailingValue = when {
+                        free -> L10n.t("apiBalanceFree", locale)
+                        balance != null -> balance
+                        billing == SettingsBilling.DEEPSEEK -> if (english) "Top up at DeepSeek" else "前往 DeepSeek 充值"
+                        else -> L10n.t("topUp", locale)
+                    },
+                    trailingColor = when {
+                        !free && s.cachedBalance?.isLow == true -> palette.error
+                        free || balance != null -> palette.brandText
+                        else -> palette.labelSecondary
+                    },
+                    external = billing == SettingsBilling.DEEPSEEK,
+                    onClick = when (billing) {
+                        SettingsBilling.RANK_AI -> ({ onNavigate(SettingsPage.BALANCE) })
+                        SettingsBilling.DEEPSEEK -> ({ onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL) })
+                        SettingsBilling.EXTERNAL -> null
+                    },
+                )
+            }
+            SettingsRowDivider()
+            SettingsNavRow(
+                icon = ClassicWebViewIcons.DataOutline16,
+                title = SettingsPage.DATA.title(locale),
+                trailingValue = when {
+                    !english -> "${state.sessionCount} 条对话"
+                    state.sessionCount == 1 -> "1 chat"
+                    else -> "${state.sessionCount} chats"
+                },
+                onClick = { onNavigate(SettingsPage.DATA) },
+            )
+        }
+        val display: @Composable () -> Unit = {
+            SettingsDropdownRow(
+                icon = ClassicWebViewIcons.SunOutline18,
+                title = L10n.t("appearance", locale),
+                selectedValue = s.themeMode,
+                selectedLabel = s.themeMode.label(locale),
+                options = ThemeMode.entries.map { it to it.label(locale) },
+                onSelect = { m -> viewModel.updateSettings { it.copy(themeMode = m) } },
+            )
+            SettingsRowDivider()
+            SettingsDropdownRow(
+                icon = ClassicWebViewIcons.FontSizeOutline18,
+                title = L10n.t("fontSize", locale),
+                selectedValue = if (s.followSystemFontScale) -1f else s.chatFontSize,
+                selectedLabel = fontLabel(if (s.followSystemFontScale) -1f else s.chatFontSize),
+                options = listOf(-1f to fontLabel(-1f)) + NuwaDefaults.FONT_SIZE_OPTIONS.map { it to fontLabel(it) },
+                previewSize = { it.takeIf { size -> size > 0f } },
+                onSelect = { chosen ->
+                    if (chosen < 0f) {
+                        viewModel.updateSettings { it.copy(followSystemFontScale = true) }
+                    } else {
+                        viewModel.updateSettings { it.copy(followSystemFontScale = false, chatFontSize = chosen) }
+                    }
+                },
+            )
+            SettingsRowDivider()
+            SettingsDropdownRow(
+                icon = ClassicWebViewIcons.GlobeOutline18,
+                title = L10n.t("language", locale),
+                selectedValue = s.locale,
+                selectedLabel = s.locale.label,
+                options = AppLocale.entries.map { it to it.label },
+                onSelect = { loc -> viewModel.updateSettings { it.copy(locale = loc) } },
+            )
+        }
+        if (twoColumns) SettingsGroupCard(display)
+        else SettingsSection(if (english) "Display & language" else "显示与语言", content = display)
+    }
+
+    val secondary: @Composable () -> Unit = {
+        val preferences: @Composable () -> Unit = {
+            SettingsNavRow(
+                icon = ClassicWebViewIcons.NewChatBubble20,
+                title = SettingsPage.CHAT.title(locale),
+                trailingValue = if (english) "Replies, context" else "回复、位置与上下文",
+                onClick = { onNavigate(SettingsPage.CHAT) },
+            )
+            SettingsRowDivider()
+            SettingsNavRow(
+                icon = ClassicWebViewIcons.SparkleOutline18,
+                title = SettingsPage.INTERFACE.title(locale),
+                trailingValue = if (english) "Motion, haptics" else "动效、触感与手势",
+                onClick = { onNavigate(SettingsPage.INTERFACE) },
+            )
+            SettingsRowDivider()
+            SettingsNavRow(
+                icon = ClassicWebViewIcons.VoiceWaveCircle22,
+                title = SettingsPage.VOICE.title(locale),
+                trailingValue = s.ttsVoice.label(locale),
+                onClick = { onNavigate(SettingsPage.VOICE) },
+            )
+        }
+        if (twoColumns) SettingsGroupCard(preferences)
+        else SettingsSection(if (english) "Preferences" else "偏好设置", content = preferences)
+        val support: @Composable () -> Unit = {
+            SettingsNavRow(
+                icon = Icons.Outlined.Feedback,
+                title = SettingsPage.FEEDBACK.title(locale),
+                onClick = { onNavigate(SettingsPage.FEEDBACK) },
+            )
+            SettingsRowDivider()
+            SettingsNavRow(
+                icon = ClassicWebViewIcons.InfoCircleOutline18,
+                title = SettingsPage.ABOUT.title(locale),
+                trailingValue = "v${BuildConfig.VERSION_NAME}",
+                onClick = { onNavigate(SettingsPage.ABOUT) },
+            )
+        }
+        if (twoColumns) SettingsGroupCard(support)
+        else SettingsSection(if (english) "Support" else "帮助与关于", content = support)
+        Box(
+            Modifier.fillMaxWidth().heightIn(min = SettingsRowHeight)
+                .clip(SettingsCardShape).background(palette.cardBg)
+                .clickable(onClick = onSignOut).padding(12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(L10n.t("signOut", locale), fontSize = if (classicUi) 15.sp else 15.5.sp, color = palette.error)
+        }
+    }
+
+    SettingsPanes(twoColumns, primary, secondary)
+
+    // Compliance ICP Footer
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = NuwaDefaults.ICP_NUMBER,
+            fontSize = 12.sp,
+            color = palette.labelTertiary,
+            modifier = Modifier.clickable { onOpenUrl(NuwaDefaults.ICP_URL) },
+        )
+        Text(
+            if (english) "Check AI-generated content carefully and use it lawfully." else "内容由 AI 生成，请仔细甄别，并合法使用",
+            fontSize = 12.sp, textAlign = TextAlign.Center, color = palette.labelTertiary,
+        )
+    }
+}
+
+// The draft lives only for this visit. Editing or leaving the form cancels a pending check.
+@Composable
+private fun ApiSettingsEditor(
+    viewModel: ChatViewModel,
+    split: Boolean,
+    active: Boolean,
+    onSaved: () -> Unit,
+) {
+    val state by viewModel.uiState.collectAsState()
+    val s = state.settings
+    val locale = s.locale
+    val english = locale == AppLocale.EN_US
+    val palette = LocalNuwaPalette.current
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
     var protocol by remember(s.apiProtocol) { mutableStateOf(s.apiProtocol) }
     var baseUrl by remember(s.apiBaseUrl) { mutableStateOf(s.apiBaseUrl) }
     var model by remember(s.apiModel) { mutableStateOf(s.apiModel) }
     var apiKey by remember(s.apiKey) { mutableStateOf(s.apiKey) }
     var showKey by remember { mutableStateOf(false) }
+    var keyCleared by remember { mutableStateOf(false) }
     val verification = remember { ApiVerification() }
     val verifying = verification.busy
+    LaunchedEffect(active) {
+        if (!active) {
+            verification.reset()
+            showKey = false
+            focus.clearFocus()
+        }
+    }
+
     fun editEndpoint(value: String) {
-        if (!ProviderDraft(baseUrl, model).canCarryKeyTo(value)) apiKey = ""
+        if (apiKey.isNotEmpty() && !ProviderDraft(baseUrl, model).canCarryKeyTo(value)) {
+            apiKey = ""
+            showKey = false
+            keyCleared = true
+        }
         baseUrl = value
         verification.reset()
     }
-    val dropdownHost = LocalSettingsDropdownHost.current
-    val focusManager = LocalFocusManager.current
-    val keyboard = LocalSoftwareKeyboardController.current
-    var presetAnchorCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    var protoAnchorCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // Card 1: Platform Accounts (1:1 iOS compact horizontal HStack layout — text ellipsizes on left, buttons pinned on right)
-        SettingsGroupCard {
-            // RankChord Account Row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (s.isRankChordSignedIn) {
-                            RankChordAvatarImage(urlString = s.rcUser?.avatarUrl, size = 22.dp)
-                        }
-                        Text(
-                            text = if (s.isRankChordSignedIn) s.rcUser?.displayName ?: L10n.t("rcAccountLabel", locale) else L10n.t("rcAccountLabel", locale),
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.labelPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (s.isRankChordSignedIn && !s.shouldShowRankAIGiftUi) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(palette.amberBg)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    text = if (locale == AppLocale.EN_US) "Free" else "限时免费",
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.amber,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        }
-                    }
-
-                    if (!s.isRankChordSignedIn) {
-                        Text(
-                            text = L10n.t("rcAccountSignedOutDesc", locale),
-                            fontSize = 12.sp,
-                            color = palette.labelTertiary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    } else {
-                        val activeTarget = s.rcUser?.primaryEmail?.trim()?.ifEmpty { null }
-                            ?: s.rcUser?.displayName
-                            ?: L10n.t("rcAccountLabel", locale)
-                        val sub = if (s.isUsingRankAIFree) {
-                            L10n.t("rcAccountActive", locale).replace("{name}", activeTarget)
-                        } else {
-                            L10n.t("rcAccountInactive", locale)
-                        }
-                        Text(
-                            text = sub,
-                            fontSize = 12.sp,
-                            color = palette.labelTertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-
-                        if (s.shouldShowRankAIGiftUi && s.isUsingRankAIFree && s.cachedBalance != null) {
-                            val b = s.cachedBalance
-                            val breakdown = L10n.t("rankaiBalanceBreakdown", locale)
-                                .replace("{granted}", b.grantedBalance ?: "0")
-                                .replace("{toppedUp}", b.toppedUpBalance ?: "0")
-                            Text(
-                                text = breakdown,
-                                fontSize = 12.sp,
-                                color = palette.labelTertiary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val expiringLot = b.grantedLots.firstOrNull {
-                                !it.expiresAt.isNullOrBlank() && (it.remainingBalance.toDoubleOrNull() ?: 0.0) > 0.0
-                            }
-                            if (expiringLot != null) {
-                                val expLabel = expiringLot.expiresAt!!.take(16).replace('T', ' ')
-                                Text(
-                                    text = L10n.t("rankaiBalanceExpiringSoon", locale)
-                                        .replace("{amount}", expiringLot.remainingBalance)
-                                        .replace("{time}", expLabel),
-                                    fontSize = 11.5.sp,
-                                    color = palette.amber,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (!s.isRankChordSignedIn) {
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(palette.brand)
-                            .clickable(onClick = onOpenRankChordLogin)
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                    ) {
-                        Text(
-                            text = L10n.t("rcAccountSignInButton", locale),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                } else {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (s.isUsingRankAIFree) {
-                            Box(
-                                modifier = Modifier
-                                    .nuwaPillSurface(palette)
-                                    .clickable(onClick = onOpenRankChordProfile)
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                            ) {
-                                Text(
-                                    text = L10n.t("rcAccountEditProfileButton", locale),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = palette.labelPrimary,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .nuwaPillSurface(palette, selected = true)
-                                    .clickable { viewModel.switchAuthMode(AuthMode.RANKAI_FREE) }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                            ) {
-                                Text(
-                                    text = "切换使用",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = palette.brandText,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .nuwaPillSurface(palette, destructive = true)
-                                .clickable { viewModel.logoutRankChordAccount() }
-                                .padding(horizontal = 12.dp, vertical = 7.dp),
-                        ) {
-                            Text(
-                                text = if (locale == AppLocale.EN_US) "Out" else "退出",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.error,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-                }
-            }
-
-            SettingsRowDivider(startPadding = 16)
-
-            // DeepSeek API Account Row (1:1 iOS compact horizontal HStack layout)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (s.dshToken.isNotBlank()) {
-                            DeepSeekLogoImage(
-                                contentDescription = "DeepSeek",
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .border(0.75.dp, palette.controlBorder, CircleShape),
-                            )
-                        }
-                        Text(
-                            text = "DeepSeek API 账号",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.labelPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    val dshSub = if (s.dshToken.isBlank()) {
-                        "通过 DeepSeek 开放平台授权登录，免手动复制 API Key"
-                    } else if (s.isUsingDeepSeekAccount) {
-                        "当前生效：${s.dshAccountLabel.ifBlank { "DeepSeek API 账号" }}"
-                    } else if (s.isUsingRankAIFree) {
-                        "已登录（当前使用 RankChord 账号）"
-                    } else {
-                        "已登录（当前使用自定义 API Key）"
-                    }
-                    Text(
-                        text = dshSub,
-                        fontSize = 12.sp,
-                        color = palette.labelTertiary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                if (s.dshToken.isBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(palette.brand)
-                            .clickable(onClick = onLaunchDeepSeekOAuth)
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                    ) {
-                        Text(
-                            text = "账号登录",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                } else {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (!s.isUsingDeepSeekAccount) {
-                            Box(
-                                modifier = Modifier
-                                    .nuwaPillSurface(palette, selected = true)
-                                    .clickable { viewModel.switchAuthMode(AuthMode.DEEPSEEK_ACCOUNT) }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                            ) {
-                                Text(
-                                    text = "切换使用",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = palette.brandText,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .nuwaPillSurface(palette, destructive = true)
-                                .clickable { viewModel.logoutDeepSeekAccount() }
-                                .padding(horizontal = 12.dp, vertical = 7.dp),
-                        ) {
-                            Text(
-                                text = "退出",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.error,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Section Header + Provider Preset Dropdown (1:1 iOS unified glass menu)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp)
-                .padding(top = 6.dp, bottom = 0.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text("自定义 API 配置", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelTertiary)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                modifier = Modifier
-                    .onGloballyPositioned { presetAnchorCoords = it }
-                    .clip(RoundedCornerShape(8.dp))
-                    .nuwaTactileClickable(pressedScale = 0.96f) {
-                        focusManager.clearFocus(force = true)
-                        keyboard?.hide()
-                        dropdownHost?.open(
-                            triggerCoords = presetAnchorCoords,
-                            options = ProviderPreset.presets.map { preset ->
-                                SettingsDropdownOption(
-                                    id = preset.id,
-                                    label = preset.label,
-                                    isSelected = baseUrl.trim().equals(preset.baseUrl, ignoreCase = true) && protocol == preset.protocol,
-                                    onSelect = {
-                                        protocol = preset.protocol
-                                        editEndpoint(preset.baseUrl)
-                                        model = preset.model
-                                    },
-                                )
-                            },
-                        )
-                    }
-                    .padding(vertical = 4.dp, horizontal = 4.dp),
-            ) {
-                Text("填充模板", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.brandText)
-                Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.brandText, modifier = Modifier.size(14.dp))
-            }
-        }
-
-        // Card 2: Custom API Form (1:1 iOS flat protocol row + fields + verify/switch buttons)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(palette.cardBg)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            // Flat iOS-style Protocol Picker Row (1:1 unified glass dropdown)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .onGloballyPositioned { protoAnchorCoords = it }
-                    .clip(RoundedCornerShape(10.dp))
-                    .nuwaTactileClickable(pressedScale = 0.985f) {
-                        focusManager.clearFocus(force = true)
-                        keyboard?.hide()
-                        dropdownHost?.open(
-                            triggerCoords = protoAnchorCoords,
-                            options = ApiProtocol.entries.map { p ->
-                                SettingsDropdownOption(
-                                    id = p.key,
-                                    label = p.label(locale),
-                                    isSelected = protocol == p,
-                                    onSelect = {
-                                        if (protocol != p) {
-                                            val current = ProviderDraft(baseUrl, model)
-                                            val next = current.forProtocol(p)
-                                            if (!current.canCarryKeyTo(next.baseUrl)) apiKey = ""
-                                            protocol = p
-                                            baseUrl = next.baseUrl
-                                            model = next.model
-                                            verification.reset()
-                                        }
-                                    },
-                                )
-                            },
-                        )
-                    }
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text("接口协议", fontSize = 14.5.sp, color = palette.labelPrimary)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(protocol.label(locale), fontSize = 14.5.sp, color = palette.labelSecondary)
-                    Icon(Icons.Rounded.UnfoldMore, contentDescription = null, tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
-                }
-            }
-
-            SettingsFormField("API 地址 (Base URL)", baseUrl, ::editEndpoint, "https://api.deepseek.com")
-            SettingsFormField("模型名称", model, { model = it; verification.reset() }, "deepseek-flash / gpt-4o / gemini-flash-latest")
-            SettingsFormField(
-                label = "API Key",
-                value = apiKey,
-                onValueChange = { apiKey = it; verification.reset() },
-                placeholder = "sk-...",
-                isSecret = !showKey,
-                trailing = {
-                    Icon(
-                        imageVector = if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                        contentDescription = "切换显示",
-                        tint = palette.labelTertiary,
-                        modifier = Modifier.size(18.dp).clickable { showKey = !showKey },
-                    )
-                },
-            )
-
-            verification.error?.let { Text(it, fontSize = 12.5.sp, color = palette.error) }
-
-            PrimaryCapsuleButton(
-                label = if (verifying) "正在验证..." else "验证并保存 API Key",
-                enabled = !verifying && apiKey.trim().isNotEmpty(),
-                loading = verifying,
-                onClick = {
-                    verification.start(scope) {
-                        viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
-                    }
-                },
-            )
-
-            if (s.apiKey.trim().isNotEmpty() && s.authMode != AuthMode.API_KEY) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 38.dp)
-                        .nuwaPillSurface(palette, selected = true)
-                        .clickable {
-                            viewModel.switchAuthMode(AuthMode.API_KEY)
-                            viewModel.showToast("已切换为自定义 API Key")
-                        }
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "切换为已保存的 API Key",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.brandText,
-                    )
-                }
-            }
-        }
-
-        Text(
-            text = "仅在点击「验证并保存 API Key」并通过校验后才会切换为自定义 API，查看或编辑草稿不会影响当前登录状态。",
-            fontSize = 12.sp,
-            color = palette.labelTertiary,
-            modifier = Modifier.padding(horizontal = 12.dp),
-        )
-        Text(
-            text = if (locale == AppLocale.EN_US) {
-                "Chat history is stored locally on this device. To move chats to another device, use Export / Import in Data Management."
-            } else {
-                "聊天记录仅保存在当前设备本地，换机或跨设备请前往「数据管理」导出并导入备份包。"
-            },
-            fontSize = 12.sp,
-            color = palette.labelTertiary,
-            modifier = Modifier.padding(horizontal = 12.dp),
-        )
+    val savedPreset = ProviderPreset.presets.firstOrNull {
+        baseUrl.trim().equals(it.baseUrl, ignoreCase = true) && protocol == it.protocol
     }
+    SettingsPanes(
+        split = split,
+        first = {
+            SettingsGroupCard {
+                SettingsDropdownRow(
+                    icon = Icons.Outlined.Tune,
+                    title = if (english) "Provider preset" else "服务商模板",
+                    selectedValue = savedPreset,
+                    selectedLabel = savedPreset?.label ?: if (english) "Custom" else "自定义",
+                    options = ProviderPreset.presets.map { it to it.label },
+                    onSelect = { preset ->
+                        if (preset != null) {
+                            protocol = preset.protocol
+                            editEndpoint(preset.baseUrl)
+                            model = preset.model
+                        }
+                    },
+                )
+                SettingsRowDivider()
+                SettingsDropdownRow(
+                    icon = Icons.Outlined.Api,
+                    title = if (english) "Protocol" else "接口协议",
+                    selectedValue = protocol,
+                    selectedLabel = protocol.label(locale),
+                    options = ApiProtocol.entries.map { it to it.label(locale) },
+                    onSelect = { p ->
+                        if (protocol != p) {
+                            val current = ProviderDraft(baseUrl, model)
+                            val next = current.forProtocol(p)
+                            protocol = p
+                            editEndpoint(next.baseUrl)
+                            model = next.model
+                        }
+                    },
+                )
+                SettingsRowDivider(startPadding = 16)
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    SettingsFormField(if (english) "Base URL" else "API 地址", baseUrl, ::editEndpoint, "https://api.deepseek.com")
+                }
+            }
+        },
+        second = {
+            SettingsGroupCard {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    SettingsFormField(
+                        if (english) "Model" else "模型名称", model,
+                        { model = it; verification.reset() }, "deepseek-flash / gpt-4o / gemini-flash-latest",
+                    )
+                    SettingsFormField(
+                        label = "API Key",
+                        value = apiKey,
+                        onValueChange = { apiKey = it; keyCleared = false; verification.reset() },
+                        placeholder = "sk-...",
+                        isSecret = !showKey,
+                        trailing = {
+                            Box(
+                                Modifier.size(48.dp).nuwaTactileClickable(role = Role.Button) { showKey = !showKey },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (english) "Toggle key visibility" else "切换密钥可见性",
+                                    tint = palette.labelSecondary, modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        },
+                    )
+                    if (keyCleared) {
+                        Text(
+                            if (english) "The server changed. Enter a key for this address."
+                            else "服务地址已更换，请填写对应的密钥。",
+                            fontSize = 13.sp, color = palette.labelSecondary,
+                        )
+                    }
+                    verification.error?.let { Text(it, fontSize = 13.sp, color = palette.error) }
+                    SettingsSubmitButton(
+                        label = if (verifying) { if (english) "Verifying…" else "正在验证…" }
+                            else if (english) "Verify and save" else "验证并保存",
+                        enabled = active && !verifying && apiKey.isNotBlank(),
+                        loading = verifying,
+                        onClick = {
+                            focus.clearFocus()
+                            verification.start(scope) {
+                                viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
+                                onSaved()
+                            }
+                        },
+                    )
+                }
+            }
+            SettingsNote(
+                    if (s.autoUseOtherQuotas) {
+                        if (english) "Once verified, this API is used when no signed-in account is available."
+                        else "验证后，优先使用已登录的账号，其次使用此 API。"
+                    } else if (english) "Nuwa switches to this API only after verification succeeds."
+                    else "验证成功后才会切换到此 API。",
+            )
+        },
+    )
 }
 
 // MARK: - Subpage: Data Management
@@ -1852,6 +1682,7 @@ private fun AccountSettingsSubpage(
  */
 @Composable
 private fun DataManagementSubpage(
+    split: Boolean,
     viewModel: ChatViewModel,
     onTriggerMigration: () -> Unit,
     onOpenShareLinkImport: () -> Unit,
@@ -1869,164 +1700,92 @@ private fun DataManagementSubpage(
     val studioItemCount = studioState.characters.size + studioState.creationGroups.size +
         studioState.worldbookByGroupId.values.sumOf { it.size }
 
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SettingsGroupCard {
-            DataActionRow(
-                title = L10n.t("oneClickMigrate", locale),
-                subtitle = "登录 DeepSeek 网页自动拉取全部历史对话",
-                buttonLabel = "一键导入",
-                isPrimary = true,
-                titleLeading = {
-                    DeepSeekLogoImage(
-                        contentDescription = "DeepSeek",
-                        modifier = Modifier
-                            .size(22.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .border(0.75.dp, palette.controlBorder, RoundedCornerShape(6.dp)),
-                    )
-                },
-                onClick = onTriggerMigration,
-            )
-            SettingsRowDivider(startPadding = 16)
-            DataActionRow(
-                title = L10n.t("shareLinkImport", locale),
-                subtitle = "支持 DeepSeek 分享链接或导出包直链",
-                buttonLabel = "链接导入",
-                onClick = onOpenShareLinkImport,
-            )
-            SettingsRowDivider(startPadding = 16)
-            DataActionRow(
-                title = L10n.t("importHistory", locale),
-                subtitle = if (state.importingHistory) "正在导入中..." else "支持 .zip / .json / .nuwa 备份文件",
-                buttonLabel = if (state.importingHistory) "导入中…" else "导入",
-                enabled = !state.importingHistory,
-                onClick = onPickImportFile,
-            )
-            SettingsRowDivider(startPadding = 16)
-            DataActionRow(
-                title = L10n.t("exportHistory", locale),
-                subtitle = "生成标准 DeepSeek/Nuwa v3 ZIP 备份包",
-                buttonLabel = "导出",
-                enabled = state.sessionCount > 0,
-                onClick = onRequestExportAll,
-            )
-            SettingsRowDivider(startPadding = 16)
-            DataActionRow(
-                title = if (locale == AppLocale.EN_US) "Export characters & worldbooks" else "导出全部角色卡与世界书",
-                subtitle = if (studioItemCount > 0) {
-                    "包含 ${studioState.characters.size} 位角色、${studioState.creationGroups.size} 个项目及全部记忆与词条"
-                } else {
-                    "暂无角色卡或世界书数据"
-                },
-                buttonLabel = "导出",
-                enabled = studioItemCount > 0,
-                onClick = onRequestExportStudioAll,
-            )
-        }
-
-        // Card 2: Context Compaction Global Controls
-        SettingsGroupCard {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text("自动上下文压缩", fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
-                    Text(
-                        text = if (state.settings.autoCompactEnabled) "已允许按会话自动压缩（仅开启开关的对话会触发）" else "已关闭普通会话自动压缩，角色会话遵循所属渠道的授权",
-                        fontSize = 12.5.sp,
-                        color = palette.labelTertiary,
-                    )
-                }
-                Switch(
+    val english = locale == AppLocale.EN_US
+    SettingsPanes(
+        split = split,
+        first = {
+            SettingsSection(if (english) "Import" else "导入") {
+                SettingsNavRow(
+                    icon = Icons.Outlined.CloudDownload,
+                    title = if (english) "Migrate from DeepSeek" else "迁移 DeepSeek 对话",
+                    subtitle = if (english) "Sign in on the web to import your full chat history." else "登录 DeepSeek 网页，一键导入全部历史对话。",
+                    onClick = onTriggerMigration,
+                )
+                SettingsRowDivider()
+                SettingsNavRow(
+                    icon = Icons.Outlined.Link, title = L10n.t("shareLinkImport", locale),
+                    subtitle = if (english) "DeepSeek share links or direct backup links" else "支持 DeepSeek 分享链接或备份包直链",
+                    onClick = onOpenShareLinkImport,
+                )
+                SettingsRowDivider()
+                SettingsNavRow(
+                    icon = Icons.Outlined.FileOpen, title = L10n.t("importHistory", locale),
+                    subtitle = if (state.importingHistory) {
+                        if (english) "Importing…" else "正在导入…"
+                    } else if (english) "Choose a .zip, .json or .nuwa file" else "选择 .zip、.json 或 .nuwa 备份文件",
+                    enabled = !state.importingHistory, onClick = onPickImportFile,
+                )
+            }
+            SettingsSection(if (english) "Export" else "导出") {
+                SettingsNavRow(
+                    icon = Icons.Outlined.FolderZip, title = L10n.t("exportHistory", locale),
+                    subtitle = when {
+                        state.sessionCount == 0 -> if (english) "No chats to export" else "暂无可导出的对话"
+                        english -> "DeepSeek / Nuwa v3 ZIP backup"
+                        else -> "生成 DeepSeek / Nuwa v3 ZIP 备份包"
+                    },
+                    enabled = state.sessionCount > 0, onClick = onRequestExportAll,
+                )
+                SettingsRowDivider()
+                SettingsNavRow(
+                    icon = Icons.Outlined.CollectionsBookmark,
+                    title = if (english) "Export characters & worldbooks" else "导出全部角色卡与世界书",
+                    subtitle = when {
+                        studioItemCount == 0 -> if (english) "No characters or worldbooks to export" else "暂无角色卡或世界书数据"
+                        english -> "${studioState.characters.size} characters, ${studioState.creationGroups.size} projects, all memories and entries"
+                        else -> "包含 ${studioState.characters.size} 位角色、${studioState.creationGroups.size} 个项目及全部记忆与词条"
+                    },
+                    enabled = studioItemCount > 0, onClick = onRequestExportStudioAll,
+                )
+            }
+        },
+        second = {
+            SettingsSection(if (english) "Context & memory" else "上下文与记忆") {
+                SettingsSwitchRow(
+                    icon = Icons.Outlined.Description,
+                    title = if (english) "Compress context automatically" else "自动压缩上下文",
+                    subtitle = if (state.settings.autoCompactEnabled) {
+                        if (english) "Only enabled chats are compressed." else "仅在已开启自动压缩的对话中生效。"
+                    } else {
+                        if (english) "Off for regular chats. Character chats use their channel permissions."
+                        else "普通对话已关闭，角色对话按渠道授权。"
+                    },
                     checked = state.settings.autoCompactEnabled,
+                    toggleFromRow = false,
                     onCheckedChange = { next ->
                         if (next) onRequestEnableAutoCompact() else viewModel.setGlobalAutoCompact(false)
                     },
-                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
+                )
+                SettingsRowDivider()
+                SettingsNavRow(
+                    icon = Icons.Outlined.Restore,
+                    title = if (english) "Restore original messages" else "还原全部对话原文",
+                    subtitle = if (english) "Turn off automatic compression and disable all compressed memories."
+                        else "关闭自动压缩，停用所有对话的压缩记忆。",
+                    onClick = onRequestDisableAllCompactions,
                 )
             }
-            SettingsRowDivider(startPadding = 16)
-            DataActionRow(
-                title = "停用全部压缩记忆（还原原文）",
-                subtitle = "关闭自动压缩并停用所有会话的压缩卡片",
-                buttonLabel = "一键还原",
-                onClick = onRequestDisableAllCompactions,
-            )
-        }
-
-        // Card 3: Danger Zone
-        SettingsGroupCard {
-            DataActionRow(
-                title = L10n.t("deleteAll", locale),
-                subtitle = "清空本地全部历史记录与附件",
-                buttonLabel = "删除",
-                isDestructive = true,
-                onClick = onRequestClearAll,
-            )
-        }
-    }
-}
-
-/**
- * 数据管理卡片内的标准操作行组件，支持前置图标插槽、主操作胶囊态与危险红色警示态。
- */
-@Composable
-private fun DataActionRow(
-    title: String,
-    subtitle: String,
-    buttonLabel: String,
-    isPrimary: Boolean = false,
-    isDestructive: Boolean = false,
-    enabled: Boolean = true,
-    titleLeading: (@Composable () -> Unit)? = null,
-    onClick: () -> Unit,
-) {
-    val palette = LocalNuwaPalette.current
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (titleLeading != null) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+            SettingsSection(if (english) "Local data" else "本地数据") {
+                SettingsLine(
+                    icon = Icons.Outlined.DeleteOutline, iconColor = palette.error,
+                    title = L10n.t("deleteAll", locale),
+                    subtitle = if (english) "Remove all local chats and attachments." else "清空本地全部历史记录与附件。",
                 ) {
-                    titleLeading()
-                    Text(title, fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = if (isDestructive) palette.error else palette.labelPrimary)
+                    SettingsTextAction(if (english) "Delete" else "删除", destructive = true, onClick = onRequestClearAll)
                 }
-            } else {
-                Text(title, fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = if (isDestructive) palette.error else palette.labelPrimary)
             }
-            Text(subtitle, fontSize = 12.sp, color = palette.labelTertiary)
-        }
-        val mod = when {
-            isPrimary -> Modifier.clip(CircleShape).background(if (enabled) palette.brand else palette.brand.copy(alpha = 0.4f))
-            isDestructive -> Modifier.nuwaPillSurface(palette, destructive = true)
-            else -> Modifier.nuwaPillSurface(palette)
-        }
-        Box(
-            modifier = mod
-                .clickable(enabled = enabled, onClick = onClick)
-                .padding(horizontal = 14.dp, vertical = 7.dp),
-        ) {
-            Text(
-                text = buttonLabel,
-                fontSize = 13.sp,
-                fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-                softWrap = false,
-                color = when {
-                    isPrimary -> Color.White
-                    isDestructive -> palette.error
-                    else -> palette.labelPrimary
-                },
-            )
-        }
-    }
+        },
+    )
 }
 
 // MARK: - Subpage: Location Picker
@@ -2037,59 +1796,56 @@ private fun DataActionRow(
 @Composable
 private fun LocationSubpage(viewModel: ChatViewModel) {
     val state by viewModel.uiState.collectAsState()
-    val palette = LocalNuwaPalette.current
     val locale = state.settings.locale
     val loc = state.settings.location
+    val english = locale == AppLocale.EN_US
+    val unset = if (english) "Not set" else "不设置"
 
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        SettingsGroupCard {
+    SettingsSection(
+        title = if (english) "Region" else "所在地区",
+        note = if (english) "Your region is sent with web searches and local context to improve local weather and news."
+            else "位置信息仅在联网搜索与本地上下文提醒时随本轮请求发送，用于提供更准确的本地天气与资讯。",
+    ) {
+        SettingsDropdownRow(
+            icon = Icons.Rounded.Language,
+            title = if (english) "Country or region" else "国家 / 地区",
+            selectedValue = loc?.region,
+            selectedLabel = loc?.let { l -> LocationCatalog.regions.firstOrNull { it.code == l.region }?.label(locale) ?: l.region } ?: unset,
+            options = listOf<Pair<String?, String>>(null to unset) + LocationCatalog.regions.map { it.code to it.label(locale) },
+            onSelect = { code ->
+                val next = code?.let { UserLocation(region = it) }
+                viewModel.updateSettings { it.copy(location = next) }
+            },
+        )
+        if (loc?.region == "CN") {
+            SettingsRowDivider()
+            val curProv = LocationCatalog.chinaProvinces.firstOrNull { it.name == loc.province }
             SettingsDropdownRow(
-                icon = Icons.Rounded.Language,
-                title = "国家 / 地区",
-                selectedValue = loc?.region,
-                selectedLabel = loc?.let { l -> LocationCatalog.regions.firstOrNull { it.code == l.region }?.label(locale) ?: l.region } ?: "不设置",
-                options = listOf<Pair<String?, String>>(null to "不设置") + LocationCatalog.regions.map { it.code to it.label(locale) },
-                onSelect = { code ->
-                    val next = code?.let { UserLocation(region = it) }
-                    viewModel.updateSettings { it.copy(location = next) }
+                icon = Icons.Outlined.Map,
+                title = if (english) "Province or municipality" else "省份 / 直辖市",
+                selectedValue = loc.province,
+                selectedLabel = loc.province ?: unset,
+                options = listOf<Pair<String?, String>>(null to unset) + LocationCatalog.chinaProvinces.map { it.name to it.name },
+                onSelect = { provName ->
+                    val p = LocationCatalog.chinaProvinces.firstOrNull { it.name == provName }
+                    val singleCity = if (p != null && p.cities.size == 1) p.cities.first() else null
+                    viewModel.updateSettings { it.copy(location = UserLocation("CN", provName, singleCity)) }
                 },
             )
-            if (loc?.region == "CN") {
+            if (curProv != null && curProv.cities.size > 1) {
                 SettingsRowDivider()
-                val curProv = LocationCatalog.chinaProvinces.firstOrNull { it.name == loc.province }
                 SettingsDropdownRow(
-                    icon = Icons.Rounded.AutoAwesome,
-                    title = "省份 / 直辖市",
-                    selectedValue = loc.province,
-                    selectedLabel = loc.province ?: "不设置",
-                    options = listOf<Pair<String?, String>>(null to "不设置") + LocationCatalog.chinaProvinces.map { it.name to it.name },
-                    onSelect = { provName ->
-                        val p = LocationCatalog.chinaProvinces.firstOrNull { it.name == provName }
-                        val singleCity = if (p != null && p.cities.size == 1) p.cities.first() else null
-                        viewModel.updateSettings { it.copy(location = UserLocation("CN", provName, singleCity)) }
+                    icon = Icons.Outlined.LocationCity,
+                    title = if (english) "City" else "城市",
+                    selectedValue = loc.city,
+                    selectedLabel = loc.city ?: unset,
+                    options = listOf<Pair<String?, String>>(null to unset) + curProv.cities.map { it to it },
+                    onSelect = { city ->
+                        viewModel.updateSettings { it.copy(location = UserLocation("CN", curProv.name, city)) }
                     },
                 )
-                if (curProv != null && curProv.cities.size > 1) {
-                    SettingsRowDivider()
-                    SettingsDropdownRow(
-                        icon = Icons.Rounded.AutoAwesome,
-                        title = "城市",
-                        selectedValue = loc.city,
-                        selectedLabel = loc.city ?: "不设置",
-                        options = listOf<Pair<String?, String>>(null to "不设置") + curProv.cities.map { it to it },
-                        onSelect = { city ->
-                            viewModel.updateSettings { it.copy(location = UserLocation("CN", curProv.name, city)) }
-                        },
-                    )
-                }
             }
         }
-        Text(
-            text = "位置信息仅在联网搜索与本地上下文提醒时随本轮请求发送，用于提供更准确的本地天气与资讯。",
-            fontSize = 12.sp,
-            color = palette.labelTertiary,
-            modifier = Modifier.padding(horizontal = 12.dp),
-        )
     }
 }
 
@@ -2101,6 +1857,8 @@ private fun LocationSubpage(viewModel: ChatViewModel) {
 @Composable
 private fun ChangelogSubpage(viewModel: ChatViewModel) {
     val palette = LocalNuwaPalette.current
+    val state by viewModel.uiState.collectAsState()
+    val english = state.settings.locale == AppLocale.EN_US
     val scope = rememberCoroutineScope()
     var items by remember { mutableStateOf<List<ReleaseHistoryItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
@@ -2114,7 +1872,7 @@ private fun ChangelogSubpage(viewModel: ChatViewModel) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                error = e.message ?: "加载更新日志失败"
+                error = e.message ?: if (english) "Could not load release notes" else "加载更新日志失败"
             } finally {
                 loading = false
             }
@@ -2123,29 +1881,40 @@ private fun ChangelogSubpage(viewModel: ChatViewModel) {
 
     LaunchedEffect(Unit) { load() }
 
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        SettingsGroupTitle(if (english) "Version history" else "版本记录")
         when {
-            loading -> Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = palette.brand)
+            loading -> SettingsGroupCard {
+                Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = SettingsIconInk)
+                }
             }
-            error != null -> Column(
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.cardBg).padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(error!!, fontSize = 13.5.sp, color = palette.error)
-                Text("点击重试", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.brandText, modifier = Modifier.clickable { load() })
-            }
-            items.isEmpty() -> Text("暂无发布记录", fontSize = 14.sp, color = palette.labelTertiary, modifier = Modifier.padding(16.dp))
-            else -> for (item in items) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.cardBg).padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+            error != null -> SettingsGroupCard {
+                SettingsLine(
+                    icon = Icons.Outlined.History,
+                    title = if (english) "Couldn't load release notes" else "更新日志加载失败",
+                    subtitle = error,
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("v${item.version}", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                        Text(item.createdAt.take(10), fontSize = 12.sp, color = palette.labelTertiary)
+                    SettingsTextAction(if (english) "Retry" else "重试", onClick = ::load)
+                }
+            }
+            items.isEmpty() -> SettingsGroupCard {
+                SettingsLine(Icons.Outlined.History, if (english) "No releases yet" else "暂无发布记录")
+            }
+            else -> Column(verticalArrangement = Arrangement.spacedBy(SettingsGroupGap)) {
+                for (item in items) {
+                    SettingsGroupCard {
+                        SettingsLine(
+                            icon = Icons.Outlined.History, title = "v${item.version}",
+                            value = item.createdAt.take(10),
+                        )
+                        SettingsRowDivider()
+                        Text(
+                            item.changelog.ifBlank { if (english) "Performance and stability improvements" else "常规性能与稳定性优化" },
+                            modifier = Modifier.padding(start = 48.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
+                            fontSize = 14.sp, lineHeight = 21.sp, color = palette.labelSecondary,
+                        )
                     }
-                    Text(item.changelog.ifBlank { "常规性能与稳定性优化" }, fontSize = 13.5.sp, lineHeight = 20.sp, color = palette.labelSecondary)
                 }
             }
         }
@@ -2157,11 +1926,10 @@ private fun ChangelogSubpage(viewModel: ChatViewModel) {
 /**
  * 问题反馈与运行日志上报子页面：支持问题分类选择、脱敏日志预览开关、生成可供开发者检索的记录码以及官方 QQ 群深链跳转/复制兜底。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FeedbackReportSubpage(
     viewModel: ChatViewModel,
-    onOpenUrl: (String) -> Unit,
+    split: Boolean,
 ) {
     val state by viewModel.uiState.collectAsState()
     val logs by viewModel.logStore.logs.collectAsState()
@@ -2179,121 +1947,132 @@ private fun FeedbackReportSubpage(
     var reportCode by remember { mutableStateOf<String?>(null) }
     var copiedCode by remember { mutableStateOf(false) }
 
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        val qqCard: @Composable () -> Unit = {
-            Column(
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.cardBg).padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("官方反馈交流 QQ 群", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                Text("群号：${NuwaDefaults.QQ_GROUP_NUMBER} · 欢迎进群反馈问题或交流使用", fontSize = 13.sp, color = palette.labelSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(palette.brand)
-                            .clickable {
-                                val opened = runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(NuwaDefaults.QQ_GROUP_DEEP_LINK)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                    true
-                                }.getOrDefault(false)
-                                if (!opened) {
-                                    copyToClipboard(context, NuwaDefaults.QQ_GROUP_NUMBER)
-                                    viewModel.showToast("未检测到 QQ，已复制群号 ${NuwaDefaults.QQ_GROUP_NUMBER}")
-                                }
-                            }
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                    ) { Text("打开 QQ 加群", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White) }
-
-                    Box(
-                        modifier = Modifier
-                            .nuwaPillSurface(palette)
-                            .clickable {
-                                copyToClipboard(context, NuwaDefaults.QQ_GROUP_NUMBER)
-                                viewModel.showToast("已复制群号 ${NuwaDefaults.QQ_GROUP_NUMBER}")
-                            }
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                    ) { Text("复制群号", fontSize = 13.sp, color = palette.labelPrimary) }
-                }
-            }
+    val english = state.settings.locale == AppLocale.EN_US
+    // Keep the original issue key in the report even when its display label is translated.
+    fun issueLabel(key: String): String = if (!english) key else when (key) {
+        "页面白屏或闪退" -> "Blank screen or crash"
+        "对话报错 / 无法回复" -> "Chat error or missing reply"
+        "语音或朗读异常" -> "Speech or read-aloud issue"
+        "一键导入记录失败" -> "Failed chat migration"
+        "文件 / 图片上传失败" -> "Failed file or image upload"
+        "界面显示或排版异常" -> "Display or layout issue"
+        "其他问题" -> "Other"
+        else -> key
+    }
+    val community: @Composable () -> Unit = {
+        SettingsSection(if (english) "Community" else "交流与帮助") {
+            SettingsNavRow(
+                icon = Icons.Outlined.Groups,
+                title = if (english) "Official QQ group" else "官方反馈 QQ 群",
+                trailingValue = NuwaDefaults.QQ_GROUP_NUMBER,
+                external = true,
+                onClick = {
+                    val opened = runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(NuwaDefaults.QQ_GROUP_DEEP_LINK)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        true
+                    }.getOrDefault(false)
+                    if (!opened) {
+                        copyToClipboard(context, NuwaDefaults.QQ_GROUP_NUMBER)
+                        viewModel.showToast(if (english) "QQ unavailable. Group number copied." else "未检测到 QQ，已复制群号 ${NuwaDefaults.QQ_GROUP_NUMBER}")
+                    }
+                },
+            )
+            SettingsRowDivider()
+            SettingsNavRow(
+                icon = Icons.Outlined.ContentCopy, title = if (english) "Copy group number" else "复制群号",
+                onClick = {
+                    copyToClipboard(context, NuwaDefaults.QQ_GROUP_NUMBER)
+                    viewModel.showToast(if (english) "Group number copied" else "已复制群号 ${NuwaDefaults.QQ_GROUP_NUMBER}")
+                },
+            )
         }
-
-        if (reportCode != null) {
-            Column(
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.cardBg).padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text("日志上报成功", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
-                Text("请将下方记录码发给开发者，我们会根据记录码快速定位并修复您遇到的问题。", fontSize = 13.sp, color = palette.labelSecondary, textAlign = TextAlign.Center)
-                Box(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(palette.sheetBg).padding(14.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(reportCode!!, fontSize = 22.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = palette.labelPrimary)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Box(
-                        modifier = Modifier.clip(CircleShape).background(palette.brand).clickable {
-                            copyToClipboard(context, reportCode!!)
+    }
+    val code = reportCode
+    if (code != null) {
+        SettingsPanes(
+            split = split,
+            first = {
+                SettingsSection(if (english) "Feedback sent" else "提交成功") {
+                    SettingsLine(
+                        icon = Icons.Outlined.CheckCircleOutline, title = if (english) "Report code" else "反馈记录码",
+                        value = code,
+                        subtitle = if (english) "Share this code with the developer to help identify the issue." else "请将记录码发给开发者，方便定位问题。",
+                    )
+                    SettingsRowDivider()
+                    SettingsNavRow(
+                        icon = Icons.Outlined.ContentCopy,
+                        title = if (english) { if (copiedCode) "Copied" else "Copy report code" }
+                            else if (copiedCode) "已复制记录码" else "复制记录码",
+                        onClick = {
+                            copyToClipboard(context, code)
                             copiedCode = true
                             scope.launch { delay(2000); copiedCode = false }
-                        }.padding(horizontal = 18.dp, vertical = 9.dp),
-                    ) { Text(if (copiedCode) "已复制记录码" else "复制记录码", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White) }
-                    Box(
-                        modifier = Modifier.nuwaPillSurface(palette).clickable {
-                            reportCode = null; description = ""; submitError = null
-                        }.padding(horizontal = 16.dp, vertical = 9.dp),
-                    ) { Text("继续提交", fontSize = 13.5.sp, color = palette.labelPrimary) }
-                }
-            }
-            qqCard()
-        } else {
-            qqCard()
-            Column(
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.cardBg).padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text("遇到的问题", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelSecondary)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (opt in AppLogStore.issueTypeOptions) {
-                        val sel = issueType == opt
-                        Box(
-                            modifier = Modifier
-                                .nuwaPillSurface(palette, selected = sel)
-                                .clickable { issueType = opt }
-                                .padding(horizontal = 11.dp, vertical = 7.dp),
-                        ) {
-                            Text(opt, fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) palette.brandText else palette.labelPrimary)
-                        }
-                    }
-                }
-
-                SettingsFormField("详细描述", description, { description = it }, "请描述复现步骤或异常现象...", minLines = 3)
-                SettingsFormField("联系方式（可选）", contact, { contact = it }, "邮箱 / 微信 / GitHub ID")
-
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("附带设备信息与最近运行日志（${logs.size} 条）", fontSize = 13.5.sp, color = palette.labelPrimary)
-                        Text("已自动脱敏 API Key 与令牌", fontSize = 11.5.sp, color = palette.labelTertiary)
-                    }
-                    Switch(
-                        checked = includeLogs,
-                        onCheckedChange = { includeLogs = it },
-                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
+                        },
+                    )
+                    SettingsRowDivider()
+                    SettingsNavRow(
+                        icon = Icons.Outlined.Feedback, title = if (english) "Submit another report" else "继续提交",
+                        onClick = {
+                            reportCode = null
+                            description = ""
+                            submitError = null
+                            copiedCode = false
+                        },
                     )
                 }
-
+            },
+            second = community,
+        )
+        return
+    }
+    SettingsPanes(
+        split = split,
+        first = {
+            SettingsSection(if (english) "Issue details" else "反馈内容") {
+                SettingsDropdownRow(
+                    icon = Icons.Outlined.Feedback,
+                    title = if (english) "Issue type" else "问题类型",
+                    selectedValue = issueType,
+                    selectedLabel = issueLabel(issueType),
+                    options = AppLogStore.issueTypeOptions.map { it to issueLabel(it) },
+                    onSelect = { issueType = it },
+                )
+                SettingsRowDivider(startPadding = 16)
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SettingsFormField(
+                        if (english) "Description" else "详细描述", description, { description = it },
+                        if (english) "What happened? How can we reproduce it?" else "请描述复现步骤或异常现象…", minLines = 3,
+                    )
+                    SettingsFormField(
+                        if (english) "Contact (optional)" else "联系方式（可选）", contact, { contact = it },
+                        if (english) "Email / WeChat / GitHub ID" else "邮箱 / 微信 / GitHub ID",
+                    )
+                }
+            }
+        },
+        second = {
+            SettingsSection(if (english) "Diagnostics" else "诊断信息") {
+                SettingsSwitchRow(
+                    icon = Icons.Outlined.Description,
+                    title = if (english) "Include device info and logs" else "附带设备信息与日志",
+                    subtitle = if (english) "${logs.size} entries. API keys and tokens are redacted."
+                        else "最近 ${logs.size} 条日志，已隐藏 API Key 与令牌。",
+                    checked = includeLogs,
+                    toggleFromRow = false,
+                    onCheckedChange = { includeLogs = it },
+                )
                 if (includeLogs && logs.isNotEmpty()) {
-                    Text(
-                        text = if (showLogPreview) "收起日志预览 ▴" else "查看即将上传的日志 ▾",
-                        fontSize = 12.sp,
-                        color = palette.brandText,
-                        modifier = Modifier.clickable { showLogPreview = !showLogPreview },
+                    SettingsRowDivider()
+                    SettingsNavRow(
+                        icon = Icons.Outlined.Visibility,
+                        title = if (english) { if (showLogPreview) "Hide log preview" else "Preview logs" }
+                            else if (showLogPreview) "收起日志预览" else "查看即将上传的日志",
+                        endIcon = if (showLogPreview) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        onClick = { showLogPreview = !showLogPreview },
                     )
                     AnimatedVisibility(visible = showLogPreview) {
                         Column(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(palette.sheetBg).padding(10.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).clip(RoundedCornerShape(10.dp)).background(palette.sheetBg).padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             for (entry in logs.takeLast(15)) {
@@ -2308,144 +2087,38 @@ private fun FeedbackReportSubpage(
                         }
                     }
                 }
-
-                submitError?.let { Text(it, fontSize = 12.5.sp, color = palette.error) }
-
-                PrimaryCapsuleButton(
-                    label = if (submitting) "正在上报..." else "提交反馈并生成记录码",
-                    enabled = !submitting && (description.trim().isNotEmpty() || includeLogs),
-                    loading = submitting,
-                    onClick = {
-                        submitting = true
-                        submitError = null
-                        scope.launch {
-                            try {
-                                val res = viewModel.logStore.submitReport(issueType, description, contact, includeLogs, state.settings)
-                                reportCode = res.code
-                            } catch (e: kotlinx.coroutines.CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                submitError = e.message ?: "提交失败"
-                            } finally {
-                                submitting = false
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    submitError?.let { Text(it, fontSize = 12.5.sp, color = palette.error) }
+                    SettingsSubmitButton(
+                        label = if (english) { if (submitting) "Sending…" else "Send feedback and get code" }
+                            else if (submitting) "正在上报…" else "提交反馈并生成记录码",
+                        enabled = !submitting && (description.trim().isNotEmpty() || includeLogs),
+                        loading = submitting,
+                        onClick = {
+                            submitting = true
+                            submitError = null
+                            scope.launch {
+                                try {
+                                    val res = viewModel.logStore.submitReport(issueType, description, contact, includeLogs, state.settings)
+                                    reportCode = res.code
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    submitError = e.message ?: if (english) "Submission failed" else "提交失败"
+                                } finally {
+                                    submitting = false
+                                }
                             }
-                        }
-                    },
-                )
+                        },
+                    )
+                }
             }
-        }
-    }
-}
-
-// MARK: - Reusable Settings Chrome Helpers
-
-/**
- * 设置分组标题文本组件。
- */
-@Composable
-private fun SettingsGroupTitle(text: String) {
-    Text(
-        text = text,
-        fontSize = 13.sp,
-        fontWeight = FontWeight.Medium,
-        color = LocalNuwaPalette.current.labelTertiary,
-        modifier = Modifier.padding(start = 12.dp, top = 14.dp, bottom = 6.dp),
-    )
-}
-
-/**
- * 圆角卡片式设置分组容器。
- */
-@Composable
-private fun SettingsGroupCard(content: @Composable () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(LocalNuwaPalette.current.cardBg),
-    ) {
-        content()
-    }
-}
-
-/**
- * 设置卡片行间细分割线，自动适配现代缩进样式与 Classic UI 通栏样式。
- */
-@Composable
-private fun SettingsRowDivider(startPadding: Int = 50) {
-    val palette = LocalNuwaPalette.current
-    val classicUi = LocalNuwaClassicUi.current
-    HorizontalDivider(
-        modifier = Modifier.padding(start = if (classicUi) 0.dp else startPadding.dp),
-        thickness = if (classicUi) 0.75.dp else 0.75.dp,
-        color = if (classicUi) {
-            if (palette.isDark) Color(0x0FFFFFFF) else Color(0x0D000000)
-        } else {
-            palette.rowDivider
+            community()
         },
     )
 }
 
-/**
- * 带图标、右侧摘要值与可选右箭头的标准设置导航行。
- */
-@Composable
-private fun SettingsNavRow(
-    icon: ImageVector,
-    title: String,
-    trailingValue: String? = null,
-    trailingColor: Color = LocalNuwaPalette.current.labelSecondary,
-    showChevron: Boolean = true,
-    onClick: (() -> Unit)?,
-) {
-    val palette = LocalNuwaPalette.current
-    val classicUi = LocalNuwaClassicUi.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = if (classicUi) 50.dp else 52.dp)
-            .then(if (onClick != null) Modifier.nuwaTactileClickable(pressedScale = 0.985f, onClick = onClick) else Modifier)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Icon(
-            icon,
-            contentDescription = null,
-            tint = if (classicUi) palette.labelPrimary else palette.labelSecondary,
-            modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
-        )
-        Text(
-            text = title,
-            fontSize = if (classicUi) 15.sp else 15.5.sp,
-            color = palette.labelPrimary,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (trailingValue != null) {
-            Text(
-                text = trailingValue,
-                fontSize = if (classicUi) 14.sp else 14.5.sp,
-                color = if (classicUi && trailingColor == palette.labelSecondary) palette.labelTertiary else trailingColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.End,
-                modifier = Modifier.weight(1f),
-            )
-        } else {
-            Spacer(modifier = Modifier.weight(1f))
-        }
-        if (showChevron && onClick != null) {
-            Icon(
-                if (classicUi) ClassicWebViewIcons.ChevronRightOutline14 else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = if (classicUi) palette.labelCaption else palette.labelTertiary,
-                modifier = Modifier.size(if (classicUi) 14.dp else 18.dp),
-            )
-        }
-    }
-}
+// MARK: - Reusable Settings Chrome Helpers
 
 /**
  * 悬浮下拉菜单单条选项模型。
@@ -2454,6 +2127,7 @@ private data class SettingsDropdownOption(
     val id: String,
     val label: String,
     val isSelected: Boolean,
+    val previewSize: Float?,
     val onSelect: () -> Unit,
 )
 
@@ -2492,7 +2166,7 @@ private class SettingsDropdownHost {
 private val LocalSettingsDropdownHost = staticCompositionLocalOf<SettingsDropdownHost?> { null }
 
 /**
- * 下拉菜单几何布局计算结果（单位 `dp`），包含菜单左上角偏移、宽高、单行高度及向下/向上展开方向。
+ * 下拉菜单相对于抽屉的布局（单位 `dp`）。上下空间不足时可在触发行侧面展开。
  */
 internal data class SettingsDropdownPlacement(
     val leftDp: Float,
@@ -2501,12 +2175,10 @@ internal data class SettingsDropdownPlacement(
     val heightDp: Float,
     val rowHeightDp: Float,
     val openBelow: Boolean,
+    val beside: Boolean,
 )
 
-/**
- * 1:1 复刻 iOS `SettingsView.settingsDropdownOverlay` 的悬浮下拉菜单几何定位算法：
- * 与触发行右边缘对齐，当下方剩余空间不足且上方空间更充裕时自动向上翻转展开，并严格钳制在抽屉安全边距与字号缩放上限内。
- */
+/** Anchor to the selected row, preferring the side that fits the whole menu. */
 internal fun computeSettingsDropdownPlacement(
     anchorTopDp: Float,
     anchorBottomDp: Float,
@@ -2515,32 +2187,48 @@ internal fun computeSettingsDropdownPlacement(
     containerHeightDp: Float,
     optionCount: Int,
     fontScale: Float,
+    labelWidthDp: Float = 0f,
+    fontGrid: Boolean = false,
+    anchorLeftDp: Float = 0f,
 ): SettingsDropdownPlacement {
     val horizontalMargin = 16f
     val verticalMargin = 16f
     val gap = 6f
-    val clampedFont = fontScale.coerceIn(0.85f, 1.4f)
-    val widthScale = clampedFont.coerceIn(1.0f, 1.25f)
+    val scale = fontScale.coerceIn(1f, 1.6f)
+    val maxAvailWidth = (containerWidthDp - horizontalMargin * 2f).coerceAtLeast(1f)
+    val desiredWidth = if (fontGrid) 242f * scale.coerceAtMost(1.25f)
+        else (labelWidthDp + 66f).coerceIn(168f, 310f)
+    val menuWidth = desiredWidth.coerceAtMost(maxAvailWidth)
+    val rowHeight = 48f + 24f * (scale - 1f)
+    val count = optionCount.coerceAtLeast(1)
+    val rowCount = if (fontGrid) 1 + (count - 1 + 2) / 3 else count
+    val contentHeight = rowCount * rowHeight + (rowCount - 1) * (if (fontGrid) 6f else 2f) + 16f
+    val safeHeight = (containerHeightDp - verticalMargin * 2f).coerceIn(1f, 310f)
+    val spaceBelow = containerHeightDp - anchorBottomDp - verticalMargin - gap
+    val spaceAbove = anchorTopDp - verticalMargin - gap
+    val targetHeight = minOf(contentHeight, safeHeight)
+    val openBelow = spaceBelow >= targetHeight || spaceBelow >= spaceAbove
+    val available = if (openBelow) spaceBelow else spaceAbove
+    // In a landscape split sheet a popover can use the other pane without covering its trigger.
+    val besideLeft = when {
+        available >= targetHeight -> null
+        anchorRightDp + gap + menuWidth <= containerWidthDp - horizontalMargin -> anchorRightDp + gap
+        anchorLeftDp - gap - menuWidth >= horizontalMargin -> anchorLeftDp - gap - menuWidth
+        else -> null
+    }
+    val keepGrid = fontGrid && containerWidthDp > containerHeightDp
+    val menuHeight = if (besideLeft != null || keepGrid) targetHeight
+        else minOf(targetHeight, available.coerceAtLeast(rowHeight + 16f))
 
-    val maxAvailWidth = (containerWidthDp - horizontalMargin * 2f).coerceAtLeast(160f)
-    val menuWidth = (236f * widthScale).coerceAtLeast(212f).coerceAtMost(maxAvailWidth)
-
-    val rowHeight = (28f + 16f * clampedFont).coerceAtLeast(44f)
-    val safeCount = optionCount.coerceAtLeast(1)
-    val dividersHeight = (safeCount - 1) * 0.5f
-    val contentHeight = safeCount * rowHeight + dividersHeight + 12f
-    val maxHeight = (containerHeightDp - 96f).coerceAtLeast(160f).coerceAtMost(310f)
-    val menuHeight = contentHeight.coerceAtMost(maxHeight)
-
-    val spaceBelow = containerHeightDp - anchorBottomDp - verticalMargin
-    val spaceAbove = anchorTopDp - verticalMargin
-    val openBelow = spaceBelow >= minOf(menuHeight, 160f) || spaceBelow >= spaceAbove
-
-    val rawTop = if (openBelow) anchorBottomDp + gap else anchorTopDp - gap - menuHeight
+    val rawTop = when {
+        besideLeft != null -> (anchorTopDp + anchorBottomDp - menuHeight) / 2f
+        openBelow -> anchorBottomDp + gap
+        else -> anchorTopDp - gap - menuHeight
+    }
     val maxTop = (containerHeightDp - menuHeight - verticalMargin).coerceAtLeast(verticalMargin)
     val menuTop = rawTop.coerceIn(verticalMargin, maxTop)
 
-    val rawLeft = anchorRightDp - menuWidth
+    val rawLeft = besideLeft ?: (anchorRightDp - menuWidth)
     val maxLeft = (containerWidthDp - menuWidth - horizontalMargin).coerceAtLeast(horizontalMargin)
     val menuLeft = rawLeft.coerceIn(horizontalMargin, maxLeft)
 
@@ -2551,6 +2239,7 @@ internal fun computeSettingsDropdownPlacement(
         heightDp = menuHeight,
         rowHeightDp = rowHeight,
         openBelow = openBelow,
+        beside = besideLeft != null,
     )
 }
 
@@ -2573,17 +2262,34 @@ private fun SettingsDropdownOverlay(
     }
     val shown = dropdown ?: lastRendered ?: return
 
+    val rows = remember(shown.id) {
+        val (sizes, other) = shown.options.partition { it.previewSize != null }
+        other.map { listOf(it) } + sizes.chunked(3)
+    }
+    val fontGrid = rows.size != shown.options.size
+    val measurer = rememberTextMeasurer()
+    val labelWidth = remember(shown.id, measurer, density) {
+        val style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        val widest = shown.options.maxOfOrNull { measurer.measure(it.label, style).size.width } ?: 0
+        with(density) { widest.toDp().value }
+    }
     val placement = computeSettingsDropdownPlacement(
         anchorTopDp = with(density) { shown.anchorRect.top.toDp().value },
         anchorBottomDp = with(density) { shown.anchorRect.bottom.toDp().value },
         anchorRightDp = with(density) { shown.anchorRect.right.toDp().value },
+        anchorLeftDp = with(density) { shown.anchorRect.left.toDp().value },
         containerWidthDp = containerWidth.value,
         containerHeightDp = containerHeight.value,
         optionCount = shown.options.size,
         fontScale = density.fontScale,
+        labelWidthDp = labelWidth,
+        fontGrid = fontGrid,
     )
-    val pivot = TransformOrigin(1f, if (placement.openBelow) 0f else 1f)
-    val menuShape = RoundedCornerShape(18.dp)
+    val pivot = if (placement.beside) {
+        val onRight = with(density) { placement.leftDp.dp.toPx() >= shown.anchorRect.right }
+        TransformOrigin(if (onRight) 0f else 1f, .5f)
+    } else TransformOrigin(1f, if (placement.openBelow) 0f else 1f)
+    val menuShape = SettingsCardShape
 
     AnimatedVisibility(
         visible = dropdown != null,
@@ -2592,10 +2298,11 @@ private fun SettingsDropdownOverlay(
         modifier = Modifier.fillMaxSize(),
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Transparent backdrop: tapping or dragging outside immediately dismisses without falling through
+            // Keep the trigger legible behind the popup and consume outside taps.
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .background(Color.Black.copy(alpha = if (palette.isDark) .19f else .055f))
                     .pointerInput(shown.id) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
@@ -2606,11 +2313,10 @@ private fun SettingsDropdownOverlay(
             )
 
             val listState = rememberLazyListState()
-            LaunchedEffect(shown.id) {
-                val selIdx = shown.options.indexOfFirst { it.isSelected }
-                if (selIdx > 1) {
-                    listState.scrollToItem((selIdx - 1).coerceAtLeast(0))
-                }
+            LaunchedEffect(shown.id, placement.heightDp) {
+                val selectedRow = rows.indexOfFirst { row -> row.any { it.isSelected } }
+                val visible = ((placement.heightDp - 16f) / (placement.rowHeightDp + 2f)).toInt()
+                listState.scrollToItem((selectedRow - visible / 2).coerceAtLeast(0))
             }
 
             val leftPx = with(density) { placement.leftDp.dp.roundToPx() }
@@ -2633,7 +2339,10 @@ private fun SettingsDropdownOverlay(
                     )
                     .width(placement.widthDp.dp)
                     .height(placement.heightDp.dp)
-                    .nuwaGlassSurface(palette, menuShape, elevation = 16.dp)
+                    .shadow(12.dp, menuShape, ambientColor = palette.glassShadow, spotColor = palette.glassShadow)
+                    .clip(menuShape)
+                    .background(palette.cardBg)
+                    .border(.75.dp, palette.controlBorder, menuShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -2642,51 +2351,68 @@ private fun SettingsDropdownOverlay(
             ) {
                 LazyColumn(
                     state = listState,
-                    contentPadding = PaddingValues(vertical = 6.dp),
+                    contentPadding = PaddingValues(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (fontGrid) 6.dp else 2.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    itemsIndexed(shown.options, key = { idx, opt -> "${idx}_${opt.id}" }) { idx, opt ->
-                        if (idx > 0) {
-                            HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = palette.labelPrimary.copy(alpha = if (palette.isDark) 0.08f else 0.06f),
-                                modifier = Modifier.padding(horizontal = 12.dp),
-                            )
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = placement.rowHeightDp.dp)
-                                .padding(horizontal = 4.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .nuwaTactileClickable(pressedScale = 0.985f) {
+                    itemsIndexed(rows, key = { _, row -> row.first().id }) { _, row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            row.forEach { option ->
+                                SettingsMenuOption(
+                                    option, Modifier.weight(1f).heightIn(min = placement.rowHeightDp.dp),
+                                ) {
                                     onDismiss()
-                                    opt.onSelect()
+                                    option.onSelect()
                                 }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = opt.label,
-                                fontSize = 14.5.sp,
-                                fontWeight = if (opt.isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (opt.isSelected) palette.brandText else palette.labelPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (opt.isSelected) {
-                                Icon(
-                                    imageVector = if (LocalNuwaClassicUi.current) ClassicWebViewIcons.CheckOutline16 else Icons.Rounded.Check,
-                                    contentDescription = null,
-                                    tint = palette.brandText,
-                                    modifier = Modifier.size(if (LocalNuwaClassicUi.current) 15.dp else 16.dp),
-                                )
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsMenuOption(option: SettingsDropdownOption, modifier: Modifier, onClick: () -> Unit) {
+    val palette = LocalNuwaPalette.current
+    val shape = RoundedCornerShape(12.dp)
+    val size = option.previewSize
+    val foreground = if (option.isSelected) palette.brandText else palette.labelPrimary
+    val background = when {
+        option.isSelected -> palette.brandText.copy(alpha = if (palette.isDark) .18f else .10f)
+        size != null -> palette.labelPrimary.copy(alpha = if (palette.isDark) .07f else .045f)
+        else -> Color.Transparent
+    }
+    Row(
+        modifier.clip(shape).background(background)
+            .then(if (size != null && option.isSelected) Modifier.border(1.dp, palette.brandText.copy(alpha = .55f), shape) else Modifier)
+            .semantics {
+                selected = option.isSelected
+                if (size != null) contentDescription = option.label
+            }
+            .nuwaTactileClickable(pressedScale = .975f, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = if (size != null) 3.dp else 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        if (size != null) {
+            Text(
+                size.toInt().toString(), fontSize = size.sp, lineHeight = (size + 5f).sp, maxLines = 1,
+                color = foreground, fontWeight = if (option.isSelected) FontWeight.SemiBold else FontWeight.Medium,
+            )
+            Text("px", Modifier.padding(start = 3.dp), fontSize = 11.sp, color = foreground.copy(alpha = .68f))
+        } else {
+            Text(
+                option.label, fontSize = 15.sp, lineHeight = 21.sp,
+                fontWeight = if (option.isSelected) FontWeight.Medium else FontWeight.Normal,
+                color = foreground, modifier = Modifier.weight(1f),
+            )
+            if (option.isSelected) {
+                Icon(
+                    if (LocalNuwaClassicUi.current) ClassicWebViewIcons.CheckOutline16 else Icons.Rounded.Check,
+                    null, tint = palette.brandText, modifier = Modifier.size(18.dp),
+                )
             }
         }
     }
@@ -2702,21 +2428,20 @@ private fun <T> SettingsDropdownRow(
     selectedValue: T,
     selectedLabel: String,
     options: List<Pair<T, String>>,
+    previewSize: ((T) -> Float?)? = null,
     onSelect: (T) -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
-    val classicUi = LocalNuwaClassicUi.current
     val dropdownHost = LocalSettingsDropdownHost.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     var anchorCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
-    Row(
+    SettingsLine(
+        icon, title, value = selectedLabel,
         modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = if (classicUi) 50.dp else 52.dp)
             .onGloballyPositioned { anchorCoords = it }
-            .nuwaTactileClickable(pressedScale = 0.985f) {
+            .nuwaTactileClickable(pressedScale = .985f, role = Role.Button) {
                 focusManager.clearFocus(force = true)
                 keyboard?.hide()
                 dropdownHost?.open(
@@ -2726,218 +2451,42 @@ private fun <T> SettingsDropdownRow(
                             id = "${idx}_$label",
                             label = label,
                             isSelected = value == selectedValue,
+                            previewSize = previewSize?.invoke(value),
                             onSelect = { onSelect(value) },
                         )
                     },
                 )
-            }
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            },
     ) {
         Icon(
-            icon,
+            ClassicWebViewIcons.SelectorUpDown14,
             contentDescription = null,
-            tint = if (classicUi) palette.labelPrimary else palette.labelSecondary,
-            modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
-        )
-        Text(
-            text = title,
-            fontSize = if (classicUi) 15.sp else 15.5.sp,
-            color = palette.labelPrimary,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = selectedLabel,
-            fontSize = if (classicUi) 14.sp else 14.5.sp,
-            color = if (classicUi) palette.labelTertiary else palette.labelSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.End,
-            modifier = Modifier.weight(1f),
-        )
-        Icon(
-            if (classicUi) ClassicWebViewIcons.SelectorUpDown14 else Icons.Rounded.UnfoldMore,
-            contentDescription = null,
-            tint = if (classicUi) palette.labelCaption else palette.labelTertiary,
-            modifier = Modifier.size(if (classicUi) 14.dp else 16.dp),
+            tint = palette.labelTertiary,
+            modifier = Modifier.size(14.dp),
         )
     }
 }
 
-/**
- * 动效与视效档位（自动 / 流畅 / 视效）分段选择行，窄屏或系统大字体模式下自动折叠为上下双行布局防止标题与状态徽标截断。
- */
 @Composable
 private fun SettingsVisualEffectRow(
     mode: VisualEffectMode,
     locale: AppLocale,
     onSelect: (VisualEffectMode) -> Unit,
 ) {
-    val palette = LocalNuwaPalette.current
     val effectiveTier = LocalNuwaVisualTier.current
-    val classicUi = LocalNuwaClassicUi.current
-    val fontScale = LocalDensity.current.fontScale
-    val tierLabel = L10n.t(
+    val activeTier = L10n.t(
         if (effectiveTier == NuwaVisualTier.SMOOTH) "visualModeSmooth" else "visualModeVisual",
         locale,
     )
-    val activeBadge = when (mode) {
-        VisualEffectMode.AUTO -> if (locale == AppLocale.EN_US) "Auto · $tierLabel" else "当前：$tierLabel"
-        VisualEffectMode.SMOOTH -> if (locale == AppLocale.EN_US) "Smooth active" else "已开启流畅"
-        VisualEffectMode.VISUAL -> if (locale == AppLocale.EN_US) "Visual active" else "已开启视效"
-    }
-
-    val segmentedPill: @Composable (Boolean) -> Unit = { fullWidth ->
-        Row(
-            modifier = Modifier
-                .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier)
-                .clip(CircleShape)
-                .background(palette.controlFill)
-                .border(0.75.dp, palette.controlBorder, CircleShape)
-                .padding(3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            for (item in VisualEffectMode.entries) {
-                androidx.compose.runtime.key(item) {
-                    val selected = mode == item
-                    Box(
-                        modifier = Modifier
-                            .then(if (fullWidth) Modifier.weight(1f) else Modifier)
-                            .heightIn(min = 32.dp)
-                            .nuwaTactileClickable(pressedScale = 0.92f) { onSelect(item) }
-                            .clip(CircleShape)
-                            .background(if (selected) palette.brand else Color.Transparent)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = L10n.t(item.displayNameKey(), locale),
-                            fontSize = 12.5.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) Color.White else palette.labelSecondary,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-    ) {
-        // Stack segmented control cleanly onto a second row on compact screens or large font scales
-        // so the title & active badge NEVER truncate into "动效与..." / "当前：流..."!
-        val stackVertically = maxWidth < 340.dp || fontScale > 1.15f
-        if (stackVertically) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Icon(
-                        imageVector = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = palette.labelSecondary,
-                        modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
-                    )
-                    Text(
-                        text = L10n.t("visualEffectMode", locale),
-                        fontSize = 15.5.sp,
-                        color = palette.labelPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = activeBadge,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.brandText,
-                        maxLines = 1,
-                    )
-                }
-                segmentedPill(true)
-            }
-        } else {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = if (classicUi) ClassicWebViewIcons.SparkleOutline18 else Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    tint = palette.labelSecondary,
-                    modifier = Modifier.size(if (classicUi) 18.dp else 21.dp),
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = L10n.t("visualEffectMode", locale),
-                        fontSize = 15.5.sp,
-                        color = palette.labelPrimary,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = activeBadge,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.brandText,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                segmentedPill(false)
-            }
-        }
-    }
-}
-
-/**
- * 带图标、标题、可选副标题说明与品牌色 `Switch` 的通用开关设置行。
- */
-@Composable
-private fun SettingsSwitchRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String? = null,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    val palette = LocalNuwaPalette.current
-    val classicUi = LocalNuwaClassicUi.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = if (classicUi) 50.dp else 52.dp)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Icon(icon, contentDescription = null, tint = palette.labelSecondary, modifier = Modifier.size(if (classicUi) 18.dp else 21.dp))
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, fontSize = if (classicUi) 15.sp else 15.5.sp, color = palette.labelPrimary)
-            if (subtitle != null) Text(subtitle, fontSize = 12.sp, color = palette.labelTertiary)
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
-        )
-    }
+    val selection = L10n.t(mode.displayNameKey(), locale)
+    SettingsDropdownRow(
+        icon = if (LocalNuwaClassicUi.current) ClassicWebViewIcons.SparkleOutline18 else Icons.Outlined.AutoAwesome,
+        title = L10n.t("visualEffectMode", locale),
+        selectedValue = mode,
+        selectedLabel = if (mode == VisualEffectMode.AUTO) "$selection · $activeTier" else selection,
+        options = VisualEffectMode.entries.map { it to L10n.t(it.displayNameKey(), locale) },
+        onSelect = onSelect,
+    )
 }
 
 /**
@@ -2955,14 +2504,14 @@ private fun SettingsFormField(
 ) {
     val palette = LocalNuwaPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelSecondary)
+        Text(label, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, color = palette.labelSecondary)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = if (minLines > 1) 84.dp else 44.dp)
+                .heightIn(min = if (minLines > 1) 92.dp else 48.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(palette.sheetBg)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .then(if (trailing == null) Modifier.padding(horizontal = 12.dp, vertical = 10.dp) else Modifier.padding(start = 12.dp)),
             verticalAlignment = if (minLines > 1) Alignment.Top else Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -2970,12 +2519,13 @@ private fun SettingsFormField(
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = minLines == 1,
+                minLines = minLines,
                 visualTransformation = if (isSecret) PasswordVisualTransformation() else VisualTransformation.None,
-                textStyle = TextStyle(color = palette.labelPrimary, fontSize = 14.5.sp, lineHeight = 20.sp),
+                textStyle = TextStyle(color = palette.labelPrimary, fontSize = 15.sp, lineHeight = 21.sp),
                 cursorBrush = SolidColor(palette.brand),
                 modifier = Modifier.weight(1f),
                 decorationBox = { inner ->
-                    if (value.isEmpty()) Text(placeholder, fontSize = 14.sp, color = palette.labelTertiary)
+                    if (value.isEmpty()) Text(placeholder, fontSize = 14.sp, lineHeight = 20.sp, color = palette.labelTertiary, maxLines = minLines, overflow = TextOverflow.Ellipsis)
                     inner()
                 },
             )
@@ -3000,9 +2550,9 @@ private fun MaxOutputTokensRow(
     var showDialog by remember { mutableStateOf(false) }
 
     SettingsNavRow(
-        icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.Rounded.UnfoldMore,
-        title = if (isEn) "Max output tokens" else "最大输出 Token",
-        trailingValue = value?.toString() ?: if (isEn) "Default" else "跟随默认",
+        icon = if (classicUi) ClassicWebViewIcons.DocOutline18 else Icons.AutoMirrored.Outlined.ShortText,
+        title = if (isEn) "Reply limit (tokens)" else "回复长度上限",
+        trailingValue = value?.let { if (isEn) "$it" else "$it Token" } ?: if (isEn) "Default" else "模型默认",
         onClick = { showDialog = true },
     )
 

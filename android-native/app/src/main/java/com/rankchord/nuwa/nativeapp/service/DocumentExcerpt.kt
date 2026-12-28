@@ -16,6 +16,7 @@ import java.nio.charset.Charset
  * 3. 二进制防误判：非 UTF-16 文件凡含 `0x00` 字节或解码后含非法控制字符一律返回 `null`，且未知扩展名文件禁止在超出 `byteCap` 时强行切片读取。
  */
 internal object DocumentExcerpt {
+    private const val UTF16_MIN_COMMON_RATIO_PERCENT = 85
     private const val MARKER = "\n...[已截断，中间内容已省略]...\n"
 
     /**
@@ -315,7 +316,7 @@ internal object DocumentExcerpt {
         if (totalUnits < 2 || pua * 50 > totalUnits) return null
         val common = alignedAscii + cjkCommon + latinCommon + validSurrogates
         val ratioPct = common * 100 / totalUnits
-        if (ratioPct < 85) return null
+        if (ratioPct < UTF16_MIN_COMMON_RATIO_PERCENT) return null
         val weighted = alignedAscii * 3 + cjkCommon * 2 + latinCommon * 2 + validSurrogates * 2
         return Utf16Score(alignedAscii, ratioPct, weighted)
     }

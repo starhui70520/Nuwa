@@ -272,8 +272,8 @@ fun SessionDrawer(
             } ?: return@collect
             armed = false
             val id = project.key
-            val window = project.value
-            currentOnProjectPage.value(id, direction < 0 && window.newer)
+            // loadProjectPage uses true for older rows, just like the ordinary drawer.
+            currentOnProjectPage.value(id, direction > 0)
         }
     }
 
@@ -1117,7 +1117,7 @@ private fun DrawerAccountRow(
         RankChordAvatarImage(
             urlString = if (settings.isUsingRankAIFree) settings.rcUser?.avatarUrl else null,
             size = if (classicUi) 32.dp else 34.dp,
-            useDeepSeekDefault = settings.isUsingDeepSeekAccount,
+            fallback = settings.authMode.takeIf { settings.hasActiveCredential },
         )
         Text(
             text = settings.profileDisplayName,

@@ -12,8 +12,10 @@ import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.data.HistoryCleanup
 import com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase
 import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
+import com.rankchord.nuwa.nativeapp.data.StudioHistory
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
 import com.rankchord.nuwa.nativeapp.model.CreationGroup
+import com.rankchord.nuwa.nativeapp.model.ProjectHistoryWindow
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import org.junit.Assert.assertEquals
@@ -26,7 +28,7 @@ import org.junit.runner.RunWith
  * 30 万总会话 + 27 万创作工坊绑定（项目群聊与角色私聊）超大规模内存有界性与批量清理压测。
  *
  * - **模块职责**：在 [LargeHistoryDeviceTest] 预置 300,000 条 `pairs` 会话的离线 `com.rankchord.nuwa.scalelab` 环境中，利用递归 CTE 一次性灌入 270,000 条工坊绑定（密集项目 224,000 条、稀疏项目 16,000 条、专属角色私聊 30,000 条，剩余 30,000 条为普通会话），验证：
- *   1. [ChatViewModel] 启动后常驻内存绑定表严格有界（`resident <= 256`），展开双项目窗口（各 48 条/页）与翻页时绑定缓存不超 96 条；
+ *   1. [ChatViewModel] 启动常驻绑定不超 256，展开双项目后验证连续追加、窗口淘汰、反向翻页及绑定总量；
  *   2. 跨离页项目会话、专属角色会话与普通会话的全文检索跳转、窗口驱逐后点击迟到恢复绑定，以及加载失败会话拦截误发并无损保留草稿；
  *   3. 独立 `cleanup` 阶段一次性删除含 30,000 条私聊的角色卡，随后 `clearAllSessions` 清空剩余 270,000 条会话后的三库彻底归零与冷重开一致性。
  * - **调用链与依赖**：通过 `-e studioScale seed|check|ui|cleanup` 显式选入执行，或由 [LargeHistoryDeviceTest] 与 [HistoryLifecycleScaleTest] 内部调用。
@@ -231,16 +233,18 @@ class StudioHistoryScaleTest {
             assertTrue("The studio must not copy the full directory", resident <= 256 && rows == 256)
             val expand = clock
             runner.runOnMainSync { model.showProjectWindows(setOf(primary, other)) }
-            fun projectRows(group: String, newer: Boolean): List<String> {
+            val batch = StudioHistory.PROJECT_SIZE
+            val limit = ProjectHistoryWindow.MAX_RESIDENT_ROWS
+            fun projectRows(group: String, newer: Boolean, count: Int = batch): List<String> {
                 waitUntil("project window $group") {
                     val window = model.creationStudioState.value.projectWindows[group]
                     check(window?.failed != true) { "Project window failed" }
-                    window != null && !window.loading && window.newer == newer && window.rows.size == 48
+                    window != null && !window.loading && window.newer == newer && window.rows.size == count
                 }
                 val state = model.creationStudioState.value
                 val ids = state.projectWindows.getValue(group).rows.map { it.id }
                 assertTrue(ids.all { state.bindingsBySessionId[it]?.groupId == group })
-                assertEquals(48, ids.toSet().size)
+                assertEquals(count, ids.toSet().size)
                 return ids
             }
             val first = projectRows(primary, false)
@@ -248,13 +252,25 @@ class StudioHistoryScaleTest {
             assertTrue(first.intersect(secondGroup.toSet()).isEmpty())
             record("step=expanded ms=${clock - expand}")
             val flip = clock
-            runner.runOnMainSync { model.loadProjectPage(primary, true) }
-            val next = projectRows(primary, true)
-            assertTrue(first.intersect(next.toSet()).isEmpty())
-            assertEquals(secondGroup, projectRows(other, false))
+            val observed = first.toMutableList()
+            // Exercise the first eviction as well as the overlap between consecutive pages.
+            while (observed.size <= limit) {
+                runner.runOnMainSync { model.loadProjectPage(primary, true) }
+                val expectedSize = observed.size + batch
+                val window = projectRows(primary, expectedSize > limit, minOf(expectedSize, limit))
+                val added = window.takeLast(batch)
+                assertTrue(added.none { it in observed })
+                observed.addAll(added)
+                assertEquals(observed.takeLast(limit), window)
+                assertEquals(secondGroup, projectRows(other, false))
+                runner.waitForIdleSync()
+                assertEquals((window + secondGroup).toSet(), model.creationStudioState.value.bindingsBySessionId.keys)
+            }
             runner.runOnMainSync { model.loadProjectPage(primary, false) }
-            assertEquals(first, projectRows(primary, false))
-            assertTrue(model.creationStudioState.value.bindingsBySessionId.size <= 96)
+            assertEquals(observed.take(limit), projectRows(primary, false, limit))
+            assertEquals(secondGroup, projectRows(other, false))
+            runner.waitForIdleSync()
+            assertEquals((observed.take(limit) + secondGroup).toSet(), model.creationStudioState.value.bindingsBySessionId.keys)
             record("step=page ms=${clock - flip}")
             for ((n, marker, project) in listOf(Triple(1, "冷杉黎明", primary),
                 Triple(150_000, "铜铃白鹭", other), Triple(300_000, "瀚海紫藤", null))) {

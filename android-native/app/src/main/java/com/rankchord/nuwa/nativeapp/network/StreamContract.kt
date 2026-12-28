@@ -57,4 +57,8 @@ class AiStreamException(
     val gatewayStatus: Int? = null,
     val sizeRejected: Boolean = InputRejections.rejectsSize(httpStatus, message, kind == AiFailureKind.Input32kLimit),
     val rejectedBytes: Long? = null,
+    val quotaRejected: Boolean = false,
 ) : Exception(message)
+
+/** Only the wire writer can prove that a failed model request never sent its body. */
+internal class StreamNotSent(cause: java.io.IOException) : java.io.IOException(cause.message, cause)

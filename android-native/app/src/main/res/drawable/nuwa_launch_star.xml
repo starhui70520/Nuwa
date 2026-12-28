@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A quarter turn leaves the very first frame identical, even on a portrait-only launcher. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="288dp" android:height="288dp"
+    android:viewportWidth="288" android:viewportHeight="288">
+    <path android:pathData="M0,0H288V288H0Z">
+        <aapt:attr name="android:fillColor">
+            <!-- Finish the fade just inside the system splash icon's circular mask. -->
+            <gradient android:type="radial" android:centerX="144" android:centerY="144"
+                android:gradientRadius="94">
+                <item android:offset="0" android:color="@color/nuwa_star_center" />
+                <item android:offset="0.46" android:color="@color/nuwa_star_rim" />
+                <item android:offset="1" android:color="#009BD6FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:fillColor="#459AFF"
+        android:pathData="M144,119 C147,139 149,141 169,144 C149,147 147,149 144,169 C141,149 139,147 119,144 C139,141 141,139 144,119 Z" />
+</vector>

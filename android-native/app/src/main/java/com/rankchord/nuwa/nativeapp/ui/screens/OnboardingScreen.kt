@@ -1,6 +1,7 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
-import androidx.compose.foundation.Image
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,25 +37,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.rankchord.nuwa.nativeapp.R
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
-import com.rankchord.nuwa.nativeapp.model.AuthMode
-import com.rankchord.nuwa.nativeapp.model.ProviderDraft
 import com.rankchord.nuwa.nativeapp.ui.components.ApiVerification
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.ui.theme.DeepSeekLogoImage
@@ -75,17 +75,18 @@ import kotlinx.coroutines.launch
  *
  * UI线程、横竖屏适配与安全约束：
  * - 无遮挡边缘布局：摒弃不透明顶栏，采用悬浮左上角“返回”与右上角“帮助”毛玻璃胶囊；横屏矮视口（`maxHeight < 520.dp`）自动切换左右双栏可滚动布局，杜绝小屏或软键盘顶起时遮挡登录按钮。
- * - 密钥防泄漏守卫：修改自定义 API `Base URL` 或切换协议时，通过 `ProviderDraft.canCarryKeyTo` 检测目标域名，跨域变更时立即自动清空输入框中的 `apiKey`，防止将旧平台密钥误发往新第三方端点。
+ * - 第三方表单在 [CustomApiSetup] 内独立管理，切换渠道时由 [CustomApiDraft] 检查是否可继续使用密钥。
  */
 
 private enum class OnboardingStep { HOME, RANKCHORD_ACCOUNT, DEEPSEEK_KEY, THIRD_PARTY }
 
 /** 首次启动或未选定活跃渠道时的多渠道引导登录全屏视图。 */
 @Composable
-fun OnboardingScreen(
+internal fun OnboardingScreen(
     viewModel: ChatViewModel,
     onLaunchDeepSeekOAuth: () -> Unit,
     onOpenUrl: (String) -> Unit,
+    launch: NuwaLaunch? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val palette = LocalNuwaPalette.current
@@ -93,23 +94,32 @@ fun OnboardingScreen(
     val locale = state.settings.locale
 
     var step by remember { mutableStateOf(OnboardingStep.HOME) }
-    var protocol by remember { mutableStateOf(ApiProtocol.OPENAI) }
-    var baseUrl by remember { mutableStateOf(NuwaDefaults.DEEPSEEK_ORIGIN) }
-    var model by remember { mutableStateOf(NuwaDefaults.DEFAULT_ANTHROPIC_MODEL) }
+    var menu by rememberSaveable { mutableStateOf<LoginMenu?>(null) }
+    var fromPicker by remember { mutableStateOf(false) }
+    val saved = state.settings.savedLogins()
+    val en = locale == AppLocale.EN_US
     var apiKey by remember { mutableStateOf("") }
     val verification = remember { ApiVerification() }
     val verifying = verification.busy
-    fun editEndpoint(value: String) {
-        if (!ProviderDraft(baseUrl, model).canCarryKeyTo(value)) apiKey = ""
-        baseUrl = value
-        verification.reset()
-    }
     fun returnHome() {
         step = OnboardingStep.HOME
         apiKey = ""
         verification.reset()
+        if (fromPicker) menu = LoginMenu.NEW
+        fromPicker = false
     }
     androidx.activity.compose.BackHandler(enabled = step != OnboardingStep.HOME, onBack = ::returnHome)
+
+    if (step == OnboardingStep.THIRD_PARTY) {
+        CustomApiSetup(
+            en = en,
+            onBack = ::returnHome,
+            onHelp = { onOpenUrl(NuwaDefaults.API_DOCS_URL) },
+            onPrivacy = { onOpenUrl(NuwaDefaults.PRIVACY_POLICY_URL) },
+            onVerify = viewModel::saveAndVerifyApiKey,
+        )
+        return
+    }
 
     Box(
         modifier = Modifier
@@ -118,62 +128,33 @@ fun OnboardingScreen(
             .imePadding(),
     ) {
         val homeButtonsContent: @Composable () -> Unit = {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                // Credentials for a different channel remain available only by explicit choice.
-                val en = locale == AppLocale.EN_US
-                if (state.settings.isRankChordSignedIn) {
-                    GlassActionCapsuleButton(
-                        label = if (en) "Use saved RankChord login" else "使用已登录的 RankChord 账号",
-                        onClick = { viewModel.switchAuthMode(AuthMode.RANKAI_FREE) },
-                    )
+            LoginHomeActions(
+                saved = saved,
+                en = en,
+                onRankChord = { step = OnboardingStep.RANKCHORD_ACCOUNT },
+                onResume = { viewModel.switchAuthMode(it) },
+                onOpenMenu = { menu = it },
+            )
+        }
+
+        menu?.let { activeMenu ->
+            LoginMethodPicker(activeMenu, saved, en, onDismiss = { menu = null }) { method ->
+                if (activeMenu == LoginMenu.SAVED) {
+                    menu = null
+                    if (method in saved) viewModel.switchAuthMode(method.mode)
+                    return@LoginMethodPicker
                 }
-                if (state.settings.dshToken.isNotBlank()) {
-                    GlassActionCapsuleButton(
-                        label = if (en) "Use saved DeepSeek login" else "使用已登录的 DeepSeek 账号",
-                        onClick = { viewModel.switchAuthMode(AuthMode.DEEPSEEK_ACCOUNT) },
-                    )
+                // Keep the chooser underneath web sign-in in case the user cancels it.
+                if (method != LoginMethod.HARNESS) {
+                    menu = null
+                    fromPicker = true
                 }
-                if (state.settings.apiKey.isNotBlank()) {
-                    GlassActionCapsuleButton(
-                        label = if (en) "Use saved API key" else "使用已保存的自定义 API Key",
-                        onClick = { viewModel.switchAuthMode(AuthMode.API_KEY) },
-                    )
+                when (method) {
+                    LoginMethod.RANK -> step = OnboardingStep.RANKCHORD_ACCOUNT
+                    LoginMethod.HARNESS -> onLaunchDeepSeekOAuth()
+                    LoginMethod.DEEPSEEK_KEY -> step = OnboardingStep.DEEPSEEK_KEY
+                    LoginMethod.CUSTOM -> step = OnboardingStep.THIRD_PARTY
                 }
-                PrimaryCapsuleButton(
-                    label = L10n.t("onboardingLoginRankChordAccount", locale),
-                    enabled = true,
-                    onClick = { step = OnboardingStep.RANKCHORD_ACCOUNT },
-                )
-                GlassActionCapsuleButton(
-                    label = "DeepSeek API 账号登录",
-                    onClick = onLaunchDeepSeekOAuth,
-                )
-                GlassActionCapsuleButton(
-                    label = "使用 DeepSeek API Key",
-                    onClick = {
-                        protocol = ApiProtocol.ANTHROPIC
-                        baseUrl = NuwaDefaults.DEEPSEEK_ORIGIN
-                        model = NuwaDefaults.DEFAULT_ANTHROPIC_MODEL
-                        apiKey = ""
-                        verification.reset()
-                        step = OnboardingStep.DEEPSEEK_KEY
-                    },
-                )
-                GlassActionCapsuleButton(
-                    label = "配置第三方兼容 API",
-                    onClick = {
-                        protocol = ApiProtocol.OPENAI
-                        baseUrl = "https://api.openai.com/v1"
-                        model = "gpt-4o-mini"
-                        apiKey = ""
-                        verification.reset()
-                        step = OnboardingStep.THIRD_PARTY
-                    },
-                )
             }
         }
 
@@ -189,44 +170,8 @@ fun OnboardingScreen(
                     )
                 }
 
-                OnboardingStep.DEEPSEEK_KEY, OnboardingStep.THIRD_PARTY -> {
+                OnboardingStep.DEEPSEEK_KEY -> {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-                        if (step == OnboardingStep.THIRD_PARTY) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                for (p in ApiProtocol.entries) {
-                                    val selected = protocol == p
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .nuwaPillSurface(palette, selected = selected)
-                                            .clickable {
-                                                if (protocol != p) {
-                                                    val current = ProviderDraft(baseUrl, model)
-                                                    val next = current.forProtocol(p, thirdParty = true)
-                                                    if (!current.canCarryKeyTo(next.baseUrl)) apiKey = ""
-                                                    protocol = p
-                                                    baseUrl = next.baseUrl
-                                                    model = next.model
-                                                    verification.reset()
-                                                }
-                                            }
-                                            .padding(vertical = 8.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = p.label(locale),
-                                            fontSize = 12.sp,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (selected) palette.brandText else palette.labelPrimary,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-                            }
-                            AuthCapsuleInput(value = baseUrl, onValueChange = ::editEndpoint, placeholder = "API 地址 (Base URL)")
-                            AuthCapsuleInput(value = model, onValueChange = { model = it; verification.reset() }, placeholder = "模型名称")
-                        }
-
                         AuthCapsuleInput(
                             value = apiKey,
                             onValueChange = { apiKey = it; verification.reset() },
@@ -241,33 +186,34 @@ fun OnboardingScreen(
                             loading = verifying,
                             onClick = {
                                 verification.start(scope) {
-                                    viewModel.saveAndVerifyApiKey(protocol, baseUrl, model, apiKey)
+                                    viewModel.saveAndVerifyApiKey(
+                                        ApiProtocol.ANTHROPIC, NuwaDefaults.DEEPSEEK_ORIGIN,
+                                        NuwaDefaults.DEFAULT_ANTHROPIC_MODEL, apiKey,
+                                    )
                                 }
                             },
                         )
 
-                        if (step == OnboardingStep.DEEPSEEK_KEY) {
-                            Text(
-                                text = "前往开放平台获取 API Key →",
-                                fontSize = 13.5.sp,
-                                color = palette.brandText,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onOpenUrl(NuwaDefaults.DEEPSEEK_API_KEYS_URL) }
-                                    .padding(vertical = 6.dp),
-                            )
-                        }
+                        Text(
+                            text = "前往开放平台获取 API Key →",
+                            fontSize = 13.5.sp,
+                            color = palette.brandText,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpenUrl(NuwaDefaults.DEEPSEEK_API_KEYS_URL) }
+                                .padding(vertical = 6.dp),
+                        )
                     }
                 }
 
-                OnboardingStep.HOME -> Unit
+                OnboardingStep.HOME, OnboardingStep.THIRD_PARTY -> Unit
             }
         }
 
         val privacyFooter: @Composable () -> Unit = {
             Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                Text("凭据与历史对话仅保存在本地设备 · ", fontSize = 12.sp, color = palette.labelTertiary)
+                Text(if (en) "Saved on this device · " else "凭据与历史对话仅保存在本地设备 · ", fontSize = 12.sp, color = palette.labelTertiary)
                 Text(
                     text = L10n.t("privacyPolicy", locale),
                     fontSize = 12.sp,
@@ -286,7 +232,20 @@ fun OnboardingScreen(
                 .displayCutoutPadding(),
         ) {
             val isLandscapeCompact = maxHeight < 520.dp
-            if (isLandscapeCompact && step == OnboardingStep.HOME) {
+            val showMenu = menu != null && step == OnboardingStep.HOME
+            val homeHidden = showMenu && maxWidth > maxHeight && maxWidth >= 520.dp
+            val menuProgress by animateFloatAsState(
+                if (showMenu && maxWidth <= maxHeight) 1f else 0f,
+                tween(durationMillis = 200),
+                label = "Login method picker",
+            )
+            val menuRows = when (menu) {
+                LoginMenu.SAVED -> saved.size
+                else -> if (saved.isEmpty()) 3 else 4
+            }
+            val hideBrand = maxHeight < (268 + 82 * menuRows).dp
+            val rise = minOf((menuRows * 21).dp, maxHeight * .104f)
+            if (maxWidth > maxHeight && step == OnboardingStep.HOME) {
                 // Landscape Home: clean 2-column scrollable layout with zero top-bar occlusion
                 Row(
                     modifier = Modifier
@@ -298,23 +257,25 @@ fun OnboardingScreen(
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                         modifier = Modifier.weight(0.85f),
                     ) {
                         NuwaBrandLogoImage(
-                            contentDescription = "Nuwa",
+                            contentDescription = null,
                             modifier = Modifier
+                                .then(launch?.logoAnchor ?: Modifier)
                                 .size(64.dp)
                                 .shadow(12.dp, RoundedCornerShape(16.dp), ambientColor = Color.Black.copy(alpha = 0.10f))
                                 .clip(RoundedCornerShape(16.dp)),
                         )
-                        Text("Nuwa", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = palette.labelPrimary)
+                        LumenWordmark(width = 66.dp, modifier = launch?.titleAnchor ?: Modifier)
                     }
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
                             .weight(1.15f)
+                            .graphicsLayer { alpha = if (homeHidden) 0f else 1f }
                             .widthIn(max = 380.dp),
                     ) {
                         homeButtonsContent()
@@ -345,21 +306,28 @@ fun OnboardingScreen(
                         // Brand Hero
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.padding(vertical = if (isLandscapeCompact) 12.dp else 20.dp),
+                            verticalArrangement = Arrangement.spacedBy(if (isLandscapeCompact) 12.dp else 15.dp),
+                            modifier = Modifier.padding(vertical = if (isLandscapeCompact) 12.dp else 20.dp).graphicsLayer {
+                                if (hideBrand) {
+                                    alpha = 1f - menuProgress
+                                } else {
+                                    translationY = -rise.toPx() * menuProgress
+                                    scaleX = 1f - .08f * menuProgress
+                                    scaleY = scaleX
+                                }
+                            },
                         ) {
                             NuwaBrandLogoImage(
-                                contentDescription = "Nuwa",
+                                contentDescription = null,
                                 modifier = Modifier
+                                    .then(launch?.logoAnchor ?: Modifier)
                                     .size(if (isLandscapeCompact || step != OnboardingStep.HOME) 60.dp else 72.dp)
                                     .shadow(14.dp, RoundedCornerShape(18.dp), ambientColor = Color.Black.copy(alpha = 0.10f))
                                     .clip(RoundedCornerShape(18.dp)),
                             )
-                            Text(
-                                text = "Nuwa",
-                                fontSize = if (isLandscapeCompact || step != OnboardingStep.HOME) 24.sp else 28.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.labelPrimary,
+                            LumenWordmark(
+                                width = if (isLandscapeCompact || step != OnboardingStep.HOME) 61.dp else 72.dp,
+                                modifier = launch?.titleAnchor ?: Modifier,
                             )
                         }
 
@@ -392,21 +360,25 @@ fun OnboardingScreen(
                     .clickable(onClick = ::returnHome)
                     .padding(horizontal = 14.dp, vertical = 8.dp),
             ) {
-                Text("返回", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                Text(if (en) "Back" else "返回", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
             }
         }
 
+        // The right column starts near the top of a short landscape display.
+        val helpOnLeft = step == OnboardingStep.HOME &&
+            LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
         Box(
             modifier = Modifier
-                .align(Alignment.TopEnd)
+                .align(if (helpOnLeft) Alignment.TopStart else Alignment.TopEnd)
                 .statusBarsPadding()
                 .displayCutoutPadding()
-                .padding(end = 20.dp, top = 12.dp)
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 12.dp)
                 .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
                 .clickable { onOpenUrl(NuwaDefaults.API_DOCS_URL) }
                 .padding(horizontal = 14.dp, vertical = 8.dp),
         ) {
-            Text("帮助", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+            Text(if (en) "Help" else "帮助", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
         }
 
         // Floating Toast overlay during Onboarding (e.g., OTP sent confirmation)
@@ -422,22 +394,6 @@ fun OnboardingScreen(
                 Text(msg, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
             }
         }
-    }
-}
-
-@Composable
-private fun GlassActionCapsuleButton(label: String, onClick: () -> Unit) {
-    val palette = LocalNuwaPalette.current
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 50.dp)
-            .nuwaGlassSurface(palette, CircleShape, elevation = 5.dp)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
     }
 }
 

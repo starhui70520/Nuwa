@@ -54,6 +54,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -64,6 +65,7 @@ import androidx.compose.ui.unit.sp
 import com.rankchord.nuwa.nativeapp.R
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.RankChordAccountUser
 import com.rankchord.nuwa.nativeapp.network.PasswordLoginOutcome
@@ -101,15 +103,14 @@ fun trimAvatarMemoryCache() {
 }
 
 /**
- * Reusable circular account avatar backed by real `avatarUrl` with
- * memory+disk cache, DeepSeek logo default when signed in via DeepSeek account,
- * and crisp NuwaLogo fallback otherwise.
+ * A user's photo takes priority. Without a photo, show the corresponding
+ * account mark, or Nuwa when the drawer represents a key or a signed-out session.
  */
 @Composable
 fun RankChordAvatarImage(
     urlString: String?,
     size: Dp,
-    useDeepSeekDefault: Boolean = false,
+    fallback: AuthMode? = AuthMode.RANKAI_FREE,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -136,7 +137,9 @@ fun RankChordAvatarImage(
                 .size(size)
                 .clip(CircleShape),
         )
-    } else if (useDeepSeekDefault) {
+    } else if (fallback == AuthMode.RANKAI_FREE) {
+        RankChordLogo(size, modifier)
+    } else if (fallback == AuthMode.DEEPSEEK_ACCOUNT) {
         DeepSeekLogoImage(
             contentDescription = "DeepSeek",
             contentScale = ContentScale.Crop,
@@ -487,12 +490,7 @@ fun RankChordLoginSheet(
                 }
             }
 
-            NuwaBrandLogoImage(
-                contentDescription = "Nuwa",
-                modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(14.dp)),
-            )
+            RankChordLogo(56.dp, contentDescription = "RankChord")
 
             RankChordAuthForm(
                 accountService = viewModel.accountService,
@@ -750,6 +748,9 @@ internal fun AuthCapsuleInput(
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val palette = LocalNuwaPalette.current
+    val entryStyle = androidx.compose.material3.LocalTextStyle.current.copy(
+        fontSize = 15.sp, lineHeight = 21.sp, color = palette.labelPrimary,
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -757,7 +758,7 @@ internal fun AuthCapsuleInput(
             .clip(CircleShape)
             .background(palette.controlFill)
             .border(0.75.dp, palette.controlBorder, CircleShape)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -765,14 +766,24 @@ internal fun AuthCapsuleInput(
             value = value,
             onValueChange = onValueChange,
             singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = keyboardType,
+                imeAction = if (keyboardType == KeyboardType.Email) ImeAction.Next else ImeAction.Done,
+            ),
             visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
-            textStyle = TextStyle(color = palette.labelPrimary, fontSize = 15.sp),
+            textStyle = entryStyle,
             cursorBrush = SolidColor(palette.brand),
             modifier = Modifier.weight(1f),
             decorationBox = { inner ->
-                if (value.isEmpty()) Text(placeholder, fontSize = 14.5.sp, color = palette.labelTertiary)
-                inner()
+                // The placeholder and the editable line share one baseline, including empty focus.
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 8.dp),
+                    contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) {
+                        Text(placeholder, Modifier.padding(start = 2.dp), style = entryStyle, color = palette.labelTertiary,
+                            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                    inner()
+                }
             },
         )
         trailing?.invoke()
@@ -785,6 +796,8 @@ internal fun PrimaryCapsuleButton(
     label: String,
     enabled: Boolean,
     loading: Boolean = false,
+    leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
@@ -801,7 +814,11 @@ internal fun PrimaryCapsuleButton(
     ) {
         if (loading) {
             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+        } else {
+            leading?.invoke()
         }
-        Text(label, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+        Text(label, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White,
+            modifier = Modifier.weight(1f, fill = false))
+        if (!loading) trailing?.invoke()
     }
 }

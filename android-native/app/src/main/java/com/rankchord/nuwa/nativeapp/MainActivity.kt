@@ -2,6 +2,7 @@ package com.rankchord.nuwa.nativeapp
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -17,35 +19,23 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,27 +55,31 @@ import androidx.core.view.doOnPreDraw
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
-import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.platform.InAppBrowserHelper
 import com.rankchord.nuwa.nativeapp.platform.MigrationWebViewActivity
 import com.rankchord.nuwa.nativeapp.data.NuwaSecretVault
 import com.rankchord.nuwa.nativeapp.platform.PlatformAuthActivity
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.MarkdownExportOptions
 import com.rankchord.nuwa.nativeapp.ui.components.AppUpdateDialog
 import com.rankchord.nuwa.nativeapp.ui.components.ClassicWebViewIcons
 import com.rankchord.nuwa.nativeapp.ui.components.ExportActionSheet
 import com.rankchord.nuwa.nativeapp.ui.components.IncomingFileActionSheet
 import com.rankchord.nuwa.nativeapp.ui.components.SelectiveRoundsExportSheet
-import com.rankchord.nuwa.nativeapp.ui.components.parseMarkdownBlocksCached
+import com.rankchord.nuwa.nativeapp.ui.components.prewarmMarkdownBlocks
 import com.rankchord.nuwa.nativeapp.ui.components.trimFaviconMemoryCache
 import com.rankchord.nuwa.nativeapp.ui.components.trimMarkdownMemoryCaches
 import com.rankchord.nuwa.nativeapp.ui.screens.ChatScreen
 import com.rankchord.nuwa.nativeapp.ui.screens.ContextMemorySheet
 import com.rankchord.nuwa.nativeapp.ui.screens.MigrationPromptModal
+import com.rankchord.nuwa.nativeapp.ui.screens.NuwaLaunch
+import com.rankchord.nuwa.nativeapp.ui.screens.NuwaLaunchOverlay
+import com.rankchord.nuwa.nativeapp.ui.screens.NuwaSignInReveal
 import com.rankchord.nuwa.nativeapp.ui.screens.OnboardingScreen
 import com.rankchord.nuwa.nativeapp.ui.screens.RankChordLoginSheet
 import com.rankchord.nuwa.nativeapp.ui.screens.RankChordProfileSheet
@@ -111,16 +105,22 @@ import java.io.File
  * 对接平台能力。
  * 核心约束：
  * 1. 根返回键拦截必须在 `setContent` 前注册，确保无子浮层时调用 `moveTaskToBack(true)` 而非销毁 Activity，防止长文本流式生成中断。
- * 2. 生命周期 `onPause` 触发异步非阻塞冲刷，`onStop` 触发带超时保护的阻塞式 SQLite/WAL 落盘，抵御国产 ROM 后台强杀。
+ * 2. 生命周期 `onPause` 与 `onStop` 都将写入和 WAL 检查点交给后台队列，主线程无需等待。
  * 3. `onTrimMemory` 按系统内存压力分级裁剪 Markdown、缩略图、站点图标与角色头像内存缓存。
  */
 class MainActivity : ComponentActivity() {
+    private var restartForUiStyle = false
+
+    private companion object {
+        const val RESTART_FOR_UI_STYLE = "nuwa.restartForUiStyle"
+    }
+
     /** Activity 作用域的主业务 ViewModel，注入 Markdown 与经典版图标预热回调。 */
     private val viewModel: ChatViewModel by viewModels {
         viewModelFactory {
             initializer {
                 ChatViewModel(application, TimelineProjection(
-                    warmMarkdown = { parseMarkdownBlocksCached(it) },
+                    warmMarkdown = ::prewarmMarkdownBlocks,
                     warmClassicIcons = { ClassicWebViewIcons.prewarm() },
                 ))
             }
@@ -132,13 +132,18 @@ class MainActivity : ComponentActivity() {
      * 并在首帧绘制后调度启动后同步任务（余额、账号状态、更新检查与历史索引回填）。
      */
     override fun onCreate(savedInstanceState: Bundle?) {
+        setTheme(R.style.Theme_NuwaNative)
         super.onCreate(savedInstanceState)
         // Establish the window geometry before the first Compose measurement. Theme
         // changes below only update system bar appearance.
         enableEdgeToEdge()
         // openUrl initializes Custom Tabs on demand. Browsing local history
         // should not start or hold a separate browser service.
-        handleIncomingIntent(intent, initial = true)
+        if (savedInstanceState?.getBoolean(RESTART_FOR_UI_STYLE) == true) {
+            viewModel.applyUiStyleOnRestart()
+        } else {
+            handleIncomingIntent(intent, initial = true)
+        }
 
         // Root Back handler (registered BEFORE setContent so Compose BackHandlers for drawers,
         // sheets, editors, and attachment panels take priority in LIFO order):
@@ -152,6 +157,32 @@ class MainActivity : ComponentActivity() {
             }
         })
 
+        val coldLaunch = savedInstanceState == null && intent.action == Intent.ACTION_MAIN
+        if (coldLaunch) {
+            window.setBackgroundDrawableResource(R.color.nuwa_launch_background)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // The view below already displays the same star. Fading a second
+                // star through the system background would make it blink.
+                splashScreen.setOnExitAnimationListener { it.remove() }
+            }
+            // Commit the rotation-invariant frame before the first expensive
+            // Compose layout, so a portrait launcher can hand off immediately.
+            val cover = View(this)
+            cover.setBackgroundResource(R.drawable.nuwa_launch_window)
+            setContentView(cover)
+            cover.doOnPreDraw {
+                cover.postOnAnimation {
+                    if (!isFinishing && !isDestroyed) {
+                        installContent(coldLaunch = true)
+                    }
+                }
+            }
+        } else {
+            installContent(coldLaunch = false)
+        }
+    }
+
+    private fun installContent(coldLaunch: Boolean) {
         setContent {
             val state by viewModel.uiState.collectAsState()
             val scope = rememberCoroutineScope()
@@ -186,7 +217,18 @@ class MainActivity : ComponentActivity() {
             }
 
             // UI Modal States
-            var settingsPage by remember { mutableStateOf<SettingsPage?>(null) }
+            var settingsPage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+            // Observe the durable choice at the root, even if the sheet closed during the write.
+            LaunchedEffect(state.pendingUiStyle) {
+                if (state.pendingUiStyle == null) return@LaunchedEffect
+                lifecycle.withResumed {
+                    if (!restartForUiStyle && !isFinishing && !isDestroyed) {
+                        restartForUiStyle = true
+                        settingsPage = null
+                        recreate()
+                    }
+                }
+            }
             var showContextSheet by remember { mutableStateOf(false) }
             var showSelectiveExport by remember { mutableStateOf(false) }
             var showRankChordLogin by remember { mutableStateOf(false) }
@@ -206,9 +248,10 @@ class MainActivity : ComponentActivity() {
                     val stored = result?.getStringExtra(PlatformAuthActivity.KEY_PENDING_TOKEN).orEmpty()
                     val (token, plain) = NuwaSecretVault.decrypt(stored)
                     val label = result?.getStringExtra(PlatformAuthActivity.KEY_PENDING_LABEL).orEmpty()
+                    val email = result?.getStringExtra(PlatformAuthActivity.KEY_PENDING_EMAIL).orEmpty()
                     if (token.isBlank() || plain) {
                         viewModel.showToast("无法读取本次登录凭据，请重新登录")
-                    } else if (viewModel.completeDeepSeekPlatformLogin(token, label)) {
+                    } else if (viewModel.completeDeepSeekPlatformLogin(token, label, email)) {
                         // Clean up any interrupted handoff from a previous client version.
                         getSharedPreferences(PlatformAuthActivity.AUTH_PREFS, Context.MODE_PRIVATE)
                             .edit().remove(PlatformAuthActivity.KEY_PENDING_TOKEN)
@@ -223,7 +266,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
+            val photoPicker = rememberLauncherForActivityResult(ChatPhotoPicker) { uris ->
                 if (uris.isNotEmpty()) viewModel.addAttachmentsFromUris(uris)
             }
 
@@ -384,6 +427,14 @@ class MainActivity : ComponentActivity() {
             NuwaNativeTheme(settings = state.settings) {
                 Box(modifier = Modifier.fillMaxSize()) {
                 val showOnboarding = !state.migratingLegacyData && !state.settings.hasActiveCredential && state.sessionCount == 0 && state.historyLoaded
+                var launch by remember {
+                    mutableStateOf(
+                        if (coldLaunch && intent.action == Intent.ACTION_MAIN &&
+                            android.animation.ValueAnimator.areAnimatorsEnabled()
+                        ) NuwaLaunch(returning = state.settings.hasActiveCredential) else null
+                    )
+                }
+                var leavingLogin by remember { mutableStateOf(false) }
                 if (state.migratingLegacyData) {
                     val palette = LocalNuwaPalette.current
                     val prog = state.legacyMigrationProgress
@@ -435,8 +486,10 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 } else if (showOnboarding) {
+                    SideEffect { leavingLogin = true }
                     OnboardingScreen(
                         viewModel = viewModel,
+                        launch = launch,
                         onLaunchDeepSeekOAuth = {
                             deepSeekAuthLauncher.launch(Intent(this@MainActivity, PlatformAuthActivity::class.java))
                         },
@@ -445,6 +498,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                     ChatScreen(
                         viewModel = viewModel,
+                        launch = launch,
                         onOpenSettings = { settingsPage = it },
                         onOpenContextSheet = { showContextSheet = true },
                         onOpenRankChordLogin = { showRankChordLogin = true },
@@ -469,7 +523,15 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onPickGallery = {
-                            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            try {
+                                photoPicker.launch(Unit)
+                            } catch (_: ActivityNotFoundException) {
+                                viewModel.showToast(if (state.settings.locale == AppLocale.EN_US)
+                                    "No photo gallery available" else "未找到可用的相册")
+                            } catch (_: SecurityException) {
+                                viewModel.showToast(if (state.settings.locale == AppLocale.EN_US)
+                                    "Unable to open the photo gallery" else "无法打开系统相册，请检查权限")
+                            }
                         },
                         onPickFiles = {
                             docPicker.launch(arrayOf("*/*"))
@@ -484,10 +546,30 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                     )
+                    if (leavingLogin) {
+                        if (state.settings.hasActiveCredential && launch == null &&
+                            android.animation.ValueAnimator.areAnimatorsEnabled()
+                        ) {
+                            NuwaSignInReveal { leavingLogin = false }
+                        } else {
+                            SideEffect { leavingLogin = false }
+                        }
+                    }
+                }
+
+                launch?.let { intro ->
+                    if (state.pendingIncomingFile != null || state.historyLoadFailed ||
+                        state.legacyMigrationProgress != null || state.showMigrationPrompt ||
+                        state.showLegacyFreeUpgrade || state.pendingUpdate != null
+                    ) {
+                        LaunchedEffect(intro) { launch = null }
+                    } else {
+                        NuwaLaunchOverlay(intro, onboarding = showOnboarding, onFinish = { launch = null })
+                    }
                 }
 
                 // Settings iOS-Style Slide-Up Sheet Drawer Overlay
-                settingsPage?.let { initialPage ->
+                settingsPage?.takeUnless { showOnboarding }?.let { initialPage ->
                     SettingsScreenDialog(
                         viewModel = viewModel,
                         initialPage = initialPage,
@@ -512,89 +594,6 @@ class MainActivity : ComponentActivity() {
                         onOpenUrl = ::openUrl,
                     )
                 }
-
-                // Smooth branded overlay while switching between Modern and Classic v0.1 UI styles
-                // (prevents silent dimmed-gray freeze while icons & Markdown blocks pre-warm off the main thread).
-                var lastSwitchingTarget by remember { mutableStateOf<UiStyle?>(null) }
-                if (state.switchingUiStyleTarget != null) {
-                    lastSwitchingTarget = state.switchingUiStyleTarget
-                }
-                AnimatedVisibility(
-                    visible = state.switchingUiStyleTarget != null,
-                    enter = fadeIn(animationSpec = tween(durationMillis = 80)),
-                    exit = fadeOut(animationSpec = tween(durationMillis = 160)),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    val palette = LocalNuwaPalette.current
-                    val target = state.switchingUiStyleTarget ?: lastSwitchingTarget ?: UiStyle.MODERN
-                    val isEn = state.settings.locale == AppLocale.EN_US
-                    val title = if (isEn) {
-                        if (target == UiStyle.CLASSIC) "Switching to Classic v0.1" else "Switching to Latest"
-                    } else {
-                        if (target == UiStyle.CLASSIC) "正在切换至经典旧版" else "正在切换至最新版"
-                    }
-                    val subtitle = if (isEn) {
-                        "Preparing version environment, all chats & account stay intact…"
-                    } else {
-                        if (target == UiStyle.CLASSIC) "正在准备旧版环境，对话记录与账号完全保留…" else "正在准备新版环境，对话记录与账号完全保留…"
-                    }
-                    val cardShape = RoundedCornerShape(22.dp)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black.copy(alpha = if (palette.isDark) 0.52f else 0.30f))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {},
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 240.dp, max = 308.dp)
-                                .shadow(
-                                    elevation = 20.dp,
-                                    shape = cardShape,
-                                    ambientColor = Color.Black.copy(alpha = 0.24f),
-                                    spotColor = Color.Black.copy(alpha = 0.24f),
-                                )
-                                .clip(cardShape)
-                                .background(palette.cardBg)
-                                .border(0.75.dp, palette.controlBorder, cardShape)
-                                .padding(horizontal = 24.dp, vertical = 22.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            NuwaBrandLogoImage(
-                                contentDescription = "Nuwa",
-                                modifier = Modifier.size(42.dp),
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.2.dp,
-                                    color = palette.brand,
-                                )
-                                Text(
-                                    text = title,
-                                    fontSize = 15.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.labelPrimary,
-                                )
-                            }
-                            Text(
-                                text = subtitle,
-                                fontSize = 12.5.sp,
-                                color = palette.labelSecondary,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                    }
-                }
                 }
 
                 if (showContextSheet) {
@@ -602,6 +601,7 @@ class MainActivity : ComponentActivity() {
                         viewModel = viewModel,
                         onDismiss = { showContextSheet = false },
                         onOpenSelectiveExport = { showSelectiveExport = true },
+                        onOpenMemorySettings = { settingsPage = SettingsPage.CHAT },
                     )
                 }
 
@@ -614,6 +614,9 @@ class MainActivity : ComponentActivity() {
                     }
                     SelectiveRoundsExportSheet(
                         rounds = rounds,
+                        locale = state.settings.locale,
+                        markdownOptions = MarkdownExportOptions.fromSettings(state.settings),
+                        onMarkdownOptionsChange = viewModel::updateMarkdownExportOptions,
                         onShare = { picked, asMd ->
                             showSelectiveExport = false
                             scope.launch {
@@ -740,6 +743,8 @@ class MainActivity : ComponentActivity() {
                         markdownSubtitle = if (ids == null) "将所有历史对话导出为易阅读的 Markdown (.md) 文档" else "将所选对话导出为易阅读的 Markdown (.md) 文档",
                         onShareMarkdown = { shareExport(asMarkdown = true) },
                         onSaveMarkdown = { saveExport(asMarkdown = true, privateBackup = false) },
+                        markdownOptions = MarkdownExportOptions.fromSettings(state.settings),
+                        onMarkdownOptionsChange = viewModel::updateMarkdownExportOptions,
                         onDismiss = { pendingExportSheet = null },
                     )
                 }
@@ -832,6 +837,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (restartForUiStyle) outState.putBoolean(RESTART_FOR_UI_STYLE, true)
+    }
+
     /** 回到前台时立即触发先前因磁盘锁或空间不足滞留的待重试会话写入。 */
     override fun onResume() {
         super.onResume()
@@ -846,7 +856,7 @@ class MainActivity : ComponentActivity() {
         viewModel.flushPersistenceForBackground(blocking = false)
     }
 
-    /** 完全退入后台时执行带超时上限的同步刷新，确保所有队列写入与 WAL 帧提交完毕。 */
+    /** 完全退入后台时再次调度持久化，ViewModel 在主线程禁用同步等待。 */
     override fun onStop() {
         super.onStop()
         viewModel.flushPersistenceForBackground(blocking = true)

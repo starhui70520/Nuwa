@@ -38,7 +38,6 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.min
@@ -92,7 +91,7 @@ class AiStreamClient internal constructor(
     }
 
     /** Each collector owns exactly its current HTTP attempt, including fallback requests. */
-    private class StreamCall {
+    private class StreamCall(val markUnsent: Boolean) {
         private var stopped = false
         private var call: okhttp3.Call? = null
 
@@ -140,8 +139,9 @@ class AiStreamClient internal constructor(
             } else {
                 guarded.newBuilder().header("Connection", "close").build()
             }
+            val call = owner.attach(streamClient.newCall(callReq))
             try {
-                owner.attach(streamClient.newCall(callReq)).execute().use { res ->
+                call.execute().use { res ->
                     responseHeadersReceived = true
                     onResponse(res)
                 }
@@ -160,6 +160,9 @@ class AiStreamClient internal constructor(
                     }
                     continue
                 }
+                if (owner.markUnsent && !started.get() && !responseHeadersReceived && !call.isCanceled() &&
+                    e !is javax.net.ssl.SSLException && !e.message.orEmpty().equals("Canceled", true)
+                ) throw StreamNotSent(e)
                 throw e
             }
         }
@@ -185,32 +188,32 @@ class AiStreamClient internal constructor(
 
     private val jsonMediaType by lazy { "application/json; charset=utf-8".toMediaType() }
 
-    private data class TimedCap<T>(val value: T, val expiresAtMs: Long)
-    private val openAIFileCapCache = ConcurrentHashMap<String, TimedCap<OpenAIFileStyle>>()
-    private val openAISearchCapCache = ConcurrentHashMap<String, TimedCap<OpenAISearchMode>>()
-    private val usageUnsupportedUntil = ConcurrentHashMap<String, Long>()
-    private val openAIThinkingUnsupportedCache = ConcurrentHashMap<String, Long>()
+    private val openAIFileCapCache = CapabilityCache<OpenAIFileStyle>()
+    private val openAISearchCapCache = CapabilityCache<OpenAISearchMode>()
+    private val usageUnsupported = CapabilityCache<Unit>()
+    private val openAIThinkingUnsupportedCache = CapabilityCache<Unit>()
+
+    private fun unsupportedTtlMs(origin: String): Long =
+        if (isRankAIHost(origin)) RANKAI_UNSUPPORTED_TTL_MS else UNSUPPORTED_TTL_MS
 
     fun openAIFileStyleFor(baseUrl: String): OpenAIFileStyle {
         val origin = normalizeOrigin(baseUrl).lowercase()
-        val now = System.currentTimeMillis()
-        openAIFileCapCache[origin]?.let { if (it.expiresAtMs > now) return it.value }
+        openAIFileCapCache[origin]?.let { return it }
         return if (isKnownDeepSeekFilesHost(origin)) OpenAIFileStyle.DEEPSEEK_FLAT else OpenAIFileStyle.UNKNOWN
     }
 
     fun cacheOpenAIFileStyle(baseUrl: String, style: OpenAIFileStyle) {
         val origin = normalizeOrigin(baseUrl).lowercase()
         val ttl = if (style == OpenAIFileStyle.UNSUPPORTED) {
-            if (isRankAIHost(origin)) 120_000L else 600_000L
-        } else 3_600_000L
-        openAIFileCapCache[origin] = TimedCap(style, System.currentTimeMillis() + ttl)
+            unsupportedTtlMs(origin)
+        } else SUPPORTED_TTL_MS
+        openAIFileCapCache.put(origin, style, ttl)
     }
 
     fun openAISearchModeFor(baseUrl: String, model: String): OpenAISearchMode {
         val origin = normalizeOrigin(baseUrl).lowercase()
         val key = "$origin::${model.lowercase()}"
-        val now = System.currentTimeMillis()
-        openAISearchCapCache[key]?.let { if (it.expiresAtMs > now) return it.value }
+        openAISearchCapCache[key]?.let { return it }
         return when {
             isDeepSeekHost(origin) || isRankAIHost(origin) -> OpenAISearchMode.DEEPSEEK_TOOLS
             isOpenAIOfficialHost(origin) -> OpenAISearchMode.OPENAI_WEB_SEARCH_OPTIONS
@@ -223,9 +226,9 @@ class AiStreamClient internal constructor(
         val origin = normalizeOrigin(baseUrl).lowercase()
         val key = "$origin::${model.lowercase()}"
         val ttl = if (mode == OpenAISearchMode.NONE) {
-            if (isRankAIHost(origin)) 120_000L else 600_000L
-        } else 3_600_000L
-        openAISearchCapCache[key] = TimedCap(mode, System.currentTimeMillis() + ttl)
+            unsupportedTtlMs(origin)
+        } else SUPPORTED_TTL_MS
+        openAISearchCapCache.put(key, mode, ttl)
     }
 
     fun nextOpenAISearchFallback(
@@ -252,14 +255,12 @@ class AiStreamClient internal constructor(
     fun shouldIncludeOpenAIThinking(baseUrl: String): Boolean {
         val origin = normalizeOrigin(baseUrl).lowercase()
         if (!isDeepSeekHost(origin) && !isRankAIHost(origin)) return false
-        val exp = openAIThinkingUnsupportedCache[origin] ?: return true
-        return System.currentTimeMillis() >= exp
+        return openAIThinkingUnsupportedCache[origin] == null
     }
 
     fun markOpenAIThinkingUnsupported(baseUrl: String) {
         val origin = normalizeOrigin(baseUrl).lowercase()
-        val ttl = if (isRankAIHost(origin)) 120_000L else 600_000L
-        openAIThinkingUnsupportedCache[origin] = System.currentTimeMillis() + ttl
+        openAIThinkingUnsupportedCache.put(origin, Unit, unsupportedTtlMs(origin))
     }
 
     /** 校验用户输入的自定义 API Key 格式合法性（仅限可打印非空白 ASCII）及目标协议端点连通性。 */
@@ -415,9 +416,13 @@ class AiStreamClient internal constructor(
     /** 启动缓冲容量为 128 的冷 `Flow` 流式对话请求，支持协程取消时同步调用 `StreamCall.stop()` 立即断开底层 HTTP 连接。 */
     fun streamChat(params: StreamChatParams): Flow<StreamEvent> = streamChat(params, null)
 
-    internal fun streamChat(params: StreamChatParams, vision: CharacterVisionImage?): Flow<StreamEvent> = callbackFlow {
+    internal fun streamChat(
+        params: StreamChatParams,
+        vision: CharacterVisionImage?,
+        markUnsent: Boolean = false,
+    ): Flow<StreamEvent> = callbackFlow {
         val currentScope = providerScope(params.protocol, params.baseUrl, params.secret, params.useAccount)
-        val owner = StreamCall()
+        val owner = StreamCall(markUnsent)
         val emitEvent: (StreamEvent) -> Unit = { event ->
             if (trySendBlocking(event).isFailure) throw CancellationException("Stream closed")
         }
@@ -468,13 +473,14 @@ class AiStreamClient internal constructor(
         val cachedAnthropicRuleText: (FileAttachment) -> String? = { file ->
             anthropicRuleTextCache.getOrPut(file.id) { attachmentStore?.readTextForCompaction(file, 16_000) }
         }
-        val projected = ContextCompaction.projectContextItems(
+        val baseProjection = ContextCompaction.projectContextItems(
             params.history,
             params.compactions,
             readRuleText = cachedAnthropicRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
         }
+        val projected = params.imageMemory?.project(baseProjection, params.history, params.question.files) ?: baseProjection
         val trace = params.attachmentTrace()
         val rawMessages = mutableListOf<JSONObject>()
         var prevReminder: String? = null
@@ -846,13 +852,14 @@ class AiStreamClient internal constructor(
         val cachedOpenAIRuleText: (FileAttachment) -> String? = { file ->
             openAIRuleTextCache.getOrPut(file.id) { attachmentStore?.readTextForCompaction(file, 16_000) }
         }
-        val projected = ContextCompaction.projectContextItems(
+        val baseProjection = ContextCompaction.projectContextItems(
             params.history,
             params.compactions,
             readRuleText = cachedOpenAIRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
         }
+        val projected = params.imageMemory?.project(baseProjection, params.history, params.question.files) ?: baseProjection
         val trace = params.attachmentTrace()
         data class RawTurn(val role: String, val text: String, val files: List<FileAttachment>, val span: CompactionSpan? = null)
         val rawTurns = mutableListOf<RawTurn>()
@@ -1054,7 +1061,7 @@ class AiStreamClient internal constructor(
             files = if (allowFileBlocks) fileStyle else OpenAIFileStyle.UNSUPPORTED,
         ))
         val cacheKey = "$url#${params.model}"
-        var includeUsage = (usageUnsupportedUntil[cacheKey] ?: 0L) <= System.currentTimeMillis()
+        var includeUsage = usageUnsupported[cacheKey] == null
         if (includeUsage) body.put("stream_options", JSONObject().put("include_usage", true))
         while (true) {
             val req = Request.Builder()
@@ -1092,7 +1099,7 @@ class AiStreamClient internal constructor(
             if (!retryWithoutUsage) return
             includeUsage = false
             body.remove("stream_options")
-            usageUnsupportedUntil[cacheKey] = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(6)
+            usageUnsupported.put(cacheKey, Unit, USAGE_UNSUPPORTED_TTL_MS)
         }
     }
 
@@ -1160,13 +1167,14 @@ class AiStreamClient internal constructor(
         val cachedGeminiRuleText: (FileAttachment) -> String? = { file ->
             geminiRuleTextCache.getOrPut(file.id) { attachmentStore?.readTextForCompaction(file, 16_000) }
         }
-        val projected = ContextCompaction.projectContextItems(
+        val baseProjection = ContextCompaction.projectContextItems(
             params.history,
             params.compactions,
             readRuleText = cachedGeminiRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
         }
+        val projected = params.imageMemory?.project(baseProjection, params.history, params.question.files) ?: baseProjection
         val trace = params.attachmentTrace()
         data class GTurn(val role: String, val text: String, val files: List<FileAttachment>, val span: CompactionSpan? = null)
         val rawTurns = mutableListOf<GTurn>()
@@ -1596,6 +1604,11 @@ class AiStreamClient internal constructor(
         }
 
     companion object {
+        private val RANKAI_UNSUPPORTED_TTL_MS = TimeUnit.MINUTES.toMillis(2)
+        private val UNSUPPORTED_TTL_MS = TimeUnit.MINUTES.toMillis(10)
+        private val SUPPORTED_TTL_MS = TimeUnit.HOURS.toMillis(1)
+        private val USAGE_UNSUPPORTED_TTL_MS = TimeUnit.HOURS.toMillis(6)
+
         const val FILES_BETA_HEADER = ProviderRequests.FILES_BETA_HEADER
         internal fun inlineImageBudgetBytes(): Int =
             (Runtime.getRuntime().maxMemory() / 8).coerceIn(20 * AttachmentPolicy.MIB, 64 * AttachmentPolicy.MIB).toInt()
@@ -1681,6 +1694,9 @@ class AiStreamClient internal constructor(
             locale: AppLocale = AppLocale.ZH_CN,
             receivedAnyContent: Boolean = true,
         ): String {
+            if (e is StreamNotSent && e.cause != null) {
+                return friendlyNetworkErrorMessage(e.cause!!, locale, receivedAnyContent)
+            }
             val isEn = locale == AppLocale.EN_US
             val msg = e.message.orEmpty().lowercase()
             return when {

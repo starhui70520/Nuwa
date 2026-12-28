@@ -31,6 +31,37 @@ class SettingsPrefs(context: Context) {
         prefs, context.applicationContext.getSharedPreferences("nuwa_native_secrets_v2", Context.MODE_PRIVATE),
     )
 
+    /** Only a fresh chat owner or an explicit interface restart may adopt the saved choice. */
+    @Synchronized
+    internal fun activatePendingUiStyle(): UiStyle? {
+        val key = prefs.getString(NEXT_UI_STYLE, null) ?: return null
+        val target = UiStyle.entries.firstOrNull { it.key == key }
+        // Both keys change together. An interrupted write leaves a replayable choice.
+        val editor = prefs.edit().remove(NEXT_UI_STYLE)
+        if (target != null) editor.putString(UI_STYLE, target.key)
+        editor.apply()
+        return target
+    }
+
+    @Synchronized
+    internal fun loadForLaunch(): AppSettings {
+        activatePendingUiStyle()
+        return load()
+    }
+
+    /** Ordinary account/settings saves only touch the live style. Null cancels a pending switch. */
+    @Synchronized
+    internal fun saveUiStyleForRestart(target: UiStyle?): Boolean {
+        val previous = prefs.getString(NEXT_UI_STYLE, null)
+        if (previous == target?.key) return true
+        val editor = prefs.edit()
+        editor.putString(NEXT_UI_STYLE, target?.key)
+        if (editor.commit()) return true
+        // commit() can fail after changing SharedPreferences' in-process cache.
+        prefs.edit().putString(NEXT_UI_STYLE, previous).apply()
+        return false
+    }
+
     /** 线程安全地读取并组装完整的 [AppSettings] 快照，必要时初始化持久化设备标识 `rcDeviceId`。 */
     @Synchronized
     fun load(): AppSettings {
@@ -73,9 +104,11 @@ class SettingsPrefs(context: Context) {
 
         return AppSettings(
             authMode = resolvedAuthMode,
+            autoUseOtherQuotas = profile.getBoolean("nuwa.autoUseOtherQuotas", false),
             apiKey = apiKey,
             dshToken = dshToken,
             dshAccountLabel = profile.getString("nuwa.dshAccountLabel", "").orEmpty(),
+            dshAccountEmail = if (dshToken.isBlank()) "" else profile.getString("nuwa.dshAccountEmail", "").orEmpty(),
             rcAccessToken = rcAccessToken,
             rcRefreshToken = rcRefreshToken,
             rcAccessExpiresAtSec = profile.getLong("nuwa.rcAccessExpiresAt", 0L),
@@ -103,7 +136,7 @@ class SettingsPrefs(context: Context) {
             location = decodeLocation(prefs.getString("nuwa.location", null)),
             locale = AppLocale.fromKey(prefs.getString("nuwa.locale", AppLocale.ZH_CN.key)),
             themeMode = ThemeMode.fromKey(prefs.getString("nuwa.themePreference", ThemeMode.SYSTEM.key)),
-            uiStyle = UiStyle.fromKey(prefs.getString("nuwa.uiStyle", UiStyle.MODERN.key)),
+            uiStyle = UiStyle.fromKey(prefs.getString(UI_STYLE, UiStyle.MODERN.key)),
             visualEffectMode = VisualEffectMode.fromKey(prefs.getString("nuwa.visualEffectMode", VisualEffectMode.AUTO.key)),
             chatFontSize = fontSize,
             followSystemFontScale = prefs.getBoolean("nuwa.followSystemFontScale", false),
@@ -114,13 +147,16 @@ class SettingsPrefs(context: Context) {
                 prefs.getBoolean("nuwa.autoGenerateTitle", false)
             } else null,
             includeTimeContext = prefs.getBoolean("nuwa.includeTimeContext", true),
+            // Markdown 导出选项：旧配置缺少对应键时由 getBoolean 的默认参数回落到契约默认值（包含思考 / 不含时间）。
+            markdownExportIncludeThinking = prefs.getBoolean("nuwa.markdownExportIncludeThinking", true),
+            markdownExportIncludeTimestamps = prefs.getBoolean("nuwa.markdownExportIncludeTimestamps", false),
             maxOutputTokens = if (prefs.contains("nuwa.maxOutputTokens")) {
                 prefs.getInt("nuwa.maxOutputTokens", 0).takeIf { it in 256..131_072 }
             } else null,
             // A stale ordinary mirror may still hold the previous account’s balance.
             cachedBalance = if (authenticated) decodeBalance(profile.getString("nuwa.cachedBalance", null)) else null,
             legacyFreeNoticeDismissed = profile.getBoolean("nuwa.legacyFreeNoticeDismissed", false),
-        ).also(accounts::loaded)
+        ).withPreferredQuota().also(accounts::loaded)
     }
 
     /** Never restore a signed-out account from a legacy web sandbox on a migration retry. */
@@ -147,7 +183,7 @@ class SettingsPrefs(context: Context) {
             .putString("nuwa.location", encodeLocation(settings.location))
             .putString("nuwa.locale", settings.locale.key)
             .putString("nuwa.themePreference", settings.themeMode.key)
-            .putString("nuwa.uiStyle", settings.uiStyle.key)
+            .putString(UI_STYLE, settings.uiStyle.key)
             .putString("nuwa.visualEffectMode", settings.visualEffectMode.key)
             .putFloat("nuwa.chatFontSize", settings.chatFontSize)
             .putBoolean("nuwa.followSystemFontScale", settings.followSystemFontScale)
@@ -158,6 +194,8 @@ class SettingsPrefs(context: Context) {
                 settings.autoGenerateTitle?.let { putBoolean("nuwa.autoGenerateTitle", it) }
                     ?: remove("nuwa.autoGenerateTitle")
                 putBoolean("nuwa.includeTimeContext", settings.includeTimeContext)
+                putBoolean("nuwa.markdownExportIncludeThinking", settings.markdownExportIncludeThinking)
+                putBoolean("nuwa.markdownExportIncludeTimestamps", settings.markdownExportIncludeTimestamps)
                 settings.maxOutputTokens?.takeIf { it in 256..131_072 }
                     ?.let { putInt("nuwa.maxOutputTokens", it) }
                     ?: remove("nuwa.maxOutputTokens")
@@ -233,6 +271,8 @@ class SettingsPrefs(context: Context) {
     }
 
     companion object {
+        private const val UI_STYLE = "nuwa.uiStyle"
+        private const val NEXT_UI_STYLE = "nuwa.pendingUiStyle"
         private const val LEGACY_DONE = "nuwa.legacyWebViewMigratedV1"
         private const val LEGACY_ORIGIN = "nuwa.legacyWebViewOriginMigratedV1"
         private const val LEGACY_VAULT = "nuwa.legacyVaultMigratedV1"

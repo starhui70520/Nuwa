@@ -1585,6 +1585,7 @@ fun BranchSwitcherPill(
     if (versionInfo.count <= 1) return
     val currentId = versionInfo.ids.getOrNull(versionInfo.index)
     val canManage = currentId != null && (onDeleteCurrentBranch != null || onPruneOtherBranches != null)
+    val versionButtonSize = 24.dp
     var menuExpanded by remember { mutableStateOf(false) }
     var confirmAction by remember { mutableStateOf<String?>(null) } // "current" | "others"
     val isEn = locale == AppLocale.EN_US
@@ -1606,7 +1607,7 @@ fun BranchSwitcherPill(
     ) {
         Box(
             modifier = Modifier
-                .size(24.dp)
+                .size(versionButtonSize)
                 .clip(CircleShape)
                 .clickable(enabled = versionInfo.canGoPrev) { versionInfo.prevId?.let(onSelect) },
             contentAlignment = Alignment.Center,
@@ -1630,7 +1631,7 @@ fun BranchSwitcherPill(
         )
         Box(
             modifier = Modifier
-                .size(24.dp)
+                .size(versionButtonSize)
                 .clip(CircleShape)
                 .clickable(enabled = versionInfo.canGoNext) { versionInfo.nextId?.let(onSelect) },
             contentAlignment = Alignment.Center,
@@ -1646,16 +1647,16 @@ fun BranchSwitcherPill(
             Box {
                 Box(
                     modifier = Modifier
-                        .size(22.dp)
+                        .size(if (classicUi) 28.dp else versionButtonSize)
                         .clip(CircleShape)
                         .clickable { menuExpanded = true },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
+                        imageVector = if (classicUi) ClassicWebViewIcons.TrashOutline16 else Icons.Rounded.DeleteOutline,
                         contentDescription = if (isEn) "Manage branches" else "清理分支",
-                        tint = palette.labelTertiary,
-                        modifier = Modifier.size(14.dp),
+                        tint = if (classicUi) palette.labelSecondary else palette.labelTertiary,
+                        modifier = Modifier.size(16.dp),
                     )
                 }
                 DropdownMenu(

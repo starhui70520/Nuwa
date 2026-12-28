@@ -57,6 +57,10 @@ import com.rankchord.nuwa.nativeapp.model.KnowledgeRetrievalResult
 import com.rankchord.nuwa.nativeapp.model.MessageTokenUsage
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
 import com.rankchord.nuwa.nativeapp.model.RecalledMemory
+import com.rankchord.nuwa.nativeapp.model.ImageMemoryRow
+import com.rankchord.nuwa.nativeapp.model.ImageVisibility
+import com.rankchord.nuwa.nativeapp.service.ImageMemoryPlan
+import com.rankchord.nuwa.nativeapp.service.ImageNotice
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
@@ -114,6 +118,7 @@ import com.rankchord.nuwa.nativeapp.service.ContextStats
 import com.rankchord.nuwa.nativeapp.service.ContextRouting
 import com.rankchord.nuwa.nativeapp.service.ArchiveOutput
 import com.rankchord.nuwa.nativeapp.service.DeepSeekArchiveCodec
+import com.rankchord.nuwa.nativeapp.service.MarkdownExportOptions
 import com.rankchord.nuwa.nativeapp.service.LegacyMigrationProgress
 import com.rankchord.nuwa.nativeapp.service.LegacyWebViewMigrator
 import com.rankchord.nuwa.nativeapp.service.MemoryExtractionPolicy
@@ -218,7 +223,8 @@ data class ChatUiState(
     val checkingUpdate: Boolean = false,
     val downloadingUpdate: Boolean = false,
     val updateDownloadProgress: Float = 0f,
-    val switchingUiStyleTarget: UiStyle? = null,
+    val pendingUiStyle: UiStyle? = null,
+    val savingUiStyle: Boolean = false,
 ) {
     internal fun withoutActiveSession() = copy(
         activeSessionId = null,
@@ -264,7 +270,7 @@ class ChatViewModel @JvmOverloads internal constructor(
 
     private val _uiState = MutableStateFlow(
         ChatUiState(
-            settings = prefs.load(),
+            settings = prefs.loadForLaunch(),
             migratingLegacyData = !prefs.isLegacyWebViewMigrated(),
         )
     )
@@ -452,10 +458,10 @@ class ChatViewModel @JvmOverloads internal constructor(
             CatalogPage(
                 rows = bounded,
                 hasNewer = if (mergeDirection == CatalogDirection.OLDER) {
-                    currentPage.hasNewer || page.hasNewer
+                    currentPage.hasNewer || merged.size > bounded.size
                 } else page.hasNewer,
                 hasOlder = if (mergeDirection == CatalogDirection.NEWER) {
-                    currentPage.hasOlder || page.hasOlder
+                    currentPage.hasOlder || merged.size > bounded.size
                 } else page.hasOlder,
             )
         }
@@ -592,7 +598,7 @@ class ChatViewModel @JvmOverloads internal constructor(
     ) {
         drawerRebuildJob?.cancel()
         val version = ++drawerSnapshotVersion
-        if (!deferSnapshot && (summaries.size <= 512 || matchedIds != null)) {
+        if (!deferSnapshot && (summaries.size <= SYNC_DRAWER_SNAPSHOT_LIMIT || matchedIds != null)) {
             val filtered = filterSummariesForDrawer(summaries, query, matchedIds)
             val snap = buildDrawerRowsSnapshot(filtered, locale, version = version)
             _drawerState.value = DrawerUiState(
@@ -648,6 +654,21 @@ class ChatViewModel @JvmOverloads internal constructor(
     @Volatile
     private var activeStreamBaseSeq: Long = 0L
     private val persistence = storage.persistence
+    private val pictureMemory by lazy {
+        ImageMemoryController(
+            this,
+            authorize = { request -> managedAccess.chatSettings(request.settings, request.rank) },
+            upload = { file, settings -> uploadDraftFile(checkNotNull(attachmentStore.localFile(file)),file,settings) },
+            awaitWrites = { persistence.confirmStored(it) },
+        )
+    }
+    val imageMemoryVersion get() = pictureMemory.revision
+    val automaticImageDescriptions get() = pictureMemory.automatic
+    suspend fun imageMemoryRows(sessionId: String) = pictureMemory.rows(sessionId)
+    fun setAutomaticImageDescriptions(enabled: Boolean) = pictureMemory.setEnabled(enabled)
+    fun saveImageMemory(row: ImageMemoryRow, alias: String, visibility: ImageVisibility) =
+        pictureMemory.save(row,alias,visibility)
+    fun describeImageMemory(row: ImageMemoryRow) = pictureMemory.describe(row)
 
     private val mediaCleanup by lazy {
         MediaCleanupQueue(
@@ -773,6 +794,9 @@ class ChatViewModel @JvmOverloads internal constructor(
         if (prefs.loadRejectedHistoryImageIds().isNotEmpty()) prefs.saveRejectedHistoryImageIds(emptyList())
         loadCreationStudioStateAsync()
         val initial = _uiState.value.settings
+        if (initial.isClassicUi) {
+            viewModelScope.launch(Dispatchers.Default) { timelineProjection.prepareStyle(UiStyle.CLASSIC, null) }
+        }
         if (_uiState.value.migratingLegacyData) {
             bootstrapLegacyMigrationAsync()
         } else {
@@ -1144,15 +1168,6 @@ class ChatViewModel @JvmOverloads internal constructor(
         if (text.isEmpty()) draftTextBySession.remove(key) else draftTextBySession[key] = text
     }
 
-    /** 将语音识别转写文本追加至当前输入框草稿末尾（自动处理空格衔接）。 */
-    fun appendTranscriptToComposer(transcript: String) {
-        val clean = transcript.trim()
-        if (clean.isEmpty()) return
-        val prev = _composerDraft.value.text
-        val next = if (prev.isBlank()) clean else "$prev $clean"
-        updateComposerText(next)
-    }
-
     /**
      * 启动按住说话录音：捕获发起时的草稿键作为来源会话；延迟返回的转写只允许自动发送回该来源会话（FL-22）。
      * 返回是否真正开始录音（权限/已有录音/转写中时返回 `false`）。
@@ -1246,9 +1261,6 @@ class ChatViewModel @JvmOverloads internal constructor(
         }
     }
 
-    /** 添加内嵌最近照片抽屉中的单张照片（若已添加则反向移除）。 */
-    fun addRecentPhoto(item: RecentPhotoItem) = toggleRecentPhoto(item)
-
     /** 切换最近相册照片的选中状态：已存在于当前草稿则移除，否则导入为草稿附件。 */
     fun toggleRecentPhoto(item: RecentPhotoItem) {
         if (historyMutationBusy()) return
@@ -1289,7 +1301,9 @@ class ChatViewModel @JvmOverloads internal constructor(
             return
         }
         val settings = _uiState.value.settings
-        val needsServerUpload = settings == selectedSettings && settings.hasActiveCredential && settings.effectiveProtocol != ApiProtocol.GEMINI
+        // When fallback is available, prepare files on Send against the same route as the message.
+        val needsServerUpload = settings == selectedSettings && settings.hasActiveCredential &&
+            settings.effectiveProtocol != ApiProtocol.GEMINI && settings.chatQuotaOrder().size <= 1
         val draft = DraftAttachment(
             id = attachment.id,
             file = attachment,
@@ -1329,7 +1343,9 @@ class ChatViewModel @JvmOverloads internal constructor(
                 }
             }
         }
-        if (!settings.hasActiveCredential || settings.effectiveProtocol == ApiProtocol.GEMINI) {
+        if (!settings.hasActiveCredential || settings.effectiveProtocol == ApiProtocol.GEMINI ||
+            settings.chatQuotaOrder().size > 1
+        ) {
             finish(null)
             return
         }
@@ -1893,7 +1909,6 @@ class ChatViewModel @JvmOverloads internal constructor(
     ) {
         // A settings change while auto-compacting must not redirect a pending request or its files.
         val request = accounts.beginChatRequest()
-        val selected = CharacterTurnPolicy.settings(request.settings, isCharacterSession(sessionId))
         val generation = activeStreamGeneration.advance()
         streamJob?.cancel()
         streamingSessionId = sessionId
@@ -1922,26 +1937,26 @@ class ChatViewModel @JvmOverloads internal constructor(
                 draftFilesBySession[sessionId] = restored.attachments
                 if (active) {
                     _composerDraft.value = restored
-                    showToast(if (selected.locale == AppLocale.EN_US) "Message and files restored to draft"
+                    showToast(if (request.settings.locale == AppLocale.EN_US) "Message and files restored to draft"
                         else "本轮附件未发出，已将消息和附件放回草稿")
                 }
             }
-            var draft = prefixReply?.copy(status = ReplyStatus.STREAMING, stopReason = null, errorMessage = null)
+            val initialDraft = prefixReply?.copy(status = ReplyStatus.STREAMING, stopReason = null, errorMessage = null)
                 ?: loadedSessionById(sessionId)?.messages?.firstOrNull { it.id == assistantId }
                 ?: ChatMessage(id = assistantId, role = "assistant", status = ReplyStatus.STREAMING)
-            var settings = selected
+            var draft = initialDraft
 
-            try {
-                request.bind()
-                settings = managedAccess.chatSettings(selected, request.rank)
+            suspend fun sendAttempt(quota: ChatQuotaAttempt, settings: AppSettings, temporaryImages: MutableSet<String>) {
+                if (activeStreamGeneration.get() != generation) return
+                draft = initialDraft
                 if (!settings.hasActiveCredential) throw AiStreamException("请先登录账号或配置 API Key")
                 val isCharSess = isCharacterSession(sessionId)
                 val firstUserForTitle = currentHistory.firstOrNull { it.role == "user" } ?: currentQuestion
                 val questionForTitle = ChatTitleGenerator.questionSummary(firstUserForTitle)
                 val provisionalTitle = ChatTitleGenerator.provisionalTitle(questionForTitle, fallback = "新对话")
-                val requestAiTitle = wantsTitle && settings.effectiveAutoGenerateTitle && !isCharSess
+                val requestAiTitle = wantsTitle && !quota.backup && settings.effectiveAutoGenerateTitle && !isCharSess
                 var parallelTitleLaunched = false
-                if (requestAiTitle && !settings.isUsingDeepSeekAccount && questionForTitle.isNotBlank()) {
+                if (requestAiTitle && !quota.hasNext && !settings.isUsingDeepSeekAccount && questionForTitle.isNotBlank()) {
                     parallelTitleLaunched = true
                     scheduleParallelTitleGeneration(
                         sessionId = sessionId,
@@ -1952,7 +1967,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 }
                 // Character chats are eligible automatically. Sending excerpts off-channel still requires consent.
                 val curSession = loadedSessionById(sessionId)
-                val autoCompactActive = MemoryAccess.allowsSummary(settings) &&
+                val autoCompactActive = !quota.backup && MemoryAccess.allowsSummary(settings) &&
                     (isCharSess || settings.autoCompactEnabled && curSession?.autoCompact == true)
                 if (prefixReply == null && curSession != null && autoCompactActive) {
                     val stats = withContext(Dispatchers.IO) {
@@ -1982,26 +1997,39 @@ class ChatViewModel @JvmOverloads internal constructor(
                         }
                     }
                 }
-                if (activeStreamGeneration.get() != generation) return@launch
+                if (activeStreamGeneration.get() != generation) return
 
-                // 2. Pure-local 0ms historical detail recall over active compactions
+                // Resolve only this turn's visible branch. Never store a synthetic replay in the session.
                 val latestSession = loadedSessionById(sessionId)
-                if (prefixReply == null && latestSession != null && !latestSession.compactions.isNullOrEmpty()) {
-                    val recalled = ContextCompaction.recallRelevantHistory(
-                        query = currentQuestion.content,
-                        visibleMessages = currentHistory,
-                        compactions = latestSession.compactions,
-                    )
-                    if (recalled != null) {
-                        draft = draft.copy(
-                            recalledMemory = RecalledMemory(
-                                roundNumbers = recalled.roundNumbers,
-                                spanTitles = recalled.spanTitles,
-                                blockText = recalled.blockText,
-                            )
-                        )
-                        commitLiveReply(sessionId, draft, title = null)
-                    }
+                val characterId = _creationStudioState.value.bindingsBySessionId[sessionId]
+                    ?.takeIf { it.mode == SessionRoleMode.CHARACTER_CHAT }?.characterId
+                val remembered = withContext(Dispatchers.IO) {
+                    pictureMemory.images.lookup(sessionId, currentHistory, latestSession?.compactions,
+                        currentQuestion, settings, characterId, continuing = prefixReply != null,
+                        // A backup must not import a different account's shared library into this turn.
+                        includeShared = !quota.backup)
+                }
+                if (activeStreamGeneration.get() != generation) return
+                val imagePlan = pictureMemory.prepareShared(remembered.plan, settings, temporaryImages)
+                if (activeStreamGeneration.get() != generation) return
+                val recalled = remembered.text
+                if (prefixReply == null && (recalled != null || remembered.rounds.isNotEmpty())) {
+                    draft = draft.copy(recalledMemory = RecalledMemory(
+                        roundNumbers = (recalled?.roundNumbers.orEmpty() + remembered.rounds).distinct().sorted(),
+                        spanTitles = recalled?.spanTitles.orEmpty(),
+                        blockText = recalled?.blockText,
+                    ))
+                    commitLiveReply(sessionId, draft, title = null)
+                }
+                val english = settings.locale == AppLocale.EN_US
+                when (remembered.notice) {
+                    ImageNotice.AMBIGUOUS -> showToast(if (english) "Several pictures match. Specify the name or turn."
+                        else "找到了多张相似图片，请指定图片名称或轮次")
+                    ImageNotice.MISSING -> showToast(if (english) "The original image is unavailable. Please attach it again."
+                        else "找到了历史记录，但缺少原图，请重新发送")
+                    ImageNotice.SHARED -> showToast(if (english) "Using an image you shared from another chat"
+                        else "已引用你在其他对话共享的图片")
+                    null -> Unit
                 }
 
                 // 3. Ensure any pending/cross-scope file uploads for current provider scope (1:1 iOS prepareFilesForRequest)
@@ -2010,13 +2038,9 @@ class ChatViewModel @JvmOverloads internal constructor(
                 val secret = settings.effectiveSecret
                 val useAccount = settings.isUsingDeepSeekAccount
                 val model = settings.effectiveModel(settings.thinkingEnabled)
-                val billingSource = ReplyBilling.resolveBillingSource(settings)
-                if (draft.model == null || draft.billingSource == null) {
-                    draft = draft.copy(
-                        model = draft.model ?: model,
-                        billingSource = draft.billingSource ?: billingSource,
-                    )
-                }
+                val attemptDraft = ReplyBilling.forAttempt(draft, settings, continuing = prefixReply != null)
+                // A rejected continuation has no new usage and keeps the original reply's estimate.
+                if (prefixReply == null) draft = attemptDraft
                 val currentScope = AiStreamClient.providerScope(protocol, baseUrl, secret, useAccount)
                 if (protocol != ApiProtocol.GEMINI) {
                     try {
@@ -2027,13 +2051,16 @@ class ChatViewModel @JvmOverloads internal constructor(
                             question = currentQuestion,
                             settings = settings,
                             currentScope = currentScope,
+                            hasBackup = quota.hasNext,
                             generation = generation,
+                            imagePlan = imagePlan,
                         )
-                        if (activeStreamGeneration.get() != generation) return@launch
+                        if (activeStreamGeneration.get() != generation) return
                         currentHistory = refreshedPair.first
                         currentQuestion = refreshedPair.second
                     } catch (authOrQuotaEx: AiStreamException) {
-                        if (activeStreamGeneration.get() != generation) return@launch
+                        if (quota.canAdvance(authOrQuotaEx)) throw authOrQuotaEx
+                        if (activeStreamGeneration.get() != generation) return
                         recoverRejectedDraft()
                         logStore.record(AppLogLevel.ERROR, "attachment.prepare", ClientDiagnostics.failure(authOrQuotaEx))
                         _liveReply.value = null
@@ -2042,7 +2069,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                             draft.copy(status = ReplyStatus.ERROR, errorMessage = authOrQuotaEx.message ?: "附件上传失败"),
                             title = null,
                         )
-                        return@launch
+                        return
                     }
                 }
 
@@ -2064,7 +2091,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 if (roleBinding != null) {
                     val boundGroup = studioSnap.groupById(roleBinding.groupId)
                     val groupLore = if (boundGroup != null) studioSnap.worldbookByGroupId[boundGroup.id].orEmpty() else emptyList()
-                    val recentTailText = currentHistory.takeLast(4).joinToString("\n") { it.fullTextContent.ifBlank { it.content } }
+                    val recentTailText = currentHistory.takeLast(RETRIEVAL_CONTEXT_MESSAGES).joinToString("\n") { it.fullTextContent.ifBlank { it.content } }
                     when (roleBinding.mode) {
                         SessionRoleMode.CHARACTER_CHAT -> {
                             val charCard = studioSnap.characterById(roleBinding.characterId)
@@ -2109,10 +2136,12 @@ class ChatViewModel @JvmOverloads internal constructor(
                                 }
                                 if (prefixReply == null && cast.isNotEmpty()) {
                                     executeCreationDirectorTurn(
+                                        quota = quota,
                                         generation = generation,
                                         sessionId = sessionId,
                                         assistantId = assistantId,
                                         initialDraft = draft,
+                                        imagePlan = imagePlan,
                                         currentHistory = currentHistory,
                                         currentQuestion = currentQuestion,
                                         latestReminder = latestReminder,
@@ -2123,7 +2152,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                                         groupLore = groupLore,
                                         recoverDraft = ::recoverRejectedDraft,
                                     )
-                                    return@launch
+                                    return
                                 } else {
                                     val retrieval = withContext(Dispatchers.IO) {
                                         knowledgeDb.retrieveKnowledge(
@@ -2166,7 +2195,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 } else qWithRecallBase
 
                 val requestSession = loadedSessionById(sessionId)
-                val reply = LiveReply(localDraft, requestSession, prefixReply?.usage)
+                val reply = LiveReply(attemptDraft, requestSession, prefixReply?.usage)
                 val params = StreamChatParams(
                     protocol = protocol,
                     baseUrl = baseUrl,
@@ -2176,6 +2205,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                     systemPrompt = roleSystemPromptOverride ?: settings.systemPrompt,
                     history = currentHistory,
                     compactions = requestSession?.compactions,
+                    imageMemory = imagePlan,
                     question = qWithRecall,
                     prefixReply = prefixReply,
                     thinkingEnabled = settings.thinkingEnabled,
@@ -2187,7 +2217,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 )
                 val transport = turnTransport(params, generation, sessionId, settings)
                 val streamCommitSeq = persistence.currentCommitSeq(sessionId)
-                if (activeStreamGeneration.get() != generation) return@launch
+                if (activeStreamGeneration.get() != generation) return
                 activeStreamBaseSeq = streamCommitSeq
                 try {
                     val requestFiles = withContext(streamWorkDispatcher) {
@@ -2205,17 +2235,20 @@ class ChatViewModel @JvmOverloads internal constructor(
                             },
                         )
                         try {
-                            delivery.collect { accept -> transport.collect(params, accept) }
+                            quota.firstStream(transport) {
+                                delivery.collect { accept -> transport.collect(params, accept) }
+                            }
                         } finally {
-                            localDraft = reply.snapshot()
+                            if (reply.received || prefixReply == null) localDraft = reply.snapshot()
                         }
                     }
 
-                    if (activeStreamGeneration.get() != generation) return@launch
+                    if (activeStreamGeneration.get() != generation) return
                     val finalTitle = reply.title ?: if (wantsTitle) provisionalTitle else null
                     draft = reply.complete(localDraft, continuing = prefixReply != null)
                     _liveReply.value = null
-                    if (!commitLiveReply(sessionId, draft, title = finalTitle)) return@launch
+                    if (!commitLiveReply(sessionId, draft, title = finalTitle)) return
+                    if (!quota.backup && submittedDraft != null) pictureMemory.afterReply(sessionId, currentQuestion, draft)
                     if (requestAiTitle && !parallelTitleLaunched && reply.title.isNullOrBlank() &&
                         draft.stopReason != "refusal" && questionForTitle.isNotBlank()
                     ) {
@@ -2227,10 +2260,10 @@ class ChatViewModel @JvmOverloads internal constructor(
                         )
                     }
                     recordContext(requestSession, statsFor1M.estimatedProjectedTokens,
-                        draft.usage, requestFiles, protocol, "reply")
+                        draft.usage, requestFiles, protocol, "reply", imagePlan)
 
                     // Silent background memory settlement for character conversations (every ~5 rounds)
-                    if (isCharacterSession(sessionId)) {
+                    if (!quota.backup && isCharacterSession(sessionId)) {
                         maybeAutoExtractCharacterMemories(sessionId, force = false, settings = settings)
                     }
 
@@ -2244,18 +2277,19 @@ class ChatViewModel @JvmOverloads internal constructor(
                     }
                     // Post-reply balance refresh (2.5s and 12s)
                     viewModelScope.launch {
-                        delay(2500)
+                        delay(POST_REPLY_BALANCE_DELAY_MS)
                         refreshBalance(force = true)
-                        delay(9500)
+                        delay(BALANCE_FOLLOW_UP_DELAY_MS)
                         refreshBalance(force = true)
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: AiStreamException) {
+                    if (quota.canAdvance(e)) throw e
                     if (!reply.received && DraftRecovery.shouldRestore(e.kind, transport.lastAttachments)) {
                         recoverRejectedDraft()
                     }
-                    if (activeStreamGeneration.get() != generation) return@launch
+                    if (activeStreamGeneration.get() != generation) return
                     logStore.record(AppLogLevel.ERROR, "chatStore.stream", ClientDiagnostics.failure(e))
                     _liveReply.value = null
                     val errDraft = localDraft.copy(
@@ -2264,7 +2298,8 @@ class ChatViewModel @JvmOverloads internal constructor(
                     )
                     commitLiveReply(sessionId, errDraft, title = null)
                 } catch (e: Exception) {
-                    if (activeStreamGeneration.get() != generation) return@launch
+                    if (quota.canAdvance(e)) throw e
+                    if (activeStreamGeneration.get() != generation) return
                     logStore.record(AppLogLevel.ERROR, "chatStore.stream", ClientDiagnostics.failure(e))
                     _liveReply.value = null
                     val errDraft = localDraft.copy(
@@ -2276,6 +2311,22 @@ class ChatViewModel @JvmOverloads internal constructor(
                         ),
                     )
                     commitLiveReply(sessionId, errDraft, title = null)
+                }
+            }
+
+            try {
+                request.bind(protectBackup = true)
+                withChatQuotas(request.settings, ::showToast) { quota ->
+                    request.bind()
+                    val selected = CharacterTurnPolicy.settings(quota.settings, isCharacterSession(sessionId))
+                    val settings = managedAccess.chatSettings(selected, request.rank)
+                    request.bind()
+                    val temporaryImages = mutableSetOf<String>()
+                    try {
+                        sendAttempt(quota, settings, temporaryImages)
+                    } finally {
+                        if (temporaryImages.isNotEmpty()) pictureMemory.release(temporaryImages, settings)
+                    }
                 }
             } catch (_: CancellationException) {
                 // Account revocation also cancels this job. Settle the same draft as a user stop.
@@ -2292,6 +2343,8 @@ class ChatViewModel @JvmOverloads internal constructor(
                             status = ReplyStatus.ERROR,
                             errorMessage = if (e is CastTurnException) {
                                 if (_uiState.value.settings.locale == AppLocale.EN_US) e.reason.en else e.reason.zh
+                            } else if (e is AiStreamException && e.message != null) {
+                                e.message
                             } else AiStreamClient.friendlyNetworkErrorMessage(
                                 e, _uiState.value.settings.locale, partial.fullTextContent.isNotBlank(),
                             ),
@@ -2320,7 +2373,9 @@ class ChatViewModel @JvmOverloads internal constructor(
         question: ChatMessage,
         settings: AppSettings,
         currentScope: String,
+        hasBackup: Boolean,
         generation: Long,
+        imagePlan: ImageMemoryPlan?,
     ): Pair<List<ChatMessage>, ChatMessage> {
         val isOpenAIRelay = !settings.isUsingDeepSeekAccount && settings.effectiveProtocol == ApiProtocol.OPENAI
         if (isOpenAIRelay && aiClient.openAIFileStyleFor(settings.effectiveBaseUrl) == OpenAIFileStyle.UNSUPPORTED) {
@@ -2330,20 +2385,22 @@ class ChatViewModel @JvmOverloads internal constructor(
         // Inspect uncompacted active context turns + carried rule attachments in compacted spans + current question
         val activeFileGroups = ArrayList<List<FileAttachment>>()
         val projected = withContext(Dispatchers.IO) {
-            ContextCompaction.projectContextItems(
+            val base = ContextCompaction.projectContextItems(
                 history,
                 compactions,
                 readRuleText = { file -> attachmentStore.readTextForCompaction(file, 16_000) },
             ) { file ->
                 attachmentStore.localFile(file)?.length()
             }
+            imagePlan?.project(base,history,question.files) ?: base
         }
         for (item in projected) {
             when (item) {
                 is ProjectedContextItem.Compaction -> if (item.carriedFiles.isNotEmpty()) {
                     activeFileGroups.add(item.carriedFiles)
                 }
-                is ProjectedContextItem.Round -> if (item.round.question.files.isNotEmpty()) {
+                is ProjectedContextItem.Round -> if (item.round.question.files.isNotEmpty() &&
+                    imagePlan?.hits?.none { it.external && it.id == item.round.question.id } != false) {
                     activeFileGroups.add(item.round.question.files)
                 }
             }
@@ -2393,6 +2450,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                     aiClient.cacheOpenAIFileStyle(settings.effectiveBaseUrl, OpenAIFileStyle.UNSUPPORTED)
                     return history to question
                 }
+                if (hasBackup && isQuotaUnavailable(e)) throw e
                 logStore.record(AppLogLevel.WARN, "attachment.scopeUpload", ClientDiagnostics.failure(e))
             } catch (e: CancellationException) {
                 throw e
@@ -2426,8 +2484,10 @@ class ChatViewModel @JvmOverloads internal constructor(
                                             )
                                     ) {
                                         aiClient.cacheOpenAIFileStyle(settings.effectiveBaseUrl, OpenAIFileStyle.UNSUPPORTED)
-                                        abortUnsupported.set(true)
-                                    } else {
+                                    abortUnsupported.set(true)
+                                } else if (hasBackup && isQuotaUnavailable(e)) {
+                                    fatalAuthErr.compareAndSet(null, e)
+                                } else {
                                         logStore.record(AppLogLevel.WARN, "attachment.scopeUpload", ClientDiagnostics.failure(e))
                                     }
                                 } catch (e: CancellationException) {
@@ -2481,6 +2541,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             }
         },
         onOmittedImage = ::recordOmittedHistoryImage,
+        stream = { aiClient.streamChat(it, null, markUnsent = settings.autoUseOtherQuotas) },
     )
 
     private fun rememberLongContext(sessionId: String, settings: AppSettings) {
@@ -2545,13 +2606,22 @@ class ChatViewModel @JvmOverloads internal constructor(
 
     private fun recordContext(
         session: ChatSession?, estimate: Int, usage: MessageTokenUsage?, wire: RequestAttachments?,
-        protocol: ApiProtocol, stage: String,
+        protocol: ApiProtocol, stage: String, imagePlan: ImageMemoryPlan?,
     ) {
         if (wire == null) return
+        val requested = imagePlan?.hits.orEmpty()
+        val omittedRecall = requested.isNotEmpty() && wire.includedHistory().let { sent ->
+            requested.any { hit -> sent.none { !it.carried && it.ownerId == hit.id && it.fileId == hit.file.id } }
+        }
+        if (omittedRecall && _uiState.value.activeSessionId == session?.id && stage != "synthesis") {
+            showToast(if (_uiState.value.settings.locale == AppLocale.EN_US)
+                "A matching photo could not be included. Attach it again to check details."
+                else "找到了相关图片，但这次未能全部带入。核对细节时请重新附图。")
+        }
         val description = contextDiagnostics.describe(session, estimate, usage, wire, protocol, stage) ?: return
         val missing = wire.omittedHistoryCount
         logStore.record(if (missing > 0) AppLogLevel.WARN else AppLogLevel.INFO, "request.context", description)
-        if (missing > 0 && _uiState.value.activeSessionId == session?.id && stage != "synthesis") {
+        if (!omittedRecall && missing > 0 && _uiState.value.activeSessionId == session?.id && stage != "synthesis") {
             showToast(if (_uiState.value.settings.locale == AppLocale.EN_US)
                 "$missing historical attachments were omitted from this request"
                 else "本次请求有 $missing 个历史附件未能带入")
@@ -2862,8 +2932,15 @@ class ChatViewModel @JvmOverloads internal constructor(
         }
         if (enabled) summaryGate.forget(sessionId)
         commitSessionUpdate(session.copy(autoCompact = enabled))
-        val locale = _uiState.value.settings.locale
-        showToast(L10n.t(if (enabled) "contextStatusAutoCompactOnToast" else "contextStatusAutoCompactOffToast", locale))
+        val settings = _uiState.value.settings
+        val locale = settings.locale
+        val message = when {
+            !enabled -> L10n.t("contextStatusAutoCompactOffToast", locale)
+            MemoryAccess.allowsSummary(settings) -> L10n.t("contextStatusAutoCompactOnToast", locale)
+            locale == AppLocale.EN_US -> "Saved. Allow RankAI summaries in Settings to start."
+            else -> "已保存，授权 RankAI 后自动整理才会生效"
+        }
+        showToast(message)
     }
 
     /** 切换全局普通会话自动压缩总开关（不影响固定开启压缩的角色单聊会话）。 */
@@ -2945,12 +3022,6 @@ class ChatViewModel @JvmOverloads internal constructor(
                 mediaCleanup.resume()
             }
         }
-    }
-
-    /** 生成当前会话的跨窗口记忆接力提示词文本（Handoff Prompt，调用方在 IO 线程或挂起入口使用以避免阻塞主线程）。 */
-    fun buildHandoffText(sessionId: String): String? {
-        val session = loadedSessionById(sessionId) ?: return null
-        return buildHandoffTextFromSnapshot(session.title, session.visibleMessages(), session.compactions)
     }
 
     private fun buildHandoffTextFromSnapshot(
@@ -3045,7 +3116,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         searchRefreshJob?.cancel()
         val current = searchJob
         searchRefreshJob = viewModelScope.launch {
-            delay(120)
+            delay(SEARCH_DEBOUNCE_MS)
             current?.join()
             if (!deletingHistory && _drawerState.value.searchQuery == query) {
                 runHistorySearch(query, refresh = true)
@@ -3088,7 +3159,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val signal = CancellationSignal()
         activeSearchSignal = signal
         searchJob = viewModelScope.launch {
-            if (!refresh) delay(120)
+            if (!refresh) delay(SEARCH_DEBOUNCE_MS)
             val results = try {
                 withContext(searchQueryDispatcher) {
                     fun linked(matches: HistoryMatches): HistoryMatches {
@@ -3152,7 +3223,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 if (afterImport) searchIndex.fenceImportWriters()
                 // Invalidating an import also invalidates previously scheduled writers.
                 val generation = searchIndex.writeGeneration
-                delay(600L)
+                delay(SEARCH_BACKFILL_DELAY_MS)
                 val covered = searchIndex.covers(db.searchJournal.identity)
                 if (!covered) checkCatalogIntegrity(generation)
                 storage.indexer.backfill(
@@ -3169,7 +3240,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 // Count mismatches are fixed by prepareCatalog. Defer the more expensive
                 // equal-count audit until after a user's first search and page navigation.
                 if (covered) {
-                    delay(30_000)
+                    delay(DEFERRED_CATALOG_AUDIT_DELAY_MS)
                     while (_drawerState.value.isSearching || _uiState.value.isGenerating) delay(1_000)
                     checkCatalogIntegrity(generation)
                 }
@@ -4015,10 +4086,12 @@ class ChatViewModel @JvmOverloads internal constructor(
     /**
      * 将选定（或全量）历史对话流式写出为 UTF-8 Markdown 文档（`.md`），供系统分享或保存到本机。
      * 与 ZIP 导出共享相同的 `catalogChange` 一致性守卫及原子临时文件替换机制。
+     * 深度思考 / 消息时间两个输出选项在调用时从当前设置快照读取，仅作用于 `.md`。
      */
     suspend fun exportSessionsToTempMarkdown(
         sessionIds: Set<String>? = null,
     ): Pair<String, File> = withContext(Dispatchers.IO) {
+        val markdownOptions = MarkdownExportOptions.fromSettings(_uiState.value.settings)
         val exportContext = kotlin.coroutines.coroutineContext
         val revision = persistence.runSerializedRead {
             check(!persistence.hasPendingOrFailedWrites()) { "仍有未保存的对话，请先完成保存再导出" }
@@ -4046,23 +4119,30 @@ class ChatViewModel @JvmOverloads internal constructor(
             val source = db.exportSessions(targets, persistence::peekLatestSession).onEachIndexed { index, _ ->
                 if (index % 128 == 0) checkSource()
             }
-            exportedCount = DeepSeekArchiveCodec.writeSessionsToMarkdown(fos, source.asIterable())
+            exportedCount = DeepSeekArchiveCodec.writeSessionsToMarkdown(fos, source.asIterable(), markdownOptions)
             checkSource()
         }
         check(exportedCount > 0) { "暂无可导出的对话正文内容" }
         fileName to outFile
     }
 
-    /** 将当前会话中用户勾选的若干对话轮次导出为临时 Markdown 文档或单会话 ZIP 归档。 */
+    /**
+     * 将当前会话中用户勾选的若干对话轮次导出为临时 Markdown 文档或单会话 ZIP 归档。
+     * Markdown 路径按当前设置中的深度思考 / 消息时间选项渲染；ZIP 路径不受这些选项影响。
+     */
     suspend fun exportSelectedRoundsToTempFile(
         session: ChatSession,
         rounds: List<ContextRound>,
         asMarkdown: Boolean,
     ): Pair<String, File> = withContext(Dispatchers.IO) {
         val dir = File(appContext.cacheDir, "exports").apply { mkdirs() }
-        val safeTitle = session.title.replace(Regex("""[\\/:*?"<>|\r\n\t]"""), "_").take(24).ifEmpty { "chat" }
+        val safeTitle = session.title.replace(UNSAFE_ROUND_TITLE, "_").take(ROUND_TITLE_MAX_CHARS).ifEmpty { "chat" }
         return@withContext if (asMarkdown) {
-            val md = DeepSeekArchiveCodec.exportSelectedRoundsToMarkdown(session.title, rounds)
+            val md = DeepSeekArchiveCodec.exportSelectedRoundsToMarkdown(
+                session.title,
+                rounds,
+                MarkdownExportOptions.fromSettings(_uiState.value.settings),
+            )
             val name = "nuwa-$safeTitle.md"
             val f = File(dir, name)
             writeFileAtomically(f) { fos -> fos.write(md.toByteArray(Charsets.UTF_8)) }
@@ -4078,6 +4158,16 @@ class ChatViewModel @JvmOverloads internal constructor(
                 )
             }
             name to f
+        }
+    }
+
+    /** 一次性写入整份 [MarkdownExportOptions]（两个开关字段同一事务持久化），供导出面板的选项卡片回调使用；仅影响后续 `.md` 导出。 */
+    fun updateMarkdownExportOptions(options: MarkdownExportOptions) {
+        updateSettings {
+            it.copy(
+                markdownExportIncludeThinking = options.includeThinking,
+                markdownExportIncludeTimestamps = options.includeTimestamps,
+            )
         }
     }
 
@@ -4221,21 +4311,22 @@ class ChatViewModel @JvmOverloads internal constructor(
     }
 
     /** 完成 DeepSeek 开放平台 Web 登录并激活对应认证模式与余额同步。 */
-    fun completeDeepSeekPlatformLogin(token: String, label: String): Boolean {
+    fun completeDeepSeekPlatformLogin(token: String, label: String, email: String): Boolean {
         val wasConfigured = _uiState.value.settings.hasActiveCredential
         val saved = accounts.update(setOf(AuthMode.DEEPSEEK_ACCOUNT)) {
             it.copy(
                 authMode = AuthMode.DEEPSEEK_ACCOUNT,
                 dshToken = token,
                 cachedBalance = null,
-                dshAccountLabel = label.ifBlank { "DeepSeek API 账号" },
+                dshAccountLabel = label.ifBlank { "DeepSeek 账号" },
+                dshAccountEmail = email.trim(),
             )
         }
         if (!saved) return false
         _uiState.update {
             it.copy(showMigrationPrompt = !wasConfigured && !it.settings.migrationPromptHandled && it.sessionCount == 0)
         }
-        showToast("已登录 DeepSeek API 账号")
+        showToast(if (_uiState.value.settings.locale == AppLocale.EN_US) "Signed in to DeepSeek" else "已登录 DeepSeek 账号")
         viewModelScope.launch { refreshBalance(force = true) }
         return true
     }
@@ -4245,7 +4336,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val oldToken = _uiState.value.settings.dshToken
         val saved = accounts.signOutDeepSeek()
         if (!saved) return
-        showToast("已退出 DeepSeek API 账号")
+        showToast(if (_uiState.value.settings.locale == AppLocale.EN_US) "Signed out of DeepSeek" else "已退出 DeepSeek 账号")
         viewModelScope.launch { accountService.logoutDeepSeekPlatform(oldToken) }
     }
 
@@ -4273,9 +4364,15 @@ class ChatViewModel @JvmOverloads internal constructor(
         refreshBalance(force = true)
     }
 
-    /** 切换当前生效的认证渠道模式并触发强制余额刷新。 */
+    /** 仅在用户主动开启时允许按固定顺序使用其他聊天渠道。 */
+    fun setAutoUseOtherQuotas(enabled: Boolean) {
+        if (_uiState.value.settings.autoUseOtherQuotas == enabled) return
+        if (accounts.update { it.copy(autoUseOtherQuotas = enabled) }) refreshBalance(force = true)
+    }
+
+    /** 手动指定渠道时同步关闭自动切换。 */
     fun switchAuthMode(mode: AuthMode) {
-        if (!accounts.update { it.copy(authMode = mode, cachedBalance = null) }) return
+        if (!accounts.update { it.copy(authMode = mode, autoUseOtherQuotas = false, cachedBalance = null) }) return
         viewModelScope.launch { refreshBalance(force = true) }
     }
 
@@ -4287,9 +4384,11 @@ class ChatViewModel @JvmOverloads internal constructor(
         val saved = accounts.update(AuthMode.entries.toSet()) {
             it.copy(
                 authMode = AuthMode.API_KEY,
+                autoUseOtherQuotas = false,
                 apiKey = "",
                 dshToken = "",
                 dshAccountLabel = "",
+                dshAccountEmail = "",
                 rcAccessToken = "",
                 rcRefreshToken = "",
                 rcAccessExpiresAtSec = 0L,
@@ -4347,7 +4446,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                     val dismissed = prefs.getDismissedUpdateVersion()
                     val snoozed = silent && dismissed != null &&
                         dismissed.first == info.latestVersion &&
-                        System.currentTimeMillis() - dismissed.second < 6 * 3600_000L
+                        System.currentTimeMillis() - dismissed.second < UPDATE_SNOOZE_MS
                     if (!snoozed) {
                         _uiState.update { it.copy(pendingUpdate = info) }
                     }
@@ -4394,37 +4493,34 @@ class ChatViewModel @JvmOverloads internal constructor(
 
     // MARK: - Settings Updates & Helpers
 
-    private var uiStyleSwitchJob: Job? = null
-
-    /**
-     * 平滑切换最新版原生 UI 与经典旧版（v0.1）UI 风格：
-     * 先挂起过渡遮罩并让菜单退场，在后台线程预热目标风格的 Markdown AST 与经典图标缓存后再提交设置变更，消除切屏灰闪。
-     */
+    /** Request one activity restart only after the chosen style is safely on disk. */
     fun switchUiStyle(target: UiStyle) {
         val current = _uiState.value
-        if (current.settings.uiStyle == target && current.switchingUiStyleTarget == null) return
-        if (current.switchingUiStyleTarget == target) return
-        uiStyleSwitchJob?.cancel()
-        uiStyleSwitchJob = viewModelScope.launch {
-            _uiState.update { it.copy(switchingUiStyleTarget = target) }
-            // Yield briefly so the opaque HUD card finishes fading in and the dropdown finishes exiting.
-            delay(90L)
-            val timelineSnap = _uiState.value.activeTimeline
-            withContext(Dispatchers.Default) {
-                timelineProjection.prepareStyle(target, timelineSnap)
+        if (current.savingUiStyle || current.pendingUiStyle != null || target == current.settings.uiStyle) return
+        _uiState.update { it.copy(savingUiStyle = true) }
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) { prefs.saveUiStyleForRestart(target) }
+            _uiState.update {
+                it.copy(savingUiStyle = false, pendingUiStyle = if (saved) target else null)
             }
-            updateSettings { it.copy(uiStyle = target) }
-            // Keep overlay up briefly while the cached tree settles so there is never an abrupt gray flash.
-            delay(160L)
-            _uiState.update { it.copy(switchingUiStyleTarget = null) }
-            val locale = _uiState.value.settings.locale
-            val toastText = if (locale == AppLocale.EN_US) {
-                if (target == UiStyle.CLASSIC) "Switched to Classic (v0.1)" else "Switched to Latest"
-            } else {
-                if (target == UiStyle.CLASSIC) "已切换至经典旧版 (v0.1)" else "已切换至最新版"
+            if (!saved) {
+                showToast(
+                    if (_uiState.value.settings.locale == AppLocale.EN_US) "Couldn’t save the interface style. Please try again."
+                    else "界面风格保存失败，请重试"
+                )
             }
-            showToast(toastText)
         }
+    }
+
+    /** Consume the saved choice before the recreated activity renders its first frame. */
+    internal fun applyUiStyleOnRestart() {
+        val target = prefs.activatePendingUiStyle() ?: run {
+            _uiState.update { it.copy(pendingUiStyle = null) }
+            return
+        }
+        _uiState.update { it.copy(settings = it.settings.copy(uiStyle = target), pendingUiStyle = null) }
+        val timeline = _uiState.value.activeTimeline
+        viewModelScope.launch(Dispatchers.Default) { timelineProjection.prepareStyle(target, timeline) }
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
@@ -4449,6 +4545,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             AuthMode.DEEPSEEK_ACCOUNT in clear && saved.dshToken.isBlank()
         ) DeepSeekWebSession.signedOut()
         _uiState.update { it.copy(settings = saved) }
+        if (routeChanged) pictureMemory.changedSettings(prev,saved)
         if (routeChanged || summaryChanged || extractionChanged) viewModelScope.launch {
             memoryApproval.reset()
             if (routeChanged) {
@@ -4497,7 +4594,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val tick = System.currentTimeMillis()
         _toastState.value = ToastState(message, tick)
         toastJob = viewModelScope.launch {
-            delay(2400)
+            delay(TOAST_DURATION_MS)
             _toastState.update { if (it?.tick == tick) null else it }
         }
     }
@@ -4713,7 +4810,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 val lore = snap.worldbookByGroupId[groupId].orEmpty()
                 val json = StudioPackageCodec.exportProjectPackageJson(group, chars, lore)
                 val exportDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
-                val safeName = group.name.replace(Regex("""[\\/:*?"<>|\s]+"""), "_").take(36).ifEmpty { "nuwa_project" }
+                val safeName = group.name.replace(UNSAFE_PROJECT_NAME, "_").take(PROJECT_NAME_MAX_CHARS).ifEmpty { "nuwa_project" }
                 val outFile = File(exportDir, "${safeName}.nuwa.json")
                 writeFileAtomically(outFile) { fos -> fos.write(json.toByteArray(Charsets.UTF_8)) }
                 outFile
@@ -4813,13 +4910,13 @@ class ChatViewModel @JvmOverloads internal constructor(
         val msgs = GeneratedTurnGuard.dialogue(source.visibleMessages())
         val prevCount = lastAutoExtractMsgCount[sessionId] ?: 0
         val shouldRun = if (force) {
-            msgs.size >= 4 && msgs.size > prevCount
+            msgs.size >= FORCED_EXTRACTION_MIN_MESSAGES && msgs.size > prevCount
         } else {
-            msgs.size >= 8 && (msgs.size - prevCount) >= 10
+            msgs.size >= AUTO_EXTRACTION_MIN_MESSAGES && (msgs.size - prevCount) >= AUTO_EXTRACTION_NEW_MESSAGES
         }
         if (!shouldRun || autoExtractionJobs[sessionId]?.isActive == true) return
 
-        val transcript = msgs.takeLast(14).joinToString("\n\n") { m ->
+        val transcript = msgs.takeLast(AUTO_EXTRACTION_CONTEXT_MESSAGES).joinToString("\n\n") { m ->
             val speaker = if (m.role == "user") "【用户】" else "【${card.name}】"
             "$speaker\n${m.fullTextContent.trim()}"
         }
@@ -4840,7 +4937,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 }
                 val current = loadedSessionById(sessionId)?.visibleMessages()?.associateBy { it.id } ?: return@launch
                 if (epoch != historyEpoch || _creationStudioState.value.bindingsBySessionId[sessionId]?.characterId != charId ||
-                    !msgs.takeLast(14).all { old ->
+                    !msgs.takeLast(AUTO_EXTRACTION_CONTEXT_MESSAGES).all { old ->
                         val candidate = current[old.id]
                         candidate?.status == ReplyStatus.DONE && candidate.fullTextContent == old.fullTextContent
                     }) return@launch
@@ -5167,7 +5264,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                     showToast("当前对话暂无可提炼的互动内容")
                     return
                 }
-                sourceDialogue.takeLast(16).joinToString("\n\n") { m ->
+                sourceDialogue.takeLast(MANUAL_EXTRACTION_CONTEXT_MESSAGES).joinToString("\n\n") { m ->
                     val speaker = if (m.role == "user") "【用户/对手戏】" else "【回复/剧情】"
                     "$speaker\n${m.fullTextContent.ifBlank { m.content }.trim()}"
                 }
@@ -5200,7 +5297,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 if (extracted.isNotEmpty()) {
                     if (source === ManualExtractionSource.CharacterChat && activeSession != null) {
                         val stillCurrent = GeneratedTurnGuard.dialogue(loadedSessionById(activeSession.id)?.visibleMessages().orEmpty())
-                            .takeLast(16) == sourceDialogue.takeLast(16)
+                            .takeLast(MANUAL_EXTRACTION_CONTEXT_MESSAGES) == sourceDialogue.takeLast(MANUAL_EXTRACTION_CONTEXT_MESSAGES)
                         check(stillCurrent) { "会话内容已变化，请重新提炼" }
                     }
                     val chars = writeStudio {
@@ -5450,10 +5547,12 @@ class ChatViewModel @JvmOverloads internal constructor(
      * 3. 叙事合成阶段（Pass 2）：若发生了子角色调用，将演员原声反馈汇总交由合成模型输出最终剧情正文。
      */
     private suspend fun executeCreationDirectorTurn(
+        quota: ChatQuotaAttempt,
         generation: Long,
         sessionId: String,
         assistantId: String,
         initialDraft: ChatMessage,
+        imagePlan: ImageMemoryPlan?,
         currentHistory: List<ChatMessage>,
         currentQuestion: ChatMessage,
         latestReminder: String?,
@@ -5470,7 +5569,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val useAccount = settings.isUsingDeepSeekAccount
         val model = settings.effectiveModel(settings.thinkingEnabled)
 
-        val recentTailText = currentHistory.takeLast(4).joinToString("\n") { it.fullTextContent.ifBlank { it.content } }
+        val recentTailText = currentHistory.takeLast(RETRIEVAL_CONTEXT_MESSAGES).joinToString("\n") { it.fullTextContent.ifBlank { it.content } }
         val directorRetrieval = withContext(Dispatchers.IO) {
             knowledgeDb.retrieveKnowledge(
                 queryText = currentQuestion.content,
@@ -5503,7 +5602,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val route = contextRoute(sessionId, currentHistory, qPass1, settings.searchEnabled)
         val statsDirector1M = route.stats
         val reply = DirectorReply(initialDraft, refreshedFor1M)
-        val requestAiTitle = wantsTitle && settings.effectiveAutoGenerateTitle
+        val requestAiTitle = wantsTitle && !quota.backup && settings.effectiveAutoGenerateTitle
         val pass1Params = StreamChatParams(
             protocol = protocol,
             baseUrl = baseUrl,
@@ -5513,6 +5612,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             systemPrompt = directorSysPrompt,
             history = currentHistory,
             compactions = refreshedFor1M?.compactions,
+            imageMemory = imagePlan,
             question = qPass1,
             prefixReply = null,
             thinkingEnabled = settings.thinkingEnabled,
@@ -5537,16 +5637,14 @@ class ChatViewModel @JvmOverloads internal constructor(
                     checkTurn()
                     reply.accept(event)
                     val now = System.nanoTime() / 1_000_000L
-                    if (now - lastPublishMs >= 32L) {
+                    if (now - lastPublishMs >= DIRECTOR_FRAME_INTERVAL_MS) {
                         lastPublishMs = now
                         val snapshot = reply.snapshot()
                         activeStreamGeneration.publish(generation) { _liveReply.value = snapshot }
                     }
                     // 与标准回复相同：长间隔或新增 600 字符后落一次 STOPPED 检查点，进程被回收仍可恢复导演开场/合成正文。
                     val sinceCheckpoint = now - checkpointAt
-                    if (sinceCheckpoint >= 3000L ||
-                        (reply.characters - checkpointChars >= 600 && sinceCheckpoint >= 1500L)
-                    ) {
+                    if (LiveReplyDelivery.checkpointDue(sinceCheckpoint, reply.characters - checkpointChars)) {
                         checkpointAt = now
                         checkpointChars = reply.characters
                         if (activeStreamGeneration.get() == generation) {
@@ -5561,7 +5659,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 }
             }
             checkTurn()
-            recordContext(session, statsDirector1M.estimatedProjectedTokens, reply.usage, files, protocol, stage)
+            recordContext(session, statsDirector1M.estimatedProjectedTokens, reply.usage, files, protocol, stage, imagePlan)
         }
 
         fun finish() {
@@ -5572,6 +5670,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             val done = reply.snapshot(done = true)
             activeStreamGeneration.publish(generation) { _liveReply.value = null }
             if (!commitLiveReply(sessionId, done, title = finalTitle)) return
+            if (!quota.backup) pictureMemory.afterReply(sessionId, currentQuestion, done)
             if (requestAiTitle && settings.isUsingDeepSeekAccount && reply.title.isNullOrBlank() &&
                 done.stopReason != "refusal" && questionForTitle.isNotBlank()
             ) {
@@ -5586,7 +5685,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 speechService.toggleSpeak(done.id, done.content, _uiState.value.settings) { showToast(it) }
             }
             viewModelScope.launch {
-                delay(2500)
+                delay(POST_REPLY_BALANCE_DELAY_MS)
                 refreshBalance(force = true)
             }
         }
@@ -5599,8 +5698,9 @@ class ChatViewModel @JvmOverloads internal constructor(
         }
 
         try {
-            runStage(pass1Params, refreshedFor1M, "director")
+            quota.firstStream(transport) { runStage(pass1Params, refreshedFor1M, "director") }
         } catch (error: AiStreamException) {
+            if (quota.canAdvance(error)) throw error
             // Only the initial planning request can return an unconsumed draft.
             if (!transport.hasReceivedEvent && DraftRecovery.shouldRestore(error.kind, transport.lastAttachments)) {
                 recoverDraft()
@@ -5686,5 +5786,28 @@ class ChatViewModel @JvmOverloads internal constructor(
     companion object {
         private const val NEW_CHAT_DRAFT_KEY = "__new__"
         private const val MAX_RESIDENT_CATALOG_ROWS = HistoryCatalog.PAGE_SIZE * 4
+        private const val SYNC_DRAWER_SNAPSHOT_LIMIT = 512
+        private const val SEARCH_DEBOUNCE_MS = 120L
+        private const val SEARCH_BACKFILL_DELAY_MS = 600L
+        private const val DEFERRED_CATALOG_AUDIT_DELAY_MS = 30_000L
+
+        private const val DIRECTOR_FRAME_INTERVAL_MS = 32L
+        private const val RETRIEVAL_CONTEXT_MESSAGES = 4
+        private const val FORCED_EXTRACTION_MIN_MESSAGES = 4
+        private const val AUTO_EXTRACTION_MIN_MESSAGES = 8
+        private const val AUTO_EXTRACTION_NEW_MESSAGES = 10
+        private const val AUTO_EXTRACTION_CONTEXT_MESSAGES = 14
+        private const val MANUAL_EXTRACTION_CONTEXT_MESSAGES = 16
+
+        private const val POST_REPLY_BALANCE_DELAY_MS = 2_500L
+        private const val BALANCE_FOLLOW_UP_DELAY_MS = 9_500L
+        private const val UPDATE_SNOOZE_MS = 6 * 60 * 60 * 1_000L
+        private const val TOAST_DURATION_MS = 2_400L
+
+        // 选段允许普通空格；项目包将连续空白合并为单个下划线。
+        private val UNSAFE_ROUND_TITLE = Regex("""[\\/:*?"<>|\r\n\t]""")
+        private val UNSAFE_PROJECT_NAME = Regex("""[\\/:*?"<>|\s]+""")
+        private const val ROUND_TITLE_MAX_CHARS = 24
+        private const val PROJECT_NAME_MAX_CHARS = 36
     }
 }

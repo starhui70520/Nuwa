@@ -29,6 +29,7 @@ internal class AccountOperations(
     private var session = 0L
     private var route = 0L
     private val usersOfRoute = mutableSetOf<Job>()
+    private var replyWithBackup: Job? = null
     private var balanceRequest = 0L
     private var apiVerification = 0L
     private var lastBalanceAt: Long? = null
@@ -46,13 +47,22 @@ internal class AccountOperations(
         transform: (AppSettings) -> AppSettings,
     ): Boolean {
         val old = current()
-        val next = transform(old)
+        val next = transform(old).withPreferredQuota(previous = old.authMode)
         if (!persist(old, next, replace)) return false
         val changedLogin = AuthMode.RANKAI_FREE in replace || old.rcUser?.id != next.rcUser?.id
         if (changedLogin) session++
-        val revoke = next.authMode in replace || MemoryAccess.scope(old) != MemoryAccess.scope(next)
+        val routingChanged = old.autoUseOtherQuotas != next.autoUseOtherQuotas
+        // With failover enabled an in-flight turn can use any saved credential. Revoke its
+        // snapshot even if only an inactive API key or secondary account has been replaced.
+        val backupChanged = old.autoUseOtherQuotas && (
+            replace.isNotEmpty() || old.dshToken != next.dshToken ||
+                old.apiProtocol != next.apiProtocol || old.apiKey != next.apiKey ||
+                old.apiBaseUrl != next.apiBaseUrl || old.apiModel != next.apiModel
+            )
+        val revoke = routingChanged || backupChanged || next.authMode in replace ||
+            MemoryAccess.scope(old) != MemoryAccess.scope(next)
         if (revoke) route++
-        val routeChanged = changedLogin || replace.isNotEmpty() ||
+        val routeChanged = routingChanged || changedLogin || replace.isNotEmpty() ||
             old.authMode != next.authMode || old.apiProtocol != next.apiProtocol ||
             old.apiBaseUrl != next.apiBaseUrl || old.apiKey != next.apiKey || old.dshToken != next.dshToken
         if (routeChanged || old.apiModel != next.apiModel) apiVerification++
@@ -92,14 +102,22 @@ internal class AccountOperations(
          * 将当前协程 [Job] 绑定至活跃路由集合 `usersOfRoute`；若路由已变更则立即抛出 [CancellationException]。
          * 协程结束时通过 `invokeOnCompletion` 自动解绑，避免 Job 引用泄漏。
          */
-        suspend fun bind() {
+        suspend fun bind(protectBackup: Boolean = false) {
             val context = currentCoroutineContext()
             val job = context.job
             synchronized(this@AccountOperations) {
                 if (version != route) throw CancellationException("聊天渠道已更换")
+                // Only the foreground reply can defer expiry. Uploads, balance checks and
+                // background work must never hold a signed-out account open on their own.
+                if (protectBackup && settings.isUsingRankAIFree && settings.chatQuotaOrder().size > 1) {
+                    replyWithBackup = job
+                }
                 if (usersOfRoute.add(job)) {
                     job.invokeOnCompletion {
-                        synchronized(this@AccountOperations) { usersOfRoute.remove(job) }
+                        synchronized(this@AccountOperations) {
+                            usersOfRoute.remove(job)
+                            if (replyWithBackup === job) replyWithBackup = null
+                        }
                     }
                 }
             }
@@ -113,18 +131,19 @@ internal class AccountOperations(
         s.copy(
             dshToken = "",
             dshAccountLabel = "",
+            dshAccountEmail = "",
             cachedBalance = if (s.authMode == AuthMode.DEEPSEEK_ACCOUNT) null else s.cachedBalance,
         )
     }
 
     /**
      * 退出 RankChord 账号并清空所有访问令牌、刷新令牌及个人托管 Key。
-     * 注意保持当前 `authMode` 选择锁定，防止登出后静默回退至已保存的付费 API 渠道产生意外计费。
+     * 手动模式下保持原选择锁定，只有用户已开启自动切换时才会重新选择首选渠道。
      */
     @Synchronized
     fun signOutRankChord(): Boolean = update(setOf(AuthMode.RANKAI_FREE)) { s ->
         s.copy(
-            // Keep the selection locked. Never start using a saved paid route on logout.
+            // Manual mode stays locked. Automatic selection requires the explicit opt-in.
             legacyFreeNoticeDismissed = true,
             rcAccessToken = "",
             rcRefreshToken = "",
@@ -175,7 +194,21 @@ internal class AccountOperations(
 
         /** 当服务端明确判定凭证失效（如 401 Refresh 失败）且当前仍处于原登录世代时，触发安全登出。 */
         fun invalid() = synchronized(this@AccountOperations) {
-            if (active()) signOutRankChord()
+            if (active()) {
+                val reply = replyWithBackup?.takeIf { it in usersOfRoute && it.isActive }
+                if (reply == null) {
+                    signOutRankChord()
+                } else {
+                    // A profile sync can discover the same expiry as the key exchange.
+                    // Explicit sign-out and credential replacement still revoke the job immediately.
+                    val rejected = current().rcRefreshToken
+                    reply.invokeOnCompletion {
+                        synchronized(this@AccountOperations) {
+                            if (active() && current().rcRefreshToken == rejected) signOutRankChord()
+                        }
+                    }
+                }
+            }
             Unit
         }
 

@@ -9,6 +9,7 @@ import com.rankchord.nuwa.nativeapp.model.AccountBalance
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.AuthMode
 import com.rankchord.nuwa.nativeapp.model.RankChordAccountUser
+import com.rankchord.nuwa.nativeapp.model.UiStyle
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -44,10 +45,88 @@ class AccountPreferencesDeviceTest {
     private val general = context.getSharedPreferences("nuwa_native_settings_v2", Context.MODE_PRIVATE)
     private val vault = context.getSharedPreferences("nuwa_native_secrets_v2", Context.MODE_PRIVATE)
 
+    @Test fun autoQuotaConsentAndAllThreeLoginsSurviveRestartAndReturnToManualMode() {
+        val prefs = SettingsPrefs(context)
+        val login = prefs.load().copy(
+            authMode = AuthMode.API_KEY, apiKey = "custom", dshToken = "account",
+            rcUser = RankChordAccountUser("fixture"), rcAccessToken = "session", rcRankaiApiKey = "personal",
+        )
+        assertFalse(login.autoUseOtherQuotas)
+        assertTrue(prefs.save(login, sync = true))
+        assertEquals(AuthMode.API_KEY, SettingsPrefs(context).load().authMode)
+        assertTrue(prefs.save(login.copy(autoUseOtherQuotas = true).withPreferredQuota(), sync = true))
+        val afterRestart = SettingsPrefs(context)
+        val auto = afterRestart.loadForLaunch()
+        assertTrue(auto.autoUseOtherQuotas)
+        assertEquals(AuthMode.RANKAI_FREE, auto.authMode)
+        assertEquals(listOf(AuthMode.RANKAI_FREE, AuthMode.DEEPSEEK_ACCOUNT, AuthMode.API_KEY), auto.chatQuotaOrder())
+        assertTrue(afterRestart.save(auto.copy(autoUseOtherQuotas = false, authMode = AuthMode.DEEPSEEK_ACCOUNT), sync = true))
+        val manual = SettingsPrefs(context).loadForLaunch()
+        assertFalse(manual.autoUseOtherQuotas)
+        assertEquals(listOf(AuthMode.DEEPSEEK_ACCOUNT), manual.chatQuotaOrder())
+        assertEquals("account", manual.effectiveSecret)
+        assertEquals("custom", manual.apiKey)
+        assertEquals("personal", manual.rcRankaiApiKey)
+    }
+
     /** 清理本轮测试创建的所有带随机前缀的隔离 SharedPreferences 文件。 */
     @After
     fun cleanUp() {
         names.forEach { base.deleteSharedPreferences(it) }
+    }
+
+    @Test
+    fun confirmedStyleSurvivesOtherEditsAndAppliesOnceAtLaunch() {
+        val current = SettingsPrefs(context)
+        val initial = current.loadForLaunch()
+        assertEquals(UiStyle.MODERN, initial.uiStyle)
+        assertTrue(current.saveUiStyleForRestart(UiStyle.CLASSIC))
+        assertTrue(current.save(initial.copy(chatFontSize = 18f), sync = true))
+        assertEquals(UiStyle.MODERN, current.load().uiStyle)
+
+        val restarted = SettingsPrefs(context)
+        val classic = restarted.loadForLaunch()
+        assertEquals(UiStyle.CLASSIC, classic.uiStyle)
+        assertEquals(18f, classic.chatFontSize, 0f)
+        assertEquals(initial.rcDeviceId, classic.rcDeviceId)
+        assertNull(restarted.activatePendingUiStyle())
+        assertTrue(restarted.saveUiStyleForRestart(UiStyle.MODERN))
+        assertEquals(UiStyle.MODERN, SettingsPrefs(context).loadForLaunch().uiStyle)
+    }
+
+    @Test
+    fun failedStyleCommitDoesNotQueueASwitchOrPreventRetry() {
+        val broken = object : SharedPreferences by general {
+            override fun edit(): SharedPreferences.Editor {
+                val real = general.edit()
+                return object : SharedPreferences.Editor by real {
+                    override fun commit(): Boolean {
+                        real.commit() // Simulate a commit that updates the in-memory map but reports failure.
+                        return false
+                    }
+                }
+            }
+        }
+        val isolated = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                if (name == "nuwa_native_settings_v2") broken else super.getSharedPreferences(name, mode)
+        }
+        assertFalse(SettingsPrefs(isolated).saveUiStyleForRestart(UiStyle.CLASSIC))
+        val working = SettingsPrefs(context)
+        assertEquals(UiStyle.MODERN, working.loadForLaunch().uiStyle)
+        assertTrue(working.saveUiStyleForRestart(UiStyle.CLASSIC))
+        assertEquals(UiStyle.CLASSIC, working.loadForLaunch().uiStyle)
+    }
+
+    @Test
+    fun cancellingAPendingStylePreservesTheInstalledStyle() {
+        val current = SettingsPrefs(context)
+        assertTrue(current.save(AppSettings(uiStyle = UiStyle.CLASSIC), sync = true))
+        assertTrue(current.saveUiStyleForRestart(UiStyle.MODERN))
+        assertTrue(current.saveUiStyleForRestart(null))
+        assertEquals(UiStyle.CLASSIC, SettingsPrefs(context).loadForLaunch().uiStyle)
+        assertNull(current.activatePendingUiStyle())
     }
 
     /** 验证当所选渠道（如 DeepSeek 账号）凭据被清除后，冷重启依然保持该渠道的未授权锁定态，不会自动漂移到其他渠道密钥。 */
@@ -66,6 +145,22 @@ class AccountPreferencesDeviceTest {
         assertTrue(restarted.hasPersonalRankAIKey)
         assertEquals("custom", restarted.apiKey)
         assertEquals("", restarted.effectiveSecret)
+    }
+
+    @Test
+    fun deepSeekProfileEmailFollowsTheAccountAcrossRestartAndRemoval() {
+        val prefs = SettingsPrefs(context)
+        val login = prefs.load().copy(
+            authMode = AuthMode.DEEPSEEK_ACCOUNT, dshToken = "local-only",
+            dshAccountLabel = "小岛", dshAccountEmail = "island@example.com",
+        )
+        assertTrue(prefs.save(login, sync = true))
+        val restarted = SettingsPrefs(context).load()
+        assertEquals("小岛", restarted.dshAccountLabel)
+        assertEquals("island@example.com", restarted.dshAccountEmail)
+        assertTrue(prefs.save(login.copy(dshToken = "", dshAccountLabel = ""),
+            sync = true, clear = setOf(AuthMode.DEEPSEEK_ACCOUNT)))
+        assertEquals("", SettingsPrefs(context).load().dshAccountEmail)
     }
 
     /** 验证旧版无显式渠道选择器且包含损坏密文（`enc:v1:damaged`）时，加载态回退至 `AuthMode.UNSELECTED` 且不暴露其他渠道密钥作为有效凭据。 */

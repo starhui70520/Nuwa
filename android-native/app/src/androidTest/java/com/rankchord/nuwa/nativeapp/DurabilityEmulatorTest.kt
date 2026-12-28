@@ -87,8 +87,13 @@ class DurabilityEmulatorTest {
         db.close()
     }
 
-    /** 递归清理测试模拟生成的 `nuwa_vault` 与损坏 IndexedDB 目录。 */
+    /** 每个测试创建独立的旧库。不能沿用上一份旧库的失败重试清单。 */
     private fun cleanupLegacyDirs() {
+        check(context.packageName == "com.rankchord.nuwa.scalelab")
+        // A corrupt record deliberately leaves a retry cursor. Production must keep it
+        // across restarts, but a newly seeded fixture has no previously imported rows.
+        check(context.getSharedPreferences("nuwa_legacy_session_retries", android.content.Context.MODE_PRIVATE)
+            .edit().clear().commit())
         File(context.filesDir, "nuwa_vault").deleteRecursively()
         File(context.dataDir, "app_webview/Default/IndexedDB/test_corrupt").deleteRecursively()
     }

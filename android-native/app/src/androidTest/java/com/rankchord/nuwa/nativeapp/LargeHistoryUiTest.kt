@@ -435,20 +435,21 @@ class LargeHistoryUiTest {
                     node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
             }
             val driver = DrawerDrag(activity, list.bounds())
-            repeat(48) {
+            for (step in 0 until 48) {
                 driver.drag(older = true)
-                if (model.creationStudioState.value.projectWindows.getValue(group).rows.size > first.size) return@repeat
+                if (model.creationStudioState.value.projectWindows.getValue(group).rows.size > first.size) break
             }
             await("project older history prefetch") {
                 val window = model.creationStudioState.value.projectWindows.getValue(group)
                 !window.loading && window.rows.size > first.size
             }
             val loaded = projectRows()
-            assertTrue(first.all { it in loaded })
+            assertEquals(first, loaded.take(first.size))
+            assertEquals(loaded.size, loaded.toSet().size)
             val firstTitle = "目录 第" + first.first().removePrefix("scale-") + " 卷"
-            repeat(48) {
+            for (step in 0 until 48) {
                 driver.drag(older = false)
-                if (find { it.text?.toString() == firstTitle } != null) return@repeat
+                if (find { it.text?.toString() == firstTitle } != null) break
             }
             await("project latest history") { find { it.text?.toString() == firstTitle } != null }
             val id = first.first()

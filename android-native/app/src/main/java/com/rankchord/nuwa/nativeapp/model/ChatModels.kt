@@ -638,14 +638,11 @@ data class ChatSession(
     /** 修复或补齐旧版线性消息列表的树指针与 `rootMessageId`，保证树遍历入口合法。 */
     fun normalizedTree(): ChatSession {
         if (messages.isEmpty()) return copy(rootMessageId = null)
-        val byId = HashMap<String, Int>(messages.size * 2)
-        messages.forEachIndexed { i, m -> if (m.id !in byId) byId[m.id] = i }
-
-        if (rootMessageId != null && rootMessageId in byId) {
-            return this
-        }
-        val hasAnyLinks = messages.any { it.parentId != null || it.selectedChildId != null }
-        if (rootMessageId != null || hasAnyLinks) {
+        // The normal case already has a valid root. Do not build a throwaway index
+        // before projecting the selected path and sibling versions.
+        if (rootMessageId != null && messages.any { it.id == rootMessageId }) return this
+        if (rootMessageId != null || messages.any { it.parentId != null || it.selectedChildId != null }) {
+            val byId = messages.mapTo(HashSet(messages.size * 2)) { it.id }
             val repairedRoot = messages.firstOrNull { it.parentId == null || it.parentId !in byId }?.id
                 ?: messages.first().id
             return copy(rootMessageId = repairedRoot)
@@ -660,53 +657,67 @@ data class ChatSession(
         return copy(rootMessageId = linked.first().id, messages = linked)
     }
 
-    /** 沿 `rootMessageId -> selectedChildId` 预索引链以 O(N) 时间提取当前激活分支的可见消息序列。 */
+    /** 首个同 ID 节点优先，保留原始顺序以确定缺省子节点。索引由一次投影独占。 */
+    private fun indexMessages(): LinkedHashMap<String, ChatMessage> {
+        val index = LinkedHashMap<String, ChatMessage>(messages.size * 2)
+        for (message in messages) index.putIfAbsent(message.id, message)
+        return index
+    }
+
+    /** 同一次投影共享规范化结果与 ID 索引。路径遍历会消耗索引，须先提取兄弟版本。 */
+    internal fun timelineBranch(): Pair<List<ChatMessage>, Map<String, MessageVersionInfo>> {
+        if (messages.isEmpty()) return emptyList<ChatMessage>() to emptyMap()
+        val tree = normalizedTree()
+        val byId = tree.indexMessages()
+        val versions = tree.messageVersions(byId.keys)
+        return tree.visibleMessages(byId) to versions
+    }
+
+    /** 沿当前根节点的选中分支提取可见消息，独立调用时不用计算兄弟版本。 */
     fun visibleMessages(): List<ChatMessage> {
         if (messages.isEmpty()) return emptyList()
-        val norm = normalizedTree()
-        val byId = LinkedHashMap<String, ChatMessage>(norm.messages.size * 2)
-        val lastChildByParent = HashMap<String?, String>(norm.messages.size * 2)
-        for (m in norm.messages) {
-            if (m.id !in byId) {
-                byId[m.id] = m
-                if (m.parentId != null) {
-                    lastChildByParent[m.parentId] = m.id
-                }
-            }
+        val tree = normalizedTree()
+        return tree.visibleMessages(tree.indexMessages())
+    }
+
+    private fun visibleMessages(byId: MutableMap<String, ChatMessage>): List<ChatMessage> {
+        val lastChildByParent = HashMap<String, String>(messages.size * 2)
+        for (m in byId.values) {
+            if (m.parentId != null) lastChildByParent[m.parentId] = m.id
         }
-        val rootId = norm.rootMessageId?.takeIf { it in byId } ?: norm.messages.first().id
-        val out = ArrayList<ChatMessage>(norm.messages.size)
-        var cursor: String? = rootId
+        val out = ArrayList<ChatMessage>(messages.size)
+        var cursor = rootMessageId
         while (cursor != null) {
             val msg = byId.remove(cursor) ?: break
             out.add(msg)
-            val nextId = msg.selectedChildId
-            cursor = if (nextId != null && nextId in byId) {
-                nextId
-            } else {
-                // O(1) pre-indexed fallback instead of O(N^2) linear scan on 2,000+ message sessions
-                lastChildByParent[msg.id]?.takeIf { it in byId }
-            }
+            cursor = msg.selectedChildId?.takeIf { it in byId } ?: lastChildByParent[msg.id]
         }
-        return if (out.isEmpty()) norm.messages else out
+        return if (out.isEmpty()) messages else out
     }
 
     /** 计算树中所有拥有 2 个及以上兄弟分支的消息版本切换映射表。 */
     fun messageVersions(): Map<String, MessageVersionInfo> {
         if (messages.size < 2) return emptyMap()
-        val norm = normalizedTree()
-        val validIds = norm.messages.map { it.id }.toHashSet()
-        val groups = LinkedHashMap<String?, MutableList<String>>()
-        for (m in norm.messages) {
+        val tree = normalizedTree()
+        return tree.messageVersions(tree.messages.mapTo(HashSet()) { it.id })
+    }
+
+    private fun messageVersions(validIds: Set<String>): Map<String, MessageVersionInfo> {
+        // 大多数父节点只有一个孩子，仅遇到第二个孩子时才分配版本列表。
+        val firstChild = LinkedHashMap<String?, String>(messages.size * 2)
+        val groups = HashMap<String?, MutableList<String>>()
+        for (m in messages) {
             val key = m.parentId?.takeIf { it in validIds }
-            groups.getOrPut(key) { mutableListOf() }.add(m.id)
+            val first = firstChild.putIfAbsent(key, m.id) ?: continue
+            groups.getOrPut(key) { mutableListOf(first) }.add(m.id)
         }
+        if (groups.isEmpty()) return emptyMap()
         val result = HashMap<String, MessageVersionInfo>()
-        for ((_, ids) in groups) {
-            if (ids.size >= 2) {
-                ids.forEachIndexed { idx, id ->
-                    result[id] = MessageVersionInfo(ids = ids, index = idx)
-                }
+        // 保持父组首次出现顺序，兼容不同父组里重复使用了同一 ID 的旧记录。
+        for (parent in firstChild.keys) {
+            val ids = groups[parent] ?: continue
+            ids.forEachIndexed { idx, id ->
+                result[id] = MessageVersionInfo(ids = ids, index = idx)
             }
         }
         return result
@@ -1000,6 +1011,7 @@ data class AppSettings(
     val apiKey: String = "",
     val dshToken: String = "",
     val dshAccountLabel: String = "",
+    val dshAccountEmail: String = "",
     val rcAccessToken: String = "",
     val rcRefreshToken: String = "",
     val rcAccessExpiresAtSec: Long = 0L,
@@ -1037,10 +1049,15 @@ data class AppSettings(
     val includeTimeContext: Boolean = true,
     /** 用户自定义的模型最大输出 Token 上限（`null` 表示跟随模型默认）。 */
     val maxOutputTokens: Int? = null,
+    /** Markdown（`.md`）导出是否包含 `<details>` 深度思考折叠块；默认包含，仅影响 `.md`，不影响 `.zip` 备份。 */
+    val markdownExportIncludeThinking: Boolean = true,
+    /** Markdown（`.md`）导出是否在每轮 `**用户：**` 标签后输出发送时间；默认不包含，仅影响 `.md`。 */
+    val markdownExportIncludeTimestamps: Boolean = false,
     val cachedBalance: AccountBalance? = null,
     val legacyFreeNoticeDismissed: Boolean = false,
     val sponsoredSummaryScope: String = "",
     val characterExtractionScope: String = "",
+    val autoUseOtherQuotas: Boolean = false,
 ) {
     val isClassicUi: Boolean
         get() = uiStyle == UiStyle.CLASSIC
@@ -1065,6 +1082,27 @@ data class AppSettings(
 
     val hasActiveCredential: Boolean
         get() = isUsingRankAIFree || isUsingDeepSeekAccount || (authMode == AuthMode.API_KEY && apiKey.isNotBlank())
+
+    /** Snapshot the allowed channels once per turn. Manual selection stays locked after sign-out. */
+    internal fun chatQuotaOrder(): List<AuthMode> = if (!autoUseOtherQuotas) {
+        if (hasActiveCredential) listOf(authMode) else emptyList()
+    } else buildList {
+        if (isRankChordSignedIn) add(AuthMode.RANKAI_FREE)
+        if (dshToken.isNotBlank()) add(AuthMode.DEEPSEEK_ACCOUNT)
+        if (apiKey.isNotBlank()) add(AuthMode.API_KEY)
+    }
+
+    /** Normalize saved preferences only at the account boundary. A backup is local to one turn. */
+    internal fun withPreferredQuota(previous: AuthMode = authMode): AppSettings {
+        if (!autoUseOtherQuotas) return this
+        val preferred = chatQuotaOrder().firstOrNull() ?: AuthMode.UNSELECTED
+        if (preferred == authMode) return this
+        // Saving a backup may temporarily select it in the login handler. If the preferred
+        // account is unchanged, keep that account's existing memory permissions.
+        if (preferred == previous) return copy(authMode = preferred)
+        return copy(authMode = preferred, cachedBalance = null,
+            sponsoredSummaryScope = "", characterExtractionScope = "")
+    }
 
     val shouldShowLegacyFreeUpgrade: Boolean
         get() = authMode == AuthMode.RANKAI_FREE && !isRankChordSignedIn && !legacyFreeNoticeDismissed
@@ -1124,7 +1162,7 @@ data class AppSettings(
     val profileDisplayName: String
         get() = when {
             isUsingRankAIFree && rcUser != null -> rcUser.displayName
-            isUsingDeepSeekAccount -> dshAccountLabel.ifBlank { "DeepSeek API 账号" }
+            isUsingDeepSeekAccount -> dshAccountLabel.ifBlank { if (locale == AppLocale.EN_US) "DeepSeek account" else "DeepSeek 账号" }
             authMode == AuthMode.API_KEY && apiKey.isNotBlank() -> effectiveModel(false).ifBlank { "API Key" }
             rcUser != null -> rcUser.displayName
             else -> if (locale == AppLocale.EN_US) "Not signed in" else "未登录"

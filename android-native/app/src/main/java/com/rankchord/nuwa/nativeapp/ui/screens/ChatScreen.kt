@@ -29,7 +29,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -135,25 +134,28 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.rankchord.nuwa.nativeapp.R
 import com.rankchord.nuwa.nativeapp.data.SearchTokenizer
@@ -180,11 +182,14 @@ import com.rankchord.nuwa.nativeapp.service.CompactionProgress
 import com.rankchord.nuwa.nativeapp.service.ReplyBilling
 import com.rankchord.nuwa.nativeapp.service.ReplyBillingEstimate
 import com.rankchord.nuwa.nativeapp.ui.components.CoinsOutlineIcon
-import com.rankchord.nuwa.nativeapp.ui.components.LocalOpenTextSelection
+import com.rankchord.nuwa.nativeapp.ui.components.LocalMessageSelection
 import com.rankchord.nuwa.nativeapp.ui.components.LocalRegenerateSessionTitle
-import com.rankchord.nuwa.nativeapp.ui.components.MessageTextSelectionSheet
+import com.rankchord.nuwa.nativeapp.ui.components.MessageSelection
+import com.rankchord.nuwa.nativeapp.ui.components.MessageSelectionOverlay
+import com.rankchord.nuwa.nativeapp.ui.components.MessageTextBody
+import com.rankchord.nuwa.nativeapp.ui.components.dismissMessageSelectionOnTap
+import com.rankchord.nuwa.nativeapp.ui.components.selectionPieces
 import com.rankchord.nuwa.nativeapp.ui.components.ReplyBillingSheet
-import com.rankchord.nuwa.nativeapp.ui.components.SelectTextOutlineIcon
 import com.rankchord.nuwa.nativeapp.ui.components.ActivityShimmerText
 import com.rankchord.nuwa.nativeapp.ui.components.AdaptiveNuwaText
 import com.rankchord.nuwa.nativeapp.ui.components.NuwaThinkingSparkles
@@ -213,7 +218,7 @@ import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaClassicUi
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
-import com.rankchord.nuwa.nativeapp.ui.theme.NuwaBrandLogoImage
+import com.rankchord.nuwa.nativeapp.ui.theme.LocalUseClassicTextView
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaEdgeFade
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaGesturePhysics
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaSystemThemeFonts
@@ -257,7 +262,7 @@ import kotlin.math.min
  * 主聊天界面根组件：协调宽屏双栏与窄屏全屏手势抽屉、主舞台 `ChatMainSurface` 以及检索来源、图片灯箱、计费预估、重命名与角色工作台弹窗。
  */
 @Composable
-fun ChatScreen(
+internal fun ChatScreen(
     viewModel: ChatViewModel,
     onOpenSettings: (SettingsPage) -> Unit,
     onOpenContextSheet: () -> Unit,
@@ -269,6 +274,7 @@ fun ChatScreen(
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
     onStartHoldVoiceWithPermission: () -> Boolean = { false },
+    launch: NuwaLaunch? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val speechState by viewModel.speechState.collectAsState()
@@ -293,7 +299,6 @@ fun ChatScreen(
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
     var billingEstimateToShow by remember { mutableStateOf<ReplyBillingEstimate?>(null) }
-    var textSelectionTarget by remember { mutableStateOf<String?>(null) }
 
     // Standalone Character Card & Creation Group / Worldbook modal states
     var showCharacterSheet by remember { mutableStateOf(false) }
@@ -338,8 +343,9 @@ fun ChatScreen(
 
     // Lazily pre-warm the drawer once after startup settles so even the very first swipe has zero cold-mount jank,
     // and keep it warm-mounted (with alpha = 0f when closed -> zero overdraw) so scroll position & LazyColumn pool stay hot!
-    LaunchedEffect(state.historyLoaded) {
-        if (state.historyLoaded && !drawerMounted) {
+    // Building the hidden drawer while the splash is moving competes for the same frame.
+    LaunchedEffect(state.historyLoaded, launch) {
+        if (state.historyLoaded && launch == null && !drawerMounted) {
             kotlinx.coroutines.delay(260L)
             drawerMounted = true
         }
@@ -377,24 +383,22 @@ fun ChatScreen(
     fun openDrawer(initialVelocity: Float = 0f) = animateDrawer(1f, initialVelocity)
     fun closeDrawer(initialVelocity: Float = 0f) = animateDrawer(0f, initialVelocity)
 
-    val openTextSelectionHandler: (String) -> Unit = remember {
-        { raw ->
-            if (raw.isNotBlank()) {
-                focusManager.clearFocus(force = true)
-                keyboard?.hide()
-                textSelectionTarget = raw
-            }
+    val selection = remember(state.activeSessionId, focusManager, keyboard, locale) {
+        MessageSelection(L10n.t("selectText", locale)) {
+            focusManager.clearFocus(force = true)
+            keyboard?.hide()
         }
     }
 
     CompositionLocalProvider(
-        LocalOpenTextSelection provides openTextSelectionHandler,
+        LocalMessageSelection provides selection,
         LocalRegenerateSessionTitle provides viewModel::regenerateSessionTitle,
     ) {
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.sidebarFill),
+            .background(palette.sidebarFill)
+            .dismissMessageSelectionOnTap(selection),
     ) {
         val isWide = maxWidth >= 680.dp
         val drawerWidthDp = if (isWide) min(maxWidth.value * 0.35f, 300f).dp else min(maxWidth.value * 0.82f, 310f).dp
@@ -487,54 +491,23 @@ fun ChatScreen(
             )
         }
 
-        if (isWide) {
-            Row(modifier = Modifier.fillMaxSize()) {
+        // Keep the composer and timeline at one composition site when a rotation
+        // crosses the two-pane breakpoint. Only the drawer changes its position.
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (isWide) {
                 AnimatedVisibility(visible = wideSidebarOpen) {
                     Row(modifier = Modifier.fillMaxHeight()) {
                         renderDrawer()
                         Box(modifier = Modifier.width(0.75.dp).fillMaxHeight().background(palette.controlBorder))
                     }
                 }
-                ChatMainSurface(
-                    viewModel = viewModel,
-                    state = state,
-                    studioState = studioState,
-                    speechState = speechState,
-                    isWide = true,
-                    drawerProgress = drawerProgress,
-                    isAttachmentPanelOpen = isAttachmentPanelOpen,
-                    isInlineCameraOpen = isInlineCameraOpen,
-                    editingMessageId = editingMessageId,
-                    onSetAttachmentPanelOpen = { isAttachmentPanelOpen = it },
-                    onSetInlineCameraOpen = { isInlineCameraOpen = it },
-                    onSetEditingMessageId = { editingMessageId = it },
-                    onOpenDrawer = { wideSidebarOpen = !wideSidebarOpen },
-                    onCloseDrawer = { wideSidebarOpen = false },
-                    onOpenSettings = onOpenSettings,
-                    onOpenContextSheet = onOpenContextSheet,
-                    onOpenCharacterHub = { openCharacterStudio(it) },
-                    onOpenCreationGroupSheet = { openCreationGroupStudio(it) },
-                    onOpenSources = { list, hi ->
-                        searchSourcesHighlightIndex = hi
-                        searchSourcesToShow = list
-                    },
-                    onPreviewBitmap = { previewBitmap = it },
-                    onOpenBilling = { billingEstimateToShow = it },
-                    onOpenUrl = onOpenUrl,
-                    onPickCamera = onPickCamera,
-                    onPickGallery = onPickGallery,
-                    onPickFiles = onPickFiles,
-                    onStartHoldVoiceWithPermission = onStartHoldVoiceWithPermission,
-                    modifier = Modifier.weight(1f),
-                )
             }
-        } else {
             val isHoldVoiceActive = speechState.isHoldToTalk || speechState.isRecording || speechState.isTranscribing
             val speechStateNow = rememberUpdatedState(speechState)
-            val swipeEnabled = editingMessageId == null &&
+            val swipeEnabled = !isWide && editingMessageId == null &&
                 previewBitmap == null &&
                 billingEstimateToShow == null &&
-                textSelectionTarget == null &&
+                !selection.isActive &&
                 !showCharacterSheet &&
                 !showCreationGroupSheet &&
                 newInGroupChoiceTarget == null &&
@@ -547,7 +520,8 @@ fun ChatScreen(
             // horizontal scrolling have ZERO interference.
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
+                    .weight(1f)
+                    .fillMaxHeight()
                     .pointerInput(drawerWidthPx, swipeEnabled) {
                         if (!swipeEnabled) return@pointerInput
                         val touchSlop = viewConfiguration.touchSlop
@@ -644,7 +618,7 @@ fun ChatScreen(
                 // and eliminates 100% of frame-1 cold-mount jank on drawer swipe!
                 // Hide closed drawer from Accessibility/TalkBack so ghost search fields never leak through chat.
                 val drawerAccessibilityVisible by remember { derivedStateOf { drawerProgress.value > 0.01f } }
-                if (drawerMounted) {
+                if (!isWide && drawerMounted) {
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
@@ -660,7 +634,7 @@ fun ChatScreen(
                 }
 
                 // Shifted chat surface — Smooth tier skips full-screen scale, dynamic clip & shadow rasterization!
-                val surfaceModifier = Modifier
+                val surfaceModifier = if (isWide) Modifier.fillMaxSize() else Modifier
                     .fillMaxSize()
                     .graphicsLayer {
                         val p = drawerProgress.value
@@ -689,10 +663,11 @@ fun ChatScreen(
 
                 ChatMainSurface(
                     viewModel = viewModel,
+                    launch = launch,
                     state = state,
                     studioState = studioState,
                     speechState = speechState,
-                    isWide = false,
+                    isWide = isWide,
                     drawerProgress = drawerProgress,
                     isAttachmentPanelOpen = isAttachmentPanelOpen,
                     isInlineCameraOpen = isInlineCameraOpen,
@@ -700,8 +675,8 @@ fun ChatScreen(
                     onSetAttachmentPanelOpen = { isAttachmentPanelOpen = it },
                     onSetInlineCameraOpen = { isInlineCameraOpen = it },
                     onSetEditingMessageId = { editingMessageId = it },
-                    onOpenDrawer = { openDrawer() },
-                    onCloseDrawer = { closeDrawer() },
+                    onOpenDrawer = { if (isWide) wideSidebarOpen = !wideSidebarOpen else openDrawer() },
+                    onCloseDrawer = { if (isWide) wideSidebarOpen = false else closeDrawer() },
                     onOpenSettings = onOpenSettings,
                     onOpenContextSheet = onOpenContextSheet,
                     onOpenCharacterHub = { openCharacterStudio(it) },
@@ -746,15 +721,6 @@ fun ChatScreen(
             estimate = estimate,
             locale = locale,
             onDismiss = { billingEstimateToShow = null },
-        )
-    }
-
-    textSelectionTarget?.let { targetText ->
-        MessageTextSelectionSheet(
-            text = targetText,
-            locale = locale,
-            onCopied = { viewModel.showToast(L10n.t("copied", locale)) },
-            onDismiss = { textSelectionTarget = null },
         )
     }
 
@@ -1215,6 +1181,7 @@ private fun DrawerScrimOverlay(
 @Composable
 private fun ChatMainSurface(
     viewModel: ChatViewModel,
+    launch: NuwaLaunch?,
     state: ChatUiState,
     studioState: CreationStudioUiState,
     speechState: com.rankchord.nuwa.nativeapp.service.SpeechUiState,
@@ -1310,7 +1277,7 @@ private fun ChatMainSurface(
                 val range = windowState.range(displayStaticCountState.value)
                 if (range.hiddenBefore > 0) {
                     if (listState.canScrollBackward) {
-                        listState.glideUpLaunch(durationSec = 0.085f)
+                        listState.glideUpLaunch()
                     }
                     windowState.jumpToHead(displayStaticCountState.value)
                     withFrameNanos { }
@@ -1347,7 +1314,7 @@ private fun ChatMainSurface(
                 val range = windowState.range(displayStaticCountState.value)
                 if (range.hiddenAfter > 0) {
                     if (listState.canScrollForward) {
-                        listState.glideDownLaunch(durationSec = 0.085f)
+                        listState.glideDownLaunch()
                     }
                     windowState.jumpToTail(displayStaticCountState.value)
                     withFrameNanos { }
@@ -1444,6 +1411,7 @@ private fun ChatMainSurface(
                     } else {
                         AuthenticWelcomeView(
                             locale = locale,
+                            launch = launch,
                             topClearance = headerTotalHeightDp,
                             bottomClearance = composerTotalHeightDp,
                         )
@@ -1469,7 +1437,8 @@ private fun ChatMainSurface(
                     pendingJumpToken = state.pendingJumpToken,
                     speakingMessageId = speechState.speakingMessageId,
                     compactProgress = if (isPushingUpNewChat) null else compactProgress,
-                    topContentPadding = headerTotalHeightDp + 12.dp,
+                    topContentPadding = headerTotalHeightDp +
+                        if (LocalNuwaClassicUi.current) 12.dp else ChatHeaderFadeHeight,
                     bottomContentPadding = composerTotalHeightDp + 16.dp,
                     editingMessageId = if (isPushingUpNewChat || isCharacterSession) null else editingMessageId,
                     isCharacterSession = isCharacterSession,
@@ -1493,7 +1462,7 @@ private fun ChatMainSurface(
                     onPreviewBitmap = onPreviewBitmap,
                     onOpenBilling = onOpenBilling,
                     onOpenUrl = onOpenUrl,
-                    onOpenApiKeySettings = { onOpenSettings(SettingsPage.ACCOUNT) },
+                    onOpenApiKeySettings = { onOpenSettings(SettingsPage.API_EDITOR) },
                     onOpenTopUp = {
                         if (state.settings.isUsingRankAIFree) onOpenSettings(SettingsPage.BALANCE)
                         else onOpenUrl(NuwaDefaults.DEEPSEEK_TOP_UP_URL)
@@ -1526,6 +1495,7 @@ private fun ChatMainSurface(
 
         ChatHeaderArea(
             measurements = measurements,
+            hideIfCovered = !hasMessages && activeRoleBinding == null && !isPushingUpNewChat,
             importingHistory = state.importingHistory,
             importProgress = state.importProgress,
             shareImportStage = state.shareImportStage,
@@ -1819,6 +1789,8 @@ private fun ChatContentViewport(
     }
 }
 
+private val ChatHeaderFadeHeight = 24.dp
+
 /**
  * 聊天视口上下边缘渐隐层（适配 Modern 毛玻璃遮罩与 Classic 紧凑柔边），在上滑新建对话转场期间随进度淡出。
  */
@@ -1836,8 +1808,7 @@ private fun BoxScope.ChatSurfaceEdgeFades(
     // - Classic: crisp solid bgBase header & composer bars + subtle 10dp soft edge lip so scrolled bubbles never hard-slice.
     val classicUi = LocalNuwaClassicUi.current
     if (!classicUi) {
-        val topFadeLip = 24.dp
-        val topTotal = headerTotalHeightDp + topFadeLip
+        val topTotal = headerTotalHeightDp + ChatHeaderFadeHeight
         val topSolidFraction = (headerTotalHeightDp.value / topTotal.value.coerceAtLeast(1f)).coerceIn(0.55f, 0.88f)
         NuwaEdgeFade(
             topToBottom = true,
@@ -1889,11 +1860,18 @@ private fun BoxScope.ChatSurfaceEdgeFades(
 @Composable
 private fun BoxScope.ChatHeaderArea(
     measurements: ChatSurfaceMeasurements,
+    hideIfCovered: Boolean,
     importingHistory: Boolean,
     importProgress: ImportProgress?,
     shareImportStage: String?,
     content: @Composable () -> Unit,
 ) {
+    // A tall keyboard can put the floating buttons behind the input. Remove
+    // their hit targets too, keeping the measured height for the return.
+    val covered by remember(measurements) {
+        derivedStateOf { measurements.headerPx + measurements.composerPx > measurements.contentPx }
+    }
+    if (hideIfCovered && covered && !importingHistory) return
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
     // Top Import Progress Banner + Floating Glass Header (solid bgBase in Classic v0.1.39)
@@ -1974,10 +1952,18 @@ private fun BoxScope.ChatJumpToBottomButton(
     }
 }
 
+// 两个方向共用启动和余量阈值。助跑结束后，只有剩余距离仍足够长才跨窗跳跃。
+private const val GLIDE_LAUNCH_SECONDS = 0.085f
+private const val LEAPFROG_START_ITEMS = 18
+private const val LEAPFROG_REMAINING_ITEMS = 14
+private const val HISTORY_PREFETCH_ROWS = 5
+private const val PACED_REPLAY_MAX_CHARS = 64
+private const val INLINE_ATTACHMENT_LIMIT = 4
+
 /**
  * 执行跨窗口 `O(1)` 跳回首条消息前的短暂向上巡航助跑（默认 `85ms`），让千轮长对话双击顶栏在第 1 帧立即平滑起飞而无停顿感。
  */
-private suspend fun LazyListState.glideUpLaunch(durationSec: Float = 0.085f) {
+private suspend fun LazyListState.glideUpLaunch(durationSec: Float = GLIDE_LAUNCH_SECONDS) {
     if (!canScrollBackward) return
     scroll {
         val viewportH = layoutInfo.viewportSize.height.coerceAtLeast(900).toFloat()
@@ -2002,7 +1988,7 @@ private suspend fun LazyListState.glideUpLaunch(durationSec: Float = 0.085f) {
 /**
  * 执行跨窗口 `O(1)` 跳回最新消息前的短暂向下巡航助跑（默认 `85ms`）。
  */
-private suspend fun LazyListState.glideDownLaunch(durationSec: Float = 0.085f) {
+private suspend fun LazyListState.glideDownLaunch(durationSec: Float = GLIDE_LAUNCH_SECONDS) {
     if (!canScrollForward) return
     scroll {
         val viewportH = layoutInfo.viewportSize.height.coerceAtLeast(900).toFloat()
@@ -2071,7 +2057,7 @@ private suspend fun LazyListState.smoothScrollToTop(
                     val consumed = scrollBy(-currentSpeed * dt)
                     if (abs(consumed) < 0.5f) break
 
-                    if (enableLeapfrog && elapsedSec >= 0.085f && firstVisibleItemIndex > 14) {
+                    if (enableLeapfrog && elapsedSec >= GLIDE_LAUNCH_SECONDS && firstVisibleItemIndex > LEAPFROG_REMAINING_ITEMS) {
                         needsLeapfrog = true
                         break
                     }
@@ -2081,7 +2067,7 @@ private suspend fun LazyListState.smoothScrollToTop(
         return needsLeapfrog
     }
 
-    val leapfrog = glideUp(startCruise = initialCruise, enableLeapfrog = allowLeapfrog && firstVisibleItemIndex > 18)
+    val leapfrog = glideUp(startCruise = initialCruise, enableLeapfrog = allowLeapfrog && firstVisibleItemIndex > LEAPFROG_START_ITEMS)
     if (leapfrog && firstVisibleItemIndex > 12) {
         scrollToItem(10)
         glideUp(startCruise = true, enableLeapfrog = false)
@@ -2138,7 +2124,7 @@ private suspend fun LazyListState.smoothScrollToBottom(
                     if (abs(consumed) < 0.5f) break
 
                     val remainingItems = (total - 1 - (lastVisible?.index ?: 0)).coerceAtLeast(0)
-                    if (enableLeapfrog && elapsedSec >= 0.085f && remainingItems > 14) {
+                    if (enableLeapfrog && elapsedSec >= GLIDE_LAUNCH_SECONDS && remainingItems > LEAPFROG_REMAINING_ITEMS) {
                         needsLeapfrog = true
                         break
                     }
@@ -2150,7 +2136,7 @@ private suspend fun LazyListState.smoothScrollToBottom(
 
     val totalStart = layoutInfo.totalItemsCount
     val lastIdxStart = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-    val leapfrog = glideDown(startCruise = initialCruise, enableLeapfrog = allowLeapfrog && (totalStart - 1 - lastIdxStart) > 18)
+    val leapfrog = glideDown(startCruise = initialCruise, enableLeapfrog = allowLeapfrog && (totalStart - 1 - lastIdxStart) > LEAPFROG_START_ITEMS)
     val totalNow = layoutInfo.totalItemsCount
     if (leapfrog && totalNow > 12) {
         scrollToItem((totalNow - 11).coerceAtLeast(0))
@@ -2265,7 +2251,6 @@ internal fun ChatTimelinePane(
     var disclosureVersion by remember(activeSessionId) { mutableIntStateOf(0) }
     val expandedCompactions = remember { mutableStateMapOf<String, Boolean>() }
     var pendingHistoricalRegenerate by remember(activeSessionId) { mutableStateOf<Pair<String, Int>?>(null) }
-    var activeCharacterActionBubbleKey by remember(activeSessionId) { mutableStateOf<String?>(null) }
 
     val baseMessages = timeline?.messages.orEmpty()
     val lastBaseMsg = baseMessages.lastOrNull()
@@ -2346,6 +2331,24 @@ internal fun ChatTimelinePane(
     val liveHiddenAfterState = rememberUpdatedState(hiddenAfterCount)
     val liveRange = rememberUpdatedState(windowRange)
     val liveRows = rememberUpdatedState(staticRows)
+    val selection = LocalMessageSelection.current
+    val classicText = LocalUseClassicTextView.current
+    if (selection != null) {
+        SideEffect { selection.hapticEnabled = hapticEnabled }
+        DisposableEffect(selection, liveRows, palette, classicText) {
+            selection.completeDocument = { key, pieces ->
+                if (key.startsWith("a_")) {
+                    val messageId = key.removePrefix("a_")
+                    for (block in liveRows.value) {
+                        if (block is ChatListRow.AssistantBlock && block.messageId == messageId) {
+                            block.block.selectionPieces(block.blockIndex, pieces, palette, classicText, block.searchSources.size)
+                        }
+                    }
+                }
+            }
+            onDispose { selection.completeDocument = null }
+        }
+    }
 
     fun moveHistoryPage(earlier: Boolean, fromUserClick: Boolean = false) {
         if (pendingPageAnchor != null) return
@@ -2432,8 +2435,8 @@ internal fun ChatTimelinePane(
         var targetAnswer = targetPres.answer
         var targetThought = (targetPres.steps.lastOrNull() as? ReplyStep.Thought)?.text.orEmpty()
 
-        var displayedAnswerLen = if (targetAnswer.length > 64) targetAnswer.length else 0
-        var displayedThoughtLen = if (targetThought.length > 64) targetThought.length else 0
+        var displayedAnswerLen = if (targetAnswer.length > PACED_REPLAY_MAX_CHARS) targetAnswer.length else 0
+        var displayedThoughtLen = if (targetThought.length > PACED_REPLAY_MAX_CHARS) targetThought.length else 0
         var answerCarry = 0f
         var thoughtCarry = 0f
         var prevFrameNanos = 0L
@@ -2805,12 +2808,12 @@ internal fun ChatTimelinePane(
         snapshotFlow {
             Triple(listState.firstVisibleItemIndex, listState.isScrollInProgress, pendingPageAnchor != null)
         }.collect { (firstIdx, _, expanding) ->
-            if (firstIdx <= 5 && !expanding && !windowState.isProgrammaticJumping && liveHiddenBeforeState.value > 0) {
+            if (firstIdx <= HISTORY_PREFETCH_ROWS && !expanding && !windowState.isProgrammaticJumping && liveHiddenBeforeState.value > 0) {
                 val settleWait = jumpSettleUntilMsState.value - System.currentTimeMillis()
                 if (settleWait > 0L) {
                     kotlinx.coroutines.delay(settleWait + 16L)
                 }
-                if (listState.firstVisibleItemIndex <= 5 &&
+                if (listState.firstVisibleItemIndex <= HISTORY_PREFETCH_ROWS &&
                     pendingPageAnchor == null &&
                     !windowState.isProgrammaticJumping &&
                     liveHiddenBeforeState.value > 0
@@ -2829,7 +2832,7 @@ internal fun ChatTimelinePane(
             val lastIdx = info.visibleItemsInfo.lastOrNull()?.index ?: -1
             Triple(lastIdx, info.totalItemsCount, pendingPageAnchor != null)
         }.collect { (lastIdx, total, moving) ->
-            if (!moving && total > 0 && lastIdx >= total - 5 && !windowState.isProgrammaticJumping && liveHiddenAfterState.value > 0) {
+            if (!moving && total > 0 && lastIdx >= total - HISTORY_PREFETCH_ROWS && !windowState.isProgrammaticJumping && liveHiddenAfterState.value > 0) {
                 val settleWait = jumpSettleUntilMsState.value - System.currentTimeMillis()
                 if (settleWait > 0L) {
                     kotlinx.coroutines.delay(settleWait + 16L)
@@ -2837,7 +2840,7 @@ internal fun ChatTimelinePane(
                 val infoNow = listState.layoutInfo
                 val lastNow = infoNow.visibleItemsInfo.lastOrNull()?.index ?: -1
                 if (infoNow.totalItemsCount > 0 &&
-                    lastNow >= infoNow.totalItemsCount - 5 &&
+                    lastNow >= infoNow.totalItemsCount - HISTORY_PREFETCH_ROWS &&
                     pendingPageAnchor == null &&
                     !windowState.isProgrammaticJumping &&
                     liveHiddenAfterState.value > 0
@@ -3078,18 +3081,20 @@ internal fun ChatTimelinePane(
                                     }
                                 ),
                         ) {
-                            RenderNuwaMdBlock(
-                                block = row.block,
-                                baseTextSizeSp = 16f,
-                                textColor = palette.labelPrimary,
-                                selectable = false,
-                                isStreamingTail = row.isStreamingTail,
-                                validCitationCount = row.searchSources.size,
-                                onCitationClick = if (row.searchSources.isNotEmpty()) {
-                                    { citationIndex -> onOpenSources(row.searchSources, citationIndex) }
-                                } else null,
-                                onOpenUrl = onOpenUrl,
-                            )
+                            MessageTextBody("a_" + row.messageId, row.blockIndex, longPress = !row.isStreamingTail) {
+                                RenderNuwaMdBlock(
+                                    block = row.block,
+                                    baseTextSizeSp = 16f,
+                                    textColor = palette.labelPrimary,
+                                    selectable = false,
+                                    isStreamingTail = row.isStreamingTail,
+                                    validCitationCount = row.searchSources.size,
+                                    onCitationClick = if (row.searchSources.isNotEmpty()) {
+                                        { citationIndex -> onOpenSources(row.searchSources, citationIndex) }
+                                    } else null,
+                                    onOpenUrl = onOpenUrl,
+                                )
+                            }
                         }
                     }
                 }
@@ -3166,55 +3171,18 @@ internal fun ChatTimelinePane(
                     val bubbleBlinkProvider: (() -> Float)? = if (blinkingRowKey == row.key) {
                         { blinkAlpha.value }
                     } else null
-                    val showActions = activeCharacterActionBubbleKey == row.key
                     CharacterBubbleRow(
                         row = row,
                         character = activeCharacter,
-                        settings = settings,
                         locale = locale,
-                        isGenerating = isGenerating,
-                        speakingMessageId = speakingMessageId,
-                        showActions = showActions,
                         blinkAlphaProvider = bubbleBlinkProvider,
-                        onTapAvatar = {
-                            activeCharacter?.let(onOpenCharacterCard)
-                        },
+                        onTapAvatar = { activeCharacter?.let(onOpenCharacterCard) },
                         onTapBubble = {
                             focusManager.clearFocus(force = true)
                             keyboard?.hide()
-                            if (activeCharacterActionBubbleKey != null) {
-                                activeCharacterActionBubbleKey = null
-                            }
-                        },
-                        onLongPressBubble = {
-                            if (hapticEnabled) {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            }
-                            activeCharacterActionBubbleKey = if (showActions) null else row.key
-                        },
-                        onCopyBubble = {
-                            activeCharacterActionBubbleKey = null
-                            viewModel.showToast(L10n.t("copied", locale))
-                        },
-                        onToggleSpeak = {
-                            activeCharacterActionBubbleKey = null
-                            val speakText = row.presentation.copyAnswer.ifBlank { row.message.fullTextContent }
-                            viewModel.speechService.toggleSpeak(row.message.id, speakText, viewModel.uiState.value.settings) {
-                                viewModel.showToast(it)
-                            }
-                        },
-                        onOpenBilling = { estimate ->
-                            activeCharacterActionBubbleKey = null
-                            onOpenBilling(estimate)
                         },
                         onOpenSources = onOpenSources,
                         onOpenUrl = onOpenUrl,
-                        onRegenerate = {
-                            activeCharacterActionBubbleKey = null
-                            if (row.isLastMessage && !isGenerating) {
-                                viewModel.regenerateReply(row.message.id)
-                            }
-                        },
                     )
                 }
 
@@ -3244,7 +3212,7 @@ internal fun ChatTimelinePane(
     val subPixelBottomTolerancePx = with(density) { 4.dp.toPx() }
     val rawPullUpAnim = remember(activeSessionId) { Animatable(0f) }
     var pullUpReady by remember(activeSessionId) { mutableStateOf(false) }
-    val canPullUpNewChatState = rememberUpdatedState(canPullUpNewChat)
+    val canPullUpNewChatState = rememberUpdatedState(canPullUpNewChat && selection?.isActive != true)
     val isDrawerOpenProviderState = rememberUpdatedState(isDrawerOpenProvider)
     val hapticEnabledState = rememberUpdatedState(hapticEnabled)
     val onPullUpNewChatState = rememberUpdatedState(onPullUpNewChat)
@@ -3673,6 +3641,50 @@ internal fun ChatTimelinePane(
             }
         }
 
+        if (selection != null) {
+            MessageSelectionOverlay(
+                selection, locale, listState, topContentPadding, bottomContentPadding,
+                extraActions = { key ->
+                    if (isCharacterSession && key.startsWith("cb_")) {
+                        val rows = liveRows.value
+                        val bubble = remember(rows, key) {
+                            rows.firstOrNull { it.key == key } as? ChatListRow.CharacterBubble
+                        }
+                        if (bubble != null && !bubble.message.isStreaming) {
+                            CharacterSelectionActions(
+                                row = bubble,
+                                settings = settings,
+                                isGenerating = isGenerating,
+                                speakingMessageId = speakingMessageId,
+                                onToggleSpeak = {
+                                    selection.dismiss()
+                                    val text = bubble.presentation.copyAnswer.ifBlank { bubble.message.fullTextContent }
+                                    viewModel.speechService.toggleSpeak(bubble.message.id, text, viewModel.uiState.value.settings) {
+                                        viewModel.showToast(it)
+                                    }
+                                },
+                                onOpenBilling = { estimate ->
+                                    selection.dismiss()
+                                    onOpenBilling(estimate)
+                                },
+                                onRegenerate = {
+                                    selection.dismiss()
+                                    if (bubble.isLastMessage && !isGenerating) viewModel.regenerateReply(bubble.message.id)
+                                },
+                            )
+                        }
+                    }
+                },
+            ) { range ->
+                val owner = range.document.key
+                val key = if (owner.startsWith("a_")) {
+                    val block = range.document.blockAt(range.range.min) ?: 0
+                    "ab_" + owner.removePrefix("a_") + "_" + block
+                } else owner
+                val row = liveRows.value.indexOfFirst { it.key == key }
+                if (row < 0) null else row + if (hiddenBeforeCount > 0) 1 else 0
+            }
+        }
         if (showPullUpPill) {
             PullUpNewChatPill(
                 rawPullProvider = { effectivePullOffset(rawPullUpAnim.value) },
@@ -3880,11 +3892,9 @@ private fun NuwaFloatingHeader(
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
     val stats = timeline?.contextStats
-    // Character sessions keep context compaction fixed ON with no user toggle/ring shown
-    val showContextRing = !classicUi && !isCharacterSession && (
-        (stats != null && (stats.totalRounds >= 1 || stats.activeCompactions.isNotEmpty())) ||
-            compactProgress != null || autoCompactEnabled
-        )
+    // The sheet also manages photos. Character chats still keep automatic compaction fixed on.
+    val showContextRing = (stats != null && (stats.totalRounds >= 1 || stats.activeCompactions.isNotEmpty())) ||
+        compactProgress != null || (!classicUi && !isCharacterSession && autoCompactEnabled)
 
     Row(
         modifier = Modifier
@@ -3988,6 +3998,9 @@ private fun NuwaFloatingHeader(
                     modifier = Modifier
                         .size(width = capsuleBtnWidth, height = 34.dp)
                         .clip(CircleShape)
+                        .semantics {
+                            contentDescription = if (locale == AppLocale.EN_US) "Chat settings and image memory" else "会话设置与图片记忆"
+                        }
                         .nuwaTactileClickable(pressedScale = 0.88f, onClick = onOpenContextSheet),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -4090,50 +4103,75 @@ private fun NuwaNewChatBubbleIcon(
     }
 }
 
-// MARK: - Authentic Nuwa Welcome Screen (46dp Rounded Logo + Greeting)
+// MARK: - Nuwa welcome screen
+
+// Only the eleven characters in the Chinese greeting are included in this display face.
+private val WelcomeRoundWeight = FontWeight(490)
+private val WelcomeRound by lazy { FontFamily(Font(R.font.nuwa_welcome_round, WelcomeRoundWeight)) }
 
 /**
- * 标准空白会话居中欢迎视图（圆角 Nuwa 品牌图标 + 多语言问候语，自动避让顶栏与输入区高度）。
+ * 空白会话的欢迎视图，沿用开屏的蓝色剪影，避让顶栏与输入区。
  */
 @Composable
 private fun AuthenticWelcomeView(
     locale: AppLocale,
+    launch: NuwaLaunch?,
     topClearance: Dp,
     bottomClearance: Dp,
 ) {
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
-    val logoSize = if (classicUi) 52.dp else 46.dp
-    val logoRadius = if (classicUi) 14.dp else 12.dp
-    Column(
+    val greeting = if (classicUi && locale == AppLocale.EN_US) {
+        "Hello, let's start chatting"
+    } else {
+        L10n.t("welcome", locale)
+    }
+    val chinese = locale == AppLocale.ZH_CN
+    val ink = if (palette.isDark) Color(0xFFD5E7FA) else Color(0xFF29425E)
+    val greetingModifier = launch?.greetingReveal ?: Modifier
+    val ime = WindowInsets.ime
+    Layout(
         modifier = Modifier
             .fillMaxSize()
             .padding(top = topClearance, bottom = bottomClearance)
-            .padding(horizontal = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(if (classicUi) 16.dp else 14.dp, Alignment.CenterVertically),
-    ) {
-        NuwaBrandLogoImage(
-            contentDescription = "Nuwa",
-            modifier = Modifier
-                .size(logoSize)
-                .shadow(
-                    elevation = if (classicUi) 6.dp else 8.dp,
-                    shape = RoundedCornerShape(logoRadius),
-                    ambientColor = Color.Black.copy(alpha = if (classicUi) 0.12f else 0.08f),
-                )
-                .clip(RoundedCornerShape(logoRadius)),
-        )
-        AdaptiveNuwaText(
-            text = if (classicUi) {
-                if (locale == AppLocale.EN_US) "Hello, let's start chatting" else "你好，让我们开始聊天吧"
+            .padding(horizontal = 16.dp),
+        content = {
+            Canvas(
+                modifier = (launch?.chatLogoAnchor ?: Modifier)
+                    .semantics { contentDescription = "Nuwa" },
+            ) { drawWelcomeProfile(center, size.width) }
+            if (LocalUseClassicTextView.current) {
+                AdaptiveNuwaText(text = greeting, modifier = greetingModifier, baseTextSizeSp = 17f, color = ink)
             } else {
-                L10n.t("welcome", locale)
-            },
-            baseTextSizeSp = if (classicUi) 20f else 19f,
-            color = palette.labelPrimary,
-            bold = true,
+                Text(
+                    text = greeting,
+                    modifier = greetingModifier,
+                    color = ink,
+                    fontFamily = if (chinese) WelcomeRound else NuwaSystemThemeFonts.medium,
+                    fontWeight = if (chinese) WelcomeRoundWeight else FontWeight.Medium,
+                    fontSize = 17.sp,
+                    lineHeight = 25.sp,
+                    letterSpacing = if (chinese) .045.em else 0.em,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        },
+    ) { children, constraints ->
+        // Measure the complete line first, even when the IME leaves no drawable space.
+        val label = children[1].measure(Constraints(maxWidth = constraints.maxWidth))
+        val placement = placeWelcome(
+            constraints.maxWidth, constraints.maxHeight, label.width, label.height,
+            density, typing = ime.getBottom(this) > 0,
         )
+        val logo = placement?.logoSize?.takeIf { it > 0 }?.let {
+            children[0].measure(Constraints.fixed(it, it))
+        }
+        layout(constraints.maxWidth, constraints.maxHeight) {
+            if (placement != null) {
+                logo?.placeRelative(placement.logoX, placement.logoY)
+                label.placeRelative(placement.labelX, placement.labelY)
+            }
+        }
     }
 }
 
@@ -4172,7 +4210,7 @@ private fun CenterStatusMessage(
     }
 }
 
-// MARK: - User Message Row (Uneven 22/22/22/6dp Bubble + Inline Editor + Attachments + Branch Switcher)
+// MARK: - User Message Row (Message Bubble + Inline Editor + Attachments + Branch Switcher)
 
 /**
  * 用户消息行组件：渲染附件缩略图条（超过 4 个自动切换 `LazyRow`）、不对称圆角气泡（支持搜索命中闪烁高亮与角色私聊模式长按复制）、行内重编辑框以及分支切换/复制/编辑工具栏。
@@ -4211,7 +4249,7 @@ private fun UserMessageRow(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (message.files.isNotEmpty()) {
-            if (message.files.size > 4) {
+            if (message.files.size > INLINE_ATTACHMENT_LIMIT) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -4256,36 +4294,22 @@ private fun UserMessageRow(
                 onSubmit = onSubmitEdit,
             )
         } else {
-            val openTextSelection = LocalOpenTextSelection.current
-            var showMessengerUserActions by remember(message.id) { mutableStateOf(false) }
             if (message.content.isNotBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
                 ) {
-                    Spacer(modifier = Modifier.width(if (classicUi) 68.dp else 64.dp))
+                    Spacer(modifier = Modifier.width(52.dp))
                     val bubbleFocusManager = LocalFocusManager.current
                     val bubbleKeyboard = LocalSoftwareKeyboardController.current
-                    val bubbleShape = when {
-                        isCharacterMessengerMode -> RoundedCornerShape(
-                            topStart = 18.dp,
-                            topEnd = 6.dp,
-                            bottomStart = 18.dp,
-                            bottomEnd = 18.dp,
-                        )
-                        classicUi -> RoundedCornerShape(22.dp)
-                        else -> RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
-                    }
-                    val userBubbleBg = if (isCharacterMessengerMode && palette.isDark) {
-                        palette.toggleActiveFill
-                    } else {
-                        palette.bubbleFill
-                    }
-                    val userHaptics = LocalHapticFeedback.current
                     Box(
                         modifier = Modifier
-                            .clip(bubbleShape)
-                            .background(userBubbleBg)
+                            .widthIn(max = ChatBubbleStyle.MaxWidth)
+                            .clip(ChatBubbleStyle.Sent)
+                            .background(
+                                if (classicUi && isCharacterMessengerMode && palette.isDark) palette.toggleActiveFill
+                                else palette.userBubbleBg,
+                            )
                             .then(
                                 if (blinkAlphaProvider != null) {
                                     Modifier.drawBehind {
@@ -4300,66 +4324,26 @@ private fun UserMessageRow(
                                     Modifier
                                 }
                             )
-                            .combinedClickable(
-                                onClick = {
-                                    bubbleFocusManager.clearFocus(force = true)
-                                    bubbleKeyboard?.hide()
-                                    if (showMessengerUserActions) showMessengerUserActions = false
-                                },
-                                onLongClick = {
-                                    userHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    if (isCharacterMessengerMode) {
-                                        showMessengerUserActions = !showMessengerUserActions
-                                    } else {
-                                        openTextSelection?.invoke(message.content)
-                                    }
-                                },
-                            )
+                            .clickable {
+                                bubbleFocusManager.clearFocus(force = true)
+                                bubbleKeyboard?.hide()
+                            }
                             .padding(
-                                horizontal = if (isCharacterMessengerMode) 14.dp else 16.dp,
-                                vertical = if (isCharacterMessengerMode) 9.5.dp else 10.dp,
+                                horizontal = ChatBubbleStyle.HorizontalPadding,
+                                vertical = ChatBubbleStyle.VerticalPadding,
                             ),
                     ) {
-                        AdaptiveNuwaText(
-                            text = message.content,
-                            baseTextSizeSp = 16f,
-                            color = palette.labelPrimary,
-                            selectable = false,
-                        )
-                    }
-                }
-                if (isCharacterMessengerMode && showMessengerUserActions) {
-                    Row(
-                        modifier = Modifier
-                            .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    showMessengerUserActions = false
-                                    copyToClipboard(context, message.content)
-                                    onCopyToast()
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = L10n.t("copy", locale), tint = palette.labelSecondary, modifier = Modifier.size(15.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    showMessengerUserActions = false
-                                    openTextSelection?.invoke(message.content)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            SelectTextOutlineIcon(tint = palette.labelSecondary, modifier = Modifier.size(15.dp))
+                        val balance = !LocalUseClassicTextView.current && canBalanceSentText(message.content)
+                        MessageTextBody("u_" + message.id) {
+                            AdaptiveNuwaText(
+                                text = message.content,
+                                modifier = if (balance) Modifier.balanceSentText() else Modifier,
+                                balanceLines = balance,
+                                baseTextSizeSp = ChatBubbleStyle.TextSize,
+                                lineSpacingMultiplier = ChatBubbleStyle.LineSpacing,
+                                color = palette.userBubbleText,
+                                selectable = false,
+                            )
                         }
                     }
                 }
@@ -4379,7 +4363,6 @@ private fun UserMessageRow(
                             locale = locale,
                         )
                     }
-                    val openUserTextSelection = LocalOpenTextSelection.current
                     Box(
                         modifier = Modifier
                             .size(28.dp)
@@ -4396,22 +4379,6 @@ private fun UserMessageRow(
                             tint = if (classicUi) palette.labelSecondary else palette.labelTertiary,
                             modifier = Modifier.size(if (classicUi) 16.dp else 14.dp),
                         )
-                    }
-                    if (message.content.isNotEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    openUserTextSelection?.invoke(message.content)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            SelectTextOutlineIcon(
-                                tint = if (classicUi) palette.labelSecondary else palette.labelTertiary,
-                                modifier = Modifier.size(if (classicUi) 16.dp else 14.dp),
-                            )
-                        }
                     }
                     if (allowEdit && !isGenerating) {
                         Box(
@@ -4805,15 +4772,6 @@ private fun AssistantFooterRow(
                 }
             }
 
-            if (presentation.answer.isNotEmpty() && !classicUi) {
-                Text(
-                    text = L10n.t("aiDisclaimer", locale),
-                    fontSize = 12.sp,
-                    fontStyle = FontStyle.Italic,
-                    color = palette.labelTertiary,
-                )
-            }
-
             if (classicUi) {
                 Row(
                     modifier = Modifier
@@ -4833,7 +4791,6 @@ private fun AssistantFooterRow(
                         )
                     }
                     if (presentation.answer.isNotEmpty()) {
-                        val openAssistantTextSelection = LocalOpenTextSelection.current
                         val copyPayload = presentation.copyAnswer.ifBlank { presentation.answer }
                         Box(
                             modifier = Modifier
@@ -4848,18 +4805,6 @@ private fun AssistantFooterRow(
                             Icon(
                                 imageVector = ClassicWebViewIcons.CopyOutline16,
                                 contentDescription = "复制",
-                                tint = palette.labelSecondary,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable { openAssistantTextSelection?.invoke(copyPayload) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            SelectTextOutlineIcon(
                                 tint = palette.labelSecondary,
                                 modifier = Modifier.size(16.dp),
                             )
@@ -4942,7 +4887,6 @@ private fun AssistantFooterRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     if (presentation.answer.isNotEmpty()) {
-                        val openAssistantTextSelection = LocalOpenTextSelection.current
                         val copyPayload = presentation.copyAnswer.ifBlank { presentation.answer }
                         Box(
                             modifier = Modifier
@@ -4955,15 +4899,6 @@ private fun AssistantFooterRow(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .clickable { openAssistantTextSelection?.invoke(copyPayload) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            SelectTextOutlineIcon(tint = palette.labelTertiary, modifier = Modifier.size(16.dp))
                         }
                         if (!presentation.refused) {
                             val isSpeakingThis = speakingMessageId == message.id

@@ -4,4 +4,9 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
+    <style name="Theme.NuwaNative.Launch" parent="Theme.NuwaNative">
+        <item name="android:windowLightStatusBar">@bool/nuwa_launch_light_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/nuwa_launch_light_bars</item>
+        <item name="android:windowBackground">@drawable/nuwa_launch_window</item>
+    </style>
 </resources>

@@ -148,6 +148,8 @@ data class NuwaPalette(
     val sidebarBg: Color get() = sidebarFill
     val sidebarActiveBg: Color get() = sidebarActive
     val userBubbleBg: Color get() = bubbleFill
+    val userBubbleText: Color get() = if (isDark) Color(0xFFECF5FF) else Color(0xFF142E48)
+    val replyBubbleBg: Color get() = if (isDark) Color(0xFF272B33) else Color(0xFFF1F4F8)
     val codeBg: Color get() = codeBlockFill
     val codeHeaderBg: Color get() = codeBannerFill
     val thinkingBg: Color get() = codeBlockFill
@@ -169,7 +171,7 @@ val NuwaLightPalette = NuwaPalette(
     drawerCardFill = Color(0xFFFFFFFF),
     sheetBg = Color(0xFFF5F6F8),
     cardBg = Color(0xFFFFFFFF),
-    bubbleFill = Color(0xFFEDF3FE),
+    bubbleFill = Color(0xFFDFEEFF),
     labelPrimary = Color(0xFF0F1115),
     labelSecondary = Color(0xFF61666B),
     labelTertiary = Color(0xFF81858C),
@@ -205,7 +207,7 @@ val NuwaDarkPalette = NuwaPalette(
     drawerCardFill = Color(0xFF242528),
     sheetBg = Color(0xFF121316),
     cardBg = Color(0xFF2C2C2E),
-    bubbleFill = Color(0xFF2C2C2E),
+    bubbleFill = Color(0xFF233D5A),
     labelPrimary = Color(0xFFF9FAFB),
     labelSecondary = Color(0xFFCFD3D6),
     labelTertiary = Color(0xFFADB2B8),
@@ -339,14 +341,6 @@ object NuwaSystemThemeFonts {
     }
     val boldItalic: FontFamily by lazy {
         FontFamily(Typeface.create(Typeface.DEFAULT, Typeface.BOLD_ITALIC))
-    }
-
-    fun forWeight(weight: FontWeight?): FontFamily = when {
-        weight == null -> regular
-        weight >= FontWeight.Bold -> bold
-        weight >= FontWeight.SemiBold -> semiBold
-        weight >= FontWeight.Medium -> medium
-        else -> regular
     }
 
     val typography: Typography by lazy {

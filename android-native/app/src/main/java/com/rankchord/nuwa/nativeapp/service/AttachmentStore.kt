@@ -27,7 +27,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.Reader
-import java.io.StringReader
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipInputStream
@@ -269,11 +268,6 @@ class AttachmentStore private constructor(private val appContext: Context, priva
         val ext = name.substringAfterLast('.', "").lowercase()
         if (!image && ext in BLOCKED_BINARY_EXTS) throw IllegalStateException("暂不支持上传 .$ext 类型的二进制文件")
         return limit
-    }
-
-    /** 校验内存字节附件的体积上限与禁止上传的二进制扩展名黑名单。 */
-    fun validateFileSizeAndType(fileName: String, mimeType: String, bytes: ByteArray) {
-        validateImport(fileName, mimeType, bytes.size.toLong(), null)
     }
 
     /**
@@ -685,11 +679,6 @@ class AttachmentStore private constructor(private val appContext: Context, priva
                 }
             }.getOrNull() ?: return null
             return DocumentExcerpt.fit(text, maxChars)
-        }
-
-        internal fun extractPlainTextFromWordXml(xml: String, maxChars: Int = MAX_COMPACTION_EXTRACT_CHARS): String? {
-            if (xml.isEmpty() || maxChars <= 0) return null
-            return extractPlainTextFromWordXmlReader(StringReader(xml), maxChars)
         }
 
         internal fun extractPlainTextFromWordXmlReader(

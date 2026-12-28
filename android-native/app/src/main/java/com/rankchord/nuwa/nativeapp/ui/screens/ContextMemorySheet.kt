@@ -1,6 +1,5 @@
 package com.rankchord.nuwa.nativeapp.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,66 +8,67 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.VolumeOff
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
-import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.ContextStats
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
-import com.rankchord.nuwa.nativeapp.ui.theme.contextPressureColor
-import com.rankchord.nuwa.nativeapp.ui.theme.nuwaGlassSurface
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
-import com.rankchord.nuwa.nativeapp.ui.theme.nuwaSheetTopDetent
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
-import kotlin.math.max
+import com.rankchord.nuwa.nativeapp.viewmodel.MemoryAccess
 
 /**
  * 模块职责：当前活跃对话的“会话设置与上下文记忆管理”半屏抽屉（Session Settings, Context Pressure & Compaction Memory Sheet）。
@@ -78,13 +78,13 @@ import kotlin.math.max
  * - 功能矩阵：
  *   1. 语音朗读快捷静音/停止开关；
  *   2. 上下文 Token 水位概览条（投影估算 Token、最近一次真实测量输入 Token、已压缩/未压缩/近期原文轮次分布、未覆盖缺口与超长规则文件告警）及随摘要携带附件管理（[MemoryAttachmentList]）；
- *   3. 单会话自动压缩开关（角色单聊锁定开启并隐藏开关）；
+ *   3. 单会话自动压缩开关（角色单聊只显示授权状态）；
  *   4. 跨窗口记忆接力（复制接力词 / 一键新建接力对话）与自选轮次导出入口；
  *   5. 活跃压缩记忆段落折叠浏览、关键词标签展示、摘要手工校订、单段/全量还原原文及已还原段落的一键撤销恢复，底部常驻手动“立即整理记忆 / 停止整理”操作栏。
  *
  * UI线程、手势阻尼与并发约束：
- * - 滚动容器挂载 [nuwaSheetTopDetent] 二段吸顶阻尼，避免在长记忆列表中滑回顶部时误触关闭半屏弹窗。
- * - 精确附件体积统计通过 `key(session?.id) + produceState` 在后台线程按需调用 `ChatViewModel.resolvedContextStats` 解析，首帧先以 `timeline.contextStats` 无延迟渲染。
+ * - 滚动容器挂载 [SessionPane] 二段吸顶阻尼，避免在长记忆列表中滑回顶部时误触关闭半屏弹窗。
+ * - 精确附件体积统计通过 `key(session.id, timeline.version) + produceState` 在后台线程按需调用 `ChatViewModel.resolvedContextStats` 解析，首帧先以 `timeline.contextStats` 无延迟渲染。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -92,6 +92,7 @@ fun ContextMemorySheet(
     viewModel: ChatViewModel,
     onDismiss: () -> Unit,
     onOpenSelectiveExport: () -> Unit,
+    onOpenMemorySettings: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsState()
     val speechState by viewModel.speechState.collectAsState()
@@ -101,560 +102,168 @@ fun ContextMemorySheet(
     val locale = state.settings.locale
     val session = state.activeSession
     val isCharacterSession = studioState.activeBinding(state.activeSessionId)?.mode == SessionRoleMode.CHARACTER_CHAT
-    val timeline = state.activeTimeline
-    val stats = key(session?.id) {
-        val resolved by produceState(timeline?.contextStats, session) {
-            value = if (session != null && !timeline?.contextStats?.activeCompactions.isNullOrEmpty()) {
-                viewModel.resolvedContextStats(session)
-            } else timeline?.contextStats
+    // 会话先提交，时间线稍后在后台投影。按投影版本更新统计，避免重新启用摘要后仍显示停用状态。
+    val timeline = state.activeTimeline?.takeIf { it.sessionId == session?.id }
+    val stats = if (session != null && timeline != null && timeline.contextStats.activeCompactions.isNotEmpty()) {
+        key(session.id, timeline.version) {
+            val resolved by produceState(timeline.contextStats) {
+                value = viewModel.resolvedContextStats(session)
+            }
+            resolved
         }
-        resolved
-    }
-    val hasSessionContext = session != null && stats != null
+    } else timeline?.contextStats
     val compactProgress = session?.let { state.compactingProgress[it.id] }
     val isSpeaking = speechState.speakingMessageId != null
     val ttsMuted = state.settings.ttsMuted
-    val speakerActive = isSpeaking || !ttsMuted
+    val english = locale == AppLocale.EN_US
+    val config = LocalConfiguration.current
+    val landscape = config.screenWidthDp > config.screenHeightDp
+    val compactHeight = config.screenHeightDp < 500
+    val bars = WindowInsets.systemBars.asPaddingValues()
+    val height = config.screenHeightDp.dp
+    val sheetLimit = minOf(height * .90f, height - bars.calculateTopPadding() - bars.calculateBottomPadding() - 6.dp)
+        .coerceAtLeast(0.dp)
 
-    var showAutoCompactCaution by remember { mutableStateOf(false) }
-    var showRestoreAllConfirm by remember { mutableStateOf(false) }
-    var showOverwriteConfirm by remember { mutableStateOf(false) }
-    val expandedSpans = remember { mutableStateMapOf<String, Boolean>() }
-    val editingSpans = remember { mutableStateMapOf<String, Boolean>() }
+    var showAutoCompactCaution by remember(session?.id) { mutableStateOf(false) }
+    var showRestoreAllConfirm by remember(session?.id) { mutableStateOf(false) }
+    var showOverwriteConfirm by remember(session?.id) { mutableStateOf(false) }
+    var showDetails by rememberSaveable(session?.id) { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetMaxWidth = if (landscape) 840.dp else 560.dp,
         containerColor = palette.sheetBg,
+        dragHandle = null,
     ) {
         NuwaProvideFontScale {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .then(if (hasSessionContext) Modifier.fillMaxHeight(0.88f) else Modifier)
-                .navigationBarsPadding(),
-        ) {
-            // Header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Spacer(modifier = Modifier.size(36.dp))
-                Text(
-                    text = if (locale == AppLocale.EN_US) "Chat Settings" else "会话设置",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.labelPrimary,
-                )
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .nuwaGlassSurface(palette, CircleShape, elevation = 4.dp)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.labelPrimary, modifier = Modifier.size(18.dp))
-                }
-            }
-
-            // Scrollable Cards
             Column(
-                modifier = Modifier
-                    .then(if (hasSessionContext) Modifier.weight(1f) else Modifier)
-                    .nuwaSheetTopDetent()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                    .padding(bottom = if (hasSessionContext) 0.dp else 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                Modifier.fillMaxWidth()
+                    .heightIn(max = sheetLimit)
+                    .navigationBarsPadding(),
             ) {
-                // Card 0: Voice Read-Aloud Quick Control (always available, synced with SessionSettingsModal)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(palette.cardBg)
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = if (locale == AppLocale.EN_US) "Read Aloud" else "语音朗读",
-                            fontSize = 15.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.labelPrimary,
-                        )
-                        val speakDesc = when {
-                            isSpeaking -> if (locale == AppLocale.EN_US) "Reading current reply" else "正在朗读当前回复"
-                            ttsMuted -> if (locale == AppLocale.EN_US) "Muted, auto-play disabled" else "已静音，不会自动播报"
-                            else -> if (locale == AppLocale.EN_US) "Enabled for reply playback" else "已开启，可朗读回复"
-                        }
-                        Text(speakDesc, fontSize = 12.5.sp, color = palette.labelTertiary, lineHeight = 18.sp)
+                if (!compactHeight) {
+                    Box(Modifier.padding(top = 10.dp, bottom = 2.dp).align(Alignment.CenterHorizontally)
+                        .size(34.dp, 4.dp).clip(CircleShape).background(palette.labelTertiary.copy(alpha = .48f)))
+                }
+                Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = if (compactHeight) 0.dp else 3.dp)) {
+                    Text(if (english) "Chat Settings" else "会话设置", Modifier.align(Alignment.Center),
+                        fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold, color = palette.labelPrimary)
+                    Box(Modifier.align(Alignment.CenterEnd).size(48.dp).clip(CircleShape)
+                        .clickable(role = Role.Button, onClick = onDismiss), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Close, if (english) "Close" else "关闭",
+                            Modifier.size(30.dp).background(palette.controlFill, CircleShape).padding(6.dp),
+                            tint = palette.labelSecondary)
                     }
-                    Row(
-                        modifier = Modifier
-                            .then(
-                                if (speakerActive) {
-                                    Modifier.clip(CircleShape).background(palette.brand)
-                                } else {
-                                    Modifier.nuwaPillSurface(palette)
-                                }
+                }
+                key(session?.id) {
+                    if (session == null || stats == null) {
+                        SessionPane(Modifier.weight(1f, fill = false).padding(horizontal = 16.dp)) {
+                            SessionGroup { SessionReadAloud(english, isSpeaking, ttsMuted, viewModel::toggleTtsMuted) }
+                            SessionNote(
+                                if (english) "Start a chat to manage images, summaries and exports."
+                                else "开始对话后，可在这里管理图片、整理记忆和导出对话。",
+                                Modifier.padding(start = 8.dp, end = 8.dp, bottom = 10.dp),
                             )
-                            .clickable(onClick = viewModel::toggleTtsMuted)
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (speakerActive) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                            contentDescription = null,
-                            tint = if (speakerActive) Color.White else palette.labelPrimary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        val btnText = when {
-                            isSpeaking -> if (locale == AppLocale.EN_US) "Stop" else "停止朗读"
-                            ttsMuted -> if (locale == AppLocale.EN_US) "Muted" else "已静音"
-                            else -> if (locale == AppLocale.EN_US) "On" else "已开启"
                         }
-                        Text(
-                            text = btnText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (speakerActive) Color.White else palette.labelPrimary,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                }
-
-                if (session == null || stats == null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(palette.cardBg)
-                            .padding(16.dp),
-                    ) {
-                        Text(
-                            text = if (locale == AppLocale.EN_US) {
-                                "Once you start a conversation, context usage, auto-compact, and memory management will appear here."
-                            } else {
-                                "开始对话后，这里将实时显示上下文水位、自动压缩与记忆管理。"
-                            },
-                            fontSize = 13.5.sp,
-                            color = palette.labelTertiary,
-                            lineHeight = 20.sp,
-                        )
-                    }
-                } else {
-                // Card 1: Context Overview
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(palette.cardBg)
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    val tokLabel = L10n.t("contextStatusCurrentTokens", locale)
-                        .replace("{tokens}", ContextCompaction.formatTokens(stats.estimatedProjectedTokens))
-                    Text(tokLabel, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
-
-                    val fillRatio = max(0.04f, stats.pressure.toFloat().coerceIn(0f, 1f))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(7.dp)
-                            .clip(CircleShape)
-                            .background(palette.controlFill),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(fillRatio)
-                                .fillMaxHeight()
-                                .clip(CircleShape)
-                                .background(contextPressureColor(stats.pressure)),
-                        )
-                    }
-
-                    val measured = stats.lastMeasuredInputTokens?.let { tokens ->
-                        L10n.t("contextStatusMeasured", locale)
-                            .replace("{round}", stats.lastMeasuredRound.toString())
-                            .replace("{tokens}", ContextCompaction.formatTokens(tokens)) +
-                            if (stats.measuredBeforeChange) L10n.t("contextStatusOlder", locale) else ""
-                    } ?: L10n.t("contextStatusMissing", locale)
-                    Text(measured, fontSize = 14.sp, color = palette.labelPrimary)
-                    val breakdown = L10n.t("contextStatusBreakdown", locale)
-                        .replace("{total}", stats.totalRounds.toString())
-                        .replace("{compacted}", stats.compactedRounds.toString())
-                        .replace("{raw}", stats.uncompactedRounds.toString())
-                        .replace("{tail}", stats.recentOriginalRounds.toString())
-                    Text(breakdown, fontSize = 13.sp, color = palette.labelSecondary)
-                    if (stats.uncoveredRoundRanges.isNotEmpty()) {
-                        val ranges = stats.uncoveredRoundRanges.joinToString(", ", limit = 5, truncated = "…") {
-                            if (it.first == it.last) it.first.toString() else "${it.first}–${it.last}"
-                        }
-                        Text(L10n.t("contextStatusGaps", locale).replace("{ranges}", ranges),
-                            fontSize = 13.sp, color = palette.labelSecondary)
-                    }
-                    Text(L10n.t("contextStatusNote", locale)
-                        .replace("{docs}", stats.carriedDocs.toString()).replace("{images}", stats.carriedImages.toString()),
-                        fontSize = 12.sp, color = palette.labelSecondary)
-                    if (stats.activeCompactions.isNotEmpty()) {
-                        if (stats.omittedDocuments + stats.omittedImages > 0 || stats.carriedImages > 0) {
-                            val detail = if (locale == AppLocale.EN_US)
-                                "${stats.omittedDocuments} documents and ${stats.omittedImages} images were not selected. Text summaries cannot read image text. Convert important rules to text."
-                            else "有 ${stats.omittedDocuments} 份文档、${stats.omittedImages} 张图片未随摘要带入。压缩不识别图中文字，重要规则建议转为文本。"
-                            Text(detail, fontSize = 12.sp, color = palette.labelSecondary)
-                        }
-                        if (stats.oversizedRuleDocuments > 0) {
-                            Text(if (locale == AppLocale.EN_US)
-                                "${stats.oversizedRuleDocuments} rule files exceed 80 KiB. Only excerpts may enter the summary."
-                            else "${stats.oversizedRuleDocuments} 份规则文本超过 80 KiB，压缩时可能仅采用摘录，原件不会随摘要重发。",
-                                fontSize = 12.sp, color = palette.labelSecondary)
-                        }
-                        MemoryAttachmentList(
-                            session, viewModel, english = locale == AppLocale.EN_US,
-                            editingEnabled = compactProgress == null && state.streamingSessionId != session.id,
-                        )
-                    }
-                }
-
-                // Card 2: Per-Session Auto-Compact Switch (hidden in Character sessions where compaction is fixed ON)
-                if (!isCharacterSession) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(palette.cardBg)
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(L10n.t("contextStatusAutoCompactLabel", locale), fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
-                            Text(L10n.t("contextStatusAutoCompactDesc", locale), fontSize = 12.5.sp, color = palette.labelTertiary, lineHeight = 18.sp)
-                        }
-                        val autoOn = session.autoCompact == true && state.settings.autoCompactEnabled
-                        Switch(
-                            checked = autoOn,
-                            onCheckedChange = { next ->
-                                if (next) {
-                                    showAutoCompactCaution = true
-                                } else {
-                                    viewModel.setSessionAutoCompact(session.id, false)
-                                }
-                            },
-                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = palette.brand),
-                        )
-                    }
-                }
-
-                // Card 3: Handoff to New Chat + Selective Rounds Export (hidden handoff for single-thread character chat)
-                if (!isCharacterSession || stats.totalRounds > 0) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(palette.cardBg)
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        if (!isCharacterSession) {
-                            Text(L10n.t("handoffLabel", locale), fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
-                            val handoffDesc = if (stats.activeCompactions.isNotEmpty()) {
-                                L10n.t("handoffDescWithMemory", locale).replace("{count}", stats.activeCompactions.size.toString())
-                            } else {
-                                L10n.t("handoffDescNoMemory", locale)
-                            }
-                            Text(handoffDesc, fontSize = 12.5.sp, color = palette.labelSecondary, lineHeight = 18.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Box(
-                                    modifier = Modifier
-                                        .nuwaPillSurface(palette)
-                                        .clickable {
-                                            viewModel.buildHandoffTextAsync(session.id) { text ->
-                                                if (!text.isNullOrBlank()) {
-                                                    copyToClipboard(context, text)
-                                                    viewModel.showToast(L10n.t("handoffCopiedToast", locale))
-                                                }
-                                            }
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                                ) {
-                                    Text(L10n.t("handoffCopyBtn", locale), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(palette.brand)
-                                        .clickable {
-                                            onDismiss()
-                                            viewModel.handoffToNewChat(session.id)
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                                ) {
-                                    Text(L10n.t("handoffNewChatBtn", locale), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                                }
-                            }
-                        }
-                        if (stats.totalRounds > 0) {
-                            Box(
-                                modifier = Modifier
-                                    .nuwaPillSurface(palette)
-                                    .clickable {
+                    } else {
+                        val controls: @Composable () -> Unit = {
+                            SessionGroup {
+                                SessionReadAloud(english, isSpeaking, ttsMuted, viewModel::toggleTtsMuted)
+                                SessionDivider()
+                                SessionAutoCompact(
+                                    english, isCharacterSession,
+                                    enabled = session.autoCompact == true && state.settings.autoCompactEnabled,
+                                    authorized = MemoryAccess.allowsSummary(state.settings),
+                                    onOpenPermissions = {
                                         onDismiss()
-                                        onOpenSelectiveExport()
-                                    }
-                                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                            ) {
-                                Text(if (locale == AppLocale.EN_US) "Export selected turns" else "自选导出", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary)
+                                        onOpenMemorySettings()
+                                    },
+                                ) { enable ->
+                                    if (enable) showAutoCompactCaution = true
+                                    else viewModel.setSessionAutoCompact(session.id, false)
+                                }
+                                SessionDivider()
+                                ImageMemorySection(session, viewModel, locale)
                             }
                         }
-                    }
-                }
-
-                // Disabled Compactions Undo Banner
-                if (stats.disabledCompactions.isNotEmpty()) {
-                    val cnt = stats.disabledCompactions.size
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(palette.brand.copy(alpha = if (palette.isDark) 0.16f else 0.08f))
-                            .border(0.75.dp, palette.brand.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = L10n.t("compactMemoryUndoRestoreHint", locale).replace("{count}", cnt.toString()),
-                            fontSize = 13.sp,
-                            color = palette.labelPrimary,
-                        )
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(palette.brand)
-                                .clickable { viewModel.enableDisabledCompactions(session.id) }
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = L10n.t("compactMemoryUndoRestoreBtn", locale).replace("{count}", cnt.toString()),
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
+                        val overview: @Composable () -> Unit = {
+                            SessionOverview(stats, locale, showDetails) { showDetails = !showDetails }
+                            SessionContextAlerts(stats, locale)
+                        }
+                        val memory: @Composable () -> Unit = {
+                            SessionTools(stats, isCharacterSession, english,
+                                onHandoff = {
+                                    onDismiss()
+                                    viewModel.handoffToNewChat(session.id)
+                                },
+                                onCopy = {
+                                    viewModel.buildHandoffTextAsync(session.id) { text ->
+                                        if (!text.isNullOrBlank()) {
+                                            copyToClipboard(context, text)
+                                            viewModel.showToast(L10n.t("handoffCopiedToast", locale))
+                                        }
+                                    }
+                                },
+                                onExport = {
+                                    onDismiss()
+                                    onOpenSelectiveExport()
+                                },
                             )
-                        }
-                    }
-                }
-
-                // Memory Blocks Header + Restore All
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp, start = 4.dp, end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = L10n.t("contextStatusMemoryListTitle", locale).replace("{count}", stats.activeCompactions.size.toString()),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.labelTertiary,
-                    )
-                    if (!isCharacterSession && stats.activeCompactions.isNotEmpty()) {
-                        Text(
-                            text = L10n.t("compactMemoryRestoreAll", locale),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.error,
-                            modifier = Modifier.clickable { showRestoreAllConfirm = true },
-                        )
-                    }
-                }
-
-                if (stats.activeCompactions.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(palette.cardBg)
-                            .padding(16.dp),
-                    ) {
-                        Text(
-                            text = L10n.t("contextStatusMemoryEmptyManual", locale),
-                            fontSize = 13.5.sp,
-                            color = palette.labelTertiary,
-                            lineHeight = 20.sp,
-                        )
-                    }
-                } else {
-                    for (resolved in stats.activeCompactions) {
-                        val span = resolved.span
-                        val isExp = expandedSpans[span.id] == true
-                        val isEd = editingSpans[span.id] == true
-                        var draft by remember(span.id, span.summary) { mutableStateOf(span.summary) }
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(palette.cardBg)
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { expandedSpans[span.id] = !isExp },
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            SessionSummaries(
+                                viewModel, session, stats, isCharacterSession, locale,
+                                editingEnabled = compactProgress == null && state.streamingSessionId != session.id,
                             ) {
-                                Text(span.title, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = palette.labelPrimary, modifier = Modifier.weight(1f))
-                                if (span.editedByUser == true) {
-                                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(palette.brand))
-                                }
-                                Text(
-                                    text = L10n.t(if (isExp) "compactMemoryCollapse" else "compactMemoryExpand", locale),
-                                    fontSize = 12.5.sp,
-                                    color = palette.brandText,
-                                )
+                                showRestoreAllConfirm = true
                             }
-
-                            AnimatedVisibility(visible = isExp) {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (!span.keywords.isNullOrEmpty()) {
-                                        Row(
-                                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            for (kw in span.keywords) {
-                                                Text(
-                                                    text = kw,
-                                                    fontSize = 11.5.sp,
-                                                    color = palette.brandText,
-                                                    modifier = Modifier
-                                                        .clip(CircleShape)
-                                                        .background(palette.brand.copy(alpha = 0.11f))
-                                                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                                                )
-                                            }
-                                        }
+                        }
+                        // 横竖屏重排时保留正在编辑的摘要、图片别名和分页，避免重新加载附件。
+                        val placeControls = remember { movableContentOf<@Composable () -> Unit> { it() } }
+                        val placeMemory = remember { movableContentOf<@Composable () -> Unit> { it() } }
+                        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false).padding(horizontal = 16.dp)) {
+                            if (landscape && maxWidth >= 640.dp) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    SessionPane(Modifier.weight(1f)) { placeControls(controls) }
+                                    SessionPane(Modifier.weight(1f)) {
+                                        overview()
+                                        placeMemory(memory)
                                     }
-
-                                    if (isEd) {
-                                        BasicTextField(
-                                            value = draft,
-                                            onValueChange = { draft = it },
-                                            textStyle = TextStyle(color = palette.labelPrimary, fontSize = 13.sp, lineHeight = 20.sp),
-                                            cursorBrush = SolidColor(palette.brand),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .heightIn(min = 140.dp, max = 240.dp)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(palette.sheetBg)
-                                                .padding(10.dp),
-                                        )
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                                            Box(
-                                                modifier = Modifier.nuwaPillSurface(palette).clickable {
-                                                    draft = span.summary
-                                                    editingSpans[span.id] = false
-                                                }.padding(horizontal = 12.dp, vertical = 5.dp),
-                                            ) { Text(L10n.t("compactMemoryCancel", locale), fontSize = 12.5.sp, color = palette.labelSecondary) }
-                                            Box(
-                                                modifier = Modifier.clip(CircleShape).background(palette.brand).clickable {
-                                                    viewModel.updateCompactionSummary(session.id, span.id, draft)
-                                                    editingSpans[span.id] = false
-                                                }.padding(horizontal = 12.dp, vertical = 5.dp),
-                                            ) { Text(L10n.t("compactMemorySave", locale), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = Color.White) }
-                                        }
-                                    } else {
-                                        Text(span.summary, fontSize = 13.sp, lineHeight = 20.sp, color = palette.labelSecondary)
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                                            if (!isCharacterSession) {
-                                                Box(
-                                                    modifier = Modifier.nuwaPillSurface(palette, destructive = true).clickable {
-                                                        viewModel.disableCompactionSpan(session.id, span.id)
-                                                    }.padding(horizontal = 12.dp, vertical = 5.dp),
-                                                ) { Text(L10n.t("compactMemoryRestore", locale), fontSize = 12.5.sp, color = palette.error) }
-                                            }
-                                            Box(
-                                                modifier = Modifier.nuwaPillSurface(palette).clickable {
-                                                    editingSpans[span.id] = true
-                                                }.padding(horizontal = 12.dp, vertical = 5.dp),
-                                            ) { Text(L10n.t("compactMemoryEdit", locale), fontSize = 12.5.sp, color = palette.labelPrimary) }
-                                        }
-                                    }
+                                }
+                            } else {
+                                SessionPane(Modifier.fillMaxWidth()) {
+                                    overview()
+                                    placeControls(controls)
+                                    placeMemory(memory)
                                 }
                             }
                         }
-                    }
-                }
-                }
-            }
 
-            // Sticky Bottom Footer (shown when inside an active conversation)
-            if (session != null && stats != null) {
-            HorizontalDivider(thickness = 0.75.dp, color = palette.controlBorder)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.cardBg)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                val hint = when {
-                    compactProgress != null -> L10n.t("compactMemoryProgress", locale)
-                        .replace("{done}", compactProgress.done.toString())
-                        .replace("{total}", compactProgress.total.toString())
-                    !stats.canManualCompact -> L10n.t("contextStatusUpToDate", locale)
-                    else -> L10n.t("contextStatusAutoHint", locale)
-                }
-                Text(hint, fontSize = 12.5.sp, color = palette.labelSecondary, modifier = Modifier.weight(1f))
-
-                if (compactProgress != null) {
-                    Box(
-                        modifier = Modifier
-                            .nuwaPillSurface(palette, destructive = true)
-                            .clickable { viewModel.stopCompaction(session.id) }
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                    ) {
-                        Text(L10n.t("compactMemoryStopButton", locale), fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.error)
-                    }
-                } else {
-                    val enabled = stats.canManualCompact && !state.isGenerating
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (enabled) palette.brand else palette.brand.copy(alpha = 0.35f))
-                            .clickable(enabled = enabled) {
-                                if (stats.disabledCompactions.isNotEmpty()) {
-                                    showOverwriteConfirm = true
-                                } else {
-                                    viewModel.compactSession(session.id, purgeDisabled = false)
-                                }
-                            }
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                    ) {
-                        Text(L10n.t("compactMemoryNowButton", locale), fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                        SessionCompactFooter(
+                            locale, compactProgress, stats.canManualCompact, state.isGenerating, compactHeight,
+                            onStop = { viewModel.stopCompaction(session.id) },
+                            onStart = {
+                                if (stats.disabledCompactions.isNotEmpty()) showOverwriteConfirm = true
+                                else viewModel.compactSession(session.id, purgeDisabled = false)
+                            },
+                        )
                     }
                 }
             }
-            }
-        }
         }
     }
 
     if (showAutoCompactCaution && session != null) {
         AlertDialog(
             onDismissRequest = { showAutoCompactCaution = false },
-            title = { Text(L10n.t("autoCompactCautionTitle", locale)) },
-            text = { Text(L10n.t("autoCompactCautionDesc", locale)) },
+            title = { Text(if (english) "Auto-summarize?" else "开启自动整理？") },
+            text = {
+                val permission = if (MemoryAccess.allowsSummary(state.settings)) ""
+                    else if (english) " You also need to allow RankAI summaries in Settings."
+                    else "需在设置中允许 RankAI 自动压缩后才会生效。"
+                Text((if (english) "Older turns will be summarized before sending. Details may be lost, which can affect creative work. Original messages are kept."
+                    else "长对话发送前会先整理早期内容，可能遗漏细节，影响创作连贯性。原消息会保留。") + permission,
+                    Modifier.verticalScroll(rememberScrollState()))
+            },
             confirmButton = {
                 TextButton(onClick = {
                     showAutoCompactCaution = false
@@ -674,7 +283,7 @@ fun ContextMemorySheet(
         AlertDialog(
             onDismissRequest = { showRestoreAllConfirm = false },
             title = { Text(L10n.t("compactMemoryRestoreAllConfirmTitle", locale)) },
-            text = { Text(desc) },
+            text = { Text(desc, Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = {
                 TextButton(onClick = {
                     showRestoreAllConfirm = false
@@ -693,16 +302,211 @@ fun ContextMemorySheet(
         AlertDialog(
             onDismissRequest = { showOverwriteConfirm = false },
             title = { Text(L10n.t("compactOverwriteDisabledConfirmTitle", locale)) },
-            text = { Text(desc) },
+            text = { Text(desc, Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = {
                 TextButton(onClick = {
                     showOverwriteConfirm = false
                     viewModel.compactSession(session.id, purgeDisabled = true)
-                }) { Text(L10n.t("compactOverwriteDisabledConfirmBtn", locale)) }
+                }) { Text(L10n.t("compactOverwriteDisabledConfirmBtn", locale), color = palette.error) }
             },
             dismissButton = {
                 TextButton(onClick = { showOverwriteConfirm = false }) { Text(L10n.t("cancel", locale)) }
             },
         )
+    }
+}
+
+@Composable
+private fun SessionSummaries(
+    viewModel: ChatViewModel,
+    session: ChatSession,
+    stats: ContextStats,
+    isCharacterSession: Boolean,
+    locale: AppLocale,
+    editingEnabled: Boolean,
+    onRestoreAll: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val sessionId = session.id
+    val english = locale == AppLocale.EN_US
+
+    // 已还原的摘要在重新整理前仍可恢复。
+    if (stats.disabledCompactions.isNotEmpty()) {
+        val cnt = stats.disabledCompactions.size
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.brand.copy(alpha = if (palette.isDark) 0.16f else 0.08f))
+                .border(0.75.dp, palette.brand.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = L10n.t("compactMemoryUndoRestoreHint", locale).replace("{count}", cnt.toString()),
+                fontSize = 13.sp,
+                color = palette.labelPrimary,
+            )
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(palette.brand)
+                    .clickable { viewModel.enableDisabledCompactions(sessionId) }
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = L10n.t("compactMemoryUndoRestoreBtn", locale).replace("{count}", cnt.toString()),
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                )
+            }
+        }
+    }
+
+    if (stats.activeCompactions.isEmpty()) return
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp).heightIn(min = 36.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = L10n.t("contextStatusMemoryListTitle", locale).replace("{count}", stats.activeCompactions.size.toString()),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.labelSecondary,
+                modifier = Modifier.weight(1f),
+            )
+            if (!isCharacterSession) {
+                Text(
+                    text = L10n.t("compactMemoryRestoreAll", locale),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.labelSecondary,
+                    modifier = Modifier.clickable(role = Role.Button, onClick = onRestoreAll).padding(vertical = 10.dp),
+                )
+            }
+        }
+
+        SessionGroup {
+            for (resolved in stats.activeCompactions) {
+                val span = resolved.span
+                key(span.id) {
+                    var expanded by remember { mutableStateOf(false) }
+                    var editing by remember { mutableStateOf(false) }
+                    var draft by remember(span.summary) { mutableStateOf(span.summary) }
+                    val first = resolved.startRoundIndex + 1
+                    val last = resolved.endRoundIndex + 1
+                    val range = if (first == last) {
+                        if (english) "Turn $first" else "第 $first 轮"
+                    } else if (english) "Turns $first–$last" else "第 $first–$last 轮"
+                    val note = if (span.editedByUser == true) {
+                        range + if (english) " · Edited" else " · 已编辑"
+                    } else range
+                    SessionDisclosure(Icons.Outlined.Description, span.title, expanded, english, note) {
+                        expanded = !expanded
+                    }
+                    SessionExpansion(expanded) {
+                        Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!span.keywords.isNullOrEmpty()) {
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    for (kw in span.keywords) {
+                                        Text(
+                                            text = kw,
+                                            fontSize = 11.5.sp,
+                                            color = palette.brandText,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(palette.brand.copy(alpha = 0.11f))
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (editing) {
+                                SessionSummaryEditor(
+                                    locale, draft, onChange = { draft = it },
+                                    onCancel = {
+                                        draft = span.summary
+                                        editing = false
+                                    },
+                                    onSave = {
+                                        viewModel.updateCompactionSummary(sessionId, span.id, draft)
+                                        editing = false
+                                    },
+                                )
+                            } else {
+                                Text(span.summary, fontSize = 13.sp, lineHeight = 20.sp, color = palette.labelSecondary)
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                                    if (!isCharacterSession) {
+                                        Box(
+                                            modifier = Modifier.nuwaPillSurface(palette, destructive = true).clickable {
+                                                viewModel.disableCompactionSpan(sessionId, span.id)
+                                            }.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        ) { Text(if (english) "Restore text" else "还原原文", fontSize = 12.5.sp, color = palette.error) }
+                                    }
+                                    Box(
+                                        modifier = Modifier.nuwaPillSurface(palette).clickable {
+                                            editing = true
+                                        }.padding(horizontal = 12.dp, vertical = 9.dp),
+                                    ) { Text(L10n.t("compactMemoryEdit", locale), fontSize = 12.5.sp, color = palette.labelPrimary) }
+                                }
+                            }
+                        }
+                    }
+                    SessionDivider()
+                }
+            }
+            MemoryAttachmentList(session, viewModel, english, editingEnabled)
+        }
+    }
+}
+
+@Composable
+private fun SessionSummaryEditor(
+    locale: AppLocale, draft: String, onChange: (String) -> Unit, onCancel: () -> Unit, onSave: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val config = LocalConfiguration.current
+    val compactHeight = config.screenHeightDp < 500
+    val editor = remember { BringIntoViewRequester() }
+    // Move the editor and its actions into the new scroll container after a layout change.
+    LaunchedEffect(config.screenWidthDp, config.screenHeightDp) {
+        withFrameNanos { }
+        editor.bringIntoView()
+    }
+    Column(
+        Modifier.fillMaxWidth().bringIntoViewRequester(editor).padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        BasicTextField(
+            value = draft, onValueChange = onChange,
+            textStyle = TextStyle(color = palette.labelPrimary, fontSize = 14.sp, lineHeight = 21.sp),
+            cursorBrush = SolidColor(palette.brand),
+            modifier = Modifier.fillMaxWidth()
+                .heightIn(min = if (compactHeight) 88.dp else 140.dp, max = if (compactHeight) 148.dp else 240.dp)
+                .clip(RoundedCornerShape(12.dp)).background(palette.sheetBg).padding(10.dp),
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+            Box(Modifier.nuwaPillSurface(palette).clickable(role = Role.Button, onClick = onCancel)
+                .padding(horizontal = 14.dp, vertical = 9.dp)) {
+                Text(L10n.t("compactMemoryCancel", locale), fontSize = 13.sp, color = palette.labelSecondary)
+            }
+            val enabled = draft.isNotBlank()
+            Box(Modifier.clip(CircleShape).background(if (enabled) palette.brand else palette.controlFill)
+                .clickable(enabled = enabled, role = Role.Button, onClick = onSave)
+                .padding(horizontal = 14.dp, vertical = 9.dp)) {
+                Text(L10n.t("compactMemorySave", locale), fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                    color = if (enabled) Color.White else palette.labelSecondary)
+            }
+        }
     }
 }

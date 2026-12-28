@@ -36,6 +36,9 @@
 
         <activity
             android:name=".MainActivity"
+            android:theme="@style/Theme.NuwaNative.Launch"
+            android:screenOrientation="user"
+            android:rotationAnimation="seamless"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
             android:exported="true"
             android:launchMode="singleTask"
@@ -101,6 +104,15 @@
     </application>
 
     <queries>
+        <!-- Find the device's gallery on Android 11+ without querying unrelated apps. -->
+        <intent>
+            <action android:name="android.intent.action.PICK" />
+            <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.APP_GALLERY" />
+        </intent>
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>

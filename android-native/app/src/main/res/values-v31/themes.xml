@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.NuwaNative.Launch" parent="Theme.NuwaNative">
+        <item name="android:windowLightStatusBar">@bool/nuwa_launch_light_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/nuwa_launch_light_bars</item>
+        <item name="android:windowBackground">@drawable/nuwa_launch_window</item>
+        <item name="android:windowSplashScreenBackground">@color/nuwa_launch_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/nuwa_launch_star</item>
+    </style>
+</resources>

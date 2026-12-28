@@ -25,12 +25,25 @@ internal class RequestFallbacks(private val client: AiStreamClient, initialLongC
     fun applyTo(params: StreamChatParams) = params.copy(
         omitExtendedFor1M = longContext,
         imageCap = minOf(imageCap, params.imageCap),
-        allowedHistoryImages = allowedHistory ?: params.allowedHistoryImages,
+        allowedHistoryImages = historyForRetry(params),
         openAISearchModeOverride = search ?: params.openAISearchModeOverride,
         openAIIncludeThinkingOverride = thinking ?: params.openAIIncludeThinkingOverride,
         openAIFileStyleOverride = style ?: params.openAIFileStyleOverride,
         openAIForceInlineFallback = inline || params.openAIForceInlineFallback,
     )
+
+    /** Keep the requested old image ahead of newer incidental ones when a provider reports a smaller cap. */
+    private fun historyForRetry(params: StreamChatParams): Set<RequestAttachments.HistoryImage>? {
+        val sent = allowedHistory ?: return params.allowedHistoryImages
+        val hits = params.imageMemory?.hits.orEmpty()
+        val slots = (minOf(imageCap, params.imageCap) - params.question.files.count { it.isImage }).coerceAtLeast(0)
+        if (sent.size <= slots || hits.isEmpty()) return sent
+        val requested = hits.mapNotNull { hit ->
+            sent.firstOrNull { !it.carried && it.ownerId == hit.id && it.fileId == hit.file.id }
+        }
+        // Only choose from the previous wire snapshot. Never refill from a different history occurrence.
+        return (requested + sent.toList().asReversed()).distinct().take(slots).toSet()
+    }
 
     /** 根据流前拒收类型 [kind] 推进下一步降级或触发附件重传回调；返回 `true` 表示可安全发起下一次尝试。 */
     suspend fun advance(

@@ -113,7 +113,11 @@ object LegacyWebViewCodec {
         val importProvider = importCredentials && legacyApiKey != null
 
         val nextDshToken = if (importCredentials && legacyDshToken != null) legacyDshToken else current.dshToken
-        val nextDshLabel = if (importCredentials && legacyDshLabel != null) legacyDshLabel else current.dshAccountLabel
+        val nextDshLabel = when {
+            importCredentials && legacyDshLabel != null -> legacyDshLabel
+            nextDshToken != current.dshToken -> ""
+            else -> current.dshAccountLabel
+        }
         val nextRcAccess = if (importRank && legacyRcAccess != null) legacyRcAccess else current.rcAccessToken
         val nextRcRefresh = if (importRank && legacyRcRefresh != null) legacyRcRefresh else current.rcRefreshToken
         val nextRcExpires = if (importRank && legacyRcExpiresSec > 0L) legacyRcExpiresSec else current.rcAccessExpiresAtSec
@@ -203,6 +207,7 @@ object LegacyWebViewCodec {
             apiKey = nextApiKey,
             dshToken = nextDshToken,
             dshAccountLabel = nextDshLabel,
+            dshAccountEmail = if (nextDshToken == current.dshToken) current.dshAccountEmail else "",
             rcAccessToken = nextRcAccess,
             rcRefreshToken = nextRcRefresh,
             rcAccessExpiresAtSec = nextRcExpires,

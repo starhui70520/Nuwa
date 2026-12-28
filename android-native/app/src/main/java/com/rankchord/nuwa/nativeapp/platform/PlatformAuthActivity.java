@@ -71,6 +71,7 @@ public class PlatformAuthActivity extends ComponentActivity {
     public static final String KEY_DEVICE_ID = "device_id";
     public static final String KEY_PENDING_TOKEN = "pending_token";
     public static final String KEY_PENDING_LABEL = "pending_label";
+    public static final String KEY_PENDING_EMAIL = "pending_email";
     private static final String PLATFORM_ORIGIN = "https://platform.deepseek.com";
     private static final int MAX_ERROR_BODY_BYTES = 4096;
     private static final int MAX_SUCCESS_BODY_BYTES = 256 * 1024;
@@ -460,7 +461,9 @@ public class PlatformAuthActivity extends ComponentActivity {
 
                     JSONObject bizData = postPlatform("auth_exchange", reqBody);
                     String token = bizData.getString("token");
-                    String label = extractLabel(bizData.optJSONObject("user"));
+                    JSONObject user = bizData.optJSONObject("user");
+                    String label = extractLabel(user);
+                    String email = user == null || user.isNull("email") ? "" : user.optString("email", "").trim();
 
                     // Return a single-use result to the caller. Do not leave an unencrypted
                     // credential in a shared mailbox that a later login might consume.
@@ -470,7 +473,8 @@ public class PlatformAuthActivity extends ComponentActivity {
                     }
                     Intent result = new Intent()
                         .putExtra(KEY_PENDING_TOKEN, sealed)
-                        .putExtra(KEY_PENDING_LABEL, label);
+                        .putExtra(KEY_PENDING_LABEL, label)
+                        .putExtra(KEY_PENDING_EMAIL, email);
 
                     loginCookies.flush();
                     completed = true;
@@ -508,7 +512,7 @@ public class PlatformAuthActivity extends ComponentActivity {
                 return name;
             }
         }
-        for (String key : new String[] { "mobile", "mobile_number", "email" }) {
+        for (String key : new String[] { "email", "mobile", "mobile_number" }) {
             if (user.isNull(key)) {
                 continue;
             }

@@ -141,11 +141,6 @@ internal class BackgroundSessions {
     /** 会话被删除或被外部合并导入改写时强制驱逐驻留条目。 */
     fun forget(id: String) { entries.remove(id) }
 
-    /** 批量驱逐已被外部合并导入或删除改写的会话驻留条目。 */
-    fun forgetAll(ids: Iterable<String>) {
-        for (id in ids) entries.remove(id)
-    }
-
     /** 清空全部历史时释放所有后台驻留条目。 */
     fun clear() = entries.clear()
 }

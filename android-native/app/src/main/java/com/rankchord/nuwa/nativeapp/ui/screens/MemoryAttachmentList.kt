@@ -5,6 +5,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -42,18 +45,25 @@ import kotlinx.coroutines.CancellationException
 internal fun MemoryAttachmentList(
     session: ChatSession, viewModel: ChatViewModel, english: Boolean, editingEnabled: Boolean,
 ) {
-    val palette = LocalNuwaPalette.current
-    val context = LocalContext.current
     var expanded by remember(session.id) { mutableStateOf(false) }
     var limit by remember(session.id) { mutableIntStateOf(12) }
-    TextButton(onClick = { expanded = !expanded }) {
-        Text(if (english) {
-            if (expanded) "Hide memory attachments" else "Manage memory attachments"
-        } else {
-            if (expanded) "收起记忆附件" else "管理记忆附件"
-        })
+    SessionDisclosure(Icons.Rounded.AttachFile, if (english) "Memory attachments" else "记忆附件",
+        expanded, english) { expanded = !expanded }
+    SessionExpansion(expanded) {
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            AttachmentOptions(session, viewModel, english, editingEnabled, limit) { limit += 12 }
+        }
     }
-    if (!expanded) return
+}
+
+@Composable
+private fun AttachmentOptions(
+    session: ChatSession, viewModel: ChatViewModel, english: Boolean, editingEnabled: Boolean,
+    limit: Int, onMore: () -> Unit,
+) {
+    val palette = LocalNuwaPalette.current
+    val context = LocalContext.current
     val result by produceState<Result<List<MemoryAttachments.Option>>?>(null, session) {
         value = try {
             Result.success(viewModel.memoryAttachmentOptions(session))
@@ -103,7 +113,7 @@ internal fun MemoryAttachmentList(
             }
         }
     }
-    if (entries.size > limit) TextButton(onClick = { limit += 12 }) {
+    if (entries.size > limit) TextButton(onClick = onMore) {
         Text(if (english) "Show more" else "显示更多")
     }
 }

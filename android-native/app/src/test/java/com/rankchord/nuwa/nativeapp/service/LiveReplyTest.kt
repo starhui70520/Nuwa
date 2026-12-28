@@ -28,6 +28,16 @@ import org.junit.Test
  *   3. 当停止原因为 `refusal` 时，完成态必须清空未审核的部分正文与思考过程（仅保留系统模板提示块）并禁止继续续写；取消栅栏生效后任何挂起或迟到的节流帧均不得再发布到 UI。
  */
 class LiveReplyTest {
+    @Test fun checkpointThresholdsAndAdaptiveFrameBoundariesAreInclusiveWhereIntended() {
+        assertFalse(LiveReplyDelivery.checkpointDue(1_499, 600))
+        assertTrue(LiveReplyDelivery.checkpointDue(1_500, 600))
+        assertFalse(LiveReplyDelivery.checkpointDue(2_999, 599))
+        assertTrue(LiveReplyDelivery.checkpointDue(3_000, 0))
+        val sizes = listOf(4_000, 4_001, 10_000, 10_001)
+        assertEquals(listOf(24L, 42L, 42L, 60L), sizes.map { LiveReplyDelivery.frameIntervalMs(it, false) })
+        assertEquals(listOf(36L, 55L, 55L, 75L), sizes.map { LiveReplyDelivery.frameIntervalMs(it, true) })
+    }
+
     private val initial = ChatMessage(
         id = "draft", parentId = "question", role = "assistant", status = ReplyStatus.STREAMING,
     )

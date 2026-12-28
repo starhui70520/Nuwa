@@ -458,6 +458,9 @@ class RankChordAccountService internal constructor(
             throw RankChordApiException("network_timeout", "网络连接超时，请稍后重试", 0)
         } catch (e: java.net.ConnectException) {
             throw RankChordApiException("network_connect", "无法连接到服务器，请检查网络状况", 0)
+        } catch (e: javax.net.ssl.SSLException) {
+            // Keep TLS failures distinct from outages eligible for cross-provider retry.
+            throw RankChordApiException("network_tls", "无法建立安全连接，请检查网络后重试", 0)
         } catch (e: java.io.IOException) {
             throw RankChordApiException("network_io", "网络请求异常，请检查网络连接后重试", 0)
         }

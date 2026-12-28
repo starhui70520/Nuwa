@@ -158,7 +158,9 @@ internal class AccountPreferences(
 
     private fun profile(s: AppSettings): Map<String, Any?> = mapOf(
         "nuwa.authMode" to s.authMode.key,
+        "nuwa.autoUseOtherQuotas" to s.autoUseOtherQuotas,
         "nuwa.dshAccountLabel" to s.dshAccountLabel,
+        "nuwa.dshAccountEmail" to s.dshAccountEmail.takeIf { s.dshToken.isNotBlank() && it.isNotBlank() },
         "nuwa.rcAccessExpiresAt" to s.rcAccessExpiresAtSec,
         "nuwa.rcSessionId" to s.rcSessionId,
         "nuwa.rcUser" to AccountProfileCodec.encodeUser(s.rcUser),

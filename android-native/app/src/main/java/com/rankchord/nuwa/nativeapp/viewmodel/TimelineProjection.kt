@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicLong
  * 模块职责：当前活跃对话可见分支的时间线派生视图投影器与跨线程渲染预热器（Active Timeline Branch Projector & Renderer Prewarmer）。
  *
  * 状态流与事件调用链：
- * - 上游调用方：[ChatViewModel] 在会话选中、消息追加/分支切换、压缩摘要变更、导入完成及 UI 风格切换（`switchUiStyle`）时调用。
+ * - 上游调用方：[ChatViewModel] 在会话选中、消息追加、分支切换、压缩摘要变更、导入完成和界面重启时调用。
  * - 下游消费方：`ChatScreen`、`ChatTimelineRows`、`CharacterMessageRows` 直接订阅不可变 [ActiveTimeline] 渲染消息列表与上下文压缩分隔条。
  *
  * UI线程与重组性能约束：
@@ -53,8 +53,7 @@ internal class TimelineProjection(
      */
     fun build(session: ChatSession, prewarmInitialWindow: Boolean = false): ActiveTimeline {
         val version = revision.incrementAndGet()
-        val messages = session.visibleMessages()
-        val versions = session.messageVersions()
+        val (messages, versions) = session.timelineBranch()
         val stats = ContextCompaction.inspectContextStats(messages, session.compactions, session.compactionsUpdatedAt)
         val afterMap = LinkedHashMap<String, CompactionSpan>()
         for (a in stats.activeCompactions) {
@@ -88,7 +87,7 @@ internal class TimelineProjection(
         )
     }
 
-    /** 在切换新版/经典版 UI 样式遮罩期间，于后台预热目标样式的图标及最近 60 条回复正文与思考过程的 Markdown 缓存，消除切屏闪烁。 */
+    /** 在后台预热启动时所需的经典图标，以及重启界面后可见的最近 60 条消息。 */
     fun prepareStyle(target: UiStyle, snapshot: ActiveTimeline?) {
         if (target == UiStyle.CLASSIC) warmClassicIcons()
         if (snapshot == null) return

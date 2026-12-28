@@ -78,7 +78,6 @@ object CharacterCreationService {
     private val NARRATION_CUE_REGEX = Regex("""\*[^*\n]{2,60}\*""")
     private val MARKDOWN_STRUCTURAL_LINE_REGEX = Regex("""^\s*(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\|.*\||---+|===+|\*\*\*+)""")
     private val POTENTIAL_STRUCTURAL_PREFIX_REGEX = Regex("""^\s*(?:[-*+>]|#{1,6}|\d+\.?|\|)\s*$""")
-    private val BLANK_LINE_SPLIT_REGEX = Regex("""\n[ \t]*\n+""")
 
     private data class CodeFenceSpec(val fenceChar: Char, val fenceLen: Int)
 

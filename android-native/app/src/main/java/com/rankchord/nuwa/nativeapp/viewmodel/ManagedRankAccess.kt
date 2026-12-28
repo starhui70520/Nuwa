@@ -40,7 +40,7 @@ internal class ManagedRankAccess(
             val current = request.settings()
             if (issued == null || issued.apiKey.isBlank()) {
                 if (!force && current.hasPersonalRankAIKey) return@withLock current.rcRankaiApiKey.trim()
-                error("暂时无法获取个人账户授权，请稍后重试")
+                throw ManagedKeyUnavailable()
             }
             if (!request.updateIfActive {
                     it.copy(

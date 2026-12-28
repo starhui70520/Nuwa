@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nuwa_launch_background">#FFFFFF</color>
+    <color name="nuwa_star_center">#599BD6FF</color>
+    <color name="nuwa_star_rim">#1F9BD6FF</color>
+    <bool name="nuwa_launch_light_bars">true</bool>
+</resources>
