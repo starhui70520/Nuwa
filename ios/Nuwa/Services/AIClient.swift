@@ -1214,7 +1214,8 @@ enum AIClient {
                       return false
                   })
             else { return nil }
-            question.files.removeAll { $0.excludeFromMemory == true }
+            let optOut = question.files.contains { !$0.isImage } && DocumentRecall.excludesOriginals(in: question.content)
+            question.files.removeAll { $0.excludeFromMemory == true || (optOut && !$0.isImage) }
             question = TurnContext.question(question, opening: opening)
             opening = nil
             return (question, reply)

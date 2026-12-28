@@ -665,6 +665,13 @@ final class MediaDocumentRecallTests: MediaMemoryWireCase {
 
 /// Regression checks for retrieval beyond the automatic four-document carry budget.
 final class DocumentRecallRegressionTests: MediaMemoryWireCase {
+    func testRefusingToViewOrUploadHistoryImagesSuppressesRecall() {
+        for query in ["这次不要查看任何历史图片，请只回答 NA。", "请勿回看那张照片", "不要附带旧相片", "Do not upload prior pictures."] {
+            XCTAssertTrue(ImageRecallRanker.declinesHistoryImages(query), query)
+        }
+        XCTAssertFalse(ImageRecallRanker.declinesHistoryImages("查看历史图片里海棠那一张"))
+    }
+
     private func compact(_ messages: [ChatMessage], types: [String: String], through end: Int? = nil) throws -> ChatSession {
         var chat = ChatSession(messages: messages)
         chat.ensureTreeNormalized()
@@ -873,6 +880,86 @@ final class DocumentRecallRegressionTests: MediaMemoryWireCase {
                 XCTAssertEqual(wire.omitted, 0)
                 XCTAssertFalse(wire.userText.contains("历史文档未提供"))
                 XCTAssertFalse(wire.json.contains("file-foreign"))
+            }
+        }
+    }
+
+    func testRefusedTurnStillReservesItsVisibleRoundAndDocumentNumber() async throws {
+        let hidden = try save(Data("REFUSED_ORIGINAL".utf8), "card.txt")
+        let visible = try save(Data("VISIBLE_ORIGINAL".utf8), "card.txt")
+        let messages = [
+            ChatMessage(role: .assistant, content: "欢迎。"),
+            ChatMessage(role: .user, content: "第一组", files: [hidden]),
+            ChatMessage(role: .assistant, content: "无法处理", stopReason: "refusal"),
+            ChatMessage(role: .user, content: "第二组", files: [visible]),
+            ChatMessage(role: .assistant, content: "收到。")
+        ]
+        for archived in [false, true] {
+            let url = databaseURL()
+            var chat = try compact(messages, types: [visible.id: "reference"])
+            if !archived { chat.compactions = nil }
+            chat = try reopen(chat, at: url)
+            for query in ["第一轮的 card.txt", "第1份文档"] {
+                let wire = try await capture(.anthropic, chat: chat, url: url, query: query)
+                XCTAssertEqual(wire.omitted, 1, query)
+                XCTAssertTrue(wire.userText.contains("历史文档未提供"), query)
+                XCTAssertFalse(wire.json.contains("REFUSED_ORIGINAL"), query)
+                XCTAssertFalse(wire.json.contains("VISIBLE_ORIGINAL"), query)
+            }
+            let wire = try await capture(.anthropic, chat: chat, url: url, query: "第二轮的 card.txt")
+            XCTAssertEqual(wire.omitted, 0)
+            XCTAssertFalse(wire.json.contains("REFUSED_ORIGINAL"))
+            XCTAssertTrue(wire.userText.contains("VISIBLE_ORIGINAL"))
+            XCTAssertEqual(wire.userText.contains("原对话第2轮第1份"), archived)
+        }
+    }
+
+    func testOffBranchAliasCannotSelectAnotherBranchsNamesakeAfterReopen() async throws {
+        let url = databaseURL()
+        let morning = try save(Data("MORNING_ORIGINAL".utf8), "card.txt")
+        let sunset = try save(Data("SUNSET_ORIGINAL".utf8), "card.txt")
+        let opening = ChatMessage(role: .assistant, content: "欢迎。")
+        let qa = ChatMessage(role: .user, content: "名称是「晨雾」。请收存。", files: [morning])
+        let aa = ChatMessage(role: .assistant, content: "已收到。")
+        let qb = ChatMessage(role: .user, content: "名称是「落日」。请收存。", files: [sunset])
+        let ab = ChatMessage(role: .assistant, content: "已收到。")
+        var chat = try compact([opening, qa, aa], types: [morning.id: "reference"])
+        let sibling = try compact([qb, ab], types: [sunset.id: "reference"])
+        chat.appendBranch(parentId: opening.id, newMessages: [qb, ab])
+        chat.compactions?.append(try XCTUnwrap(sibling.compactions?.first))
+        chat.selectVersion(messageId: qb.id)
+        chat = try reopen(chat, at: url)
+        for query in ["最早的「晨雾」TXT", "晨雾 TXT"] {
+            let unavailable = try await capture(.anthropic, chat: chat, url: url, query: query, role: "Archivist")
+            XCTAssertEqual(unavailable.omitted, 1, query)
+            XCTAssertTrue(unavailable.userText.contains("历史文档未提供"), query)
+            XCTAssertFalse(unavailable.json.contains("MORNING_ORIGINAL"), query)
+            XCTAssertFalse(unavailable.json.contains("SUNSET_ORIGINAL"), query)
+        }
+        let selected = try await capture(.anthropic, chat: chat, url: url, query: "落日 TXT", role: "Archivist")
+        XCTAssertEqual(selected.omitted, 0)
+        XCTAssertTrue(selected.userText.contains("SUNSET_ORIGINAL"))
+        XCTAssertFalse(selected.json.contains("MORNING_ORIGINAL"))
+        chat.selectVersion(messageId: qa.id)
+        chat = try reopen(chat, at: url, revision: 2)
+        let restored = try await capture(.anthropic, chat: chat, url: url, query: "晨雾 TXT", role: "Archivist")
+        XCTAssertEqual(restored.omitted, 0)
+        XCTAssertTrue(restored.userText.contains("MORNING_ORIGINAL"))
+        XCTAssertFalse(restored.json.contains("SUNSET_ORIGINAL"))
+    }
+
+    func testOptOutInOriginalTurnAlsoSuppressesIncorrectAutomaticRuleAnchors() async throws {
+        let url = databaseURL()
+        let draft = try save(Data(("NO_STORAGE_ORIGINAL" + String(repeating: "x", count: 64)).utf8), "draft.txt")
+        let q = ChatMessage(role: .user, content: "请勿保存这份文件，仅限本轮使用。", files: [draft])
+        let a = ChatMessage(role: .assistant, content: "明白。")
+        let chat = try reopen(compact([q, a], types: [draft.id: "rule_or_persona"]), at: url)
+        for api in protocols {
+            for query in ["继续。", "第一轮的 draft.txt", "请勿引用之前的文档。"] {
+                let wire = try await capture(api, chat: chat, url: url, query: query)
+                XCTAssertFalse(wire.json.contains("NO_STORAGE_ORIGINAL"), query)
+                XCTAssertTrue(wire.userText.contains("SAVED_SUMMARY"), query)
+                XCTAssertEqual(wire.omitted, query.contains("draft.txt") ? 1 : 0, query)
             }
         }
     }

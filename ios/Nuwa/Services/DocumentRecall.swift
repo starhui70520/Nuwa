@@ -11,13 +11,14 @@ struct DocumentRecall {
 
     struct Hit {
         let round: Int
+        let contextIndex: Int
         let ordinal: Int
         let slot: Int
         let file: FileAttachment
         let caption: String
 
         func matches(_ candidate: FileAttachment, roundIndex: Int) -> Bool {
-            roundIndex + 1 == round && file.id == candidate.id && file.localFileName == candidate.localFileName
+            roundIndex == contextIndex && file.id == candidate.id && file.localFileName == candidate.localFileName
         }
 
         func turn(_ original: FileAttachment) -> ProjectedContextItem {
@@ -49,13 +50,18 @@ struct DocumentRecall {
     private static let cue = Pattern(#"文档|文件|附件|资料|原文|表格|\b(?:files?|documents?|attachments?)\b"#)
     private static let kind = Pattern(#"(?<![a-z0-9_])(txt|docx?|pdf|md|xlsx?|pptx?|csv|rtf|json|epub|odt|html)(?![a-z0-9_])"#)
     private static let explicitFilename = Pattern(#"[a-z0-9_-]+\.(?:txt|docx?|pdf|md|xlsx?|pptx?|csv|rtf|json|epub|odt|html)(?![a-z0-9_])"#)
-    private static let negative = Pattern(#"(?:不要|不用|别|停止|取消|无需)(?:再)?(?:看|使用|查阅|检索|引用|读|找|调取|回忆|发送|调用|载入|回看|回顾|访问|记忆).{0,18}(?:文档|文件|资料|附件|txt|docx?|pdf)|\b(?:do not|don't|never) (?:read|use|include|look at|retrieve) .{0,24}(?:documents?|files?|attachments?)\b"#)
+    private static let negative = Pattern(#"(?:不要|不用|请勿|切勿|禁止|别|停止|取消|无需)(?:再)?(?:看|查看|使用|查阅|检索|引用|读|找|调取|回忆|发送|调用|载入|回看|回顾|访问|记忆|上传|附带|附上|带上).{0,18}(?:文档|文件|资料|附件|txt|docx?|pdf)|\b(?:do not|don't|never) (?:read|use|include|look at|retrieve) .{0,24}(?:documents?|files?|attachments?)\b"#)
     private static let quoted = Pattern(#"[「『“《【"']([^」』”》】"'\n]{2,64})[」』”》】"']"#)
     private static let originalOptOut = Pattern(#"(?:不要|不用|请勿|禁止|别|无需).{0,8}(?:保留|记住|记忆|存档|保存|再用|再读|再使用|再引用)(?:这|该|此|本|附件|文件|文档|资料)|仅(?:限)?本轮(?:使用|处理|有效)|\b(?:do not|don't|never) (?:save|remember|retain|reuse)\b"#)
     private static let named = Pattern(#"(?:命名为?|称为|叫做?|名字是|名称是|代号是?|别名为?|记作|简称|取名为?|\b(?:named|called|labelled|labeled)\s+)\s*[:：]?\s*([^「『“《【"'，。！？、,.!?\n]{2,48})"#)
+    private static let bareAlias = Pattern(#"^(?!请|查看|查找|回看|读取|阅读|之前|上次|以前|历史|所有|全部)(?:[\u3400-\u9fff]{2,24}|[a-z0-9_-]{2,32})\s+(?:txt|docx?|pdf|md|csv|xlsx?|pptx?)(?:$|[\s的，。?？])"#)
 
     static func normalized(_ raw: String) -> String {
         RecallIndex.normalize(raw.precomposedStringWithCompatibilityMapping)
+    }
+
+    static func excludesOriginals(in caption: String) -> Bool {
+        originalOptOut.has(normalized(String(caption.prefix(1024))))
     }
 
     private var normalizedQuery: String {
@@ -129,18 +135,21 @@ struct DocumentRecall {
             }
         }
 
-        // Keep excluded slots in the numbering, never in the set of sendable documents.
-        // The represented rounds already omit refusals and template responses.
-        let originals = Dictionary(history.lazy.filter { $0.role == .user && !$0.files.isEmpty }
-            .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        // Count the positions the user can see, including excluded files and refused turns.
+        // Only an accepted context index can ever be projected or prepared for upload.
+        let accepted = Dictionary(rounds.enumerated().map { ($0.element.question.id, $0.offset) },
+                                  uniquingKeysWith: { first, _ in first })
         var entries = [Hit]()
-        for (index, pair) in rounds.enumerated() {
-            guard let source = originals[pair.question.id] else { continue }
+        var visibleRound = 0
+        for index in history.indices.dropLast() {
+            let source = history[index]
+            guard source.role == .user, history[index + 1].role == .assistant else { continue }
+            visibleRound += 1
             var slot = 0
             for file in source.files where !file.isImage {
                 slot += 1
-                entries.append(Hit(round: index + 1, ordinal: entries.count + 1, slot: slot,
-                                   file: file, caption: source.content))
+                entries.append(Hit(round: visibleRound, contextIndex: accepted[source.id] ?? -1,
+                                   ordinal: entries.count + 1, slot: slot, file: file, caption: source.content))
             }
         }
         guard !entries.isEmpty else { return Selection(missing: cue && explicitPosition && !rounds.isEmpty) }
@@ -162,8 +171,9 @@ struct DocumentRecall {
             let stem = Self.normalized((entry.file.name as NSString).deletingPathExtension)
             return stem.count >= 2 && RecallIndex.contains(q, term: stem)
         }
-        if filenames.isEmpty && (Self.explicitFilename.has(q) ||
-            (cue && !quotes.isEmpty && named.isEmpty && stems.isEmpty)) {
+        let unknownAlias = named.isEmpty && stems.isEmpty && cue && (!quotes.isEmpty ||
+            (!explicitPosition && Self.bareAlias.has(q) && pool.contains { !Self.names(in: $0.caption).isEmpty }))
+        if filenames.isEmpty && (Self.explicitFilename.has(q) || unknownAlias) {
             // A nonexistent alias or filename must not silently degrade to a matching file type.
             return Selection(blockedNames: Set(pool.map { Self.normalized($0.file.name) }), missing: true)
         }
@@ -187,8 +197,8 @@ struct DocumentRecall {
             return Selection(blockedNames: possibleNames, missing: true)
         }
         let name = Self.normalized(target.file.name)
-        guard target.file.excludeFromMemory != true,
-              !Self.originalOptOut.has(Self.normalized(String(target.caption.prefix(1024)))) else {
+        guard target.contextIndex >= 0, target.file.excludeFromMemory != true,
+              !Self.excludesOriginals(in: target.caption) else {
             return Selection(blockedNames: [name], missing: true)
         }
         let crowded = compacted && entries.count > ContextCompaction.maxCarriedCompactionDocs

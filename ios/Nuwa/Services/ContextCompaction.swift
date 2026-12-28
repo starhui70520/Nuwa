@@ -745,7 +745,7 @@ enum ContextCompaction {
             )
             let excludedIds = Set(ruleResolution.anchored.map(\.fileId)).union(ruleResolution.supersededIds)
             if let hit = document.hit, let request = documentRequest {
-                let source = active.first { ($0.startRoundIndex...$0.endRoundIndex).contains(hit.round - 1) }
+                let source = active.first { ($0.startRoundIndex...$0.endRoundIndex).contains(hit.contextIndex) }
                 let replaced = ruleResolution.supersededIds.contains(hit.file.id)
                     || attachmentDedupKey(hit.file).map(ruleResolution.supersededDedupKeys.contains) == true
                 let anchored = ruleResolution.anchored.contains { $0.fileId == hit.file.id }
@@ -803,7 +803,7 @@ enum ContextCompaction {
             if let (hit, sIdx) = byStart[i] {
                 var carried = (carriedBySpanIdx[sIdx] ?? []).filter { !excludedCarriedIds.contains($0.id) }
                 if let target = document.hit,
-                   (hit.startRoundIndex...hit.endRoundIndex).contains(target.round - 1),
+                   (hit.startRoundIndex...hit.endRoundIndex).contains(target.contextIndex),
                    let fileIndex = carried.firstIndex(where: { $0 == target.file }) {
                     // A separate turn binds the retrieved bytes to their original occurrence.
                     // Never label a whole group of same-named attachments as the selected one.
