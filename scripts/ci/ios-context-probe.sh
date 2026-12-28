@@ -108,6 +108,7 @@ s=s.replace(opened,opened+'''
 s=s.replace('name = "08_', 'name = "nuwa060-08_')
 s=s.replace('let frames = controls.map { $0.frame }',r'''let frames = controls.map { $0.frame }
         print("NUWA_CONTEXT slots=\(frames)")''')
+s=s.replace("        for control in controls {", '        print("NUWA_CONTEXT all=\\(controls.map { $0.frame })")\\n        for control in controls {'.replace('\\n','\n'))
 p.write_text(s)
 PY
 rc=0
