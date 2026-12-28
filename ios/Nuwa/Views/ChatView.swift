@@ -160,7 +160,13 @@ struct ChatView: View {
                                         wideSidebarSearchFocused = false
                                     }
                                 },
-                                onSelectSession: { sid, mid, q in chatStore.selectSession(sid, targetMessageId: mid, targetQuery: q) },
+                                onSelectSession: { sid, mid, q in
+                                    if mid != nil {
+                                        dismissKeyboardAndPanels()
+                                        freezeKeyboardBriefly()
+                                    }
+                                    chatStore.selectSession(sid, targetMessageId: mid, targetQuery: q)
+                                },
                                 onCreateNewSession: { chatStore.createNewSession(silentIfAlreadyNew: true) },
                                 onTogglePin: { chatStore.togglePin($0) },
                                 onBranchSession: { id in
@@ -1395,6 +1401,10 @@ struct ChatView: View {
         let charModeKey: String? = isCharacterSession
             ? "\(activeChar?.id ?? "char")_\(activeChar?.updatedAt ?? 0)"
             : nil
+        // Keep the request in the store until the compact drawer and search keyboard
+        // have yielded the final bounds to the timeline. The sidebar may stay on iPad.
+        let deferJump = drawerOpen || wideSidebarSearchFocused || holdKeyboardFreeze
+        let jumpToken = chatStore.pendingJumpToken
         return ChatTimeline(
             sessionId: sessionId,
             isAtBottom: $isAtBottom,
@@ -1425,9 +1435,11 @@ struct ChatView: View {
             topCommand: scrollToTopToken,
             disclosureAnchorID: disclosureAnchorID,
             disclosureAnchorToken: disclosureAnchorToken,
-            jumpTargetMessageID: chatStore.pendingJumpMessageId,
-            jumpTargetToken: chatStore.pendingJumpToken,
+            jumpTargetMessageID: deferJump ? nil : chatStore.pendingJumpMessageId,
+            jumpTargetToken: jumpToken,
             onJumpHandled: { targetId in
+                guard chatStore.activeSessionId == sessionId, chatStore.pendingJumpToken == jumpToken,
+                      chatStore.pendingJumpMessageId == targetId else { return }
                 let q = chatStore.pendingJumpQuery
                 chatStore.consumePendingJump()
                 searchBlinkMessageId = targetId
@@ -1479,8 +1491,8 @@ struct ChatView: View {
             .frame(maxWidth: 748)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 24)
-            .overlay(alignment: .trailing) {
 #if NUWA_STUDIO_LAB
+            .overlay(alignment: .trailing) {
                 // A character title alone cannot identify which conversation opened.
                 // Include the handled query only on the actual target message.
                 if message.role == .assistant {
@@ -1490,19 +1502,8 @@ struct ChatView: View {
                         .accessibilityIdentifier("nuwa.studio.reply")
                         .accessibilityLabel(Text(verbatim: message.content + " " + (jump ?? "-")))
                 }
-#else
-                // A visible reply alone does not prove that the timeline handled the
-                // search jump. Label only the matching assistant row in a scale run.
-                if chatStore.scaleStartupReport != nil,
-                   message.id == searchBlinkMessageId, message.role == .assistant,
-                   let query = searchBlinkQuery, message.content.contains(query) {
-                    Text(verbatim: "✓")
-                        .font(.caption)
-                        .accessibilityIdentifier("nuwa.scale.jump")
-                        .accessibilityLabel(Text(verbatim: query))
-                }
-#endif
             }
+#endif
         }
     }
 
@@ -1749,7 +1750,7 @@ struct ChatView: View {
                 }
 
                 if !displayText.isEmpty {
-                    MarkdownMessageView(
+                    let answer = MarkdownMessageView(
                         text: displayText,
                         citations: reply.citations,
                         searchSources: reply.sources,
@@ -1767,7 +1768,19 @@ struct ChatView: View {
                     )
                     .equatable()
                     .modifier(messageActions(for: reply.copyAnswer.isEmpty ? displayText : reply.copyAnswer))
-                    .accessibilityIdentifier("nuwa.message.receivedText")
+                    if chatStore.scaleStartupReport != nil, message.role == .assistant,
+                       message.id == searchBlinkMessageId, let query = searchBlinkQuery,
+                       !query.isEmpty, displayText.contains(query) {
+                        // Represent the actual rendered answer, never a checkmark at the
+                        // far trailing edge of its padded, transformed collection cell.
+                        answer.accessibilityRepresentation {
+                            Text(verbatim: displayText)
+                                .accessibilityLabel(Text(verbatim: query))
+                                .accessibilityIdentifier("nuwa.scale.jump")
+                        }
+                    } else {
+                        answer.accessibilityIdentifier("nuwa.message.receivedText")
+                    }
                 } else if compactingBeforeReply, let progress = compactingProgress {
                     HStack(spacing: 8) {
                         ProgressView()

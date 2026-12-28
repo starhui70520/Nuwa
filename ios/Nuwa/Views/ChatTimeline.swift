@@ -462,18 +462,13 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                                 return nextIndices[targetId]
                             }()
                             if let targetIdx = pendingTargetIdx, let targetId = updated.jumpTargetMessageID {
-                                handledJumpToken = updated.jumpTargetToken
                                 let targetIP = IndexPath(item: targetIdx, section: 0)
                                 if view.bounds.width > 0 && view.bounds.height > 0 {
                                     view.scrollToItem(at: targetIP, at: .centeredVertically, animated: false)
                                 }
                                 view.setNeedsLayout()
                                 view.layoutIfNeeded()
-                                view.jump(toItemAt: targetIP, animated: false)
-                                publish(false, from: view)
-                                Task { @MainActor in
-                                    updated.onJumpHandled(targetId)
-                                }
+                                beginSearchJump(to: targetId, at: targetIP, in: view, animated: false)
                             } else {
                                 if !uniqueIds.isEmpty && view.bounds.width > 0 && view.bounds.height > 0 {
                                     let lastIP = IndexPath(item: uniqueIds.count - 1, section: 0)
@@ -546,13 +541,22 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
             } else if updated.jumpTargetToken != handledJumpToken,
                       let targetId = updated.jumpTargetMessageID,
                       let targetIdx = indices[targetId] {
-                handledJumpToken = updated.jumpTargetToken
                 let targetIP = IndexPath(item: targetIdx, section: 0)
-                view.jump(toItemAt: targetIP, animated: updated.animateBoundaryJumps)
-                publish(false, from: view)
-                Task { @MainActor in
-                    updated.onJumpHandled(targetId)
-                }
+                beginSearchJump(to: targetId, at: targetIP, in: view, animated: updated.animateBoundaryJumps)
+            }
+        }
+
+        private func beginSearchJump(to id: UUID, at indexPath: IndexPath, in view: TimelineCollectionView, animated: Bool) {
+            let session = input.sessionId
+            let token = input.jumpTargetToken
+            // Reserve this request across SwiftUI updates. Only consume it after the
+            // actual hosted cell has settled, including an initial zero-sized layout.
+            handledJumpToken = token
+            publish(false, from: view)
+            view.jump(toItemAt: indexPath, animated: animated) { [weak self] in
+                guard let self, self.input.sessionId == session, self.input.jumpTargetToken == token,
+                      self.input.jumpTargetMessageID == id, self.dataSource?.itemIdentifier(for: indexPath) == id else { return }
+                self.input.onJumpHandled(id)
             }
         }
 
@@ -1051,7 +1055,7 @@ private final class TimelineCollectionView: UICollectionView {
     private var hardwareBottomInset: CGFloat = 0
     private var focusAnchor: (IndexPath, CGFloat)?
     private var disclosureAnchor: (IndexPath, CGFloat)?
-    private var pendingJumpIndexPath: IndexPath?
+    private var searchJumpTask: Task<Void, Never>?
     var hasDisclosureAnchor: Bool { disclosureAnchor != nil }
     private var disclosureAnchorGeneration = 0
     private weak var touchedInput: UIView?
@@ -1224,6 +1228,7 @@ private final class TimelineCollectionView: UICollectionView {
     }
 
     func resetForSessionSwitch() {
+        cancelSearchJump()
         followsLatest = true
         pinnedToTop = false
         animatingBoundary = false
@@ -1323,6 +1328,7 @@ private final class TimelineCollectionView: UICollectionView {
     /// Captures the exact visual top edge of the cell whose thinking disclosure is toggling,
     /// and holds that anchor across all self-sizing passes until layout settles.
     func captureDisclosureAnchor(for indexPath: IndexPath) {
+        cancelSearchJump()
         guard isValidIndexPath(indexPath) else { return }
         pinnedToTop = false
         animatingBoundary = false
@@ -1356,6 +1362,7 @@ private final class TimelineCollectionView: UICollectionView {
     }
 
     func beginDragging() {
+        cancelSearchJump()
         pinnedToTop = false
         animatingBoundary = false
         disclosureAnchor = nil
@@ -1435,14 +1442,6 @@ private final class TimelineCollectionView: UICollectionView {
             if let frame = layoutFrame(for: anchorIP) {
                 applyBoundedLayoutOffset(max(topOffset, min(bottomOffset, frame.minY - relativeToOffset)))
             }
-        } else if let pendingIP = pendingJumpIndexPath,
-                  bounds.width > 0, bounds.height > 0,
-                  pendingIP.section < numberOfSections,
-                  pendingIP.item < numberOfItems(inSection: pendingIP.section) {
-            pendingJumpIndexPath = nil
-            followsLatest = false
-            pinnedToTop = false
-            scrollToItem(at: pendingIP, at: .centeredVertically, animated: false)
         } else if (followsLatest || pinnedToTop) && !isDragging && !isTracking && !isDecelerating && (!animatingBoundary || sizeChanged) {
             animatingBoundary = false
             applyBoundedLayoutOffset(pinnedToTop ? topOffset : bottomOffset)
@@ -1453,6 +1452,7 @@ private final class TimelineCollectionView: UICollectionView {
     }
 
     func jump(toBottom: Bool, animated: Bool) {
+        cancelSearchJump()
         clearFocusAnchor()
         disclosureAnchor = nil
         disclosureAnchorGeneration += 1
@@ -1467,24 +1467,75 @@ private final class TimelineCollectionView: UICollectionView {
         setNeedsLayout()
     }
 
-    func jump(toItemAt indexPath: IndexPath, animated: Bool) {
+    private func cancelSearchJump() {
+        searchJumpTask?.cancel()
+        searchJumpTask = nil
+    }
+
+    func jump(toItemAt indexPath: IndexPath, animated: Bool, onSettled: @escaping @MainActor () -> Void) {
+        cancelSearchJump()
         clearFocusAnchor()
         disclosureAnchor = nil
         disclosureAnchorGeneration += 1
         followsLatest = false
         pinnedToTop = false
         animatingBoundary = false
-        guard indexPath.section < numberOfSections,
-              indexPath.item < numberOfItems(inSection: indexPath.section)
-        else { return }
-        if bounds.width <= 0 || bounds.height <= 0 {
-            pendingJumpIndexPath = indexPath
-            setNeedsLayout()
-            return
+        guard isValidIndexPath(indexPath) else { return }
+        if bounds.width > 0, bounds.height > 0 {
+            animatingBoundary = animated && window != nil
+            scrollToItem(at: indexPath, at: .centeredVertically, animated: animatingBoundary)
         }
-        pendingJumpIndexPath = nil
-        scrollToItem(at: indexPath, at: .centeredVertically, animated: animated)
         setNeedsLayout()
+        // UIKit can start with estimated heights while the search keyboard and drawer
+        // are leaving. Reconcile outside layoutSubviews, never recursively during layout.
+        let started = ProcessInfo.processInfo.systemUptime
+        searchJumpTask = Task { @MainActor [weak self] in
+            var previous: (cell: CGRect, viewport: CGRect)?
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 20_000_000) } catch { return }
+                guard let self, !Task.isCancelled, self.isValidIndexPath(indexPath) else { return }
+                let elapsed = ProcessInfo.processInfo.systemUptime - started
+                guard elapsed < 5 else { return }
+                // UIKit omits didEndScrollingAnimation for an already-centred item.
+                if self.animatingBoundary && elapsed < 0.6 { continue }
+                self.animatingBoundary = false
+                guard let sample = self.searchJumpSample(at: indexPath) else {
+                    previous = nil
+                    continue
+                }
+                if previous?.cell == sample.cell, previous?.viewport == sample.viewport {
+                    self.searchJumpTask = nil
+                    onSettled()
+                    return
+                }
+                previous = sample
+            }
+        }
+    }
+
+    private func searchJumpSample(at ip: IndexPath) -> (cell: CGRect, viewport: CGRect)? {
+        guard let window, !isInLayoutSubviews, !isTracking, !isDragging, !isDecelerating,
+              bounds.width > 0, bounds.height > 0 else { return nil }
+        layoutIfNeeded()
+        let viewport = visibleViewport
+        guard !viewport.isEmpty, let frame = layoutFrame(for: ip), !frame.isEmpty else { return nil }
+        // Center a short reply inside the readable space, not underneath either
+        // floating bar. Align an oversized message at its top.
+        let y = frame.minY - effectiveInset.top - max(0, (viewport.height - frame.height) * 0.5)
+        let target = max(topOffset, min(bottomOffset, y))
+        if abs(target - contentOffset.y) > 0.5 {
+            setOffsetImmediate(target)
+            setNeedsLayout()
+            return nil
+        }
+        guard let cell = cellForItem(at: ip), cell.window === window, indexPath(for: cell) == ip else { return nil }
+        let actual = cell.convert(cell.bounds, to: window)
+        let visible = convert(viewport, to: window).intersection(window.bounds)
+        guard !actual.isEmpty, !visible.isEmpty, actual.intersects(visible),
+              visible.minX <= actual.midX, actual.midX <= visible.maxX,
+              actual.minY >= visible.minY - 1,
+              actual.minY + min(actual.height, visible.height) <= visible.maxY + 1 else { return nil }
+        return (actual.integral, visible.integral)
     }
 
     /// Caps synchronous contentOffset updates per runloop turn so self-sizing cells on iOS 18

@@ -116,10 +116,10 @@ final class ScaleHistoryUITests: XCTestCase {
                 .matching(NSPredicate(format: "label == %@", title)).firstMatch
             XCTAssertTrue(header.waitForExistence(timeout: 10), "Search opened a different session")
             let opened = ProcessInfo.processInfo.systemUptime
-            let jumped = app.staticTexts.matching(identifier: "nuwa.scale.jump")
+            let jumped = timeline.staticTexts.matching(identifier: "nuwa.scale.jump")
                 .matching(NSPredicate(format: "label == %@", marker)).firstMatch
             XCTAssertTrue(jumped.waitForExistence(timeout: 10), "The target assistant reply did not handle the jump")
-            XCTAssertTrue(timeline.frame.intersects(jumped.frame), "The jump target must be in the viewport")
+            assertJumpInViewport(jumped, timeline: timeline, app: app)
             let confirmed = ProcessInfo.processInfo.systemUptime
             searchMetrics += " jump_verified=1 jump_ui_ms=\(Int((confirmed - found) * 1000))"
             XCTAssertEqual(app.state, .runningForeground)
@@ -131,6 +131,36 @@ final class ScaleHistoryUITests: XCTestCase {
             app.terminate()
             XCTAssertTrue(app.wait(for: .notRunning, timeout: 5), "Previous app process did not terminate before relaunch")
         }
+    }
+
+    /// The accessibility tree can update before the keyboard and drawer finish moving.
+    /// Check the real reply's bounds twice, with the keyboard gone and no offscreen match.
+    private func assertJumpInViewport(_ reply: XCUIElement, timeline: XCUIElement, app: XCUIApplication) {
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        var previous: (reply: CGRect, viewport: CGRect)?
+        var diagnostic = "missing timeline or reply"
+        repeat {
+            if timeline.exists, reply.exists {
+                let viewport = timeline.frame.intersection(app.frame)
+                let frame = reply.frame
+                let keyboard = app.keyboards.firstMatch.exists
+                diagnostic = "timeline=\(viewport) reply=\(frame) keyboard=\(keyboard)"
+                if !keyboard, !frame.isEmpty, !viewport.isEmpty, frame.intersects(viewport),
+                   viewport.contains(CGPoint(x: frame.midX, y: frame.midY)) {
+                    if previous?.reply == frame.integral, previous?.viewport == viewport.integral {
+                        XCTAssertTrue(timeline.frame.intersects(reply.frame), "The jump target must be in the viewport. \(diagnostic)")
+                        return
+                    }
+                    previous = (frame.integral, viewport.integral)
+                } else {
+                    previous = nil
+                }
+            } else {
+                previous = nil
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        XCTFail("The jump target must be in the viewport after the keyboard closes. \(diagnostic)")
     }
 }
 #endif
