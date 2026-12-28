@@ -2858,6 +2858,11 @@ private struct ChatHeaderView: View {
         let contextStats = chatStore.activeTimeline?.contextStats
         let compactProgress = chatStore.activeSessionId.flatMap { chatStore.compactingProgress[$0] }
         let autoCompactEnabled = chatStore.activeSession?.autoCompact == true
+        let showContext = contextStats?.showsSessionSettings(
+            character: isCharacterSession, automatic: autoCompactEnabled, compacting: compactProgress != nil
+        ) == true
+        let count = 1 + (showContext ? 1 : 0) + (isCharacterSession ? 0 : 1)
+        let controlsWidth = CGFloat(8 + 36 * count + 2 * (count - 1))
         HStack(spacing: 10) {
             Button(action: onOpenDrawer) {
                 VStack(alignment: .leading, spacing: 5.5) {
@@ -2890,10 +2895,11 @@ private struct ChatHeaderView: View {
                             .lineLimit(1)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                // Attach the gesture to the title itself, before expanding its layout slot.
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2, perform: onScrollToTop)
                 .accessibilityAction(named: Text(settings.locale == .enUS ? "Scroll to top" : "回到顶部"), onScrollToTop)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .allowsHitTesting(!drawerModal)
                 .accessibilityHidden(drawerModal)
             } else {
@@ -2901,9 +2907,7 @@ private struct ChatHeaderView: View {
             }
 
             HStack(spacing: 2) {
-                if let stats = contextStats,
-                   stats.showsSessionSettings(character: isCharacterSession, automatic: autoCompactEnabled,
-                                              compacting: compactProgress != nil) {
+                if showContext, let stats = contextStats {
                     ContextStatusTriggerButton(
                         stats: stats,
                         compactProgress: compactProgress,
@@ -2946,8 +2950,16 @@ private struct ChatHeaderView: View {
                 }
             }
             .padding(.horizontal, 4)
-            .frame(height: 42)
-            .nuwaGlass(in: Capsule(), interactive: true)
+            .frame(width: controlsWidth, height: 42)
+            .background {
+                Color.clear
+                    .nuwaGlass(in: Capsule(), interactive: false)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            // Rebuild the interaction region when the first reply adds a button.
+            .id((isCharacterSession ? 2 : 0) + (showContext ? 1 : 0))
+            .zIndex(1)
             .allowsHitTesting(!drawerModal)
             .accessibilityHidden(drawerModal)
         }
