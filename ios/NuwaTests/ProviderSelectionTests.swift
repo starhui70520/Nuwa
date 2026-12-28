@@ -474,3 +474,76 @@ final class ProviderSelectionTests: XCTestCase {
         XCTAssertEqual(toasts.last, AIClient.anthropicProxyFilesUnsupportedReason)
     }
 }
+
+extension ProviderSelectionTests {
+    @MainActor
+    func testAutomaticQuotasAreOptInOrderedAndManualSelectionLocksOnRelaunch() throws {
+        let fixture = Fixture()
+        let settings = try fixture.configureAll()
+        XCTAssertFalse(settings.autoUseOtherQuotas)
+        XCTAssertEqual(settings.chatQuotaOrder, [.rankaiFree])
+        XCTAssertTrue(settings.selectSavedChannel(.apiKey))
+        settings.setAutoUseOtherQuotas(true)
+        XCTAssertEqual(settings.authMode, .rankaiFree)
+        XCTAssertEqual(settings.chatQuotaOrder, [.rankaiFree, .deepseekAccount, .apiKey])
+        let routes = settings.quotaRoutes()
+        XCTAssertEqual(routes[1].context.apiProtocol, .anthropic)
+        XCTAssertTrue(routes[1].context.useAccount)
+        XCTAssertEqual(routes[2].context.baseURL, "https://custom.test.invalid/v1")
+        XCTAssertFalse(routes[2].context.useAccount)
+        XCTAssertNotEqual(routes[1].context.scope, routes[2].context.scope)
+        let reopened = fixture.open()
+        XCTAssertTrue(reopened.autoUseOtherQuotas)
+        XCTAssertEqual(reopened.chatQuotaOrder, [.rankaiFree, .deepseekAccount, .apiKey])
+        XCTAssertTrue(settings.selectSavedChannel(.deepseekAccount))
+        XCTAssertFalse(routes[1].current(settings))
+        XCTAssertFalse(settings.autoUseOtherQuotas)
+        XCTAssertTrue(settings.hasPersonalRankAIKey)
+        settings.signOutDeepSeekAccount()
+        XCTAssertTrue(settings.chatQuotaOrder.isEmpty)
+        XCTAssertTrue(fixture.open().chatQuotaOrder.isEmpty)
+    }
+
+    @MainActor
+    func testImageDescriptionPermissionIsScopedAndRevokedOnProviderChange() throws {
+        let fixture = Fixture()
+        let settings = try fixture.configureAll()
+        XCTAssertFalse(settings.automaticImageDescriptions)
+        settings.setAutomaticImageDescriptions(true)
+        XCTAssertTrue(fixture.open().automaticImageDescriptions)
+        XCTAssertTrue(settings.selectSavedChannel(.apiKey))
+        XCTAssertFalse(settings.automaticImageDescriptions)
+        XCTAssertTrue(settings.selectSavedChannel(.rankaiFree))
+        XCTAssertFalse(settings.automaticImageDescriptions)
+        XCTAssertFalse(fixture.open().automaticImageDescriptions)
+    }
+
+    func testQuotaCannotAdvanceAfterAnyServerEventOrAmbiguousFailure() {
+        let rejected = AIClientError.httpError(402, "quota")
+        let rejectedBeforeStream = ChatQuotaAttempt()
+        XCTAssertTrue(rejectedBeforeStream.canAdvance(rejected, hasNext: true))
+        XCTAssertTrue(rejectedBeforeStream.canAdvance(AIClientError.httpError(429, "slow down"), hasNext: true))
+        XCTAssertFalse(rejectedBeforeStream.canAdvance(rejected, hasNext: false))
+        XCTAssertFalse(rejectedBeforeStream.canAdvance(AIClientError.httpError(413, "limit"), hasNext: true))
+        XCTAssertFalse(rejectedBeforeStream.canAdvance(AIClientError.streamError("quota"), hasNext: true))
+        XCTAssertFalse(rejectedBeforeStream.canAdvance(URLError(.timedOut), hasNext: true))
+        XCTAssertFalse(rejectedBeforeStream.canAdvance(URLError(.networkConnectionLost), hasNext: true))
+        XCTAssertFalse(rejectedBeforeStream.canAdvance(CancellationError(), hasNext: true))
+        XCTAssertTrue(ChatQuotaAttempt.definitelyUnsent(.dnsLookupFailed))
+        XCTAssertFalse(ChatQuotaAttempt.definitelyUnsent(.networkConnectionLost))
+        let events: [AIStreamEvent] = [
+            .thinkingDelta(index: 0, thinking: "hidden"), .textDelta(index: 0, text: "partial"), .signatureDelta(index: 0, signature: "signature"),
+            .usage(inputTokens: 1, outputTokens: nil, cachedInputTokens: nil), .prependToolBlocks([]), .blockStop(index: 0)
+        ]
+        for event in events {
+            var attempt = ChatQuotaAttempt()
+            attempt.observe(.historyAttachmentsOmitted(1))
+            XCTAssertTrue(attempt.canAdvance(rejected, hasNext: true))
+            attempt.observe(event)
+            XCTAssertFalse(attempt.canAdvance(rejected, hasNext: true))
+        }
+        var director = ChatQuotaAttempt()
+        director.finishStage()
+        XCTAssertFalse(director.canAdvance(rejected, hasNext: true))
+    }
+}

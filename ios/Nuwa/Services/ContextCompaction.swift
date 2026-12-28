@@ -112,6 +112,8 @@ struct CompactionOutcome: Equatable, Sendable {
 /// - Branch-aware active compaction span resolution
 /// - Pure-local 0ms IDF-weighted memory recall with Nuwa E2 append-only deduplication
 enum ContextCompaction {
+    private static let shortAcknowledgementLimit = 40
+
     /// Protected verbatim tail rounds so tone, style, and recent details remain intact.
     static let protectedTailRounds = 8
     /// Trigger automatic block compaction when uncompacted rounds reach this count.
@@ -358,8 +360,9 @@ enum ContextCompaction {
     }
 
     static func formatTokens(_ tokens: Int) -> String {
-        if tokens >= 1_000_000 {
-            return String(format: "%.2fM", Double(tokens) / 1_000_000.0)
+        let million = 1_000_000
+        if tokens >= million {
+            return String(format: "%.2fM", Double(tokens) / Double(million))
         }
         if tokens >= 1_000 {
             return String(format: "%.1fk", Double(tokens) / 1_000.0)
@@ -505,7 +508,7 @@ enum ContextCompaction {
         return regex.firstMatch(in: text, options: [], range: range) != nil
     }
 
-    private static func attachmentDedupKey(_ file: FileAttachment) -> String? {
+    static func attachmentDedupKey(_ file: FileAttachment) -> String? {
         if let local = file.localFileName?.trimmingCharacters(in: .whitespacesAndNewlines),
            !local.isEmpty,
            let regex = hashPrefixRegex,
@@ -573,7 +576,7 @@ enum ContextCompaction {
                     roundPriority = 3
                 } else if rIdx < 3 {
                     roundPriority = 2
-                } else if qTrim.count <= 40 && matchesRegex(ruleReplyAckRegex, in: replyHead) {
+                } else if qTrim.count <= shortAcknowledgementLimit && matchesRegex(ruleReplyAckRegex, in: replyHead) {
                     roundPriority = 2
                 } else {
                     roundPriority = 1
@@ -2033,7 +2036,8 @@ enum ContextCompaction {
     static func recallRelevantHistory(
         queryText: String,
         history: [ChatMessage],
-        compactions: [CompactionSpan]?
+        compactions: [CompactionSpan]?,
+        excludingRounds: Set<Int> = []
     ) -> RecalledMemoryResult? {
         let trimmedQuery = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuery.isEmpty, let compactions, !compactions.isEmpty else { return nil }
@@ -2075,7 +2079,7 @@ enum ContextCompaction {
         guard !covered.isEmpty else { return nil }
 
         var tailParts: [String] = []
-        var alreadyRecalledInTail = Set<Int>()
+        var alreadyRecalledInTail = excludingRounds
         for i in rounds.indices where !coveredIndexes.contains(i) {
             tailParts.append(rounds[i].question.content)
             tailParts.append(rounds[i].reply.fullTextContent)
@@ -2205,11 +2209,5 @@ enum ContextCompaction {
             count += 1
         }
         return (list, count)
-    }
-
-    static func removeSpan(id spanId: UUID, from existing: [CompactionSpan]?) -> [CompactionSpan]? {
-        guard var list = existing, !list.isEmpty else { return existing }
-        list.removeAll { $0.id == spanId }
-        return list.isEmpty ? nil : list
     }
 }

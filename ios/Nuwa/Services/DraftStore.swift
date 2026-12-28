@@ -264,7 +264,7 @@ final class DraftStore: ObservableObject {
                         onToast(reason)
                         return true
                     }
-                    if AIClient.shouldPrepareAttachmentLocally(file, in: context) {
+                    if settings.chatQuotaOrder.count > 1 || AIClient.shouldPrepareAttachmentLocally(file, in: context) {
                         current.attachments.append(DraftAttachment(id: file.id, file: file, status: .done, sourcePhotoAssetId: sourcePhotoAssetId))
                         self.drafts[k] = current
                     } else {

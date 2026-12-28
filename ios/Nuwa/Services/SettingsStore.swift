@@ -85,6 +85,8 @@ final class SettingsStore: ObservableObject {
         static let rcRefreshTokenAccount = "nuwa_rc_refresh_token"
         static let rcRankaiApiKeyAccount = "nuwa_rc_rankai_api_key"
         static let authMode = "nuwa.authMode"
+        static let autoUseOtherQuotas = "nuwa.autoUseOtherQuotas"
+        static let imageDescriptionConsent = "nuwa.image.description.consent"
         static let dshAccountLabel = "nuwa.dshAccountLabel"
         static let rcAccessExpiresAt = "nuwa.rcAccessExpiresAt"
         static let rcSessionId = "nuwa.rcSessionId"
@@ -104,6 +106,8 @@ final class SettingsStore: ObservableObject {
         static let alwaysExpandThinking = "nuwa.alwaysExpandThinking"
         static let pullUpNewChatEnabled = "nuwa.pullUpNewChatEnabled"
         static let autoGenerateTitle = "nuwa.autoGenerateTitle"
+        static let markdownExportIncludeThinking = "nuwa.markdownExportIncludeThinking"
+        static let markdownExportIncludeTimestamps = "nuwa.markdownExportIncludeTimestamps"
         static let includeTimeContext = "nuwa.includeTimeContext"
         static let maxOutputTokens = "nuwa.maxOutputTokens"
         static let ttsVoice = "nuwa.ttsVoice"
@@ -142,6 +146,30 @@ final class SettingsStore: ObservableObject {
     nonisolated static let rankAIKey = "chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc"
     nonisolated static let rankChordAccountOrigin = "https://account.rankchord.com"
     nonisolated static let rankChordClientId = "nuwa-app"
+
+    @Published private(set) var autoUseOtherQuotas: Bool
+    @Published private var imageDescriptionConsent: String
+    var automaticImageDescriptions: Bool {
+        hasActiveCredential && !imageDescriptionConsent.isEmpty && imageDescriptionConsent == imageDescriptionScope
+    }
+
+    func setAutomaticImageDescriptions(_ enabled: Bool) {
+        imageDescriptionConsent = enabled && hasActiveCredential ? imageDescriptionScope : ""
+        defaults.set(imageDescriptionConsent, forKey: Keys.imageDescriptionConsent)
+    }
+
+    func setAutoUseOtherQuotas(_ enabled: Bool) {
+        guard autoUseOtherQuotas != enabled else { return }
+        autoUseOtherQuotas = enabled
+        defaults.set(enabled, forKey: Keys.autoUseOtherQuotas)
+        if enabled { preferAvailableQuota() }
+    }
+
+    private func preferAvailableQuota() {
+        guard autoUseOtherQuotas else { return }
+        let preferred = configuredChannels.first ?? .unselected
+        if preferred != authMode { authMode = preferred }
+    }
 
     @Published var authMode: AuthMode {
         didSet {
@@ -213,6 +241,16 @@ final class SettingsStore: ObservableObject {
                 defaults.removeObject(forKey: Keys.autoGenerateTitle)
             }
         }
+    }
+
+    /// Markdown 导出：是否输出「深度思考」折叠块（契约默认 `true`，导出弹窗切换即持久化）。
+    @Published var markdownExportIncludeThinking: Bool {
+        didSet { defaults.set(markdownExportIncludeThinking, forKey: Keys.markdownExportIncludeThinking) }
+    }
+
+    /// Markdown 导出：是否在每轮用户消息后输出发送时间行（契约默认 `false`，导出弹窗切换即持久化）。
+    @Published var markdownExportIncludeTimestamps: Bool {
+        didSet { defaults.set(markdownExportIncludeTimestamps, forKey: Keys.markdownExportIncludeTimestamps) }
     }
 
     @Published var includeTimeContext: Bool {
@@ -415,6 +453,8 @@ final class SettingsStore: ObservableObject {
                 || defaults.object(forKey: Keys.apiBaseUrl) != nil))
         let storedAuthMode = AuthMode.restored(raw: previous, rankChord: account.signedIn,
                                                deepSeek: hasToken, apiKey: hasKey, uncertain: uncertain)
+        autoUseOtherQuotas = defaults.bool(forKey: Keys.autoUseOtherQuotas)
+        imageDescriptionConsent = defaults.string(forKey: Keys.imageDescriptionConsent) ?? ""
         authMode = storedAuthMode
         if previous == nil && (hasToken || hasKey || account.signedIn) {
             defaults.set(storedAuthMode.rawValue, forKey: Keys.authMode)
@@ -430,6 +470,8 @@ final class SettingsStore: ObservableObject {
         alwaysExpandThinking = defaults.bool(forKey: Keys.alwaysExpandThinking)
         pullUpNewChatEnabled = defaults.object(forKey: Keys.pullUpNewChatEnabled) as? Bool ?? true
         autoGenerateTitle = defaults.object(forKey: Keys.autoGenerateTitle) as? Bool
+        markdownExportIncludeThinking = defaults.object(forKey: Keys.markdownExportIncludeThinking) as? Bool ?? true
+        markdownExportIncludeTimestamps = defaults.object(forKey: Keys.markdownExportIncludeTimestamps) as? Bool ?? false
         includeTimeContext = defaults.object(forKey: Keys.includeTimeContext) as? Bool ?? true
         let storedMaxOutputTokens = defaults.integer(forKey: Keys.maxOutputTokens)
         maxOutputTokens = (256...131_072).contains(storedMaxOutputTokens) ? storedMaxOutputTokens : nil
@@ -454,6 +496,9 @@ final class SettingsStore: ObservableObject {
         chatFontSize = storedSize >= 12 && storedSize <= 22 ? storedSize : 16
         followSystemFontSize = defaults.bool(forKey: Keys.followSystemFontSize)
         systemPrompt = defaults.string(forKey: Keys.systemPrompt) ?? ""
+
+        preferAvailableQuota()
+        if !imageDescriptionConsent.isEmpty && !automaticImageDescriptions { setAutomaticImageDescriptions(false) }
 
         // The old cache had no owner identifier. Never display it after a restart.
         defaults.removeObject(forKey: Keys.cachedBalance)
@@ -546,6 +591,14 @@ final class SettingsStore: ObservableObject {
         ChatTitleGenerator.effectiveAutoGenerateTitle(
             preference: autoGenerateTitle,
             isUsingDeepSeekAccount: isUsingDeepSeekAccount
+        )
+    }
+
+    /// Markdown 导出选项快照：供各导出入口在用户触发导出时读取并透传给 `DeepSeekZipExporter`（仅影响 `.md`，`.zip` 备份不受影响）。
+    var markdownExportOptions: MarkdownExportOptions {
+        MarkdownExportOptions(
+            includeThinking: markdownExportIncludeThinking,
+            includeTimestamps: markdownExportIncludeTimestamps
         )
     }
 
@@ -658,7 +711,7 @@ final class SettingsStore: ObservableObject {
         invalidateProvider()
         dshToken = value
         dshAccountLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "DeepSeek API 账号"
-        authMode = .deepseekAccount
+        if autoUseOtherQuotas { preferAvailableQuota() } else { authMode = .deepseekAccount }
         completeAuthentication()
         return true
     }
@@ -671,6 +724,7 @@ final class SettingsStore: ObservableObject {
         invalidateProvider()
         dshToken = ""
         dshAccountLabel = ""
+        preferAvailableQuota()
         accountBalance = nil
         defaults.removeObject(forKey: Keys.cachedBalance)
     }
@@ -678,6 +732,7 @@ final class SettingsStore: ObservableObject {
     /// 递增 `providerGeneration`、撤销跨通道外部压缩/自动记忆隐私开关并取消所有在途余额查询任务。
     private func invalidateProvider() {
         providerGeneration = UUID()
+        setAutomaticImageDescriptions(false)
         allowExternalCompaction = false
         allowCompactionImageText = false
         allowAutomaticCharacterMemory = false
@@ -729,6 +784,7 @@ final class SettingsStore: ObservableObject {
         invalidateAccount()
         rankChord = next
         dismissLegacyRankAIFreeNotice()
+        if autoUseOtherQuotas { preferAvailableQuota() }
         if activate {
             authMode = .rankaiFree
             completeAuthentication()
@@ -788,6 +844,7 @@ final class SettingsStore: ObservableObject {
         discardLegacyAccount()
         _ = vault.save("", Keys.account)
         rankChord = RankChordSession()
+        preferAvailableQuota()
         dismissLegacyRankAIFreeNotice()
     }
 
@@ -797,12 +854,18 @@ final class SettingsStore: ObservableObject {
         return selectSavedChannel(.rankaiFree)
     }
 
-    func disableRankAIFree() {
-        if authMode == .rankaiFree { authMode = .unselected }
+    /// 退出并抹除本地所有通道（RankChord、DeepSeek 账号及自定义 API Key）的登录凭据，回到 `.unselected` 状态。
+    func removeAPIKey() {
+        defaults.set(true, forKey: Keys.providerSignedOut)
+        _ = vault.save("", Keys.apiKeyAccount)
+        _ = vault.save("", Keys.profile)
+        providerProfile.key = ""
+        invalidateProvider()
+        preferAvailableQuota()
     }
 
-    /// 退出并抹除本地所有通道（RankChord、DeepSeek 账号及自定义 API Key）的登录凭据，回到 `.unselected` 状态。
     func signOutAll() {
+        setAutoUseOtherQuotas(false)
         RankChordAccountService.logout(settings: self)
         signOutDeepSeekAccount()
         defaults.set(true, forKey: Keys.providerSignedOut)
@@ -826,7 +889,7 @@ final class SettingsStore: ObservableObject {
         _ = vault.save("", Keys.apiKeyAccount)
         invalidateProvider()
         providerProfile = profile
-        authMode = .apiKey
+        if autoUseOtherQuotas { preferAvailableQuota() } else { authMode = .apiKey }
         dismissLegacyRankAIFreeNotice()
     }
 

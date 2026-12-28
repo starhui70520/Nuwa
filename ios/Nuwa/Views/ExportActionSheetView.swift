@@ -1,11 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// 模块职责：提供统一的导出目标选择半屏弹窗（`ExportActionSheetView`：发送给其他应用 vs 保存到本机文件 vs 可选完整私密备份），以及规避 SwiftUI 嵌套弹窗冲突的原生 UIKit 分享/文件导出呈现器（`ExportPresenter`）。
-/// 调用链与依赖：上游由 `ChatView`、`SettingsView` 与 `SelectiveRoundsExportSheetView` 调用；下游驱动系统 `UIActivityViewController` 与 `UIDocumentPickerViewController`。
+/// 模块职责：提供统一的导出目标选择半屏弹窗（`ExportActionSheetView`：发送给其他应用 vs 保存到本机文件 vs 可选完整私密备份，Markdown 模式下附「包含深度思考 / 包含消息时间」两个持久化开关），以及规避 SwiftUI 嵌套弹窗冲突的原生 UIKit 分享/文件导出呈现器（`ExportPresenter`）。
+/// 调用链与依赖：上游由 `ChatView`、`SettingsView` 与 `SelectiveRoundsExportSheetView` 调用，Markdown 开关以 `Binding<Bool>` 绑定到 `SettingsStore`；下游驱动系统 `UIActivityViewController` 与 `UIDocumentPickerViewController`。
 /// 核心约束：
 /// 1. 模态退场竞态防护：`ExportPresenter.presentAfterSheetDismissal` 轮询等待正在关闭的 SwiftUI 半屏弹窗彻底完成转场动画（最多 30×45ms）后再从顶层控制器弹出系统分享或文档选择器，防止低内存设备上出现新弹窗被静默吞掉的竞态。
 /// 2. 临时导出文件自动回收：凡位于 `FileManager.default.temporaryDirectory` 下的临时归档文件，在分享或导出回调结束（或找不到宿主控制器）时均异步从磁盘删除。
+/// 3. 弹窗高度为固定公式（`nuwaPresentationDetents`）：Markdown 模式新增两行开关时必须同步累加高度，zip 模式高度保持不变。
 
 /// 导出目标动作枚举：调用系统分享面板（`.share`）或调用系统文件选择器另存到本机/iCloud（`.save`）。
 enum ExportDestination: Equatable {
@@ -25,6 +26,10 @@ struct ExportActionSheetView: View {
     var supportsMarkdown: Bool = false
     var markdownSubtitle: String? = nil
     var onSelectMarkdown: ((ExportDestination) -> Void)? = nil
+    /// Markdown 导出选项绑定：包含深度思考折叠块（初始值由调用方从设置传入，切换即写回持久化）。
+    var markdownIncludeThinking: Binding<Bool> = .constant(MarkdownExportOptions().includeThinking)
+    /// Markdown 导出选项绑定：包含用户消息发送时间（初始值由调用方从设置传入，切换即写回持久化）。
+    var markdownIncludeTimestamps: Binding<Bool> = .constant(MarkdownExportOptions().includeTimestamps)
     @State private var savingPrivateBackup = false
     @State private var exportFormat: String = "zip"
 
@@ -61,6 +66,10 @@ struct ExportActionSheetView: View {
                 }
                 .pickerStyle(.segmented)
                 .disabled(isBusy)
+            }
+
+            if isMarkdown {
+                markdownOptions
             }
 
             VStack(spacing: 10) {
@@ -110,13 +119,37 @@ struct ExportActionSheetView: View {
         .padding(.horizontal, 20)
         .padding(.top, 14)
         .padding(.bottom, 12)
+        // 基础高度 + 完整备份第三行（仅 zip）+ 格式切换器（支持 Markdown 时）+ Markdown 选项两行开关（仅 md 模式）
         .nuwaPresentationDetents(
             height: min(440, max(300, 224 + 78 * fontScale))
                 + (onSavePrivateBackup == nil || isMarkdown ? 0 : 100)
-                + (supportsMarkdown ? 48 : 0),
+                + (supportsMarkdown ? 48 : 0)
+                + (isMarkdown ? 96 : 0),
             includeMedium: true
         )
         .nuwaPresentationDragIndicatorVisible()
+    }
+
+    /// Markdown 模式专属的两行导出选项开关（包含深度思考 / 包含消息时间），绑定到调用方传入的设置值，切换即持久化；导出进行中禁用。
+    private var markdownOptions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: markdownIncludeThinking) {
+                Text(locale == .enUS ? "Include deep thinking" : "包含深度思考")
+                    .font(NuwaFont.controlMedium(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+            }
+            .tint(Color.nuwaBrand)
+            .accessibilityIdentifier("nuwa.export.toggle.markdownIncludeThinking")
+            Toggle(isOn: markdownIncludeTimestamps) {
+                Text(locale == .enUS ? "Include message time" : "包含消息时间")
+                    .font(NuwaFont.controlMedium(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+            }
+            .tint(Color.nuwaBrand)
+            .accessibilityIdentifier("nuwa.export.toggle.markdownIncludeTimestamps")
+        }
+        .padding(.horizontal, 14)
+        .disabled(isBusy)
     }
 
     @ViewBuilder

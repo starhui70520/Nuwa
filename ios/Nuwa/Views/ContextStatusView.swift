@@ -239,6 +239,10 @@ struct ContextMemorySheetView: View {
 
                         contextOverview(stats, session: session, compacting: compacting)
 
+                        ImageMemorySection(store: chatStore, settings: settings, controller: chatStore.imageMemory,
+                                           session: resolvedSessionId)
+                            .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
                         // Per-session auto-compact toggle card (default OFF)
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
@@ -589,7 +593,10 @@ struct ContextMemorySheetView: View {
                     chatStore: chatStore,
                     sessionId: sid,
                     visibleMessages: visible,
-                    locale: loc
+                    locale: loc,
+                    // 自选轮次 Markdown 导出选项绑定到设置：面板内切换即持久化，导出时按当前值渲染
+                    markdownIncludeThinking: $settings.markdownExportIncludeThinking,
+                    markdownIncludeTimestamps: $settings.markdownExportIncludeTimestamps
                 )
                 .environment(\.nuwaFontScale, fontScale)
             }
@@ -925,12 +932,17 @@ struct CompactionSummaryEditor: View {
 
 // MARK: - Selective Rounds Export Sheet (.md & .zip, 1:1 Android SelectiveRoundsExportSheet parity)
 
-/// 自选对话轮次导出面板：默认全选当前可见问答轮次，支持自由勾选并导出为 Markdown（`.md`）文档或标准归档备份包（`.zip`）。
+/// 自选对话轮次导出面板：默认全选当前可见问答轮次，支持自由勾选并导出为 Markdown（`.md`）文档或标准归档备份包（`.zip`）；
+/// 面板底部提供「包含深度思考 / 包含消息时间」两个绑定到设置的开关（仅影响 Markdown 导出，切换即持久化），`.zip` 路径不受影响。
 struct SelectiveRoundsExportSheetView: View {
     @ObservedObject var chatStore: ChatStore
     let sessionId: UUID
     let visibleMessages: [ChatMessage]
     let locale: AppLocale
+    /// Markdown 导出选项绑定：包含深度思考折叠块（初始值由调用方从设置传入，切换即写回持久化，缺省为契约默认值）。
+    var markdownIncludeThinking: Binding<Bool> = .constant(MarkdownExportOptions().includeThinking)
+    /// Markdown 导出选项绑定：包含用户消息发送时间（初始值由调用方从设置传入，切换即写回持久化，缺省为契约默认值）。
+    var markdownIncludeTimestamps: Binding<Bool> = .constant(MarkdownExportOptions().includeTimestamps)
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -1037,6 +1049,27 @@ struct SelectiveRoundsExportSheetView: View {
             }
             .nuwaNoScrollEdgeEffect()
 
+            // Markdown 导出选项（仅影响「导出 Markdown (.md)」，备份包导出不受影响）
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(isOn: markdownIncludeThinking) {
+                    Text(isEn ? "Include deep thinking" : "包含深度思考")
+                        .font(NuwaFont.controlMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                }
+                .tint(Color.nuwaBrand)
+                .accessibilityIdentifier("nuwa.selectiveExport.toggle.markdownIncludeThinking")
+                Toggle(isOn: markdownIncludeTimestamps) {
+                    Text(isEn ? "Include message time" : "包含消息时间")
+                        .font(NuwaFont.controlMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                }
+                .tint(Color.nuwaBrand)
+                .accessibilityIdentifier("nuwa.selectiveExport.toggle.markdownIncludeTimestamps")
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 8)
+            .disabled(exporting)
+
             VStack(spacing: 0) {
                 Rectangle()
                     .fill(Color.nuwaControlBorder)
@@ -1093,7 +1126,11 @@ struct SelectiveRoundsExportSheetView: View {
                 let fileURL = try await chatStore.exportSelectedRoundsURL(
                     sessionId: sessionId,
                     roundIndices: picked,
-                    asMarkdown: asMarkdown
+                    asMarkdown: asMarkdown,
+                    options: MarkdownExportOptions(
+                        includeThinking: markdownIncludeThinking.wrappedValue,
+                        includeTimestamps: markdownIncludeTimestamps.wrappedValue
+                    )
                 )
                 exporting = false
                 dismiss()

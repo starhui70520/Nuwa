@@ -361,7 +361,9 @@ struct SettingsView: View {
                 markdownSubtitle: settings.locale == .enUS
                     ? "Readable Markdown document (\(chatStore.sessions.count) chats)"
                     : "将 \(chatStore.sessions.count) 条对话导出为易阅读的 Markdown (.md) 文档",
-                onSelectMarkdown: { destination in exportHistory(destination, includePrivateData: false, asMarkdown: true) }
+                onSelectMarkdown: { destination in exportHistory(destination, includePrivateData: false, asMarkdown: true) },
+                markdownIncludeThinking: $settings.markdownExportIncludeThinking,
+                markdownIncludeTimestamps: $settings.markdownExportIncludeTimestamps
             )
             .environment(\.nuwaFontScale, fontScale)
         }
@@ -2185,7 +2187,7 @@ struct SettingsView: View {
         .buttonStyle(NuwaTactileButtonStyle())
     }
 
-    /// 异步打包全量历史会话为标准或含私有附件原件的 ZIP 归档，并在导出选择 Sheet 关闭后拉起系统保存或分享面板。
+    /// 异步打包全量历史会话为标准或含私有附件原件的 ZIP 归档，或在触发时按设置读取的 Markdown 导出选项写出 `.md` 文档，并在导出选择 Sheet 关闭后拉起系统保存或分享面板。
     private func exportHistory(_ destination: ExportDestination, includePrivateData: Bool, asMarkdown: Bool = false) {
         guard exportBusyMode == nil else { return }
         exportBusyMode = destination
@@ -2193,7 +2195,7 @@ struct SettingsView: View {
             do {
                 let fileURL: URL
                 if asMarkdown {
-                    fileURL = try await chatStore.exportAllSessionsMarkdownURL()
+                    fileURL = try await chatStore.exportAllSessionsMarkdownURL(options: settings.markdownExportOptions)
                 } else {
                     fileURL = try await chatStore.exportAllSessionsZipURL(includePrivateData: includePrivateData && destination == .save)
                 }

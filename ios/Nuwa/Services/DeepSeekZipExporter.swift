@@ -1,10 +1,20 @@
-/// 模块职责：纯 Swift 流式 ZIP 归档导出器（`DeepSeekZipExporter`），将本地会话树、全量回复块（思考/回答/联网搜索/网页打开与查找/读链接）、本地图片及可选私有文档与压缩记忆打包为 1:1 兼容 DeepSeek / Nuwa v3 规范的 `.zip` 备份包，并支持零全量内存驻留的 iCloud Ubiquity 自动快照写入。
-/// 调用链与依赖：1:1 对齐 `chat-demo/src/services/chat/history/toArchive.ts`，由 `ChatStore` 导出备份、单会话 `.nuwa` 分享及自动 iCloud 备份任务调用；依赖 `ArchiveAttachments`、`ArchiveMemory`、`ArchiveZipDirectory`、`AttachmentStore` 与 `CloudBackupPolicy`。
-/// 核心约束与不变量：`manifest.json`（`export_format_version: 3`）必须作为归档第 1 个条目写入；消息编号必须使用非递归拓扑父优先算法（`numberMessages`）确保 `parent_id < id` 且在万级深度消息链上绝不栈溢出；中央目录与会话索引通过旁路磁盘 `ScratchStream` 分块缓冲，整个归档仅在所有会话与附件完整刷盘后通过同目录 POSIX `rename` 原子发布。
+/// 模块职责：纯 Swift 流式 ZIP 归档导出器（`DeepSeekZipExporter`），将本地会话树、全量回复块（思考/回答/联网搜索/网页打开与查找/读链接）、本地图片及可选私有文档与压缩记忆打包为 1:1 兼容 DeepSeek / Nuwa v3 规范的 `.zip` 备份包，并支持零全量内存驻留的 iCloud Ubiquity 自动快照写入；同时按 `MarkdownExportOptions` 流式导出可阅读的 Markdown（`.md`）文档。
+/// 调用链与依赖：1:1 对齐 `chat-demo/src/services/chat/history/toArchive.ts`，由 `ChatStore` 导出备份、单会话 `.nuwa` 分享及自动 iCloud 备份任务调用；依赖 `ArchiveAttachments`、`ArchiveMemory`、`ArchiveZipDirectory`、`AttachmentStore` 与 `CloudBackupPolicy`。Markdown 导出由 `ChatStore` 的单会话 / 多会话 / 全量 / 自选轮次导出入口调用，选项由 `SettingsStore` 持久化并在触发导出时读取。
+/// 核心约束与不变量：`manifest.json`（`export_format_version: 3`）必须作为归档第 1 个条目写入；消息编号必须使用非递归拓扑父优先算法（`numberMessages`）确保 `parent_id < id` 且在万级深度消息链上绝不栈溢出；中央目录与会话索引通过旁路磁盘 `ScratchStream` 分块缓冲，整个归档仅在所有会话与附件完整刷盘后通过同目录 POSIX `rename` 原子发布。Markdown 导出仅影响 `.md` 输出：每轮顺序固定为 `## 第 k 轮` → `**用户：**` → 可选 `*时间*` → 可选 `> 附件：…` → 用户正文 → `**助手：**` → 可选思考块 → 助手正文 → `---`（四端统一），`.zip` 备份路径完全不变。
 
 import Compression
 import Foundation
 import zlib
+
+/// Markdown 导出选项（四端统一契约，仅影响 `.md` 输出）：控制是否输出助手「深度思考」`<details>` 折叠块（位于 `**助手：**` 之后、助手正文之前）与每轮用户消息的本地发送时间行。
+struct MarkdownExportOptions {
+    /// 是否输出 `<details><summary>深度思考</summary>` 折叠块，默认 `true`（与既有输出一致）。
+    var includeThinking: Bool = true
+    /// 是否在每轮 `**用户：**` 标签行之后、附件/正文之前输出 `*YYYY-MM-dd HH:mm*` 发送时间行（仅用户消息），默认 `false`。
+    var includeTimestamps: Bool = false
+}
+
+extension MarkdownExportOptions: Equatable {}
 
 /// Pure Swift Store-mode ZIP exporter producing DeepSeek/Nuwa v3 compatible archives
 /// (`deepseek_data-YYYY-MM-DD.zip`) with 1:1 parity to chat-demo/src/services/chat/history/toArchive.ts:
@@ -600,33 +610,10 @@ enum DeepSeekZipExporter {
         return "nuwa-\(safeTitle)-\(formatExportDate(date)).zip"
     }
 
-    static func writeTemporaryZip(data: Data, fileName: String) throws -> URL {
-        let folder = NuwaShareTypes.shareTempRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let url = folder.appendingPathComponent(fileName)
-        try data.write(to: url, options: [.atomic])
-        return url
-    }
-
     // MARK: - iCloud Ubiquity Auto-Backup (matches backup.ts)
 
     static func isIcloudAvailable() -> Bool {
         CloudBackupPolicy.container() != nil
-    }
-
-    static func writeIcloudSnapshot(zipData: Data) -> Bool {
-        guard let container = CloudBackupPolicy.container() else {
-            return false
-        }
-        let docs = container.appendingPathComponent("Documents", isDirectory: true)
-        try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
-        let target = docs.appendingPathComponent("deepseek_data-latest.zip")
-        do {
-            try zipData.write(to: target, options: [.atomic])
-            return true
-        } catch {
-            return false
-        }
     }
 
     /// Streams the iCloud auto-backup archive to a local temp file and moves it into iCloud Documents,
@@ -677,10 +664,80 @@ enum DeepSeekZipExporter {
         return "nuwa-\(stem)-\(stamp).md"
     }
 
-    /// 将单条或多条会话按当前可见主分支流式写出为 UTF-8 Markdown 临时文档（恒定 O(1) 内存，支持大历史零 OOM）。
+    /// Markdown 导出时间格式化器（`en_US_POSIX`、本地时区、24 小时制 `yyyy-MM-dd HH:mm`）；`DateFormatter` 非线程安全，读写均需持有 `markdownTimeStampLock`。
+    private static let markdownTimeStampLock = NSLock()
+    private static let markdownTimeStampFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.calendar = Calendar(identifier: .gregorian)
+        df.timeZone = .current
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        return df
+    }()
+
+    /// 将日期格式化为 Markdown 导出时间文本 `YYYY-MM-dd HH:mm`（本地时区、24 小时制、补零），供文档头导出时间与用户消息发送时间行共用。
+    static func markdownExportTimeStamp(_ date: Date) -> String {
+        markdownTimeStampLock.lock()
+        defer { markdownTimeStampLock.unlock() }
+        // 缓存格式化器仅在全量导出期间复用；每次调用都以当前本地时区刷新，用户跨时区后仍按新时区输出
+        markdownTimeStampFormatter.timeZone = .current
+        return markdownTimeStampFormatter.string(from: date)
+    }
+
+    /// 生成文档头行 `> 导出时间：YYYY-MM-dd HH:mm · 共 N 轮对话`（含结尾空行）；`roundCount` 为该会话可见轮数（按 `role == .user` 计数）或自选轮次导出的选中轮数。
+    private static func markdownDocumentHeader(roundCount: Int, exportedAt: Date) -> String {
+        "> 导出时间：\(markdownExportTimeStamp(exportedAt)) · 共 \(roundCount) 轮对话\n\n"
+    }
+
+    /// 生成 `**用户：**` 标签行之后的发送时间行 `*YYYY-MM-dd HH:mm*`（含结尾空行）；`includeTimestamps` 关闭或 `createdAt` 不晚于 1970-01-01 00:00:00 UTC（`<= 0`，占位/缺失时间，四端同一口径）时返回空串。仅用户消息调用。
+    private static func markdownUserTimeStampLine(_ message: ChatMessage, options: MarkdownExportOptions) -> String {
+        guard options.includeTimestamps, message.createdAt.timeIntervalSince1970 > 0 else { return "" }
+        return "*\(markdownExportTimeStamp(message.createdAt))*\n\n"
+    }
+
+    /// 生成发送时间行之后的附件名清单行 `> 附件：a、b`（含结尾空行）；无附件时返回空串。空文件名回退为附件 ID。
+    private static func markdownAttachmentsLine(_ message: ChatMessage) -> String {
+        guard !message.files.isEmpty else { return "" }
+        let names = message.files.map { $0.name.isEmpty ? $0.id : $0.name }.joined(separator: "、")
+        return "> 附件：\(names)\n\n"
+    }
+
+    /// 将自选问答轮次拼接为单会话 Markdown 文档字符串（供自选轮次导出与单元测试复用）：文档头轮数取选中轮数并自 1 重新编号；
+    /// 每轮顺序与四端统一：`**用户：**` → 可选发送时间行 → 可选 `> 附件：…` → 用户正文 → `**助手：**` → 可选思考块 → 助手正文 → `---`；
+    /// 思考块固定位于 `**助手：**` 之后、助手正文之前，`includeThinking == false` 时省略。
+    static func markdownDocument(
+        title: String,
+        rounds: [(question: ChatMessage, reply: ChatMessage)],
+        options: MarkdownExportOptions = MarkdownExportOptions(),
+        exportedAt: Date = Date()
+    ) -> String {
+        var md = "# \(title)\n\n"
+        md += markdownDocumentHeader(roundCount: rounds.count, exportedAt: exportedAt)
+        for (i, r) in rounds.enumerated() {
+            md += "## 第 \(i + 1) 轮\n\n"
+            md += "**用户：**\n\n"
+            md += markdownUserTimeStampLine(r.question, options: options)
+            md += markdownAttachmentsLine(r.question)
+            let questionText = r.question.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !questionText.isEmpty { md += "\(questionText)\n\n" }
+            md += "**助手：**\n\n"
+            if options.includeThinking {
+                let think = r.reply.fullThinkingContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !think.isEmpty {
+                    md += "<details><summary>深度思考</summary>\n\n\(think)\n\n</details>\n\n"
+                }
+            }
+            md += "\(r.reply.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines))\n\n---\n\n"
+        }
+        return md
+    }
+
+    /// 将单条或多条会话按当前可见主分支流式写出为 UTF-8 Markdown 临时文档（恒定 O(1) 内存，支持大历史零 OOM）；每轮顺序：`## 第 k 轮` → `**用户：**` → 可选时间行 → 可选 `> 附件：` → 用户正文 → `**助手：**` → 可选思考块 → 助手正文 → `---`。
+    /// `options` 控制深度思考折叠块与用户消息发送时间行；`# 标题` 后输出文档头 `> 导出时间：… · 共 N 轮对话`，N 为该会话加载后可见链中的用户轮数（流式写入前先算）。
     static func writeTemporaryMarkdownFile(
         fileName: String,
         sessions: [ChatSession],
+        options: MarkdownExportOptions = MarkdownExportOptions(),
         loadSession: (ChatSession) throws -> ChatSession = { $0 }
     ) throws -> URL {
         let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
@@ -692,6 +749,8 @@ enum DeepSeekZipExporter {
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
         let handle = try FileHandle(forWritingTo: tempURL)
+        // 同一份文档内所有会话的文档头共用同一导出时刻
+        let exportedAt = Date()
         var exported = 0
         do {
             for record in sessions {
@@ -703,23 +762,28 @@ enum DeepSeekZipExporter {
                 if exported > 0 { chunk += "\n---\n\n" }
                 let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 chunk += "# \(title.isEmpty ? "Nuwa 对话记录" : title)\n\n"
+                // 文档头轮数按可见链中的用户消息计数，须在流式写入正文前先行得出
+                let roundCount = visible.filter { $0.role == .user }.count
+                chunk += markdownDocumentHeader(roundCount: roundCount, exportedAt: exportedAt)
                 var roundIndex = 0
                 for msg in visible {
                     if msg.role == .user {
                         roundIndex += 1
                         chunk += "## 第 \(roundIndex) 轮\n\n**用户：**\n\n"
+                        // 发送时间行 → 附件名清单 → 用户正文（四端统一顺序），时间行仅用户消息输出
+                        chunk += markdownUserTimeStampLine(msg, options: options)
+                        chunk += markdownAttachmentsLine(msg)
                         let text = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !text.isEmpty { chunk += "\(text)\n\n" }
-                        if !msg.files.isEmpty {
-                            let names = msg.files.map { $0.name.isEmpty ? $0.id : $0.name }.joined(separator: "、")
-                            chunk += "> 附件：\(names)\n\n"
-                        }
                     } else {
-                        let think = msg.fullThinkingContent.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !think.isEmpty {
-                            chunk += "<details><summary>深度思考</summary>\n\n\(think)\n\n</details>\n\n"
-                        }
                         chunk += "**助手：**\n\n"
+                        // 思考块固定位于 `**助手：**` 之后、助手正文之前（四端统一）
+                        if options.includeThinking {
+                            let think = msg.fullThinkingContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !think.isEmpty {
+                                chunk += "<details><summary>深度思考</summary>\n\n\(think)\n\n</details>\n\n"
+                            }
+                        }
                         let body = msg.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !body.isEmpty { chunk += "\(body)\n\n" }
                         chunk += "---\n\n"

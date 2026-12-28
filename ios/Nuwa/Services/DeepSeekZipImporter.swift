@@ -736,14 +736,6 @@ enum DeepSeekZipImporter {
     /// Extracts a single named ZIP entry (e.g. `word/document.xml` from `.docx`) capped strictly
     /// at `maxBytes` decompressed bytes via streaming `compression_stream_process` so oversized/zip-bomb
     /// documents can never cause Jetsam OOM on 4GB devices.
-    static func extractBoundedEntry(
-        from data: Data,
-        targetPathLowercased: String,
-        maxBytes: Int = 512 * 1024
-    ) -> Data? {
-        extractBoundedEntryResult(from: data, targetPathLowercased: targetPathLowercased, maxBytes: maxBytes)?.data
-    }
-
     static func extractBoundedEntryResult(
         from data: Data,
         targetPathLowercased: String,

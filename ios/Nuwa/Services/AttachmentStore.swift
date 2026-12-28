@@ -1,5 +1,5 @@
 /// 模块职责：管理本地聊天附件的持久化存储（`Application Support/Nuwa/files`）、上传前图片格式/分辨率流式归一化（HEIC 等转 JPEG 并限制 ≤4096px）、带并发上限与协程取消门控的内存缓存缩略图解码队列，以及供上下文压缩使用的本地文本/DOCX 有界摘要提取。
-/// 调用链与依赖：被 `ChatStore`、`DraftStore`、`AIClient+AttachmentDelivery`、`ContextCompaction`、`IOS15Compatibility` 及消息附件视图调用；DOCX 解包复用 `DeepSeekZipImporter.extractBoundedEntry`，文本裁剪复用 `CompactionRules.excerpt`。
+/// 调用链与依赖：被 `ChatStore`、`DraftStore`、`AIClient+AttachmentDelivery`、`ContextCompaction`、`IOS15Compatibility` 及消息附件视图调用；DOCX 解包复用 `DeepSeekZipImporter.extractBoundedEntryResult`，文本裁剪复用 `CompactionRules.excerpt`。
 /// 核心约束与不变量：主线程严禁同步解码磁盘原图；缩略图解码通过限流 `OperationQueue`（4GB 设备最多 2 并发）+ `CancellableDecodeGate` 保证快速滑过数百张图片时不堆积线程且 `CheckedContinuation` 必被精确恢复一次；参与上下文压缩的附件读取必须遵守 `excludeFromMemory != true` 隐私标记并严格限制读取字节数。超限文本的头尾切片按 UTF-8 码点边界对齐，UTF-8 替换符过多时回退 GB18030 与 UTF-16，仍乱码则放弃该段。
 
 import Foundation

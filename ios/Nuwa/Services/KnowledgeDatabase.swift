@@ -1283,12 +1283,6 @@ final class KnowledgeDatabase: @unchecked Sendable {
 
     // MARK: - Low-Level SQLite Helpers
 
-    private func bindText(_ stmt: OpaquePointer, _ index: Int32, _ value: String) {
-        _ = value.withCString { cstr in
-            sqlite3_bind_text(stmt, index, cstr, -1, Self.sqliteTransient)
-        }
-    }
-
     private func colText(_ stmt: OpaquePointer, _ index: Int32) -> String {
         guard let cstr = sqlite3_column_text(stmt, index) else { return "" }
         return String(cString: cstr)

@@ -23,7 +23,7 @@ private struct NuwaRootView: View {
 
     var body: some View {
         Group {
-            if settings.hasActiveCredential {
+            if settings.hasChatCredential {
                 ChatView(
                     chatStore: chatStore,
                     draftStore: chatStore.draftStore,
@@ -39,6 +39,7 @@ private struct NuwaRootView: View {
                 )
             }
         }
+        .nuwaLaunchTransition(signedIn: settings.hasChatCredential)
         .environment(\.nuwaFontScale, settings.effectiveFontScale)
         .environment(\.nuwaVisualTier, settings.effectiveVisualTier)
         .tint(Color.nuwaBrand)

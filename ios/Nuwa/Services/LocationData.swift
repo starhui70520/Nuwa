@@ -99,17 +99,20 @@ enum LocationCatalog {
         return df
     }()
 
+    private static let weekdayFormatters = Dictionary(uniqueKeysWithValues: AppLocale.allCases.map { locale in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: locale.rawValue)
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "EEEE"
+        return (locale.rawValue, formatter)
+    })
+
     /// 生成五元组逗号分隔的环境提示串：`日期,星期,地区名,App,语言`。
     static func createLatestReminder(locale: AppLocale, location: UserLocation?, now: Date = Date()) -> String {
         reminderDateLock.lock()
         let dateStr = isoDateFormatter.string(from: now)
+        let weekday = weekdayFormatters[locale.rawValue]?.string(from: now) ?? ""
         reminderDateLock.unlock()
-
-        let wf = DateFormatter()
-        wf.calendar = Calendar(identifier: .gregorian)
-        wf.locale = Locale(identifier: locale.rawValue)
-        wf.dateFormat = "EEEE"
-        let weekday = wf.string(from: now)
 
         let locName = location != nil ? displayName(for: location, locale: locale) : ""
         let langName = locale == .zhCN ? "中文" : "English"

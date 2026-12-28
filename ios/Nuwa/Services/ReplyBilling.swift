@@ -71,10 +71,11 @@ enum ReplyBilling {
         .pro: TierPriceRates(cacheHit: 0.15, cacheMiss: 4.5, output: 13.5),
     ]
 
+    private static let peakHours = [9..<12, 14..<18]
     private typealias CalendarResolver = @Sendable (String) -> String?
     private static let calendarResolver = LockedState<CalendarResolver?> { nil }
 
-    /// Optional resolver for China statutory holidays / adjusted workdays:
+    /// Optional holiday overrides, exercised by billing calendar tests. Defaults to weekdays.
     /// return `"holiday"` (all-day off-peak), `"workday"` (follow weekday peak hours), or `nil` (default Mon–Fri rule).
     static func setChinaCalendarResolver(_ resolver: (@Sendable (String) -> String?)?) {
         calendarResolver.withLock { $0 = resolver }
@@ -90,13 +91,11 @@ enum ReplyBilling {
     static func getBillingPeriod(date: Date) -> BillingPeriod {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = beijingTimeZone
-        let comps = cal.dateComponents([.year, .month, .day, .weekday, .hour], from: date)
-        let year = comps.year ?? 1970
-        let month = comps.month ?? 1
-        let day = comps.day ?? 1
-        let dateKey = String(format: "%04d-%02d-%02d", year, month, day)
-
-        let calendarDay = currentCalendarResolver()?(dateKey)
+        let comps = cal.dateComponents([.weekday, .hour], from: date)
+        let calendarDay = currentCalendarResolver().flatMap { resolver -> String? in
+            let day = cal.dateComponents([.year, .month, .day], from: date)
+            return resolver(String(format: "%04d-%02d-%02d", day.year ?? 1970, day.month ?? 1, day.day ?? 1))
+        }
         if calendarDay == "holiday" {
             return .offPeak
         }
@@ -108,7 +107,7 @@ enum ReplyBilling {
         }
 
         let hour = comps.hour ?? 0
-        let isPeakHour = (hour >= 9 && hour < 12) || (hour >= 14 && hour < 18)
+        let isPeakHour = peakHours.contains { $0.contains(hour) }
         return isPeakHour ? .peak : .offPeak
     }
 
@@ -135,18 +134,16 @@ enum ReplyBilling {
     /// 解析当前发送消息应写入的计费来源标签（`"rankai"` / `"rankai-billed"` / `"deepseek"` / 不支持计费返回 `nil`）。
     @MainActor
     static func resolveBillingSource(_ settings: SettingsStore) -> String? {
-        if settings.isUsingRankAIFree {
-            return settings.rcDailyQuotaMode == "strict_billing" ? sourceRankAIBilled : sourceRankAI
-        }
-        if settings.authMode == .apiKey,
-           settings.effectiveProtocol != .gemini,
-           AIClient.isRankAIHost(settings.effectiveBaseUrl) {
-            return sourceRankAIBilled
-        }
-        if isBillingSupportedSettings(settings) {
-            return sourceDeepSeek
-        }
-        return nil
+        source(mode: settings.authMode, api: settings.effectiveProtocol, baseURL: settings.effectiveBaseUrl,
+               dailyMode: settings.rcDailyQuotaMode)
+    }
+
+    static func source(mode: AuthMode, api: ApiProtocol, baseURL: String, dailyMode: String) -> String? {
+        if mode == .rankaiFree { return dailyMode == "strict_billing" ? sourceRankAIBilled : sourceRankAI }
+        if mode == .deepseekAccount { return sourceDeepSeek }
+        guard mode == .apiKey, api != .gemini else { return nil }
+        if AIClient.isRankAIHost(baseURL) { return sourceRankAIBilled }
+        return AIClient.isDeepSeekHost(baseURL) ? sourceDeepSeek : nil
     }
 
     /// Format CNY amount trimming trailing zeros, up to 8 decimal places (e.g. `0.01247408` / `0.000778` / `0`).

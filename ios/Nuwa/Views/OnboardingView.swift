@@ -49,299 +49,48 @@ struct OnboardingScreenView: View {
     private let platformKeysURL = URL(string: "https://platform.deepseek.com/api_keys")!
     private let privacyPolicyURL = URL(string: "https://rankchord.com/nuwa/privacy")!
 
+    private enum MethodMenu: String, Identifiable {
+        case saved, new
+        var id: String { rawValue }
+    }
+    @State private var methodMenu: MethodMenu?
+    @State private var pendingDeepSeek = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var en: Bool { settings.locale == .enUS }
+
     var body: some View {
         ZStack {
             Color.nuwaBgBase.ignoresSafeArea()
-
             GeometryReader { geo in
+                let split = geo.size.width >= 540 && geo.size.width > geo.size.height && fontScale < 1.35
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 0) {
-                        HStack {
-                            if step == .home {
-                                Spacer().frame(width: 60)
-                            } else {
-                                Button {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                        step = .home
-                                        errorText = nil
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "chevron.left")
-                                            .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
-                                        Text("返回")
-                                            .font(NuwaFont.controlMedium(fontScale))
-                                    }
-                                    .foregroundStyle(Color.nuwaLabelSecondary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .nuwaGlass(in: Capsule(), interactive: true)
-                                    .contentShape(Capsule())
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.93))
+                        navigation
+                        if split {
+                            HStack(spacing: 30) {
+                                brand(compact: true).frame(maxWidth: .infinity)
+                                actions.frame(maxWidth: min(420, geo.size.width * 0.53))
                             }
-
-                            Spacer()
-
-                            Button {
-                                openURL(docsURL)
-                            } label: {
-                                Text("帮助")
-                                    .font(NuwaFont.controlMedium(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelSecondary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .nuwaGlass(in: Capsule(), interactive: true)
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.93))
+                            .padding(.horizontal, 30).padding(.vertical, 16)
+                            .frame(maxWidth: 940, minHeight: max(0, geo.size.height - 64))
+                        } else {
+                            Spacer(minLength: 20)
+                            brand(compact: step != .home || geo.size.height < 580)
+                            Spacer(minLength: step == .home ? 40 : 22)
+                            actions.frame(maxWidth: 420).padding(.horizontal, 24).padding(.bottom, 22)
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.top, 10)
-
-                        Spacer(minLength: 20)
-
-                        VStack(spacing: geo.size.height < 500 ? 10 : 16) {
-                            let logoSide: CGFloat = geo.size.height < 500 ? 52 : 72
-                            Image("NuwaLogo")
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: logoSide, height: logoSide)
-                                .clipShape(RoundedRectangle(cornerRadius: geo.size.height < 500 ? 14 : 18, style: .continuous))
-                                .shadow(color: Color.black.opacity(0.10), radius: 16, x: 0, y: 6)
-
-                            Text("Nuwa")
-                                .font(NuwaFont.sized(geo.size.height < 500 ? 22 : 28, weight: .bold, scale: fontScale))
-                                .foregroundStyle(Color.nuwaLabelPrimary)
-                        }
-
-                        Spacer(minLength: 20)
-
-                        VStack(spacing: 12) {
-                            if settings.isUsingRankAIFree && !settings.hasPersonalRankAIKey {
-                                Text(settings.locale == .enUS ? "Your personal key is unavailable. Retry or choose another provider." : "尚未取得个人密钥，可重试或选择其他渠道。")
-                                    .font(NuwaFont.captionMedium(fontScale))
-                                Button(settings.locale == .enUS ? "Retry" : "重新获取") {
-                                    Task { await RankChordAccountService.exchangeManagedRankAIKey(settings: settings, force: true) }
-                                }
-                                Button(settings.locale == .enUS ? "Sign out" : "退出登录") {
-                                    RankChordAccountService.logout(settings: settings)
-                                    step = .home
-                                }
-                            }
-                            if step == .home {
-                                savedChannelButtons
-                                Button {
-                                    errorText = nil
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                        step = .rankchordAccount
-                                    }
-                                } label: {
-                                    Text(L10n.t("onboardingLoginRankChordAccount", locale: settings.locale))
-                                        .font(NuwaFont.sized(16, weight: .semibold, scale: fontScale))
-                                        .foregroundStyle(.white)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(minHeight: max(50, 34 + 16 * fontScale))
-                                        .background(Color.nuwaBrand, in: Capsule())
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
-
-                                Button {
-                                    deepSeekAuthGeneration = settings.providerGeneration
-                                    showDeepSeekAuth = true
-                                } label: {
-                                    Text("DeepSeek API 账号登录")
-                                        .font(NuwaFont.bodyMedium(fontScale))
-                                        .foregroundStyle(Color.nuwaLabelPrimary)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(minHeight: max(50, 34 + 16 * fontScale))
-                                        .nuwaGlass(in: Capsule(), interactive: true)
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
-
-                                Button {
-                                    // Stage drafts locally without writing UserDefaults until verified
-                                    protocolDraft = .anthropic
-                                    baseUrlDraft = "https://api.deepseek.com"
-                                    modelDraft = "deepseek-flash"
-                                    providerKey = ProviderKeyDraft(saved: settings)
-                                    errorText = nil
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                        step = .deepseekKey
-                                    }
-                                } label: {
-                                    Text("使用 DeepSeek API Key")
-                                        .font(NuwaFont.bodyMedium(fontScale))
-                                        .foregroundStyle(Color.nuwaLabelPrimary)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(minHeight: max(50, 34 + 16 * fontScale))
-                                        .nuwaGlass(in: Capsule(), interactive: true)
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
-
-                                Button {
-                                    protocolDraft = settings.apiProtocol
-                                    baseUrlDraft = settings.apiBaseUrl
-                                    modelDraft = settings.apiModel
-                                    providerKey = ProviderKeyDraft(saved: settings)
-                                    errorText = nil
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                        step = .thirdParty
-                                    }
-                                } label: {
-                                    Text("配置第三方兼容 API")
-                                        .font(NuwaFont.bodyMedium(fontScale))
-                                        .foregroundStyle(Color.nuwaLabelPrimary)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(minHeight: max(50, 34 + 16 * fontScale))
-                                        .nuwaGlass(in: Capsule(), interactive: true)
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
-                            } else if step == .rankchordAccount {
-                                RankChordAuthFormView(
-                                    settings: settings,
-                                    activate: true,
-                                    onToast: { chatStore.showToast($0) }
-                                )
-                            } else {
-                                VStack(alignment: .leading, spacing: 12) {
-                                    if step == .thirdParty {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            Text("接口协议")
-                                                .font(NuwaFont.pill(fontScale))
-                                                .foregroundStyle(Color.nuwaLabelSecondary)
-                                            ScrollView(.horizontal, showsIndicators: false) {
-                                                HStack(spacing: 6) {
-                                                    ForEach(ApiProtocol.allCases) { p in
-                                                        let selected = protocolDraft == p
-                                                        Button {
-                                                            protocolDraft = p
-                                                            let base = baseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                                                            let model = modelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                                            if p == .gemini {
-                                                                if base.isEmpty || base.contains("api.deepseek.com") || base.contains("api.openai.com") || base.contains("api.anthropic.com") {
-                                                                    baseUrlDraft = AIClient.defaultGeminiBaseUrl
-                                                                }
-                                                                if model.isEmpty || model.lowercased().hasPrefix("deepseek-") || model.lowercased().hasPrefix("gpt-") || model.lowercased().hasPrefix("claude-") {
-                                                                    modelDraft = AIClient.defaultGeminiModel
-                                                                }
-                                                            } else if base.contains("generativelanguage.googleapis.com") {
-                                                                baseUrlDraft = "https://api.deepseek.com"
-                                                                if model.lowercased().hasPrefix("gemini-") {
-                                                                    modelDraft = p == .anthropic ? "deepseek-flash" : "deepseek-chat"
-                                                                }
-                                                            }
-                                                        } label: {
-                                                            Text(p.displayName)
-                                                                .font(NuwaFont.badge(fontScale))
-                                                                .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
-                                                                .padding(.horizontal, 10)
-                                                                .padding(.vertical, 6)
-                                                                .nuwaPillSurface(selected: selected)
-                                                        }
-                                                        .buttonStyle(NuwaTactileButtonStyle())
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        inputField(
-                                            label: "API 地址 (Base URL)",
-                                            placeholder: protocolDraft == .gemini ? AIClient.defaultGeminiBaseUrl : "https://api.deepseek.com",
-                                            text: $baseUrlDraft,
-                                            secure: false
-                                        )
-
-                                        inputField(
-                                            label: "模型名称",
-                                            placeholder: protocolDraft == .gemini ? AIClient.defaultGeminiModel : "deepseek-chat",
-                                            text: $modelDraft,
-                                            secure: false
-                                        )
-                                    }
-
-                                    inputField(
-                                        label: "API Key",
-                                        placeholder: "请输入 API Key",
-                                        text: keyField,
-                                        secure: true
-                                    )
-
-                                    if let errorText {
-                                        Text(errorText)
-                                            .font(NuwaFont.caption(fontScale))
-                                            .foregroundStyle(.red)
-                                    }
-
-                                    Button {
-                                        keyVerification?.cancel()
-                                        keyVerification = Task { await verifyAndContinue() }
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            if verifying {
-                                                ProgressView().tint(.white).controlSize(.small)
-                                            }
-                                            Text(verifying ? "正在验证..." : "验证并继续")
-                                                .font(NuwaFont.sized(16, weight: .semibold, scale: fontScale))
-                                        }
-                                        .foregroundStyle(.white)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(minHeight: max(50, 34 + 16 * fontScale))
-                                        .background(
-                                            (verifying || keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                                ? Color.nuwaBrand.opacity(0.4)
-                                                : Color.nuwaBrand,
-                                            in: Capsule()
-                                        )
-                                        .contentShape(Capsule())
-                                    }
-                                    .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
-                                    .disabled(verifying || keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                                    if step == .deepseekKey {
-                                        Button {
-                                            openURL(platformKeysURL)
-                                        } label: {
-                                            Text("前往开放平台获取 API Key")
-                                                .font(NuwaFont.captionMedium(fontScale))
-                                                .foregroundStyle(Color.nuwaBrandText)
-                                                .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 4)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(NuwaTactileButtonStyle())
-                                    }
-                                }
-                            }
-
-                            HStack(spacing: 6) {
-                                Text("凭据与历史对话仅保存在本地设备")
-                                    .foregroundStyle(Color.nuwaLabelTertiary)
-                                Text("·")
-                                    .foregroundStyle(Color.nuwaLabelTertiary)
-                                Button {
-                                    openURL(privacyPolicyURL)
-                                } label: {
-                                    Text(L10n.t("privacyPolicy", locale: settings.locale))
-                                        .foregroundStyle(Color.nuwaBrandText)
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle())
-                            }
-                            .font(NuwaFont.badge(fontScale))
-                            .padding(.top, 6)
-                        }
-                        .frame(maxWidth: 420)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 22)
                     }
                     .frame(maxWidth: .infinity, minHeight: geo.size.height)
                 }
             }
         }
+        .sheet(item: $methodMenu, onDismiss: {
+            if pendingDeepSeek {
+                pendingDeepSeek = false
+                deepSeekAuthGeneration = settings.providerGeneration
+                showDeepSeekAuth = true
+            }
+        }) { menu in methodPicker(menu) }
         .onDisappear { keyVerification?.cancel() }
         .nuwaOnChange(of: step) { _ in keyVerification?.cancel() }
         .sheet(isPresented: $showDeepSeekAuth) {
@@ -414,29 +163,282 @@ struct OnboardingScreenView: View {
         }
     }
 
-    /// 渲染本地 Keychain 中仍保留有效凭据的已保存渠道快捷切换按钮列表。
-    @ViewBuilder
-    private var savedChannelButtons: some View {
-        ForEach(settings.savedChannels, id: \.rawValue) { mode in
-            Button {
-                errorText = nil
-                _ = settings.selectSavedChannel(mode)
-            } label: {
-                Text(settings.savedChannelLabel(mode))
-                    .font(NuwaFont.controlMedium(fontScale))
-                    .foregroundStyle(Color.nuwaBrandText)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: max(44, 30 + 14 * fontScale))
-                    .nuwaGlass(in: Capsule(), interactive: true)
-                    .contentShape(Capsule())
+    private var navigation: some View {
+        HStack {
+            if step != .home {
+                Button {
+                    keyVerification?.cancel()
+                    providerKey = nil
+                    errorText = nil
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { step = .home }
+                } label: {
+                    Image(systemName: "chevron.left").font(.body.weight(.semibold)).frame(width: 44, height: 44)
+                        .nuwaGlass(in: Circle(), interactive: true)
+                }
+                .accessibilityLabel(en ? "Back" : "返回")
             }
-            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
-            .accessibilityIdentifier("nuwa.onboarding.saved.\(mode.rawValue)")
+            Spacer()
+            Button { openURL(docsURL) } label: {
+                Text(en ? "Help" : "帮助").font(NuwaFont.controlMedium(fontScale))
+                    .padding(.horizontal, 15).frame(minHeight: 40)
+                    .nuwaGlass(in: Capsule(), interactive: true)
+            }
+        }
+        .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.95))
+        .foregroundStyle(Color.nuwaLabelSecondary)
+        .padding(.horizontal, 18).padding(.top, 10)
+    }
+
+    private func brand(compact: Bool) -> some View {
+        let side: CGFloat = compact ? 70 : 100
+        return VStack(spacing: compact ? 13 : 21) {
+            Image("NuwaLogo").resizable().scaledToFill().frame(width: side, height: side)
+                .clipShape(RoundedRectangle(cornerRadius: side * 0.24, style: .continuous))
+                .shadow(color: Color.nuwaBrand.opacity(0.13), radius: 18, y: 8)
+                .nuwaBrandDestination()
+                .accessibilityHidden(true)
+            NuwaLumen(width: compact ? 80 : 110)
         }
     }
 
-    /// 构建统一胶囊毛玻璃风格的明文或密文表单输入项。
-    @ViewBuilder
+    private var actions: some View {
+        VStack(spacing: 14) {
+            if step == .home {
+                if settings.isUsingRankAIFree && !settings.hasPersonalRankAIKey {
+                    Text(en ? "Personal authorization is unavailable." : "尚未取得个人密钥，可重试或选择其他渠道。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    HStack(spacing: 20) {
+                        Button(en ? "Retry" : "重新获取") {
+                            Task { await RankChordAccountService.exchangeManagedRankAIKey(settings: settings, force: true) }
+                        }
+                        Button(en ? "Sign out" : "退出登录") { RankChordAccountService.logout(settings: settings) }
+                    }
+                }
+                homeActions
+                if let errorText { Text(errorText).font(.footnote).foregroundStyle(.red) }
+            } else if step == .rankchordAccount {
+                RankChordAuthFormView(settings: settings, activate: true, onToast: { chatStore.showToast($0) })
+            } else {
+                Text(step == .thirdParty ? (en ? "Custom API" : "自定义 API") : "DeepSeek API Key")
+                    .font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+                apiForm
+            }
+            Button { openURL(privacyPolicyURL) } label: {
+                Text(L10n.t("privacyPolicy", locale: settings.locale)).font(.footnote).foregroundStyle(.secondary)
+                    .padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: step)
+    }
+
+    private var homeActions: some View {
+        let saved = settings.savedChannels
+        let title: String = {
+            if saved.isEmpty { return en ? "Sign in with RankChord" : "使用 RankChord 登录" }
+            if saved.count == 1 {
+                let name = saved[0].quotaName(english: en)
+                return en ? "Continue with \(name)" : "继续使用 \(name)"
+            }
+            return en ? "Continue with a saved account" : "使用已保存的登录方式"
+        }()
+        return VStack(spacing: 13) {
+            Button {
+                if saved.isEmpty { choose(.rankchordAccount) }
+                else if saved.count == 1 { _ = settings.selectSavedChannel(saved[0]) }
+                else { methodMenu = .saved }
+            } label: {
+                HStack(spacing: 8) {
+                    if saved.isEmpty { Image("RankChordMark").resizable().frame(width: 21, height: 21) }
+                    Text(title).font(NuwaFont.sized(16, weight: .semibold, scale: fontScale)).multilineTextAlignment(.center)
+                    if saved.isEmpty { RankChordRecommendation(english: en, onBlue: true) }
+                }
+                .foregroundStyle(.white).padding(.horizontal, 12).padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: 54)
+                .background(Color.nuwaBrand, in: Capsule())
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
+            .accessibilityIdentifier(saved.count == 1 ? "nuwa.onboarding.saved.\(saved[0].rawValue)" : "nuwa.onboarding.primary")
+            Button { methodMenu = .new } label: {
+                Text(saved.isEmpty ? (en ? "Other sign-in options" : "其他登录方式") : (en ? "Add a login method" : "添加登录方式"))
+                    .font(NuwaFont.bodyMedium(fontScale)).foregroundStyle(Color.nuwaLabelPrimary)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .nuwaGlass(in: Capsule(), interactive: true).contentShape(Capsule())
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
+            .accessibilityIdentifier("nuwa.onboarding.more")
+        }
+    }
+
+    private func choose(_ target: OnboardingStep) {
+        errorText = nil
+        providerKey = nil
+        if target == .thirdParty {
+            protocolDraft = settings.apiProtocol
+            baseUrlDraft = settings.apiBaseUrl
+            modelDraft = settings.apiModel
+        } else if target == .deepseekKey {
+            protocolDraft = .anthropic
+            baseUrlDraft = AIClient.deepSeekOrigin
+            modelDraft = "deepseek-flash"
+        }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { step = target }
+    }
+
+    private func methodPicker(_ menu: MethodMenu) -> some View {
+        NavigationView {
+            List {
+                if menu == .saved {
+                    ForEach(settings.savedChannels, id: \.rawValue) { mode in
+                        Button(settings.savedChannelLabel(mode)) {
+                            methodMenu = nil
+                            _ = settings.selectSavedChannel(mode)
+                        }
+                        .accessibilityIdentifier("nuwa.onboarding.saved.\(mode.rawValue)")
+                    }
+                } else {
+                    Button { methodMenu = nil; choose(.rankchordAccount) } label: {
+                        HStack {
+                            Image("RankChordMark").resizable().frame(width: 24, height: 24)
+                            Text("RankChord")
+                            RankChordRecommendation(english: en)
+                        }
+                    }
+                    Button { pendingDeepSeek = true; methodMenu = nil } label: {
+                        HStack {
+                            Image("DeepSeekLogo").resizable().scaledToFit().frame(width: 24, height: 24)
+                            Text(en ? "DeepSeek account" : "DeepSeek 账号")
+                        }
+                    }
+                    Button { methodMenu = nil; choose(.deepseekKey) } label: {
+                        Label("DeepSeek API Key", systemImage: "key")
+                    }
+                    Button { methodMenu = nil; choose(.thirdParty) } label: {
+                        Label(en ? "Custom API" : "自定义 API", systemImage: "link")
+                    }
+                    .accessibilityIdentifier("nuwa.onboarding.customApi")
+                }
+            }
+            .foregroundStyle(Color.nuwaLabelPrimary)
+            .environment(\.defaultMinListRowHeight, 54)
+            .navigationTitle(menu == .saved ? (en ? "Saved sign-ins" : "已保存的登录方式") : (en ? "Sign-in options" : "选择登录方式"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(en ? "Cancel" : "取消") { methodMenu = nil } } }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private var apiForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if step == .thirdParty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(en ? "Protocol" : "接口协议")
+                        .font(NuwaFont.pill(fontScale))
+                        .foregroundStyle(Color.nuwaLabelSecondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(ApiProtocol.allCases) { p in
+                                let selected = protocolDraft == p
+                                Button {
+                                    protocolDraft = p
+                                    let base = baseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                    let model = modelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if p == .gemini {
+                                        if base.isEmpty || base.contains("api.deepseek.com") || base.contains("api.openai.com") || base.contains("api.anthropic.com") {
+                                            baseUrlDraft = AIClient.defaultGeminiBaseUrl
+                                        }
+                                        if model.isEmpty || model.lowercased().hasPrefix("deepseek-") || model.lowercased().hasPrefix("gpt-") || model.lowercased().hasPrefix("claude-") {
+                                            modelDraft = AIClient.defaultGeminiModel
+                                        }
+                                    } else if base.contains("generativelanguage.googleapis.com") {
+                                        baseUrlDraft = "https://api.deepseek.com"
+                                        if model.lowercased().hasPrefix("gemini-") {
+                                            modelDraft = p == .anthropic ? "deepseek-flash" : "deepseek-chat"
+                                        }
+                                    }
+                                } label: {
+                                    Text(p.displayName)
+                                        .font(NuwaFont.badge(fontScale))
+                                        .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .nuwaPillSurface(selected: selected)
+                                }
+                                .buttonStyle(NuwaTactileButtonStyle())
+                            }
+                        }
+                    }
+                }
+
+                inputField(
+                    label: en ? "Base URL" : "API 地址 (Base URL)",
+                    placeholder: protocolDraft == .gemini ? AIClient.defaultGeminiBaseUrl : "https://api.deepseek.com",
+                    text: $baseUrlDraft,
+                    secure: false
+                )
+
+                inputField(
+                    label: en ? "Model" : "模型名称",
+                    placeholder: protocolDraft == .gemini ? AIClient.defaultGeminiModel : "deepseek-chat",
+                    text: $modelDraft,
+                    secure: false
+                )
+            }
+
+            inputField(
+                label: "API Key",
+                placeholder: en ? "Paste your API key" : "请输入 API Key",
+                text: keyField,
+                secure: true
+            )
+
+            if let errorText {
+                Text(errorText)
+                    .font(NuwaFont.caption(fontScale))
+                    .foregroundStyle(.red)
+            }
+
+            Button {
+                keyVerification?.cancel()
+                keyVerification = Task { await verifyAndContinue() }
+            } label: {
+                HStack(spacing: 8) {
+                    if verifying {
+                        ProgressView().tint(.white).controlSize(.small)
+                    }
+                    Text(verifying ? (en ? "Verifying…" : "正在验证…") : (en ? "Verify and continue" : "验证并继续"))
+                        .font(NuwaFont.sized(16, weight: .semibold, scale: fontScale))
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: max(50, 34 + 16 * fontScale))
+                .background(
+                    (verifying || keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        ? Color.nuwaBrand.opacity(0.4)
+                        : Color.nuwaBrand,
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.97))
+            .disabled(verifying || keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            if step == .deepseekKey {
+                Button {
+                    openURL(platformKeysURL)
+                } label: {
+                    Text(en ? "Get a DeepSeek API key" : "前往开放平台获取 API Key")
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(Color.nuwaBrandText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NuwaTactileButtonStyle())
+            }
+        }
+    }
+
     private func inputField(label: String, placeholder: String, text: Binding<String>, secure: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label)

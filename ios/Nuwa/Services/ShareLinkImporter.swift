@@ -166,14 +166,6 @@ enum ShareLinkImporter {
         throw ShareLinkImportError.unsupportedContent
     }
 
-    /// 根据输入的分享链接或裸 ID 拉取并构建完整的 `ChatSession`。
-    static func fetchSharedSession(input: String) async throws -> ChatSession {
-        guard let shareId = extractShareId(from: input) else {
-            throw ShareLinkImportError.invalidLink
-        }
-        return try await fetchSharedSession(shareId: shareId)
-    }
-
     private static func fetchSharedSession(shareId: String) async throws -> ChatSession {
         guard let encoded = shareId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "https://chat.deepseek.com/api/v0/share/content?share_id=\(encoded)")

@@ -212,6 +212,8 @@ enum AIClientError: LocalizedError {
 
 /// 多协议 AI 传输、端点归一化、能力协商缓存、流式上传与 SSE 对话核心命名空间。
 enum AIClient {
+    private static let balanceLimitCeilingUSD: Double = 10_000_000
+    private static let usageLookback: TimeInterval = 99 * 86_400
     static let deepSeekOrigin = "https://api.deepseek.com"
     static let defaultSystemPrompt = "该助手为DeepSeek，由深度求索公司创造。"
     static let filesBetaHeader = "files-api-2025-04-14"
@@ -227,9 +229,12 @@ enum AIClient {
 
     /// A connection lost before headers does not prove the model POST was
     /// rejected. Let the user decide whether to submit the request again.
-    private static func openStreamBytes(for request: URLRequest) async throws -> (URLSession.AsyncBytes, URLResponse) {
+    private static func openStreamBytes(for request: URLRequest, markUnsent: Bool) async throws -> (URLSession.AsyncBytes, URLResponse) {
         try Task.checkCancellation()
-        return try await streamSession.bytes(for: request)
+        do { return try await streamSession.bytes(for: request) }
+        catch let error as URLError where markUnsent && ChatQuotaAttempt.definitelyUnsent(error.code) {
+            throw QuotaUnavailable.notSent
+        }
     }
 
     /// 逐行解码 `URLSession.AsyncBytes` 中的 UTF-8 文本并保留空行（`""`）作为标准 SSE 帧边界（系统 `bytes.lines` 会跳过空行）。
@@ -952,10 +957,10 @@ enum AIClient {
         if let subURL = URL(string: "\(origin)/v1/dashboard/billing/subscription"),
            let sub = await fetchJSON(url: subURL, headers: authHeaders) as? [String: Any],
            let hardLimit = sub["hard_limit_usd"] as? Double,
-           hardLimit > 0 && hardLimit < 10_000_000 {
+           hardLimit > 0 && hardLimit < balanceLimitCeilingUSD {
             let df = DateFormatter()
             df.dateFormat = "yyyy-MM-dd"
-            let start = df.string(from: Date().addingTimeInterval(-99 * 86400))
+            let start = df.string(from: Date().addingTimeInterval(-usageLookback))
             let end = df.string(from: Date().addingTimeInterval(86400))
             if let usageURL = URL(string: "\(origin)/v1/dashboard/billing/usage?start_date=\(start)&end_date=\(end)"),
                let usage = await fetchJSON(url: usageURL, headers: authHeaders) as? [String: Any],
@@ -1080,7 +1085,7 @@ enum AIClient {
     /// 发起单次流式对话的完整不可变/可变参数包，贯通历史消息、压缩跨度、当轮提问、前缀续写目标、鉴权路由及协议降级开关。
     struct StreamParams {
         var history: [ChatMessage]
-        let compactions: [CompactionSpan]?
+        var compactions: [CompactionSpan]?
         var question: ChatMessage
         let prefixReply: ChatMessage?
         let useAccount: Bool
@@ -1105,6 +1110,8 @@ enum AIClient {
         var requestScope: StreamRequestScope? = nil
         var compactionLimit: CompactionRequestLimit? = nil
         var maxOutputTokens: Int? = nil
+        var imageMemory: ImageMemoryPlan? = nil
+        var markUnsent = false
 
         /// Inspect the provider's reason before mapping it to the chat UI's stop reasons.
         func validateFinish(_ reason: String?) throws {
@@ -1259,9 +1266,7 @@ enum AIClient {
             anthropicRuleTextCache[file.id] = loaded
             return loaded
         }
-        let projected = ContextCompaction.projectContextItems(
-            history: params.history,
-            compactions: params.compactions,
+        let projected = params.projectedItems(
             readRuleText: cachedAnthropicRuleText
         )
 
@@ -1536,7 +1541,7 @@ enum AIClient {
             }
         }
 
-        let (bytes, response) = try await openStreamBytes(for: request)
+        let (bytes, response) = try await openStreamBytes(for: request, markUnsent: params.markUnsent)
         guard let http = response as? HTTPURLResponse else {
             throw AIClientError.decodingError
         }
@@ -1928,9 +1933,7 @@ enum AIClient {
             openAIRuleTextCache[file.id] = loaded
             return loaded
         }
-        let projected = ContextCompaction.projectContextItems(
-            history: params.history,
-            compactions: params.compactions,
+        let projected = params.projectedItems(
             readRuleText: cachedOpenAIRuleText
         )
         let images = scope.beginImages()
@@ -2125,7 +2128,7 @@ enum AIClient {
             }
         }
 
-        let (bytes, response) = try await openStreamBytes(for: request)
+        let (bytes, response) = try await openStreamBytes(for: request, markUnsent: params.markUnsent)
         guard let http = response as? HTTPURLResponse else {
             throw AIClientError.decodingError
         }
@@ -2617,9 +2620,7 @@ enum AIClient {
             throw AIClientError.invalidURL
         }
 
-        let projected = ContextCompaction.projectContextItems(
-            history: params.history,
-            compactions: params.compactions,
+        let projected = params.projectedItems(
             readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
         )
         let images = scope.beginImages()
@@ -2780,7 +2781,7 @@ enum AIClient {
                 }
             }
 
-            let (bytes, response) = try await openStreamBytes(for: request)
+            let (bytes, response) = try await openStreamBytes(for: request, markUnsent: params.markUnsent)
             guard let http = response as? HTTPURLResponse else {
                 throw AIClientError.decodingError
             }

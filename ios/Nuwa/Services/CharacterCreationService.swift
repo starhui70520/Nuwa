@@ -537,13 +537,6 @@ enum CharacterCreationService {
         return "｜已有记忆 \(memories.count) 条（核心记忆与实时状态：\(note)）"
     }
 
-    /// 合法 UUID 统一成大写 `uuidString`，其它标识保持去空白后的原文。
-    static func normalizedCharacterId(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let uuid = UUID(uuidString: trimmed) else { return trimmed }
-        return uuid.uuidString
-    }
-
     /// 将主控导演回合动态召回的世界书条目格式化为 `<worldbook_recalled_context>` 块，并显式附带机密范围警示以防导演误将幕后真相写入 `<knowledge>`。
     static func buildDirectorTurnKnowledgePrefix(_ retrieval: KnowledgeRetrievalResult) -> String {
         let dynamicLore = retrieval.triggeredLore + retrieval.ftsRecalledLore

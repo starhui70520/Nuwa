@@ -110,6 +110,14 @@ final class ChatHistoryPersistence {
             return sqlite3_column_int(statement, 0)
         }
 
+        try db.run("""
+            CREATE TABLE IF NOT EXISTS image_memory (
+                session TEXT NOT NULL, message TEXT NOT NULL, attachment TEXT NOT NULL,
+                owner TEXT NOT NULL, sharing TEXT NOT NULL, character TEXT NOT NULL,
+                note BLOB NOT NULL, PRIMARY KEY(session, message, attachment)
+            )
+            """)
+        try db.run("CREATE INDEX IF NOT EXISTS image_scope ON image_memory(owner, sharing, character)")
         if version == 0 {
             let legacy: [ChatSession]
             do {
@@ -150,6 +158,10 @@ final class ChatHistoryPersistence {
         try db.run("PRAGMA journal_mode = WAL")
         try db.run("CREATE TABLE IF NOT EXISTS history_cleanup (id TEXT PRIMARY KEY NOT NULL, manifest BLOB NOT NULL)")
 
+        try db.run("""
+            CREATE TRIGGER IF NOT EXISTS erase_image_memory AFTER DELETE ON sessions
+            BEGIN DELETE FROM image_memory WHERE session = OLD.id; END
+            """)
         // The catalog is a rebuildable cache, leaving the v1 payloads usable by older builds.
         try db.transaction {
             try db.run("CREATE TABLE IF NOT EXISTS session_catalog (id TEXT PRIMARY KEY NOT NULL, metadata BLOB NOT NULL)")
@@ -577,74 +589,6 @@ final class ChatHistoryPersistence {
         return try body { id in try readSession(id, from: db) }
     }
 
-    /// Pre-filters session payloads inside SQLite's C engine before decoding JSON in Swift,
-    /// speeding up full-history sidebar search by 50x-100x while avoiding mega-session heap churn.
-    static func searchDiskSessions(
-        query: String,
-        candidateIDs: [UUID],
-        legacyURL: URL
-    ) -> Set<UUID> {
-        guard !query.isEmpty, !candidateIDs.isEmpty,
-              let db = try? Database(url: databaseURL(for: legacyURL), readOnly: true)
-        else { return [] }
-
-        let lowerQuery = query.lowercased()
-        let canFastFilter = lowerQuery.unicodeScalars.allSatisfy { scalar in
-            let v = scalar.value
-            if v < 0x20 || scalar == "\\" || scalar == "\"" || scalar == "/" {
-                return false
-            }
-            if scalar.isASCII { return true }
-            return (v >= 0x2E80 && v <= 0x9FFF)
-                || (v >= 0x3000 && v <= 0x303F)
-                || (v >= 0x3400 && v <= 0x4DBF)
-                || (v >= 0xF900 && v <= 0xFAFF)
-                || (v >= 0xFF00 && v <= 0xFFEF)
-        }
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let sql = """
-            SELECT CASE
-                WHEN ?2 = 0
-                  OR instr(lower(CAST(payload AS TEXT)), ?3) > 0
-                  OR instr(CAST(payload AS TEXT), '\\u') > 0
-                THEN payload
-                ELSE NULL
-            END
-            FROM sessions WHERE id = ?1
-            """
-
-        var matches = Set<UUID>()
-        _ = try? db.statement(sql) { stmt in
-            for id in candidateIDs {
-                if Task.isCancelled { break }
-                autoreleasepool {
-                    defer {
-                        sqlite3_reset(stmt)
-                        sqlite3_clear_bindings(stmt)
-                    }
-                    guard sqlite3_bind_text(stmt, 1, id.uuidString, -1, transient) == SQLITE_OK,
-                          sqlite3_bind_int(stmt, 2, canFastFilter ? 1 : 0) == SQLITE_OK,
-                          sqlite3_bind_text(stmt, 3, lowerQuery, -1, transient) == SQLITE_OK,
-                          sqlite3_step(stmt) == SQLITE_ROW,
-                          sqlite3_column_type(stmt, 0) == SQLITE_BLOB,
-                          let bytes = sqlite3_column_blob(stmt, 0)
-                    else { return }
-                    let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
-                    guard let session = try? decoder.decode(HistoryRecord.self, from: data).session else { return }
-                    if session.messages.contains(where: {
-                        $0.content.localizedCaseInsensitiveContains(query)
-                            || $0.reasoning.localizedCaseInsensitiveContains(query)
-                    }) {
-                        matches.insert(id)
-                    }
-                }
-            }
-        }
-        return matches
-    }
-
     static func readRawSessionJSON(_ id: UUID, legacyURL: URL) -> String? {
         guard let db = try? Database(url: databaseURL(for: legacyURL), readOnly: true) else { return nil }
         return readRawSessionJSON(id, from: db)
@@ -659,22 +603,6 @@ final class ChatHistoryPersistence {
             let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
             return String(data: data, encoding: .utf8)
         }
-    }
-
-    static func loadSessionIDsPage(limit: Int, offset: Int, legacyURL: URL) -> [UUID] {
-        guard let db = try? Database(url: databaseURL(for: legacyURL), readOnly: true) else { return [] }
-        return (try? db.statement("SELECT id FROM sessions LIMIT ? OFFSET ?") { statement in
-            try db.check(sqlite3_bind_int(statement, 1, Int32(limit)))
-            try db.check(sqlite3_bind_int(statement, 2, Int32(offset)))
-            var out: [UUID] = []
-            while sqlite3_step(statement) == SQLITE_ROW {
-                if let cStr = sqlite3_column_text(statement, 0),
-                   let uuid = UUID(uuidString: String(cString: cStr)) {
-                    out.append(uuid)
-                }
-            }
-            return out
-        }) ?? []
     }
 
     private static func readSession(_ id: UUID, from db: Database) throws -> ChatSession {
@@ -717,7 +645,9 @@ final class ChatHistoryPersistence {
         encoder.dateEncodingStrategy = .iso8601
         let transient = Self.transient
 
-        try db.statement("INSERT OR REPLACE INTO sessions (id, payload) VALUES (?, ?)") { statement in
+        // UPSERT avoids the implicit DELETE of REPLACE on connections with recursive triggers.
+        let hasNotes = try db.statement("SELECT 1 FROM image_memory LIMIT 1") { sqlite3_step($0) == SQLITE_ROW }
+        try db.statement("INSERT INTO sessions (id, payload) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload") { statement in
             for record in changed {
                 try autoreleasepool {
                     let data: Data
@@ -743,6 +673,23 @@ final class ChatHistoryPersistence {
                         var loaded = original
                         loaded.applyMetadata(from: record)
                         data = try encoder.encode(HistoryRecord(loaded))
+                    }
+                    if hasNotes {
+                        let notes = try Self.imageNotes(in: db, session: record.id, owner: "", character: nil)
+                        if !notes.isEmpty {
+                            let source: ChatSession
+                            if record.hasLoadedMessages { source = record }
+                            else {
+                                let decoder = JSONDecoder()
+                                decoder.dateDecodingStrategy = .iso8601
+                                source = try decoder.decode(HistoryRecord.self, from: data).session
+                            }
+                            let messages = Dictionary(source.messages.lazy.filter { $0.role == .user && !$0.files.isEmpty }
+                                .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                            for note in notes where messages[note.key.message]?.files.contains(where: note.matches) != true {
+                                try Self.removeImageNote(note.key, in: db)
+                            }
+                        }
                     }
                     try db.check(sqlite3_bind_text(statement, 1, record.id.uuidString, -1, transient))
                     try data.withUnsafeBytes { buffer in
@@ -1741,5 +1688,130 @@ final class SearchIndexStore: @unchecked Sendable {
             return [:]
         }
         return cancellation.isCancelled ? [:] : hits
+    }
+}
+
+
+// A note never enters session JSON, ZIPs, markdown, search or the iCloud archive.
+// Reads and writes use the same queue and transaction boundary as the source transcript.
+extension ChatHistoryPersistence {
+    private static func bind(_ values: [String], to stmt: OpaquePointer, in db: Database) throws {
+        for (idx, value) in values.enumerated() {
+            try db.check(sqlite3_bind_text(stmt, Int32(idx + 1), value, -1, transient))
+        }
+    }
+
+    private static func removeImageNote(_ key: ImageMemoryKey, in db: Database) throws {
+        try db.statement("DELETE FROM image_memory WHERE session=? AND message=? AND attachment=?") { stmt in
+            try bind(key.fields, to: stmt, in: db)
+            try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
+        }
+    }
+
+    private static func imageNotes(in db: Database, session: UUID, owner: String, character: String?) throws -> [ImageMemoryNote] {
+        try db.statement("""
+            SELECT note FROM image_memory WHERE session=? OR
+             (owner=? AND owner<>'' AND (sharing='user' OR (sharing='character' AND character=? AND character<>'')))
+            """) { stmt in
+            try bind([session.uuidString, owner, character ?? ""], to: stmt, in: db)
+            var result = [ImageMemoryNote]()
+            while true {
+                let code = sqlite3_step(stmt)
+                if code == SQLITE_DONE { return result }
+                try db.check(code, expecting: SQLITE_ROW)
+                guard let bytes = sqlite3_column_blob(stmt, 0) else { throw CocoaError(.fileReadCorruptFile) }
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+                result.append(try JSONDecoder().decode(ImageMemoryNote.self, from: data))
+            }
+        }
+    }
+
+    func imageNotes(session: UUID, owner: String, character: String?, legacyURL: URL) throws -> [ImageMemoryNote] {
+        let db = try Database(url: Self.databaseURL(for: legacyURL), readOnly: true)
+        return try Self.imageNotes(in: db, session: session, owner: owner, character: character)
+    }
+
+    private static func writeImageNote(_ note: ImageMemoryNote, in db: Database) throws {
+        try db.statement("""
+            INSERT OR REPLACE INTO image_memory (session,message,attachment,owner,sharing,character,note)
+            VALUES (?,?,?,?,?,?,?)
+            """) { stmt in
+            let values = note.key.fields + [note.owner, note.visibility.rawValue, note.character ?? ""]
+            try bind(values, to: stmt, in: db)
+            let data = try JSONEncoder().encode(note)
+            try data.withUnsafeBytes { bytes in
+                try db.check(sqlite3_bind_blob64(stmt, 7, bytes.baseAddress, UInt64(bytes.count), transient))
+            }
+            try db.check(sqlite3_step(stmt), expecting: SQLITE_DONE)
+        }
+    }
+
+    /// Bind an outgoing photo to the initiating account even if its first model request fails.
+    /// Repeated sends, branch retries and edited messages cannot reassign an existing occurrence.
+    func claimImages(_ question: ChatMessage, session: UUID, owner: String, legacyURL: URL) throws {
+        let images = question.files.filter(\.isImage)
+        guard !images.isEmpty else { return }
+        guard !owner.isEmpty else { throw ImageMemoryError.changed }
+        let db = try Database(url: Self.databaseURL(for: legacyURL))
+        try db.transaction {
+            let notes = try Self.imageNotes(in: db, session: session, owner: "", character: nil)
+            let visible = try Self.readSession(session, from: db).visibleMessages()
+            guard let source = visible.first(where: { $0.id == question.id && $0.role == .user }) else {
+                throw ImageMemoryError.changed
+            }
+            for file in images {
+                let key = ImageMemoryKey(session: session, message: question.id, attachment: file.id)
+                let note = ImageMemoryNote(key: key, owner: owner, localName: file.localFileName)
+                guard source.files.contains(where: note.matches) else { throw ImageMemoryError.changed }
+                if let old = notes.first(where: { $0.key == key }) {
+                    guard old.owner == owner, old.matches(file) else { throw ImageMemoryError.changed }
+                } else {
+                    guard !notes.contains(where: { $0.owner != owner && $0.matches(file) }) else { throw ImageMemoryError.changed }
+                    try Self.writeImageNote(note, in: db)
+                }
+            }
+        }
+    }
+
+    /// Compare the revision as well as the local file, so an asynchronous description never
+    /// revives a deleted image, overwrites a newer alias, or widens a revoked grant.
+    func saveImageNote(_ row: ImageMemoryRow, owner: String, character: String?, alias: String,
+                       visibility: ImageVisibility, generated: String? = nil, legacyURL: URL) throws {
+        let db = try Database(url: Self.databaseURL(for: legacyURL))
+        try db.transaction {
+            guard !owner.isEmpty, row.owner == owner else { throw ImageMemoryError.changed }
+            let source = try Self.readSession(row.id.session, from: db)
+            guard let file = ImageMemory.source(row.id, in: source.visibleMessages()),
+                  file.localFileName == row.file.localFileName, file.excludeFromMemory != true else {
+                throw ImageMemoryError.changed
+            }
+            let previous = try Self.imageNotes(in: db, session: row.id.session, owner: "", character: nil)
+                .first { $0.key == row.id }
+            guard row.revision == previous?.revision,
+                  previous.map({ $0.owner == owner && $0.matches(file) }) ?? true else { throw ImageMemoryError.changed }
+            var next = previous ?? ImageMemoryNote(key: row.id, owner: owner, localName: file.localFileName)
+            if row.external {
+                guard previous != nil, generated == nil, visibility == .session || visibility == .off else {
+                    throw ImageMemoryError.changed
+                }
+            }
+            if let generated {
+                let text = generated.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty, next.visibility != .off else { throw ImageMemoryError.changed }
+                next.description = String(text.prefix(1200))
+            } else {
+                next.visibility = visibility
+                next.character = visibility == .character ? character : nil
+                if !row.external {
+                    let trimmed = alias.prefix { !$0.isNewline }.trimmingCharacters(in: .whitespacesAndNewlines)
+                    next.alias = String(trimmed.prefix(64))
+                }
+                if visibility == .off { next.alias = ""; next.description = "" }
+                if visibility == .character, next.character?.isEmpty != false { throw ImageMemoryError.changed }
+                if visibility.shared, next.alias.isEmpty { throw ImageMemoryError.needsAlias }
+            }
+            next.revision = UUID()
+            try Self.writeImageNote(next, in: db)
+        }
     }
 }

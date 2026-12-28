@@ -58,9 +58,14 @@ final class ScriptedStream: URLProtocol {
                     let source = (part["source"] ?? part["file"]) as? [String: Any]
                     if let id = (source?["file_id"] ?? part["file_id"]) as? String {
                         detected.append(id.hasPrefix("file-fixture-") ? id : "other")
-                    } else if part["type"] as? String == "image_url" {
+                    } else if part["type"] as? String == "image_url" || source?["type"] as? String == "base64" {
                         detected.append("inline")
                     }
+                }
+            }
+            for content in body["contents"] as? [[String: Any]] ?? [] {
+                for part in content["parts"] as? [[String: Any]] ?? [] where part["inlineData"] != nil || part["inline_data"] != nil {
+                    detected.append("inline")
                 }
             }
             files = detected

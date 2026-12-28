@@ -103,7 +103,7 @@ struct ChatComposerView: View {
                 }
 
                 // Dedicated "按住说话" bar mode OR TextField
-                if isHoldBarMode {
+                if isHoldBarMode && !hasAttachmentOrPendingPhoto && !hasTextContent {
                     holdToTalkBar
                     Rectangle()
                         .fill(Color.nuwaControlBorder)
@@ -200,52 +200,18 @@ struct ChatComposerView: View {
 
                     Spacer(minLength: 4)
 
-                    // - 无内容时: [ ⊕ ]  [ (·)) / ⌨️ ]
-                    // - 有附件(无文字)时: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ↑ ]
-                    // - 有文字时(文本态): [ ⊕ ]  [ ↑ ]
-                    // - 生成回复中: [ ⊕ ]  [ (·)) / ⌨️ ]  [ ■ ]
-                    let morphTransition: AnyTransition = reduceMotion
-                        ? .opacity
-                        : .scale(scale: 0.72).combined(with: .opacity)
-                    let actionModeKey: Int = {
-                        if isGenerating { return 4 }
-                        if isHoldBarMode { return hasAttachmentOrPendingPhoto ? 3 : 0 }
-                        if hasTextContent { return 1 }
-                        if hasAttachmentOrPendingPhoto { return 2 }
-                        return 0
-                    }()
+                    // One trailing action slot. A selected image also counts as a sendable draft.
+                    let hasPayload = hasTextContent || hasAttachmentOrPendingPhoto
                     HStack(spacing: 10) {
                         attachmentMenuButton
-
-                        if isGenerating {
-                            voiceOrKeyboardButton
-                                .transition(morphTransition)
-                            stopButton
-                                .transition(morphTransition)
-                        } else if isHoldBarMode {
-                            voiceOrKeyboardButton
-                                .transition(morphTransition)
-                            if hasAttachmentOrPendingPhoto {
-                                sendButton
-                                    .transition(morphTransition)
-                            }
-                        } else if hasTextContent {
-                            sendButton
-                                .transition(morphTransition)
-                        } else if hasAttachmentOrPendingPhoto {
-                            voiceOrKeyboardButton
-                                .transition(morphTransition)
-                            sendButton
-                                .transition(morphTransition)
-                        } else {
-                            voiceOrKeyboardButton
-                                .transition(morphTransition)
+                        Group {
+                            if isGenerating { stopButton }
+                            else if hasPayload { sendButton }
+                            else { voiceOrKeyboardButton }
                         }
+                        .transition(.identity)
                     }
-                    .animation(
-                        reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.80),
-                        value: actionModeKey
-                    )
+                    .transaction { transaction in transaction.animation = nil }
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, isHoldBarMode ? 10 : 8)

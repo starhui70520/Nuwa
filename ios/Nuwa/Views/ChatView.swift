@@ -621,7 +621,9 @@ struct ChatView: View {
                         sessionExportBusyMode = destination
                         Task {
                             do {
-                                let fileURL = try await chatStore.exportSelectedSessionsMarkdownURL(ids)
+                                let fileURL = try await chatStore.exportSelectedSessionsMarkdownURL(
+                                    ids, options: settings.markdownExportOptions
+                                )
                                 sessionExportBusyMode = nil
                                 exportingBatchIds = nil
                                 ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
@@ -635,7 +637,9 @@ struct ChatView: View {
                                 chatStore.showToast("导出失败：\(error.localizedDescription)")
                             }
                         }
-                    }
+                    },
+                    markdownIncludeThinking: $settings.markdownExportIncludeThinking,
+                    markdownIncludeTimestamps: $settings.markdownExportIncludeTimestamps
                 )
                 .environment(\.nuwaFontScale, fontScale)
                 .environment(\.nuwaVisualTier, visualTierValue)
@@ -677,7 +681,9 @@ struct ChatView: View {
                         sessionExportBusyMode = destination
                         Task {
                             do {
-                                let fileURL = try await chatStore.exportSingleSessionMarkdownURL(target.id)
+                                let fileURL = try await chatStore.exportSingleSessionMarkdownURL(
+                                    target.id, options: settings.markdownExportOptions
+                                )
                                 sessionExportBusyMode = nil
                                 exportingSessionTarget = nil
                                 ExportPresenter.presentAfterSheetDismissal(fileURL: fileURL, destination: destination) { completed in
@@ -691,7 +697,9 @@ struct ChatView: View {
                                 chatStore.showToast("导出失败：\(error.localizedDescription)")
                             }
                         }
-                    }
+                    },
+                    markdownIncludeThinking: $settings.markdownExportIncludeThinking,
+                    markdownIncludeTimestamps: $settings.markdownExportIncludeTimestamps
                 )
                 .environment(\.nuwaFontScale, fontScale)
                 .environment(\.nuwaVisualTier, visualTierValue)
@@ -1345,17 +1353,7 @@ struct ChatView: View {
                         .frame(maxWidth: 420)
                 }
             } else {
-                Image("NuwaLogo")
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 46, height: 46)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 3)
-
-                Text(L10n.t("welcome", locale: settings.locale))
-                    .font(NuwaFont.sized(19, weight: .semibold, scale: fontScale))
-                    .foregroundStyle(Color.nuwaLabelPrimary)
-                    .multilineTextAlignment(.center)
+                NuwaChatWelcome(locale: settings.locale, scale: fontScale)
                 if let report = chatStore.scaleStartupReport {
                     Text(verbatim: "Scale run")
                         .font(.caption)
@@ -2194,7 +2192,7 @@ struct ChatView: View {
 
     private func sendMessage() {
         dismissKeyboardAndPanels()
-        guard settings.hasActiveCredential else {
+        guard settings.hasChatCredential else {
             showSettings = true
             return
         }
@@ -2986,7 +2984,7 @@ private struct ChatComposerContainer: View {
             isAttachmentPanelOpen: $isAttachmentPanelOpen,
             isInlineCameraOpen: $isInlineCameraOpen,
             locale: settings.locale,
-            hasActiveCredential: settings.hasActiveCredential,
+            hasActiveCredential: settings.hasChatCredential,
             canSend: draftStore.canSend(for: sessionId, isBusy: isImporting || isGenerating),
             isGenerating: isGenerating,
             isRecording: speech.isRecording,
@@ -3001,7 +2999,7 @@ private struct ChatComposerContainer: View {
             onStop: onStop,
             onStartHoldVoice: {
                 guard !isBusyNow(), !speech.isRecording, !speech.isTranscribing else { return }
-                guard settings.hasActiveCredential else {
+                guard settings.hasChatCredential else {
                     onRequireCredential()
                     return
                 }

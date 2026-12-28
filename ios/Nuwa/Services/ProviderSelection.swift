@@ -71,6 +71,7 @@ extension SettingsStore {
     @discardableResult
     func selectSavedChannel(_ mode: AuthMode) -> Bool {
         guard canSelect(mode) else { return false }
+        setAutoUseOtherQuotas(false)
         authMode = mode
         completeAuthentication()
         return true
