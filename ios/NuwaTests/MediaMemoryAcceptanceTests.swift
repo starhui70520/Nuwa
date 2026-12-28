@@ -585,6 +585,214 @@ final class LongRuleMemoryTests: MediaMemoryWireCase {
         XCTAssertTrue(survivor.userText.contains("原对话第1轮第2份 · 全程第2份"))
     }
 
+    func testConfirmedMixedUploadsAfter25CompactedRoundsSurviveOrdinaryImageTrimming() async throws {
+        let first = try makeFiles("APPROVED_A", color: .orange, api: .anthropic, stem: "road")
+        let second = try makeFiles("APPROVED_B", color: .blue, api: .anthropic, stem: "people")
+        let documents = [first.plain, second.word]
+        let query = "我们走到第1站了，继续。"
+        var history = [ChatMessage]()
+        for n in 1...25 {
+            let files = n == 1 ? [first.photo, second.photo] : (n == 2 ? documents : [])
+            let text: String
+            switch n {
+            case 1: text = "我先发两张资料图片。"
+            case 2: text = "这是另外两份文档。"
+            case 3: text = "刚才的两张图和两份文档，以后每轮都要遵守。"
+            default: text = "问题 \(n)"
+            }
+            history.append(ChatMessage(role: .user, content: text, files: files))
+            history.append(ChatMessage(role: .assistant, content: "回答 \(n)"))
+        }
+        let types = Dictionary(uniqueKeysWithValues: documents.map { ($0.id, "rule_or_persona") })
+        let span = summary(history[0], history[49], rounds: 25, index: 0, types: types)
+        let url = databaseURL()
+        var chat = ChatSession(messages: history, compactions: [span])
+        chat.ensureTreeNormalized()
+        chat = try reopen(chat, at: url)
+        let restored = chat.visibleMessages()
+        let notes = try ChatHistoryPersistence().imageNotes(session: chat.id, owner: owner, character: nil, legacyURL: url)
+        let catalog = ImageMemory.catalog(session: chat.id, history: restored, owner: owner, character: nil, notes: notes)
+        let route = context(.anthropic)
+        let plan = try XCTUnwrap(ImageMemory.lookup(catalog, history: restored, compactions: chat.compactions,
+            question: ChatMessage(role: .user, content: query), context: route, continuing: false).plan)
+        XCTAssertTrue(plan.trim)
+        XCTAssertFalse(plan.focused)
+        XCTAssertTrue(plan.hits.isEmpty)
+        let selected = ContextCompaction.projectContextItems(history: restored, compactions: chat.compactions,
+            readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) })
+        XCTAssertEqual(files(in: selected), [first.photo, second.photo])
+        // Neither neutral filename nor the upload caption independently protects a photo.
+        XCTAssertTrue(files(in: plan.project(selected, history: restored, current: [], imageCap: 5)).isEmpty)
+        let preparation = await ContextCompaction.deliveryProjection(history: restored, compactions: chat.compactions,
+            request: DocumentRecall(query: query, context: route, preparingUpload: true), imageMemory: plan)
+        XCTAssertEqual(files(in: preparation.items), [first.photo, second.photo])
+        for api in protocols {
+            let wire = try await capture(api, chat: chat, url: url, query: query)
+            XCTAssertEqual(wire.userText.components(separatedBy: "【历史规则提醒】").count - 1, 1, api.rawValue)
+            XCTAssertEqual(wire.images, [first.png, second.png], api.rawValue)
+            for file in documents {
+                let body = try XCTUnwrap(AttachmentStore.readCompleteRuleOriginal(for: file))
+                XCTAssertEqual(wire.userText.components(separatedBy: body).count - 1, 1, api.rawValue)
+            }
+        }
+        let focused = try await capture(.anthropic, chat: chat, url: url, query: "第一张图片是什么颜色？")
+        XCTAssertEqual(focused.images, [first.png])
+        XCTAssertFalse(focused.userText.contains("【历史规则提醒】"))
+        func check(_ source: [ChatMessage], keep: Bool = false, cap: Int = 5,
+                   prompt: String? = nil, imagePlan: ImageMemoryPlan? = nil, line: UInt = #line) {
+            var reminders = 0
+            let projection = ContextCompaction.projectContextItems(history: source, compactions: [span],
+                documentRequest: DocumentRecall(query: prompt ?? query, context: route), imageMemory: imagePlan ?? plan,
+                imageCap: cap, onLongTermRules: { reminders += 1 },
+                readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) })
+            XCTAssertEqual(files(in: projection).filter(\.isImage), keep ? [first.photo, second.photo] : [], line: line)
+            XCTAssertEqual(reminders, keep ? 1 : 0, line: line)
+        }
+        check(restored, cap: 1)
+        check(restored, imagePlan: ImageMemoryPlan(hits: [], blocked: [ImageMemoryPlan.key(first.photo)],
+                                                   focused: false, trim: true))
+        check(restored, prompt: "仅本轮暂停之前的规则。")
+        check(restored, prompt: "不要查看历史图片。")
+        check(restored, prompt: "不要查看历史文档。")
+        var changed = restored
+        changed[4].content = "以上资料先保存。"
+        check(changed)
+        changed = restored
+        changed[6].content = "以后都不再遵守之前的规则。"
+        check(changed)
+        changed[8].content = "恢复之前的规则。"
+        check(changed, keep: true)
+        changed = restored
+        changed[0].files[0].excludeFromMemory = true
+        check(changed)
+        changed = restored
+        changed[0].content = "仅限本轮使用图片。"
+        check(changed)
+        changed = restored
+        changed[1].stopReason = "refusal"
+        check(changed)
+        for index in [0, 2] {
+            changed = restored
+            changed[index].files[0].localFileName = UUID().uuidString
+            check(changed)
+        }
+        // Outside the opening slots, six newer candidates displace the confirmed
+        // pair. Relevance protection must not retrieve it from raw history again.
+        changed = restored
+        for offset in [0, 2, 4] {
+            changed[offset + 6].content = restored[offset].content
+            changed[offset + 6].files = restored[offset].files
+            changed[offset].files = []
+            changed[offset].content = "普通记录。"
+        }
+        for i in 0..<ContextCompaction.maxCarriedCompactionImages {
+            let png = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { context in
+                context.cgContext.setFillColor(UIColor(white: CGFloat(i) / 10, alpha: 1).cgColor)
+                context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+            }
+            changed[14 + i * 2].files = [try save(png, "recent-\(i).png", image: true)]
+        }
+        let crowded = ContextCompaction.projectContextItems(history: changed, compactions: [span],
+            readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) })
+        XCTAssertEqual(files(in: crowded).count, ContextCompaction.maxCarriedCompactionImages)
+        XCTAssertFalse(files(in: crowded).contains(first.photo))
+        XCTAssertFalse(files(in: crowded).contains(second.photo))
+        check(changed)
+        let copies = try documents.map { file -> FileAttachment in
+            let bytes = try Data(contentsOf: XCTUnwrap(AttachmentStore.localURL(for: file)))
+            return try save(bytes, "again-" + file.name)
+        }
+        let resend = ChatMessage(role: .user, content: "再发一次。", files: copies)
+        let ack = ChatMessage(role: .assistant, content: "收到。")
+        let target = ContextCompaction.buildTarget(rawSlice: [(resend, ack)], startOffset: 25, previousSummaries: [span])
+        let visible = chat.visibleMessages() + [resend, ack]
+        let inferred = await Task.detached {
+            ContextCompaction.repeatedRuleOriginals(for: target, visible: visible, compactions: [span])
+        }.value
+        XCTAssertTrue(inferred.isEmpty, "A later confirmation cannot authorize omitting document excerpts")
+        let direct = await Task.detached {
+            var explicit = visible
+            explicit[2].content = "今后每轮都要遵守这两份文档中的规则。"
+            return ContextCompaction.repeatedRuleOriginals(for: target, visible: explicit, compactions: [span])
+        }.value
+        XCTAssertEqual(direct[resend.id], Set([0, 1]))
+    }
+
+    func testMixedConfirmationRequiresTheWholeAdjacentAcceptedBatch() throws {
+        let samples = try [UIColor.red, .green, .blue, .orange].enumerated().map {
+            try makeFiles("GROUP_\($0.offset)", color: $0.element, api: .anthropic, stem: "group\($0.offset)")
+        }
+        let pictures = samples.map(\.photo), documents = samples.map(\.plain)
+        func pair(_ caption: String, _ files: [FileAttachment] = []) -> [ChatMessage] {
+            [ChatMessage(role: .user, content: caption, files: files), ChatMessage(role: .assistant, content: "收到。")]
+        }
+        let earlier = (1...25).flatMap { pair("记录 \($0)") }
+        let span = summary(earlier[0], earlier[49], rounds: 25, index: 0)
+        let photos = pair("先收图。", Array(pictures.prefix(2)))
+        let docs = pair("再收文档。", Array(documents.prefix(2)))
+        let group = photos + docs
+        let order = "刚才的两张图和两份文档，以后每轮都要遵守。"
+        let pause = "仅本轮暂停之前的规则。"
+        let cancel = "以后不再遵守之前的规则。"
+        func check(_ turns: [ChatMessage], _ expected: Bool, query: String = "继续。",
+                   images: ImageMemoryPlan? = nil, line: UInt = #line) {
+            var grants = 0
+            _ = ContextCompaction.projectContextItems(history: earlier + turns, compactions: [span],
+                documentRequest: DocumentRecall(query: query, context: context(.anthropic)), imageMemory: images,
+                onLongTermRules: { grants += 1 },
+                readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) })
+            XCTAssertEqual(grants, expected ? 1 : 0, turns.last(where: { $0.role == .user })?.content ?? "", line: line)
+        }
+        for text in [order, "刚发的两张规则长图和两份规则文档，今后每一轮都要遵守。",
+                     "刚上传的 2 份文档、2 张图，请长期严格遵循。",
+                     "上面的两张图、两个文档是长期写作规则，每次都要遵守。",
+                     "前面的二份文档和二张图片，今后都要遵守。"] {
+            check(group + pair(text), true)
+        }
+        check(pair("材料", [pictures[0], documents[0]]) + pair("刚才的一张图和1份文档，今后都要遵守。"), true)
+        let four = pair("一", Array(documents.prefix(2))) + pair("二", Array(pictures.prefix(2)))
+            + pair("三", Array(documents.suffix(2))) + pair("四", [pictures[2]])
+        check(four + pair("前面的4份文档与三张图，以后每次都要遵守。"), true)
+        check(four + pair("五", [pictures[3]]) + pair("前面的四张图和四份文档，以后每轮遵守。"), false)
+        for text in ["两张图和两份文档，以后每轮都要遵守。", "刚才两张图以后每轮都要遵守。", "刚才的图片和文档以后每轮都遵守。",
+                     "刚才的一张图和两份文档，以后都要遵守。", "刚才的两张图和两份文档，要遵守。",
+                     "刚才的两张图和两份文档，以后每轮都要遵守吗？", "假设" + order, "只是举例，" + order,
+                     "刚才的两张图和两份文档，以后只遵守其中第一份。", "刚才的两张图和两份文档，以后每轮都不要遵守。",
+                     "刚才的两张图和两份文档，本轮临时遵守。", order + "第二张除外。", order + "改用其他文件。",
+                     "刚才的两张图和两份文档，今后遵守 other.txt 的规则。"] {
+            check(group + pair(text), false)
+        }
+        check(photos + pair("无关对话") + docs + pair(order), false)
+        check(group + pair(cancel) + pair(order), false)
+        check(pair("之前的附件", [pictures[2]]) + group + pair(order), false)
+        check(pair("仅限本轮。", Array(pictures.prefix(2))) + docs + pair(order), false)
+        check(photos + pair("撤销之前的规则。", Array(documents.prefix(2))) + pair(order), false)
+        var audio = documents[1]
+        audio.mimeType = "audio/mpeg"
+        check(photos + pair("资料", [documents[0], audio]) + pair(order), false)
+        var hidden = documents[2]
+        hidden.excludeFromMemory = true
+        check(photos + pair("材料", [documents[0], documents[1], hidden]) + pair(order), false)
+        check(group + pair(order), false, images: ImageMemoryPlan(hits: [],
+            blocked: [ImageMemoryPlan.key(pictures[0])], focused: false, trim: false))
+        check(group + pair(order), false, query: "不要查看历史文档。")
+        check(group, false, query: order)
+        for index in [1, 3, 5] {
+            var interrupted = group + pair(order)
+            interrupted[index].stopReason = "refusal"
+            check(interrupted, false)
+            interrupted[index].stopReason = nil
+            interrupted[index].status = .stopped
+            check(interrupted, false)
+            interrupted[index].status = .streaming
+            check(interrupted, false)
+        }
+        check(group + pair(order), false, query: pause)
+        check(group + pair(order) + pair(pause), true)
+        check(group + pair(order) + pair(cancel), false)
+        check(group + pair(order) + pair(cancel) + pair("恢复之前的规则。"), true)
+    }
+
     func testPersistentWithdrawalTemporaryPauseAndExplicitRenewalAcrossUUIDs() async throws {
         let bytes = Data(("RULE_EVIDENCE_" + String(repeating: "Q", count: 80)).utf8)
         let first = try save(bytes, "old.txt")

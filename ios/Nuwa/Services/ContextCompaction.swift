@@ -758,9 +758,9 @@ enum ContextCompaction {
         document.blockedNames.formUnion(currentOnly)
         let current = documentRequest?.currentFiles ?? []
         let identities = AttachmentContentIndex(files: rounds.flatMap { $0.question.files } + current)
-        func finish(_ items: [ProjectedContextItem]) -> [ProjectedContextItem] {
+        func finish(_ items: [ProjectedContextItem], confirmed: [Set<String>] = []) -> [ProjectedContextItem] {
             let visible = imageMemory?.project(items, history: history, current: current, imageCap: imageCap,
-                                               identities: identities) ?? items
+                                               identities: identities, confirmed: confirmed) ?? items
             return identities.uniqueHistory(visible, request: documentRequest, selected: document.hit, images: imageMemory)
         }
 
@@ -912,10 +912,19 @@ enum ContextCompaction {
             }
         }
         if let selectedDocument { projected.append(selectedDocument) }
-        let result = finish(projected)
+        var confirmed = [Set<String>]()
+        if let plan = imageMemory, plan.trim, !plan.focused, plan.hits.isEmpty, current.isEmpty,
+           let request = documentRequest, !document.missing, !document.focusOnSource, document.hit == nil,
+           !decline, !declineImages, !ImageRecallRanker.hasImageCue(request.query) {
+            confirmed = confirmedCarryGroups(history: history, accepted: rounds, projected: projected,
+                anchored: anchored, resolution: ruleResolution, identities: identities, request: request,
+                blocked: plan.blocked)
+        }
+        let result = finish(projected, confirmed: confirmed)
         if let onLongTermRules,
            hasLongTermRules(history: history, accepted: rounds, projected: result, anchored: anchored,
                             resolution: ruleResolution, identities: identities, document: document,
+                            blockedImages: imageMemory?.blocked ?? [],
                             currentQuery: documentRequest?.query ?? "", currentFiles: current) {
             onLongTermRules()
         }
@@ -934,11 +943,108 @@ enum ContextCompaction {
     private static let resumesRules = ImageRecallRanker.Pattern(#"恢复|重新(?:启用|使用|遵守|遵循|执行|按|授权)|继续(?:使用|遵守|遵循|执行|按)|再次(?:启用|遵守|遵循)|\b(?:resume|restore|reinstate|re-enable|follow .{0,32}again)\b"#)
     private static let negatedStop = ImageRecallRanker.Pattern(#"(?:不要|不必|不用|无需|不得|不能|请勿|别|禁止)(?:再)?(?:撤销|取消|停用|暂停|停止|忽略|废除|作废)|\b(?:do not|don't|never) (?:ignore|stop|disable|cancel|revoke|discard)\b"#)
 
+    // Match the entire declaration. A count hidden in a question, exception,
+    // substitution or instruction about another file cannot authorize the batch.
+    private static let countedMaterial = #"([一二两三四1-4])(张(?:规则)?(?:长图|图片?)|[份个](?:规则)?文档)"#
+    private static let recentMaterials = ImageRecallRanker.Pattern(##"\A(?:请)?(?:把|将)?我?(?:(?:刚才|刚刚|上面|前面)(?:我?(?:发(?:送|来|过)?|上传))?的?|刚(?:发(?:送|来|过)?|上传)的)(?:这|那)?\##(countedMaterial)(?:和|与|及|以及|、|，|,)\##(countedMaterial)(.+)\z"##)
+    private static let affirmativeOrder = ImageRecallRanker.Pattern(#"\A[，,。；;]?(?:(?:都|均)?(?:是|作为)(?:长期|全程)?的?(?:写作|格式|回复)?(?:规则|规范|要求)[，,。；;]?)?(?:请你?|你)?在?(?:以后|今后|后续|从现在起)?的?(?:每一?轮|每次|长期|全程|始终|一直)?(?:回复|回答|写作|对话)?[时中]?(?:都|均)?(?:请|要|务必|必须|需要|应当)?(?:严格|认真|始终)?(?:遵守|遵循|执行)(?:这些规则|这些要求|里面的规则)?[。！!]?\z"#)
+
+    private static func confirmedMaterials(
+        at index: Int, history: [ChatMessage], acceptedFiles: [UUID: [FileAttachment]], blockedImages: Set<String>
+    ) -> [FileAttachment]? {
+        let declaration = history[index]
+        guard index >= 2, !history[index - 2].files.isEmpty, index + 1 < history.count,
+              declaration.status == .done, history[index + 1].status == .done,
+              declaration.content.utf8.count <= 512 else { return nil }
+        let text = declaration.content.filter { !$0.isWhitespace }
+        guard let parts = recentMaterials.matches(text).first,
+              parts[2].hasPrefix("张") != parts[4].hasPrefix("张"),
+              durable.has(parts[5]) || parts[5].contains("每次"), affirmativeOrder.has(parts[5]) else { return nil }
+        let counts = ["一": 1, "二": 2, "两": 2, "三": 3, "四": 4]
+        guard let first = Int(parts[1]) ?? counts[parts[1]], let second = Int(parts[3]) ?? counts[parts[3]]
+        else { return nil }
+        // Scan the original branch, not a filtered suffix that might jump over a
+        // refusal or a private attachment. Never select a subset of a longer run.
+        var batch = [FileAttachment]()
+        var cursor = index
+        while cursor >= 2, history[cursor - 2].role == .user, !history[cursor - 2].files.isEmpty {
+            let upload = history[cursor - 2]
+            guard index - cursor < 8, upload.status == .done, history[cursor - 1].status == .done,
+                  acceptedFiles[upload.id] == upload.files, batch.count + upload.files.count <= first + second,
+                  !upload.files.contains(where: { file in
+                      if file.isImage { return blockedImages.contains(ImageMemoryPlan.key(file)) }
+                      let kind = file.mimeType.lowercased().prefix(while: { $0 != "/" })
+                      return kind == "audio" || kind == "video" || kind == "image"
+                  }),
+                  !stopsRules.has(upload.content), !matchesRegex(ruleReplacementSignal, in: upload.content)
+            else { return nil }
+            batch.append(contentsOf: upload.files)
+            cursor -= 2
+        }
+        let images = parts[2].hasPrefix("张") ? first : second
+        guard batch.count == first + second, batch.filter(\.isImage).count == images else { return nil }
+        return batch
+    }
+
+    /// A neutral upload can have acquired standing status in the next user turn.
+    /// Check only the already selected originals before trimming for relevance.
+    /// The reminder still checks the final projection after all limits apply.
+    private static func confirmedCarryGroups(
+        history: [ChatMessage], accepted: [(question: ChatMessage, reply: ChatMessage)],
+        projected: [ProjectedContextItem], anchored: [AnchoredRuleDoc],
+        resolution: RuleDocumentResolution, identities: AttachmentContentIndex,
+        request: DocumentRecall, blocked: Set<String>
+    ) -> [Set<String>] {
+        var selected = [String: FileAttachment]()
+        var carriedImages = Set<String>()
+        for item in projected {
+            let files: [FileAttachment]
+            switch item {
+            case .compaction(_, let carried):
+                carriedImages.formUnion(carried.filter(\.isImage).compactMap(identities.key))
+                files = carried
+            case .round(let question, _): files = question.files
+            }
+            for file in files where file.excludeFromMemory != true {
+                if let key = identities.key(file) { selected[key] = file }
+            }
+        }
+        guard !carriedImages.isEmpty, !anchored.isEmpty || selected.values.contains(where: { !$0.isImage })
+        else { return [] }
+        let anchors = Set(anchored.compactMap(\.contentKey))
+        var batches = [Set<String>]()
+        let active = activeRuleKeys(history: history, accepted: accepted, present: anchors.union(selected.keys),
+            resolution: resolution, identities: identities, currentQuery: request.query,
+            reminderBlockedImages: blocked, onConfirmed: { batches.append($0) })
+        func available(_ key: String) -> Bool {
+            if anchors.contains(key) { return true }
+            guard let file = selected[key] else { return false }
+            if !file.isImage { return request.canAttempt(file) }
+            guard !blocked.contains(ImageMemoryPlan.key(file)) else { return false }
+            let context = request.context
+            let limit = context.policy.byteLimit(name: file.name, isImage: true)
+            if !request.inlineOnly && !context.isGemini && AIClient.isServerIdUsable(
+                file.serverId, scope: file.serverIdScope, currentScope: context.scope) {
+                return file.size > 0 && file.size <= limit
+            }
+            guard request.preparingUpload || context.isGemini || context.isOpenAI || context.isStandardAnthropicProxy,
+                  let url = AttachmentStore.localURL(for: file), FileManager.default.isReadableFile(atPath: url.path),
+                  let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  info.isRegularFile == true, let size = info.fileSize else { return false }
+            return size > 0 && size <= limit
+        }
+        return batches.compactMap { keys in
+            let photos = keys.intersection(carriedImages)
+            guard !photos.isEmpty, keys.isSubset(of: active), keys.allSatisfy(available) else { return nil }
+            return photos
+        }
+    }
+
     private static func hasLongTermRules(
         history: [ChatMessage], accepted: [(question: ChatMessage, reply: ChatMessage)],
         projected: [ProjectedContextItem], anchored: [AnchoredRuleDoc],
         resolution: RuleDocumentResolution, identities: AttachmentContentIndex,
-        document: DocumentRecall.Selection, currentQuery: String, currentFiles: [FileAttachment]
+        document: DocumentRecall.Selection, blockedImages: Set<String>, currentQuery: String, currentFiles: [FileAttachment]
     ) -> Bool {
         guard !document.missing, !document.focusOnSource else { return false }
         var present = Set(anchored.compactMap(\.contentKey))
@@ -952,7 +1058,8 @@ enum ContextCompaction {
         }
         guard !present.isEmpty else { return false }
         return !activeRuleKeys(history: history, accepted: accepted, present: present,
-            resolution: resolution, identities: identities, currentQuery: currentQuery, currentFiles: currentFiles).isEmpty
+            resolution: resolution, identities: identities, currentQuery: currentQuery, currentFiles: currentFiles,
+            reminderBlockedImages: blockedImages).isEmpty
     }
 
     /// If a boundary is supplied, require a standing rule to be active before
@@ -961,7 +1068,8 @@ enum ContextCompaction {
     private static func activeRuleKeys(
         history: [ChatMessage], accepted: [(question: ChatMessage, reply: ChatMessage)], present: Set<String>,
         resolution: RuleDocumentResolution, identities: AttachmentContentIndex,
-        currentQuery: String = "", currentFiles: [FileAttachment] = [], requiredBefore: UUID? = nil
+        currentQuery: String = "", currentFiles: [FileAttachment] = [], requiredBefore: UUID? = nil,
+        reminderBlockedImages: Set<String>? = nil, onConfirmed: ((Set<String>) -> Void)? = nil
     ) -> Set<String> {
         let acceptedFiles = Dictionary(accepted.map { ($0.question.id, $0.question.files) },
                                        uniquingKeysWith: { first, _ in first })
@@ -969,7 +1077,7 @@ enum ContextCompaction {
         var active = Set<String>()
         var atBoundary = Set<String>()
         var aliases = [String: Set<String>]()
-        func apply(_ raw: String, files: [FileAttachment], current: Bool) {
+        func apply(_ raw: String, files: [FileAttachment], current: Bool, confirmed: Bool = false) {
             guard !granted.isEmpty || !files.isEmpty else { return }
             let caption = raw.utf8.count > 4096 ? String(raw.prefix(1024)) + "\n" + String(raw.suffix(1024)) : raw
             let keys = Set(files.compactMap { file -> String? in
@@ -979,6 +1087,13 @@ enum ContextCompaction {
                 aliases[file.name.lowercased(), default: []].insert(key)
                 return key
             })
+            if confirmed {
+                guard keys.count == files.count else { return }
+                onConfirmed?(keys)
+                granted.formUnion(keys)
+                active.formUnion(keys)
+                return
+            }
             guard !caption.contains("?"), !caption.contains("？") else { return }
             if !granted.isEmpty && ruleTarget.has(caption) {
                 let clauses = caption.components(separatedBy: CharacterSet(charactersIn: "，,。;；!！\n"))
@@ -1007,10 +1122,18 @@ enum ContextCompaction {
         }
         // Use only the original user captions from this branch. The accepted
         // question can contain a synthetic role opening or document label.
-        for message in history where message.role == .user {
+        for (index, message) in history.enumerated() where message.role == .user {
             if message.id == requiredBefore { atBoundary = active }
             guard let files = acceptedFiles[message.id], message.files.isEmpty || !files.isEmpty else { continue }
-            apply(message.content, files: files, current: false)
+            // Only the chat projection supplies the image block list.
+            // A later declaration never licenses omission from a summary prompt.
+            if message.files.isEmpty, let blocked = reminderBlockedImages,
+               let batch = confirmedMaterials(at: index, history: history,
+                                              acceptedFiles: acceptedFiles, blockedImages: blocked) {
+                apply(message.content, files: batch, current: false, confirmed: true)
+            } else {
+                apply(message.content, files: files, current: false)
+            }
         }
         apply(currentQuery, files: currentFiles, current: true)
         return requiredBefore == nil ? active : active.intersection(atBoundary)

@@ -45,7 +45,8 @@ struct ImageMemoryPlan {
     }
 
     func project(_ items: [ProjectedContextItem], history: [ChatMessage], current: [FileAttachment],
-                 imageCap: Int, identities: AttachmentContentIndex = .init()) -> [ProjectedContextItem] {
+                 imageCap: Int, identities: AttachmentContentIndex = .init(),
+                 confirmed: [Set<String>] = []) -> [ProjectedContextItem] {
         func content(_ file: FileAttachment) -> String { identities.key(file) ?? Self.key(file) }
         var originals = [UUID: ChatMessage]()
         var protected = Set<String>()
@@ -83,7 +84,7 @@ struct ImageMemoryPlan {
             for file in files.reversed() where file.isImage {
                 let key = content(file)
                 guard !explicit.contains(key), !blocked.contains(Self.key(file)), !currentKeys.contains(key),
-                      !(trim || focused) || protected.contains(key), carryKeys.insert(key).inserted else { continue }
+                      carryKeys.insert(key).inserted else { continue }
                 carries.append(key)
             }
         }
@@ -95,6 +96,17 @@ struct ImageMemoryPlan {
         let restored = hits.filter { $0.row.external || !keepInPlace.contains($0.row.id.message) }
         let cap = max(0, min(AIClient.maxOpenAIInlineImages, imageCap) - current.filter(\.isImage).count - explicit.count)
         let carryCap = max(0, ContextCompaction.maxCarriedCompactionImages - restored.count)
+        if trim && !focused && hits.isEmpty && !confirmed.isEmpty {
+            // Reserve all existing rules first. Keep a confirmed group only if the
+            // complete batch already survived selection and fits the same budget.
+            var reserved = protected.intersection(carryKeys)
+            for group in confirmed where group.isSubset(of: carryKeys) {
+                let combined = reserved.union(group)
+                if combined.count <= min(cap, carryCap) { reserved = combined }
+            }
+            protected.formUnion(reserved)
+        }
+        if trim || focused { carries.removeAll { !protected.contains($0) } }
         let selectedCarries = Set(carries.sorted { lhs, rhs in
             if priority(lhs) != priority(rhs) { return priority(lhs) > priority(rhs) }
             if openingRules.contains(lhs) { return (opening[lhs] ?? Int.max) < (opening[rhs] ?? Int.max) }
