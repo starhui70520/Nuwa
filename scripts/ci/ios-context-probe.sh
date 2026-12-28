@@ -80,10 +80,11 @@ s=s.replace(needle,r'''
             item.lifetime = .keepAlways
             add(item)
         }
-        func describe(_ label: String) {
-            let buttons = app.buttons.allElementsBoundByIndex.prefix(24)
-            let names = buttons.filter { $0.isHittable }.map { String($0.label.prefix(20)) + " " + String(describing: $0.frame) }
-            print("NUWA_PICKER \(label) \(names)")
+        func point(_ x: CGFloat, _ y: CGFloat) {
+            // Fixed iPhone SE 3 simulator. The Photos picker is a remote sheet
+            // whose grid is outside the host's accessibility tree on iOS 26.5.
+            XCTAssertEqual(app.frame.size, CGSize(width: 375, height: 667))
+            app.coordinate(withNormalizedOffset: CGVector(dx: x / 375, dy: y / 667)).tap()
         }
         func match(_ regex: String) -> XCUIElement {
             app.buttons.matching(NSPredicate(format: "label MATCHES[c] %@", regex)).firstMatch
@@ -104,10 +105,11 @@ s=s.replace(needle,r'''
             }
             pause(1.4)
         }
-        func cancel() {
+        func cancel(photos: Bool) {
             let button = match("Cancel|Close|Dismiss|取消|关闭")
-            XCTAssertTrue(button.waitForExistence(timeout: 4))
-            button.tap()
+            if photos { point(38, 110) }
+            else if button.waitForExistence(timeout: 5) { button.tap() }
+            else { return XCTFail("Files close button missing") }
             pause(1)
             XCTAssertTrue(waitForVisibleButton(send))
             XCTAssertTrue(send.isEnabled)
@@ -117,36 +119,13 @@ s=s.replace(needle,r'''
         XCTAssertFalse(send.exists)
         open(gallery)
         capture("gallery")
-        describe("picker")
         capture("ready")
-        var tiles: [XCUIElement] = []
-        for kind in [XCUIElement.ElementType.cell, .image, .button, .other] {
-            let elements = app.descendants(matching: kind).allElementsBoundByIndex.prefix(50)
-            let squares = elements.filter { item in
-                let r = item.frame
-                return r.width > 66 && r.width < 185 && abs(r.width - r.height) <= 8 &&
-                    r.midY > 100 && r.midY < app.frame.height - 55 && item.isHittable
-            }
-            print("NUWA_PICKER kind=\(kind.rawValue) square=\(squares.count) frames=\(elements.prefix(5).map { $0.frame })")
-            if squares.count >= 2 {
-                tiles = Array(squares)
-                print("NUWA_PICKER photo grid kind=\(kind.rawValue) count=\(tiles.count) first=\(tiles[0].frame) next=\(tiles[1].frame)")
-                break
-            }
-        }
-        guard tiles.count >= 2 else {
-            capture("missing")
-            return XCTFail("Expected the Photos image grid")
-        }
-        tiles[0].tap()
-        tiles[1].tap()
-        pause(0.6)
+        point(62, 364)
+        pause(0.35)
+        point(187, 364)
+        pause(0.8)
         capture("chosen")
-        describe("selected")
-        let addPhotos = match("Add.*|Done|Choose.*|Select.*|Confirm|添加.*|完成|选取.*|确认")
-        XCTAssertTrue(addPhotos.waitForExistence(timeout: 5))
-        XCTAssertTrue(addPhotos.isEnabled)
-        addPhotos.tap()
+        point(337, 110)
         XCTAssertTrue(send.waitForExistence(timeout: 15))
         pause(1.2)
         XCTAssertTrue(waitForVisibleButton(send))
@@ -157,13 +136,12 @@ s=s.replace(needle,r'''
         capture("imported")
         open(documents)
         capture("documents")
-        describe("document")
         let visibleFileWords = app.descendants(matching: .any).matching(NSPredicate(format: "label MATCHES[c] %@", "Browse|Recents|On My iPhone|浏览|最近项目|我的 iPhone|iCloud Drive"))
         XCTAssertTrue(visibleFileWords.firstMatch.waitForExistence(timeout: 6))
-        cancel()
+        cancel(photos: false)
         open(gallery)
         capture("reopened")
-        cancel()
+        cancel(photos: true)
         XCTAssertFalse(voice.exists)
         assertComposerSlots(action: send)
         capture("preserved")
