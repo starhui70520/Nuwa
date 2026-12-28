@@ -156,7 +156,7 @@ import {
   NativeCompactionTimelineCard, NativeContextMemorySheet, NativeRecalledMemoryPill,
 } from '../native/NativeContextMemorySheet';
 import { NativeMarkdown } from '../native/NativeMarkdown';
-import { clearNativeMarkdownBlockCache } from '../native/NativeMarkdownStructure';
+import { clearNativeMarkdownBlockCache, nativeBubbleRenderKey } from '../native/NativeMarkdownStructure';
 import { NativeMathRendererHost } from '../native/NativeMathRendererHost';
 import { NativeDraftStorage, NativeStoredDraft } from '../native/NativeDraftStorage';
 import { CHAT_PAGE_SIZE, nativeMessageRange, NativeMessageList, NativeMessageRange, NativeMessageRow } from '../native/NativeMessageList';
@@ -185,9 +185,6 @@ import {
   NativeBillingEstimate, NativeCoinsOutlineIcon, NativeReplyBillingSheet, estimateNativeReplyBilling,
   resolveNativeBillingSource,
 } from '../native/NativeReplyBilling';
-import {
-  NativeSelectTextOutlineIcon, NativeTextSelectionSheet,
-} from '../native/NativeTextSelectionSheet';
 import {
   createSidebarRows, createSidebarSections, filterLargeSidebar, filterSidebarGroups, firstSidebarTitles,
   NativeSidebarPrefix, NativeSidebarRow, NativeSidebarSearch, NativeSidebarSection, NativeSidebarSession,
@@ -477,10 +474,9 @@ struct NativeChat {
   @State private contextSheetVisible: boolean = false;
   @State private billingSheetVisible: boolean = false;
   @State private billingSheetEstimate: NativeBillingEstimate | null = null;
-  @State private textSelectionVisible: boolean = false;
-  @State private textSelectionContent: string = '';
   @State private activeCompactSessionId: string = '';
   private liveBubbleCacheKey: string = '';
+  private liveBubbleCacheText: string = '';
   private liveBubbleCache: StreamingCharacterBubbles = { committedBubbles: [], showTypingIndicator: false };
   @State private activeCompactProgress: NativeCompactionProgress | null = null;
   private readonly compactionRunners: Map<string, NativeCompactionRunner> = new Map<string, NativeCompactionRunner>();
@@ -1173,9 +1169,6 @@ struct NativeChat {
       this.closeMarkdownExportNotice(false);
     } else if (this.migrationPromptVisible) {
       if (!this.backupBusy) this.dismissMigrationPrompt();
-    } else if (this.textSelectionVisible) {
-      this.textSelectionVisible = false;
-      this.textSelectionContent = '';
     } else if (this.billingSheetVisible) {
       this.billingSheetVisible = false;
       this.billingSheetEstimate = null;
@@ -10388,25 +10381,11 @@ struct NativeChat {
             .borderRadius({ topLeft: 20, topRight: 7, bottomLeft: 20, bottomRight: 20 })
             .backgroundColor(this.blinkingJumpMessageId === message.id && this.blinkingJumpPhaseOn
               ? 'rgba(37, 99, 235, 0.30)' : $r('app.color.native_chat_bubble')).copyOption(CopyOptions.LocalDevice)
-            .priorityGesture(LongPressGesture({ duration: 460 }).onAction(() => { this.selectOriginalText(message); }))
         }
         Row({ space: 10 }) {
           Row({ space: 10 }) {
             if (message.content) {
               NativeMessageCopyButton({ text: message.content, locale: this.settings.locale })
-              Button({ type: ButtonType.Circle }) {
-                NativeSelectTextOutlineIcon({
-                  iconColor: this.isDarkEffective() ? '#ADB2B8' : '#81858C',
-                  iconSize: 16,
-                })
-              }
-              .width(28).height(28).padding(0).backgroundColor(Color.Transparent)
-              .clickEffect(NATIVE_ICON_CLICK_EFFECT)
-              .accessibilityText(this.label('选择文本', 'Select Text'))
-              .onClick(() => {
-                triggerNativeHaptic('light');
-                this.openTextSelection(message.content);
-              })
             }
             this.iconButton($r('app.media.native_edit'), this.label('编辑消息', 'Edit message'), () => { this.openMessageEditor(message); },
               28, 16, $r('app.color.native_chat_action'), Color.Transparent, () => !this.reply() && this.canModifyHistory())
@@ -10491,10 +10470,11 @@ struct NativeChat {
     const offset = message.toolTimeline?.answerOffset ?? 0;
     const key = message.id + ':' + message.content.length.toString() + ':' +
       (message.citations?.length ?? 0).toString() + ':' + offset.toString();
-    if (key === this.liveBubbleCacheKey) return this.liveBubbleCache;
+    if (key === this.liveBubbleCacheKey && message.content === this.liveBubbleCacheText) return this.liveBubbleCache;
     const marked = this.withCitationMarkers(message.content, message.citations ?? [], offset);
     this.liveBubbleCache = splitStreamingCharacterBubbles(marked, true);
     this.liveBubbleCacheKey = key;
+    this.liveBubbleCacheText = message.content;
     return this.liveBubbleCache;
   }
 
@@ -10551,7 +10531,6 @@ struct NativeChat {
           if (this.followLatest && this.laterCount === 0) this.scrollToLatest();
         },
       })
-      .priorityGesture(LongPressGesture({ duration: 460 }).onAction(() => { this.selectOriginalText(message()); }))
     }
   }
 
@@ -10605,8 +10584,52 @@ struct NativeChat {
   /**
    * 构建角色单聊（`character_chat`）专属 IM 多气泡助手消息视图：支持流式分段气泡上屏、对方正在输入/联网搜索呼吸气泡及点击头像打开角色工坊。
    */
+  // Keep the row's accessor through the nested builder. A captured pending message
+  // is a stale snapshot when a streamed role reply is committed in the same row.
+  private settledCharacterBubbles(current: () => NativeConversationMessage): string[] {
+    const message = current();
+    return splitCharacterChatBubbles(this.withCitationMarkers(message.content, message.citations ?? [],
+      message.toolTimeline?.answerOffset ?? 0));
+  }
+
+  private plainCharacterBubble(content: string): boolean {
+    // Short unformatted lines should fit their text. Keep rich text, links, lists,
+    // formulas and citations on the regular selectable Markdown path.
+    return content.length <= 16 && /^[a-zA-Z0-9\u3400-\u9fff，。！？、：；“”‘’…（） ,!?]+$/.test(content);
+  }
+
   @Builder
-  private characterImAssistantMessage(char: CharacterCard, liveMsg: NativeConversationMessage, settledMsg: NativeConversationMessage, index: number) {
+  private characterBubble(bubble: string, index: number, message: () => NativeConversationMessage) {
+    Column() {
+      if (this.plainCharacterBubble(bubble)) {
+        Text(bubble).fontSize(this.appFontSize(16)).lineHeight(this.appFontSize(24))
+          .fontColor($r('app.color.native_chat_primary')).copyOption(CopyOptions.LocalDevice)
+      } else {
+        NativeMarkdown({
+          content: bubble,
+          fontScale: this.appFontScale(),
+          viewportWidth: Math.max(200, this.viewportWidth - 96),
+          hasCitations: true,
+          citationSources: message().sources ?? [],
+          citationHoverEnabled: this.wide(),
+          locale: this.settings.locale,
+          theme: this.settings.theme,
+          loading: false,
+          onCitation: (citIdx: number): void => { this.openCitation(message().sources ?? [], citIdx); },
+          onOpenLink: (target: string): void => { this.openChatLink(target); },
+        })
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+    .borderRadius({ topLeft: index === 0 ? 6 : 18, topRight: 18, bottomLeft: 18, bottomRight: 18 })
+    .backgroundColor($r('app.color.native_chat_surface'))
+    .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
+    .width(this.plainCharacterBubble(bubble) ? undefined : '88%').constraintSize({ maxWidth: '88%' })
+  }
+
+  @Builder
+  private characterImAssistantMessage(char: CharacterCard, liveMsg: () => NativeConversationMessage, settledMsg: () => NativeConversationMessage, index: number) {
     Row({ space: 10 }) {
       NativeCharacterAvatar({
         avatarPreset: char.avatarPreset,
@@ -10618,48 +10641,29 @@ struct NativeChat {
         },
       })
       Column({ space: 6 }) {
-        if (this.activeReplyMessage(settledMsg.id)) {
-          if (this.liveCharacterBubbles(liveMsg).committedBubbles.length > 0) {
+        if (this.activeReplyMessage(settledMsg().id)) {
+          if (this.liveCharacterBubbles(liveMsg()).committedBubbles.length > 0) {
             ForEach(
-              this.liveCharacterBubbles(liveMsg).committedBubbles,
+              this.liveCharacterBubbles(liveMsg()).committedBubbles,
               (bubble: string, bIdx: number) => {
-                Column() {
-                  NativeMarkdown({
-                    content: bubble,
-                    fontScale: this.appFontScale(),
-                    viewportWidth: Math.max(200, this.viewportWidth - 96),
-                    hasCitations: true,
-                    citationSources: liveMsg.sources ?? [],
-                    citationHoverEnabled: this.wide(),
-                    locale: this.settings.locale,
-                    theme: this.settings.theme,
-                    loading: false,
-                    onCitation: (citIdx: number): void => { this.openCitation(liveMsg.sources ?? [], citIdx); },
-                    onOpenLink: (target: string): void => { this.openChatLink(target); },
-                  })
-                }
-                .padding({ left: 14, right: 14, top: 9, bottom: 9 })
-                .borderRadius({ topLeft: bIdx === 0 ? 6 : 18, topRight: 18, bottomLeft: 18, bottomRight: 18 })
-                .backgroundColor($r('app.color.native_chat_surface'))
-                .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
-                .constraintSize({ maxWidth: '88%' })
+                this.characterBubble(bubble, bIdx, liveMsg)
               },
-              (bubble: string, bIdx: number): string => `${settledMsg.id}_cb_${bIdx}_${bubble.length}`,
+              (bubble: string, bIdx: number): string => `${settledMsg().id}_cb_${bIdx}_${nativeBubbleRenderKey(bubble)}`,
             )
           }
-          if ((this.liveCharacterBubbles(liveMsg).activeBubble ?? '').length > 0) {
+          if ((this.liveCharacterBubbles(liveMsg()).activeBubble ?? '').length > 0) {
             Column() {
               NativeMarkdown({
-                content: this.liveCharacterBubbles(liveMsg).activeBubble ?? '',
+                content: this.liveCharacterBubbles(liveMsg()).activeBubble ?? '',
                 fontScale: this.appFontScale(),
                 viewportWidth: Math.max(200, this.viewportWidth - 96),
                 hasCitations: true,
-                citationSources: liveMsg.sources ?? [],
+                citationSources: liveMsg().sources ?? [],
                 citationHoverEnabled: this.wide(),
                 locale: this.settings.locale,
                 theme: this.settings.theme,
                 loading: true,
-                onCitation: (citIdx: number): void => { this.openCitation(liveMsg.sources ?? [], citIdx); },
+                onCitation: (citIdx: number): void => { this.openCitation(liveMsg().sources ?? [], citIdx); },
                 onOpenLink: (target: string): void => { this.openChatLink(target); },
                 onStreamTick: (): void => {
                   if (this.followLatest && this.laterCount === 0) this.scrollToLatest();
@@ -10670,19 +10674,19 @@ struct NativeChat {
             .borderRadius({ topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 })
             .backgroundColor($r('app.color.native_chat_surface'))
             .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
-            .constraintSize({ maxWidth: '88%' })
+            .width('88%')
           }
-          if (this.liveCharacterBubbles(liveMsg).showTypingIndicator ||
-            this.characterLiveSearchStatus(liveMsg).length > 0) {
+          if (this.liveCharacterBubbles(liveMsg()).showTypingIndicator ||
+            this.characterLiveSearchStatus(liveMsg()).length > 0) {
             NativeCharacterTypingBubble({
-              statusText: this.characterLiveSearchStatus(liveMsg),
+              statusText: this.characterLiveSearchStatus(liveMsg()),
               fontScale: this.appFontScale(),
             })
           }
-        } else if (settledMsg.stopReason === 'refusal') {
+        } else if (settledMsg().stopReason === 'refusal') {
           Column() {
             NativeMarkdown({
-              content: this.copyableReply(settledMsg),
+              content: this.copyableReply(settledMsg()),
               fontScale: this.appFontScale(),
               locale: this.settings.locale,
               theme: this.settings.theme,
@@ -10693,43 +10697,18 @@ struct NativeChat {
           .borderRadius({ topLeft: 6, topRight: 18, bottomLeft: 18, bottomRight: 18 })
           .backgroundColor($r('app.color.native_chat_surface'))
           .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
-          .constraintSize({ maxWidth: '88%' })
-          .priorityGesture(LongPressGesture({ duration: 460 }).onAction(() => { this.selectOriginalText(settledMsg); }))
+          .width('88%')
         } else {
           ForEach(
-            splitCharacterChatBubbles(
-              this.withCitationMarkers(settledMsg.content, settledMsg.citations ?? [], settledMsg.toolTimeline?.answerOffset ?? 0)
-            ),
+            this.settledCharacterBubbles(settledMsg),
             (bubble: string, bIdx: number) => {
-              Column() {
-                NativeMarkdown({
-                  content: bubble,
-                  fontScale: this.appFontScale(),
-                  viewportWidth: Math.max(200, this.viewportWidth - 96),
-                  hasCitations: true,
-                  citationSources: settledMsg.sources ?? [],
-                  citationHoverEnabled: this.wide(),
-                  locale: this.settings.locale,
-                  theme: this.settings.theme,
-                  loading: false,
-                  onCitation: (citIdx: number): void => { this.openCitation(settledMsg.sources ?? [], citIdx); },
-                  onOpenLink: (target: string): void => { this.openChatLink(target); },
-                })
-              }
-              .padding({ left: 14, right: 14, top: 9, bottom: 9 })
-              .borderRadius({ topLeft: bIdx === 0 ? 6 : 18, topRight: 18, bottomLeft: 18, bottomRight: 18 })
-              .backgroundColor($r('app.color.native_chat_surface'))
-              .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
-              .constraintSize({ maxWidth: '88%' })
-              .priorityGesture(LongPressGesture({ duration: 460 }).onAction(() => {
-                this.selectOriginalText(settledMsg, bIdx);
-              }))
+              this.characterBubble(bubble, bIdx, settledMsg)
             },
-            (bubble: string, bIdx: number): string => `${settledMsg.id}_sb_${bIdx}_${bubble.length}`,
+            (bubble: string, bIdx: number): string => `${settledMsg().id}_sb_${bIdx}_${nativeBubbleRenderKey(bubble)}`,
           )
         }
-        if (!this.activeReplyMessage(settledMsg.id)) {
-          this.settledReplyControls(settledMsg, index)
+        if (!this.activeReplyMessage(settledMsg().id)) {
+          this.settledReplyControls(settledMsg(), index)
         }
       }
       .layoutWeight(1)
@@ -10738,8 +10717,8 @@ struct NativeChat {
     .width('100%')
     .alignItems(VerticalAlign.Top)
     .padding({ bottom: 8 })
-    .onHover((hovered: boolean) => { this.hoverMessage(settledMsg.id, hovered); })
-    .parallelGesture(TapGesture().onAction(() => { this.messageActionsId = settledMsg.id; }))
+    .onHover((hovered: boolean) => { this.hoverMessage(settledMsg().id, hovered); })
+    .parallelGesture(TapGesture().onAction(() => { this.messageActionsId = settledMsg().id; }))
   }
 
   /**
@@ -10750,8 +10729,8 @@ struct NativeChat {
     if (this.activeCharacter()) {
       this.characterImAssistantMessage(
         this.activeCharacter()!,
-        this.activeReplyMessage(message().id) ?? message(),
-        message(),
+        () => this.activeReplyMessage(message().id) ?? message(),
+        message,
         index,
       )
     } else {
@@ -10791,7 +10770,6 @@ struct NativeChat {
           NativeMarkdown({ content: this.copyableReply(message()), fontScale: this.appFontScale(),
             locale: this.settings.locale, theme: this.settings.theme,
             onOpenLink: (target: string): void => { this.openChatLink(target); } })
-            .priorityGesture(LongPressGesture({ duration: 460 }).onAction(() => { this.selectOriginalText(message()); }))
         } else {
           this.replyContent(() => this.activeReplyMessage(message().id) ?? message(), () => {
             const active = this.activeReplyMessage(message().id);
@@ -10848,49 +10826,6 @@ struct NativeChat {
     }
     this.billingSheetEstimate = estimate;
     this.billingSheetVisible = true;
-  }
-
-  // Select only the visible answer, without injected citation markers, tool prompts, reasoning or adjacent bubbles.
-  private selectOriginalText(message: NativeConversationMessage, bubble: number = -1): void {
-    if (message.status === 'pending' || message.status === 'streaming' || this.activeReplyMessage(message.id)) return;
-    let content = message.content;
-    if (message.role === 'assistant') {
-      content = message.stopReason === 'refusal' ? this.copyableReply(message) :
-        message.content.slice(message.toolTimeline?.answerOffset ?? 0);
-      if (bubble >= 0) content = splitCharacterChatBubbles(content)[bubble] ?? '';
-    }
-    if (!content.trim()) return;
-    triggerNativeHaptic('selection');
-    this.openTextSelection(content);
-  }
-
-  private openTextSelection(content: string): void {
-    if (!content || content.trim().length === 0) {
-      return;
-    }
-    this.textSelectionContent = content;
-    this.textSelectionVisible = true;
-  }
-
-  @Builder
-  private textSelectionSheetPage() {
-    if (this.textSelectionContent.length > 0) {
-      NativeTextSelectionSheet({
-        text: this.textSelectionContent,
-        locale: this.settings.locale,
-        fontScale: this.appFontScale(),
-        dark: this.isDarkEffective(),
-        onCopied: (): void => {
-          this.getUIContext().getPromptAction().showToast({
-            message: this.label('已复制', 'Copied'),
-          });
-        },
-        onClose: (): void => {
-          this.textSelectionVisible = false;
-          this.textSelectionContent = '';
-        },
-      })
-    }
   }
 
   @Builder
@@ -10968,19 +10903,6 @@ struct NativeChat {
       Row({ space: 6 }) {
         if (this.copyableReply(message)) {
           NativeMessageCopyButton({ text: this.copyableReply(message), locale: this.settings.locale })
-          Button({ type: ButtonType.Circle }) {
-            NativeSelectTextOutlineIcon({
-              iconColor: this.isDarkEffective() ? '#ADB2B8' : '#81858C',
-              iconSize: 16,
-            })
-          }
-          .id(`nuwa-select-text-${message.id}`).width(28).height(28).padding(0).backgroundColor(Color.Transparent)
-          .clickEffect(NATIVE_ICON_CLICK_EFFECT)
-          .accessibilityText(this.label('选择文本', 'Select Text'))
-          .onClick(() => {
-            triggerNativeHaptic('light');
-            this.openTextSelection(this.copyableReply(message));
-          })
         }
         if (this.assistantResponseText(message)) {
           Button({ type: ButtonType.Circle }) {
@@ -15111,9 +15033,6 @@ struct NativeChat {
         Column()
           .width(0).height(0)
           .bindSheet($$this.billingSheetVisible, this.billingSheetPage(), this.billingSheetOptions())
-        Column()
-          .width(0).height(0)
-          .bindSheet($$this.textSelectionVisible, this.textSelectionSheetPage(), this.auxiliarySheetOptions(0.84))
         Column()
           .width(0).height(0)
           .bindSheet($$this.characterStudioSheetVisible, this.characterStudioSheetPage(), this.auxiliarySheetOptions(0.92))

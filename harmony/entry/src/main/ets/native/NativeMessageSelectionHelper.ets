@@ -1,6 +1,6 @@
 /**
  * 模块职责：提供鸿蒙原生消息自由裁剪复制的纯算法选区截取、Unicode 码点计数与段落拆分/合并工具。
- * 调用链与依赖：上游由 `NativeTextSelectionSheet.ets` 消费，并由 `harmony/scripts/` Node 单元测试直接导入回归验证；无 UI Kit 依赖。
+ * 调用链与依赖：保留文本边界工具，由 `harmony/scripts/` Node 单元测试直接导入回归验证；无 UI Kit 依赖。
  * 核心约束：严格遵循 ArkTS 静态类型约束（无 `any`/`unknown`、无对象展开）；截取区间自动规整反向/越界坐标并保护 UTF-16 代理对完整性。
  */
 

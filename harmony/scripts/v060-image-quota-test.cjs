@@ -341,20 +341,42 @@ test('0.6.0 compaction hides irrelevant photos, respects opt-out and keeps at mo
   assert.ok(ids.filter(id=>!requested.hidden.has(id)).length+requested.hits.length<=6)
 })
 
-test('0.6.0 long press selects only original message text or one character bubble and ignores live output', () => {
-  const {api}=sandbox()
-  const page=pageMethods({...api,triggerNativeHaptic:()=>{},splitCharacterChatBubbles:text=>text.split('|')},
-    ['selectOriginalText','openTextSelection'])
-  page.activeReplyMessage=()=>undefined
-  const reply={role:'assistant',content:'hidden**markdown**|second',toolTimeline:{answerOffset:6},status:'complete'}
-  page.selectOriginalText(reply)
-  assert.equal(page.textSelectionContent,'**markdown**|second')
-  page.selectOriginalText(reply,1)
-  assert.equal(page.textSelectionContent,'second')
-  page.selectOriginalText({...reply,status:'streaming'})
-  assert.equal(page.textSelectionContent,'second')
-  page.selectOriginalText({role:'user',content:'original\n\ntext'})
-  assert.equal(page.textSelectionContent,'original\n\ntext')
+test('0.6.0 role bubbles read the current row and omit hidden reasoning across stream, settle and retry', () => {
+  const { api, load } = sandbox({ './markdown/NativeMarkdownAst': {} })
+  const { splitCharacterChatBubbles } = load('./NativeCharacterStudio')
+  const page = pageMethods({ ...api, splitCharacterChatBubbles },
+    ['settledCharacterBubbles', 'plainCharacterBubble', 'withCitationMarkers'])
+  let row = { id: 'same-row', role: 'assistant', status: 'pending', content: '' }
+  const current = () => row
+  assert.deepEqual(page.settledCharacterBubbles(current), [])
+  row = { ...row, status: 'complete', content: '工具内容第一段\n\n第二段', toolTimeline: { answerOffset: 4 } }
+  assert.deepEqual(page.settledCharacterBubbles(current), ['第一段', '第二段'])
+  row = { ...row, content: '工具内容1795' }
+  assert.deepEqual(page.settledCharacterBubbles(current), ['1795'])
+  row = { ...row, content: '工具内容3101' }
+  assert.deepEqual(page.settledCharacterBubbles(current), ['3101'])
+  const { nativeBubbleRenderKey } = load('./NativeMarkdownStructure')
+  assert.notEqual(nativeBubbleRenderKey('1795'), nativeBubbleRenderKey('3101'))
+  assert.equal(nativeBubbleRenderKey('1795'), nativeBubbleRenderKey('1795'))
+  assert.equal(page.plainCharacterBubble('无图'), true)
+  assert.equal(page.plainCharacterBubble('1795 3101'), true)
+  for (const text of ['**Markdown**', '[citation:1]', 'https://example.com', 'A\nB', '1. item', '$x$']) {
+    assert.equal(page.plainCharacterBubble(text), false, text)
+  }
+})
+
+test('0.6.0 long press uses selectable original text without a separate action or sheet', () => {
+  const read = file => require('node:fs').readFileSync(require('node:path').join(__dirname, '../entry/src/main/ets', file), 'utf8')
+  const page = read('pages/NativeChat.ets')
+  assert.doesNotMatch(page, /NativeTextSelectionSheet|NativeSelectTextOutlineIcon|openTextSelection|nuwa-select-text-/)
+  const userText = page.slice(page.indexOf('Text(message.content)'), page.indexOf('NativeMessageCopyButton({ text: message.content'))
+  assert.match(userText, /native_chat_bubble'\)\)\.copyOption\(CopyOptions\.LocalDevice\)/)
+  assert.match(page, /Text\(bubble\)[\s\S]{0,220}\.copyOption\(CopyOptions\.LocalDevice\)/)
+  assert.match(page, /this\.characterImAssistantMessage\(\s*this\.activeCharacter\(\)!,\s*\(\) => this\.activeReplyMessage\(message\(\)\.id\) \?\? message\(\),\s*message,/)
+  const markdown = read('native/NativeMarkdown.ets')
+  assert.match(markdown, /NativeMessageSelection\(\{ streaming: this\.loading/)
+  assert.match(markdown, /\.copyOption\(CopyOptions\.LocalDevice\)/)
+  assert.match(read('native/NativeMessageSelection.ets'), /!this\.streaming && deviceInfo\.apiAvailable\('26\.0\.0'\)/)
 })
 
 test('0.6.0 billed metadata in a validation body blocks protocol renegotiation and compaction replay', async () => {

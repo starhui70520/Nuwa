@@ -123,6 +123,12 @@ function blockHash(hash: number, value: string): number {
   return hash;
 }
 
+// A retry can replace a bubble with another string of the same length.
+// Keep the rendered identity independent of the message contents themselves.
+export function nativeBubbleRenderKey(value: string): string {
+  return value.length.toString() + '-' + (blockHash(2166136261, value) >>> 0).toString(36);
+}
+
 function hashSep(hash: number, code: number): number {
   return Math.imul(hash ^ code, 16777619);
 }
