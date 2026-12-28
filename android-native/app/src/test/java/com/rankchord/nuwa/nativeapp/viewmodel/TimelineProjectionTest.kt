@@ -2,6 +2,7 @@ package com.rankchord.nuwa.nativeapp.viewmodel
 
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
+import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.UiStyle
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -149,7 +150,54 @@ class TimelineProjectionTest {
         }
     }
 
-    /** A same-id session replacement invalidates a background projection from the old instance. */
+    @Test fun completedReplySurvivesATitleUpdateWhileItsProjectionIsPending() {
+        val projection = TimelineProjection()
+        val question = ChatMessage(id = "q", role = "user", selectedChildId = "a")
+        val waiting = ChatMessage(id = "a", role = "assistant", parentId = "q", status = ReplyStatus.STREAMING)
+        val pending = ChatSession(id = "s", rootMessageId = "q", messages = listOf(question, waiting))
+        val completed = pending.copy(messages = listOf(
+            question, waiting.copy(status = ReplyStatus.DONE, content = "Received the photo"),
+        ))
+        val built = projection.build(completed)
+        // The title generator finishes after the reply but before the projection reaches Main.
+        val renamed = completed.applyMetadataFrom(completed.copy(
+            title = "Photo", isPinned = true, updatedAt = completed.updatedAt + 1,
+        ))
+        val state = ChatUiState(
+            activeSessionId = renamed.id,
+            activeSession = renamed,
+            activeTimeline = projection.build(pending),
+        )
+        assertTrue(state.activeTimeline!!.messages.last().isStreaming)
+        assertFalse(canApplyTimelineProjection(state, pending))
+        assertTrue(canApplyTimelineProjection(state, completed))
+        val published = state.copy(activeTimeline = built)
+        assertEquals("Photo", published.activeSession!!.title)
+        assertEquals("Received the photo", published.activeTimeline!!.messages.last().content)
+        assertFalse(published.activeTimeline.messages.last().isStreaming)
+    }
+
+    @Test fun backgroundProjectionRejectsAReplacedBranchOrCompactionEvenWithTheSameSessionId() {
+        val reply = ChatMessage(id = "reply", role = "assistant", content = "before")
+        val session = ChatSession(id = "s", rootMessageId = reply.id, messages = listOf(reply))
+        val state = ChatUiState(activeSessionId = session.id, activeSession = session)
+        for (replaced in listOf(
+            session.copy(id = "other"),
+            session.copy(hasLoadedMessages = false),
+            session.copy(rootMessageId = null),
+            session.copy(messages = listOf(reply.copy(content = "after"))),
+            session.copy(messages = listOf(reply.copy(selectedChildId = "other"))),
+            session.copy(compactions = emptyList()),
+            session.copy(compactionsUpdatedAt = 1L),
+        )) {
+            assertFalse(canApplyTimelineProjection(state.copy(activeSession = replaced), session))
+        }
+        assertFalse(canApplyTimelineProjection(state.copy(activeSession = null), session))
+        val shell = session.metadataOnly()
+        assertFalse(canApplyTimelineProjection(state.copy(activeSession = shell), shell))
+    }
+
+    /** An old message revision cannot replace a newer one in the same chat. */
     @Test fun backgroundProjectionCannotApplyAfterSessionRevisionChanges() {
         val original = ChatSession(id = "s", messages = listOf(ChatMessage(role = "user", content = "old")))
         val state = ChatUiState(activeSessionId = original.id, activeSession = original)

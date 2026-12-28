@@ -24,6 +24,22 @@ struct ChatView: View {
     @Environment(\.nuwaVisualTier) private var visualTier
 
     @State private var drawerOpen = false
+    @State private var pendingDrawerSelection: DrawerSelection?
+
+    private enum DrawerDestination {
+        case session(UUID, UUID?, String?)
+        case character(String)
+        case creation(String)
+        case newChat
+    }
+
+    private struct DrawerSelection {
+        let token = UUID()
+        let destination: DrawerDestination
+        let origin: UUID?
+        let jumpToken: Int
+        let provider: UUID
+    }
     @SceneStorage("chat.sidebarVisible") private var sidebarVisible = true
 
     @State private var showSettings = false
@@ -94,6 +110,9 @@ struct ChatView: View {
 
     var body: some View {
         attachSheetsAndImporters(to: attachLifecycleObservers(to: rootStage))
+            .modifier(LegacyDrawerCompletion(progress: legacyDrawerProgress,
+                                             token: pendingDrawerSelection?.token,
+                                             onClosed: finishDrawerSelection))
     }
 
     private var proximityShareKey: String {
@@ -165,9 +184,9 @@ struct ChatView: View {
                                         dismissKeyboardAndPanels()
                                         freezeKeyboardBriefly()
                                     }
-                                    chatStore.selectSession(sid, targetMessageId: mid, targetQuery: q)
+                                    selectFromDrawer(.session(sid, mid, q), wide: wide)
                                 },
-                                onCreateNewSession: { chatStore.createNewSession(silentIfAlreadyNew: true) },
+                                onCreateNewSession: { selectFromDrawer(.newChat, wide: wide) },
                                 onTogglePin: { chatStore.togglePin($0) },
                                 onBranchSession: { id in
                                     if !wide { closeDrawer() }
@@ -231,7 +250,7 @@ struct ChatView: View {
                                     showCharacterStudio = true
                                 },
                                 onStartCharacterChat: { charId in
-                                    chatStore.openCharacterSession(charId)
+                                    selectFromDrawer(.character(charId), wide: wide)
                                 },
                                 onDeleteCharacter: { charId in
                                     studioStore.deleteCharacter(charId) { sid in
@@ -245,7 +264,7 @@ struct ChatView: View {
                                     showProjectWorldbookSheet = true
                                 },
                                 onStartCreationSession: { gid in
-                                    chatStore.startNewCreationSession(groupId: gid)
+                                    selectFromDrawer(.creation(gid), wide: wide)
                                 },
                                 onDeleteCreationGroup: { gid in
                                     studioStore.deleteCreationGroup(gid)
@@ -256,7 +275,7 @@ struct ChatView: View {
                         } surface: {
                             mainSurface(
                                 sidebarShown: showSidebar,
-                                drawerModal: !wide && drawerOpen,
+                                drawerModal: !wide && (drawerOpen || pendingDrawerSelection != nil),
                                 topSafe: topSafe,
                                 bottomSafe: bottomSafe,
                                 leadingSafe: (wide && sidebarVisible) ? 0 : leadingSafe,
@@ -305,6 +324,7 @@ struct ChatView: View {
                         }
                     }
                     .nuwaOnChange(of: wide) { isWide in
+                        pendingDrawerSelection = nil
                         closeDrawer()
                         if !isWide {
                             wideSidebarSearchFocused = false
@@ -327,6 +347,7 @@ struct ChatView: View {
                 syncProximityShare()
             }
             .nuwaOnChange(of: scenePhase) { phase in
+                if phase != .active { pendingDrawerSelection = nil }
                 if phase == .active {
                     chatStore.checkPendingMigration()
                     chatStore.maybeAutoBackupToIcloud(settings: settings)
@@ -336,7 +357,9 @@ struct ChatView: View {
                     chatStore.flushPendingSave()
                 }
             }
+            .nuwaOnChange(of: settings.providerGeneration) { _ in pendingDrawerSelection = nil }
             .nuwaOnChange(of: chatStore.activeSessionId) { _ in
+                pendingDrawerSelection = nil
                 speech.stopSpeaking()
                 speech.cancelRecording()
                 editingMessageId = nil
@@ -359,6 +382,7 @@ struct ChatView: View {
                 }
             }
             .nuwaOnChange(of: drawerOpen) { wasOpen, isOpen in
+                if isOpen { pendingDrawerSelection = nil }
                 if wasOpen && !isOpen {
                     if sidebarSearchFocus.isFocused || sidebarSearchFocus.wasRecentlyDismissed {
                         freezeKeyboardBriefly()
@@ -380,6 +404,7 @@ struct ChatView: View {
                 }
             }
             .onDisappear {
+                pendingDrawerSelection = nil
                 proximityShareCoordinator.purgeCachedConfiguration()
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
@@ -2114,14 +2139,71 @@ struct ChatView: View {
         }
     }
 
+    // SessionDrawerView calls onClose immediately after selecting a destination.
+    // Mounting a hosting cell during the compact drawer's spring can leave its
+    // accessibility coordinates at an intermediate horizontal translation.
+    private func selectFromDrawer(_ destination: DrawerDestination, wide: Bool) {
+        if wide {
+            pendingDrawerSelection = nil
+            applyDrawerDestination(destination)
+            return
+        }
+        guard drawerOpen else { return }
+        pendingDrawerSelection = DrawerSelection(destination: destination, origin: chatStore.activeSessionId,
+                                                 jumpToken: chatStore.pendingJumpToken, provider: settings.providerGeneration)
+    }
+
+    private func applyDrawerDestination(_ destination: DrawerDestination) {
+        switch destination {
+        case let .session(id, message, query):
+            guard chatStore.sessionIndex(for: id) != nil else { return }
+            chatStore.selectSession(id, targetMessageId: message, targetQuery: query)
+        case let .character(id): chatStore.openCharacterSession(id)
+        case let .creation(id): chatStore.startNewCreationSession(groupId: id)
+        case .newChat: chatStore.createNewSession(silentIfAlreadyNew: true)
+        }
+    }
+
+    private func finishDrawerSelection(_ token: UUID) {
+        guard let pending = pendingDrawerSelection, pending.token == token else { return }
+        pendingDrawerSelection = nil
+        guard !drawerOpen, UIApplication.shared.applicationState == .active,
+              pending.provider == settings.providerGeneration, pending.origin == chatStore.activeSessionId,
+              pending.jumpToken == chatStore.pendingJumpToken, !chatStore.importingHistory else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { applyDrawerDestination(pending.destination) }
+    }
+
+    private var legacyDrawerProgress: CGFloat {
+        if #available(iOS 17.0, *) { return 0 }
+        return drawerOpen ? 1 : 0
+    }
+
     private func closeDrawer() {
         if sidebarSearchFocus.isFocused || sidebarSearchFocus.wasRecentlyDismissed {
             freezeKeyboardBriefly()
         }
         sidebarSearchFocus.isFocused = false
         dismissKeyboard()
-        withAnimation(reduceMotion ? nil : .interpolatingSpring(mass: 1.0, stiffness: 340, damping: 37)) {
-            drawerOpen = false
+        let animation = Animation.interpolatingSpring(mass: 1.0, stiffness: 340, damping: 37)
+        guard let token = pendingDrawerSelection?.token else {
+            withAnimation(reduceMotion ? nil : animation) { drawerOpen = false }
+            return
+        }
+        if reduceMotion || !UIView.areAnimationsEnabled {
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { drawerOpen = false }
+            DispatchQueue.main.async { finishDrawerSelection(token) }
+        } else if #available(iOS 17.0, *) {
+            withAnimation(animation, completionCriteria: .removed) {
+                drawerOpen = false
+            } completion: {
+                DispatchQueue.main.async { finishDrawerSelection(token) }
+            }
+        } else {
+            withAnimation(animation) { drawerOpen = false }
         }
     }
 
@@ -2251,6 +2333,28 @@ private final class SidebarSearchFocusBox {
 
 private enum DrawerHaptics {
     @MainActor static let impact = UIImpactFeedbackGenerator(style: .light)
+}
+
+/// Before SwiftUI's animation completion API, follow the same spring until its
+/// remaining translation is smaller than a physical pixel. A stale token cannot
+/// activate a session after another selection or a cancelled drawer transition.
+private struct LegacyDrawerCompletion: AnimatableModifier {
+    var progress: CGFloat
+    let token: UUID?
+    let onClosed: (UUID) -> Void
+
+    var animatableData: CGFloat {
+        get { progress }
+        set {
+            progress = newValue
+            if #available(iOS 17.0, *) { return }
+            guard let token, abs(newValue) < 0.0005 else { return }
+            let complete = onClosed
+            DispatchQueue.main.async { complete(token) }
+        }
+    }
+
+    func body(content: Content) -> some View { content }
 }
 
 /// 响应式聊天抽屉容器：宽屏（≥680pt）呈现并排分栏，紧凑屏呈现带视差缩放、临界阻尼速度承接（`damping: 37`）与延迟 420ms 卸载非可见侧栏的侧滑抽屉。

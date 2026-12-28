@@ -238,12 +238,20 @@ data class ChatUiState(
 }
 
 /**
- * Accept a background timeline build only while the exact session instance that
- * started it remains active. A same-id replacement is a newer revision and must
- * invalidate the older result.
+ * A title or pin can change while the finished reply is being projected. Those copies
+ * don't schedule a rebuild, so compare the immutable inputs consumed by TimelineProjection
+ * instead of the session wrapper. Keep the main-thread check constant-time even for a
+ * large history. A new branch, message list or compaction must invalidate the old result.
  */
-internal fun canApplyTimelineProjection(state: ChatUiState, session: ChatSession): Boolean =
-    state.activeSessionId == session.id && state.activeSession === session
+internal fun canApplyTimelineProjection(state: ChatUiState, session: ChatSession): Boolean {
+    val active = state.activeSession ?: return false
+    return state.activeSessionId == session.id && active.id == session.id &&
+        session.hasLoadedMessages && active.hasLoadedMessages &&
+        active.rootMessageId == session.rootMessageId &&
+        active.messages === session.messages &&
+        active.compactions === session.compactions &&
+        active.compactionsUpdatedAt == session.compactionsUpdatedAt
+}
 
 /**
  * 应用全局聊天、历史存储、账号鉴权、1M 长上下文压缩与角色创作工坊编排 ViewModel。
