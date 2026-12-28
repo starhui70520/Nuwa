@@ -63,7 +63,7 @@ f=Path('NuwaUITests/StressTests.swift')
 s=f.read_text()
 target='app.launchArguments = ["-NUWA_UI_TEST_STRESS"]'
 assert s.count(target)==1
-s=s.replace(target,'app.launchArguments = ["-NUWA_UI_TEST_STRESS", "-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-nuwa.locale", "en-US"]')
+s=s.replace(target,'app.launchArguments = ["-NUWA_UI_TEST_STRESS", "-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-nuwa.locale", "en-US", "-nuwa.authMode", "api-key", "-nuwa.apiBaseUrl", "https://127.0.0.1:18766/v1", "-nuwa.apiProtocol", "openai", "-nuwa.apiModel", "offline-multimodal-fixture"]')
 needle='    /// Check the two trailing actions'
 assert s.count(needle)==1
 s=s.replace(needle,r'''
