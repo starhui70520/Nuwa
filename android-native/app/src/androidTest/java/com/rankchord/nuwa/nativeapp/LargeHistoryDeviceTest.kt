@@ -15,6 +15,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.rankchord.nuwa.nativeapp.data.ChatDatabase
 import com.rankchord.nuwa.nativeapp.data.SessionPayloadReadDeviceTest
 import com.rankchord.nuwa.nativeapp.data.HistoryIndexer
+import com.rankchord.nuwa.nativeapp.data.KnowledgeDatabase
 import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
@@ -122,7 +123,15 @@ class LargeHistoryDeviceTest {
     /** 以 200 条为一批流式生成 `size` 条会话写入主库与 FTS4 索引库，校验行数、覆盖标记并执行截断式 WAL 检查点。 */
     private fun seed() {
         val start = clock
-        for (name in listOf("nuwa_native_preview.db", SearchIndexDatabase.DB_NAME)) {
+        val databases = buildList {
+            add("nuwa_native_preview.db")
+            add(SearchIndexDatabase.DB_NAME)
+            // Full isolated runs reuse scale-* ids. Stale project shells or character
+            // bindings would attach to unrelated rows on the next run. Standalone
+            // verification, profiling and recovery keep their existing fixtures.
+            if (phase == "all") add(KnowledgeDatabase.DB_NAME)
+        }
+        for (name in databases) {
             check(!app.getDatabasePath(name).exists() || app.deleteDatabase(name))
         }
         val chat = ChatDatabase(app)

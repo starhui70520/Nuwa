@@ -37,6 +37,12 @@ enum ContextPressureLevel {
     }
 }
 
+extension ContextStats {
+    func showsSessionSettings(character: Bool, automatic: Bool, compacting: Bool) -> Bool {
+        totalRounds >= 1 || !activeCompactions.isEmpty || compacting || (!character && automatic)
+    }
+}
+
 /// 嵌于聊天顶栏右侧胶囊内的紧凑四色圆环上下文状态按钮（后台正在分批整理记忆时切换为匀速旋转动画，尊重系统减弱动态效果设置）。
 struct ContextStatusTriggerButton: View {
     let stats: ContextStats
@@ -82,8 +88,15 @@ struct ContextStatusTriggerButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
+        .frame(width: 36, height: 36)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("nuwa.header.contextButton")
         .accessibilityLabel(locale == .enUS ? "Chat settings and image memory" : "会话设置与图片记忆")
+        .accessibilityValue(Text(verbatim: locale == .enUS
+            ? (stats.totalRounds == 1 ? "1 turn" : "\(stats.totalRounds) turns")
+            : "\(stats.totalRounds) 轮"))
         .onAppear {
             spinning = isCompacting && !reduceMotion
         }

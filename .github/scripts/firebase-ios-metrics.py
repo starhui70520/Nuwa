@@ -2,7 +2,7 @@
 
 模块职责：
 - 从 Google Cloud Storage 拉取单次 iOS Test Lab 执行产出的 JUnit XML 与 `xcodebuild_output.log`。
-- 针对常规 10 用例矩阵（8 个 `StressTests` + `baseline`/`dense` 两个 30 万会话冷启动重开测试）或独立 `StudioScaleUITests` 用例执行失败关闭（Fail-closed）校验。
+- 针对常规 11 用例矩阵（9 个 `StressTests` + `baseline`/`dense` 两个 30 万会话冷启动重开测试）或独立 `StudioScaleUITests` 用例执行失败关闭（Fail-closed）校验。
 - 提取 XCTest 性能基准（时钟耗时、CPU 时间、物理内存峰值）与 `[NUWA_SCALE]` / `[NUWA_STUDIO]` 合成打点，支持 `--diagnose` 脱敏故障归因与 `--recollect` 历史通过任务重采集。
 
 调用链与依赖：
@@ -13,7 +13,9 @@
 - 严禁跨执行目录合并文件或用重试 XML 覆盖失败 XML；失败诊断仅暴露预定义信号计数、受控测试名与 Swift 源码行号，彻底剔除原始日志文本与 UI 快照。
 """
 
+from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +24,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
+COMPOSER_CASE = "test09_ComposerAttachmentSeparationAndQuotaSettings"
 STRESS = {
     "test01_Extreme1200TurnNovelScrollImageAndDisclosureTorture",
     "test02_MegaSessionPingPongAnd50kDrawerSearchTorture",
@@ -31,11 +34,15 @@ STRESS = {
     "test06_PerformanceBaselineForcedVisualLiquidGlass",
     "test07_AlwaysExpandThinkingPerformanceBenchmark",
     "test08_CharacterStudioProjectAndSidebarBleedVerification",
+    COMPOSER_CASE,
 }
 PROFILES = {
     "baseline": ("testDiskSearchAndColdReopen300kSessions300kMessages", 3_000, 300_000),
     "dense": ("testDenseDiskSearchAndColdReopen300kSessions600kMessages", 300_000, 600_000),
 }
+REGULAR_CASES = STRESS | {spec[0] for spec in PROFILES.values()}
+LEGACY_CASES = REGULAR_CASES - {COMPOSER_CASE}
+BENCHMARKS = ("Clock Monotonic Time, s", "CPU Time (nuwa), s", "Memory Peak Physical (nuwa), kB")
 STUDIO_CASE = "testStudioDrawer300kSessions270kBindings"
 STUDIO_COUNTS = {"catalog": 300000, "bindings": 270000, "ordinary": 30000,
                  "grouped": 240000, "projects": 32, "first": 7504, "chats": 120}
@@ -55,16 +62,32 @@ def parse_cases(xml):
         error = next((e for e in tc if e.tag in ("failure", "error", "skipped")), None)
         invalid = (tc.get("status", "").lower() not in ("", "run", "passed", "success", "completed")
                    or tc.get("result", "").lower() not in ("", "passed", "success", "completed"))
+        failure = ""
+        if error is not None:
+            detail = (error.text or "") + " " + error.get("message", "")
+            failure = "TEST_STATUS_UNSPECIFIED" if "TEST_STATUS_UNSPECIFIED" in detail else error.tag
+        elif invalid:
+            failure = "Skipped or unsuccessful XML status"
+        try:
+            seconds = float(tc.get("time", "0") or 0)
+            if not math.isfinite(seconds) or seconds < 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError("Invalid XCUITest duration") from None
         cases.append({
             "name": tc.get("name", ""),
-            "time": float(tc.get("time", "0") or 0),
+            "time": seconds,
             "passed": error is None and not invalid,
-            "failure": ((error.text or error.get("message", "")).strip()[:2000] if error is not None
-                        else "Skipped or unsuccessful XML status" if invalid else ""),
+            "failure": failure,
         })
-    if (all(c["passed"] for c in cases) and any(int(suite.get(key, "0"))
-            for tag in ("testsuite", "testsuites") for suite in root.iter(tag)
-            for key in ("failures", "errors", "skipped"))):
+    suites = [node for node in root.iter() if node.tag in {"testsuite", "testsuites"}]
+    if any(not re.fullmatch(r"[0-9]+", suite.get(key, "0")) for suite in suites
+           for key in ("tests", "failures", "errors", "skipped")):
+        raise ValueError("Invalid XCUITest suite counters")
+    if all(c["passed"] for c in cases) and any(
+            any(int(suite.get(key, "0")) for key in ("failures", "errors", "skipped"))
+            or ("tests" in suite.attrib and int(suite.get("tests")) != len(list(suite.iter("testcase"))))
+            for suite in suites):
         cases.append({"name": "", "time": 0, "passed": False, "failure": "Unattributed suite failure or skip"})
     return cases
 
@@ -87,15 +110,28 @@ def parse_log(log):
             continue
         if payload not in scale:
             scale.append(payload)
-    return metrics, scale
+    # Detect conflicts in the entire input before publishing allowlisted names.
+    return {name: {key: value for key, value in values.items() if key in BENCHMARKS}
+            for name, values in metrics.items() if name in STRESS}, scale
 
 
-def verify(cases, scale, *, require_baseline_jump=False):
-    """校验 10 个必选用例全部通过，且 `baseline` 与 `dense` 在首次启动及进程重开 (`reopen=false/true`) 下的计数与耗时完整合法。"""
-    expected = STRESS | {spec[0] for spec in PROFILES.values()}
-    missing = expected - {c["name"] for c in cases if c["passed"]}
-    if missing or len(cases) != len(expected) or any(not c["passed"] for c in cases):
-        raise ValueError(f"Missing or unsuccessful XCUITests: {sorted(missing)}")
+def case_issues(cases, expected):
+    """Only report known names. A passing repeat never erases a failed attempt."""
+    counts = Counter(c["name"] for c in cases)
+    failed = {c["name"] for c in cases if not c["passed"]}
+    return {
+        "missingOrFailed": sorted((expected - counts.keys()) | (expected & failed)),
+        "duplicateCases": sorted(name for name in expected if counts[name] > 1),
+        "unknownCases": sum(count for name, count in counts.items() if name not in expected),
+    }
+
+
+def verify(cases, scale, *, legacy=False, require_baseline_jump=False):
+    """Require each named case exactly once and both launches for both 300k profiles."""
+    expected = LEGACY_CASES if legacy else REGULAR_CASES
+    issues = case_issues(cases, expected)
+    if any(issues.values()):
+        raise ValueError(f"Missing, repeated or unsuccessful XCUITests: {issues}")
     seen = set()
     for payload in scale:
         parts = payload.split()
@@ -112,7 +148,7 @@ def verify(cases, scale, *, require_baseline_jump=False):
         if profile == "dense":
             required["common_body_hits"] = "80"
             timings.append("common_body_search_ms")
-        if profile == "dense" or require_baseline_jump or "jump_verified" in row:
+        if profile == "dense" or not legacy or require_baseline_jump or {"jump_verified", "jump_ui_ms"} & row.keys():
             required["jump_verified"] = "1"
             timings.append("jump_ui_ms")
         if (any(row.get(key) != value for key, value in required.items())
@@ -179,7 +215,7 @@ def verify_benchmarks(metrics):
     for name in sorted(STRESS):
         if not name.startswith(("test05_", "test06_", "test07_")):
             continue
-        for metric in ("Clock Monotonic Time, s", "CPU Time (nuwa), s", "Memory Peak Physical (nuwa), kB"):
+        for metric in BENCHMARKS:
             if metrics.get(name, {}).get(metric, {}).get("avg", 0) <= 0:
                 raise ValueError(f"Missing {metric} for {name}")
 
@@ -227,7 +263,7 @@ def fetch(text):
     raise ValueError("Incomplete iOS Test Lab XML or device measurements after four reads")
 
 
-def job_log(job):
+def job_log(job, *, diagnose=False):
     """Read one device job only from this workflow and branch."""
     if not re.fullmatch(r"[0-9]{6,18}", job):
         raise ValueError("Provide a numeric iOS Actions job ID")
@@ -237,6 +273,8 @@ def job_log(job):
     if (meta["head_branch"] != os.environ["GITHUB_REF_NAME"]
             or meta["workflow_name"] != "Nuwa Firebase Test Lab Stress Tests" or not tier):
         raise ValueError("Only this branch's iOS stress jobs can be inspected")
+    if not diagnose and (meta.get("status") != "completed" or meta.get("conclusion") != "success"):
+        raise ValueError("Only a completed, successful iOS device job can be recollected")
     flags = ["--allow-escape-sequences"] if b"--allow-escape-sequences" in subprocess.check_output(
         ["gh", "api", "--help"]) else []
     text = subprocess.check_output(["gh", "api", *flags, uri + "/logs"], timeout=60).decode(errors="replace")
@@ -246,24 +284,49 @@ def job_log(job):
     return category, meta["head_sha"], text
 
 
+def legacy_stress_suite(sha):
+    """Authenticate the old eight-test suite from the original commit, never from missing XML rows."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("Invalid original iOS revision")
+    uri = f"repos/{os.environ['GITHUB_REPOSITORY']}/contents/ios/NuwaUITests/StressTests.swift?ref={sha}"
+    try:
+        source = subprocess.check_output(
+            ["gh", "api", "-H", "Accept: application/vnd.github.raw+json", uri],
+            timeout=60, stderr=subprocess.DEVNULL,
+        ).decode("utf-8")
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise ValueError("Cannot verify the original iOS test suite") from None
+    methods = re.findall(r"\bfunc\s+(test\w+)\s*\(", source)
+    return sorted(methods) == sorted(STRESS - {COMPOSER_CASE})
+
+
 def previous_result(job):
     """Recover metrics only for an already-passed device."""
     tier, sha, text = job_log(job)
-    count = r"1 test cases? passed" if tier == "studio" else r"10 test cases passed"
-    axis = re.search(r"Passed\s+│\s+([A-Za-z0-9_]+)-([0-9.]+)-zh_CN-portrait\s+│\s+" + count + r"\b", text)
+    rows = [line for line in re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines()
+            if re.search(r"-zh_CN-portrait\s*│", line)]
+    if len(rows) != 1:
+        raise ValueError("Expected exactly one iOS device result")
+    axis = re.search(r"(?:^|│)\s*Passed\s*│\s*([A-Za-z0-9_]+)-([0-9]+(?:\.[0-9]+)*)-zh_CN-portrait"
+                     r"\s*│\s*([1-9][0-9]*) test cases? passed\s*│?\s*$", rows[0])
     if not axis:
-        raise ValueError("Unexpected iOS device result or case count")
+        raise ValueError("Expected exactly one passing iOS device result")
+    count = int(axis[3])
+    legacy = tier != "studio" and count == len(LEGACY_CASES) and legacy_stress_suite(sha)
+    expected_count = 1 if tier == "studio" else len(LEGACY_CASES if legacy else REGULAR_CASES)
+    if count != expected_count:
+        raise ValueError("Unexpected iOS device case count")
     key = "studio" if tier == "studio" else "tier" + tier
     return (key, "Revalidated " + axis[1] + " / " + axis[2],
-            axis[1], axis[2], 0, text, sha)
+            axis[1], axis[2], 0, text, sha, legacy)
 
 
-def diagnostics(xml, log):
+def diagnostics(xml, log, *, expected=None):
     """Expose only fixed categories, known test names and source line numbers."""
-    expected = STRESS | {spec[0] for spec in PROFILES.values()}
     cases = parse_cases(xml)
-    if any(c["name"] == STUDIO_CASE for c in cases) or "StudioScaleUITests" in log:
-        expected = {STUDIO_CASE}
+    if expected is None:
+        studio = any(c["name"] == STUDIO_CASE for c in cases) or "StudioScaleUITests" in log
+        expected = {STUDIO_CASE} if studio else REGULAR_CASES
     signals = {
         "timeout": r"timed? ?out|timeout exceeded|time limit exceeded",
         "metricEngine": r"MXMMetric|MetricKit|willStartAtEstimatedTime|failed to start measuring",
@@ -302,8 +365,8 @@ def diagnostics(xml, log):
         if "lines" in counters:
             counters["lines"] = sorted(counters["lines"])
     return {
-        "missingOrFailed": sorted(expected - {c["name"] for c in cases if c["passed"]}),
-        "unknownCases": sum(c["name"] not in expected for c in cases),
+        "expected_case_count": len(expected),
+        **case_issues(cases, expected),
         "unspecified": sum("TEST_STATUS_UNSPECIFIED" in c["failure"] for c in cases),
         "events": boundaries, "signals": categories,
     }
@@ -312,31 +375,33 @@ def diagnostics(xml, log):
 def main():
     """CLI 主入口：支持 `--diagnose`、`--recollect` 与常规构建后采集三种模式，写出指标 JSON 并传播真实退出码。"""
     if sys.argv[1] == "--diagnose":
-        _, _, text = job_log(sys.argv[2])
-        output = json.dumps(diagnostics(*fetch(text)), indent=2)
+        tier, sha, text = job_log(sys.argv[2], diagnose=True)
+        expected = {STUDIO_CASE} if tier == "studio" else REGULAR_CASES
+        if tier != "studio" and legacy_stress_suite(sha):
+            expected = LEGACY_CASES
+        output = json.dumps(diagnostics(*fetch(text), expected=expected), indent=2)
         Path("ios-diagnostics.json").write_text(output + "\n", encoding="utf-8")
         print(output)
         return
+    legacy = False
     if sys.argv[1] == "--recollect":
-        tier_key, tier_label, model, version, exit_code, text, commit = previous_result(sys.argv[2])
+        tier_key, tier_label, model, version, exit_code, text, commit, legacy = previous_result(sys.argv[2])
     else:
         tier_key, tier_label, model, version, exit_code, path = sys.argv[1:7]
         text = Path(path).read_text(encoding="utf-8", errors="replace")
         commit = os.environ["GITHUB_SHA"]
     url = CONSOLE.search(text)
+    expected = {STUDIO_CASE} if tier_key == "studio" else LEGACY_CASES if legacy else REGULAR_CASES
     cases, metrics, scale = [], {}, []
     error = None
     try:
         xml, log = fetch(text)
         cases = parse_cases(xml)
         if tier_key == "studio":
-            # Publish numeric fixture evidence only, never UI snapshots from failures.
-            cases = [{**c, "name": STUDIO_CASE if c["name"] == STUDIO_CASE else "unknown",
-                      "failure": "" if c["passed"] else "Failed or skipped"} for c in cases]
             metrics = verify_studio(cases, log)
         else:
             metrics, scale = parse_log(log)
-            verify(cases, scale, require_baseline_jump=sys.argv[1] != "--recollect")
+            verify(cases, scale, legacy=legacy)
             verify_benchmarks(metrics)
     except (ValueError, KeyError, ET.ParseError) as exc:
         error = str(exc)
@@ -345,7 +410,9 @@ def main():
         "commit": commit, "exit_code": int(exit_code), "console_url": url[0] if url else "",
         "status": "failed" if error or int(exit_code) else "passed",
         "validation_status": "failed" if error else "passed",
-        "cases": cases, "metrics": metrics, "scale": scale, "validation_error": error,
+        "expected_case_count": len(expected), "case_issues": case_issues(cases, expected),
+        "cases": [{**c, "name": c["name"] if c["name"] in expected else "unknown"} for c in cases],
+        "metrics": metrics, "scale": scale, "validation_error": error,
     }
     output = json.dumps(report, ensure_ascii=False, indent=2)
     Path(f"metrics-{tier_key}.json").write_text(output + "\n", encoding="utf-8")

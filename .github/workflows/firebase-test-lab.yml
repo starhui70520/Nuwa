@@ -805,8 +805,11 @@ jobs:
           print("| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
           for r in rows:
               cases = r.get("cases") or []
-              passed = sum(1 for c in cases if c.get("passed"))
-              total = len(cases)
+              total = r.get("expected_case_count", len(cases))
+              issues = r.get("case_issues") or {}
+              duplicates = set(issues.get("duplicateCases", []))
+              passed = sum(1 for c in cases if c.get("passed")
+                           and c["name"] != "unknown" and c["name"] not in duplicates)
               m_auto = (r.get("metrics") or {}).get("test05_PerformanceBaseline1200TurnsAnd50kHistory", {})
               m_vis = (r.get("metrics") or {}).get("test06_PerformanceBaselineForcedVisualLiquidGlass", {})
               m_expand = (r.get("metrics") or {}).get("test07_AlwaysExpandThinkingPerformanceBenchmark", {})

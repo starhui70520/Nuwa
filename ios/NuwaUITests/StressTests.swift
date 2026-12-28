@@ -498,8 +498,21 @@ final class StressTests: XCTestCase {
         charShot.lifetime = .keepAlways
         add(charShot)
 
+        XCTAssertTrue(imBubbles.element(boundBy: 1).waitForExistence(timeout: 5),
+                      "The second simulated character bubble did not render")
+        XCTAssertEqual(headerTitle.label, "沈听澜", "The active character changed after the first reply")
         let characterContext = app.buttons["nuwa.header.contextButton"]
-        XCTAssertTrue(waitForVisibleButton(characterContext), "Character image memory is unreachable after the first reply")
+        guard waitForVisibleButton(characterContext) else {
+            let exists = characterContext.exists
+            let frame = exists ? characterContext.frame : .zero
+            let tappable = exists && characterContext.isHittable
+            let tts = app.buttons["nuwa.header.ttsButton"]
+            return XCTFail("Character image memory is unreachable after the first reply. " +
+                           "exists=\(exists) frame=\(frame) tappable=\(tappable) window=\(app.frame) " +
+                           "tts=\(tts.exists && tts.isHittable) keyboard=\(app.keyboards.firstMatch.exists)")
+        }
+        let turns = characterContext.value as? String
+        XCTAssertTrue(turns == "1 轮" || turns == "1 turn", "The header must report exactly one completed turn")
         characterContext.tap()
         let closeContext = app.buttons["nuwa.contextSheet.closeButton"]
         XCTAssertTrue(waitForVisibleButton(closeContext))

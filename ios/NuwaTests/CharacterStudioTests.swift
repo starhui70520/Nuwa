@@ -293,6 +293,36 @@ final class CharacterStudioTests: XCTestCase {
 
     // MARK: - 4. Multi-Bubble IM Splitter, Style Override & Director <call_character> Parser
 
+    func testFirstCharacterReplyPublishesOneRoundWithOrWithoutGreeting() {
+        for hasGreeting in [false, true] {
+            var session = ChatSession(title: "沈听澜")
+            session.autoCompact = true
+            let question = ChatMessage(role: .user, content: "今晚下雨了，一起去喝茶吗？")
+            let pending = ChatMessage(role: .assistant, content: "", status: .pending)
+            let greeting = ChatMessage(role: .assistant, content: "你好。")
+            session.appendBranch(parentId: nil, newMessages: hasGreeting ? [greeting, question, pending] : [question, pending])
+            let initial = ChatStore.buildTimeline(for: session, version: 1)
+            XCTAssertEqual(initial.contextStats.totalRounds, 0)
+            XCTAssertFalse(initial.contextStats.showsSessionSettings(character: true, automatic: true, compacting: false))
+
+            let last = session.messages.count - 1
+            var draft = session.messages[last]
+            draft.status = .streaming
+            draft.content = NuwaUITestMode.simulatedCharacterChunks.joined()
+            draft.blocks = [.text(id: UUID(), text: draft.content, citations: [], isTemplate: false)]
+            session.messages[last] = draft
+            XCTAssertEqual(ChatStore.buildTimeline(for: session, version: 2).contextStats.totalRounds, 0)
+            session.messages[last] = NuwaUITestMode.finishedReply(draft)
+            let final = ChatStore.buildTimeline(for: session, version: 3)
+            XCTAssertEqual(final.messages.count, initial.messages.count)
+            XCTAssertEqual(final.messages.last?.parentId, question.id)
+            XCTAssertEqual(final.messages.last?.stopReason, "end_turn")
+            XCTAssertEqual(final.contextStats.totalRounds, 1)
+            XCTAssertTrue(final.contextStats.showsSessionSettings(character: true, automatic: true, compacting: false))
+            XCTAssertEqual(CharacterCreationService.splitCharacterChatBubbles(draft.content).count, 2)
+        }
+    }
+
     /// 验证人设文风覆盖检测、IM 多气泡切分（保护 Markdown 代码围栏完整）、流式空内容输入态指示器、导演 `<call_character>` 幻觉后缀截断及联网搜索系统提示词注入。
     func testMultiBubbleSplitterStyleOverrideAndCharacterCalls() {
         XCTAssertFalse(CharacterCreationService.hasExplicitStyleOrFormatOverride(persona: "温柔毒舌的青梅竹马"))
