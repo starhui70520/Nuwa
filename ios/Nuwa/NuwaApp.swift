@@ -172,7 +172,9 @@ struct NuwaApp: App {
 
     @ViewBuilder
     private var regularContent: some View {
-        if Self.isUnitTestHost {
+        if MediaMemoryTestScene.isRequested {
+            MediaMemoryTestScene()
+        } else if Self.isUnitTestHost {
             Color.clear
         } else {
             NuwaRootView()
