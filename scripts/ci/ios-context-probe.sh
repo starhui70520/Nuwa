@@ -71,7 +71,36 @@ for needle, snapshot in [
 ]:
     assert s.count(needle)==1
     s=s.replace(needle,snapshot+"\n        "+needle)
-s=s.replace('        attach.tap()\n        let photos = ', '        snapshot("empty", attach, voice)\n        attach.tap()\n        let photos = ')
+for label in ("voice", "keyboard"):
+    needle = '        assertComposerSlots(action: '+label+')'
+    assert s.count(needle)==1
+    s=s.replace(needle,'        snapshot("'+label+'", attach, '+label+')\n'+needle)
+needle='        assertComposerSlots(action: send)'
+assert s.count(needle)==1
+s=s.replace(needle,needle+r'''
+        let think = app.buttons["nuwa.composer.thinkingToggle"]
+        if (think.value as? String) != "on" { think.tap() }
+        send.tap()
+        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        let rects = (attach.frame, stop.frame)
+        XCTAssertFalse(rects.0.intersects(rects.1), "Overlap in stop state")
+        print("NUWA_CONTEXT stop attachment=\(rects.0) stop=\(rects.1)")
+        let proof = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        proof.name = "nuwa060-09_stream"
+        proof.lifetime = .keepAlways
+        add(proof)
+        if stop.exists && stop.isHittable { stop.tap() }
+        XCTAssertTrue(waitForVisibleButton(voice))
+''')
+opened='XCTAssertTrue(memory.waitForExistence(timeout: 5), "Missing image memory control in character session")'
+assert s.count(opened)==1
+s=s.replace(opened,opened+'''
+        let qaOpened = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        qaOpened.name = "nuwa060-08_opened_character_memory"
+        qaOpened.lifetime = .keepAlways
+        add(qaOpened)
+''')
+s=s.replace('name = "08_', 'name = "nuwa060-08_')
 p.write_text(s)
 PY
 rc=0
@@ -79,6 +108,7 @@ xcodebuild test -project Nuwa.xcodeproj -scheme Nuwa -configuration Debug \
   -derivedDataPath "$work/DerivedData" -resultBundlePath "$work/layout.xcresult" \
   -destination "platform=iOS Simulator,id=$sim" -parallel-testing-enabled NO \
   CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+  -only-testing:NuwaUITests/StressTests/test08_CharacterStudioProjectAndSidebarBleedVerification \
   -only-testing:NuwaUITests/StressTests/test09_ComposerAttachmentSeparationAndQuotaSettings 2>&1 | tee "$work/probe.log" || rc=$?
 if [[ -d "$work/layout.xcresult" ]]; then
   xcrun xcresulttool export attachments --path "$work/layout.xcresult" --output-path "$work/exported"
@@ -111,7 +141,7 @@ def extract(obj):
         else:
             for child in obj.values(): extract(child)
 extract(meta)
-if len(seen)<2: raise SystemExit(f"Too few named screenshots: {len(seen)}")
+if len(seen)<8: raise SystemExit(f"Too few named screenshots: {len(seen)}")
 PY
 if ! grep -Eq 'Executed [1-9][0-9]* tests?' "$work/probe.log"; then exit 1; fi
 exit "$rc"
