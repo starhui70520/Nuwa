@@ -224,7 +224,10 @@ struct OnboardingScreenView: View {
                 apiForm
             }
             Button { openURL(privacyPolicyURL) } label: {
-                Text(L10n.t("privacyPolicy", locale: settings.locale)).font(.footnote).foregroundStyle(.secondary)
+                Text(step == .rankchordAccount
+                     ? (en ? "Nuwa Privacy Policy" : "Nuwa 隐私政策")
+                     : L10n.t("privacyPolicy", locale: settings.locale))
+                    .font(.footnote).foregroundStyle(.secondary)
                     .padding(.vertical, 6).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -377,7 +380,7 @@ struct OnboardingScreenView: View {
                                         }
                                     }
                                 } label: {
-                                    Text(p.displayName)
+                                    Text(p.displayName(locale: settings.locale, compact: true))
                                         .font(NuwaFont.badge(fontScale))
                                         .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
                                         .padding(.horizontal, 10)
@@ -385,6 +388,7 @@ struct OnboardingScreenView: View {
                                         .nuwaPillSurface(selected: selected)
                                 }
                                 .buttonStyle(NuwaTactileButtonStyle())
+                                .accessibilityLabel(Text(p.displayName(locale: settings.locale)))
                             }
                         }
                     }

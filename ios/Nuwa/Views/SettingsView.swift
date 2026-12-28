@@ -1011,7 +1011,7 @@ struct SettingsView: View {
                     options: ProviderPreset.presets.map { preset in
                         SettingsDropdownOption(
                             id: preset.id,
-                            label: preset.name,
+                            label: loc == .enUS ? preset.englishName : preset.name,
                             isSelected: apiBaseUrlDraft == preset.baseUrl && apiProtocolDraft == preset.apiProtocol
                         ) {
                             apiProtocolDraft = preset.apiProtocol
@@ -1046,7 +1046,7 @@ struct SettingsView: View {
                         options: ApiProtocol.allCases.map { proto in
                             SettingsDropdownOption(
                                 id: proto.rawValue,
-                                label: proto.displayName,
+                                label: proto.displayName(locale: loc),
                                 isSelected: apiProtocolDraft == proto
                             ) {
                                 apiProtocolDraft = proto
@@ -1077,12 +1077,12 @@ struct SettingsView: View {
                     )
                 } label: {
                     HStack {
-                        Text("接口协议")
+                        Text(loc == .enUS ? "Protocol" : "接口协议")
                             .font(NuwaFont.sublabel(fontScale))
                             .foregroundStyle(Color.nuwaLabelPrimary)
                         Spacer()
                         HStack(spacing: 5) {
-                            Text(apiProtocolDraft.displayName)
+                            Text(apiProtocolDraft.displayName(locale: loc))
                                 .font(NuwaFont.control(fontScale))
                                 .foregroundStyle(Color.nuwaLabelSecondary)
                             Image(systemName: "chevron.up.chevron.down")
@@ -1094,8 +1094,8 @@ struct SettingsView: View {
                     .contentShape(Rectangle())
                 }
 
-                labeledInput("API 地址 (Base URL)", placeholder: apiProtocolDraft == .gemini ? AIClient.defaultGeminiBaseUrl : "https://api.deepseek.com", text: $apiBaseUrlDraft)
-                labeledInput("模型名称", placeholder: apiProtocolDraft == .gemini ? AIClient.defaultGeminiModel : "deepseek-flash / gpt-4o / gemini-flash-latest", text: $apiModelDraft)
+                labeledInput(loc == .enUS ? "Base URL" : "API 地址 (Base URL)", placeholder: apiProtocolDraft == .gemini ? AIClient.defaultGeminiBaseUrl : "https://api.deepseek.com", text: $apiBaseUrlDraft)
+                labeledInput(loc == .enUS ? "Model" : "模型名称", placeholder: apiProtocolDraft == .gemini ? AIClient.defaultGeminiModel : "deepseek-flash / gpt-4o / gemini-flash-latest", text: $apiModelDraft)
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("API Key")

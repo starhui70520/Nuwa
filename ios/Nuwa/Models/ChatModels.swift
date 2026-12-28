@@ -14,10 +14,10 @@ enum ApiProtocol: String, Codable, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var displayName: String {
+    func displayName(locale: AppLocale, compact: Bool = false) -> String {
         switch self {
-        case .openai: "OpenAI 兼容"
-        case .anthropic: "Anthropic 兼容"
+        case .openai: locale == .enUS ? (compact ? "OpenAI" : "OpenAI compatible") : "OpenAI 兼容"
+        case .anthropic: locale == .enUS ? (compact ? "Anthropic" : "Anthropic compatible") : "Anthropic 兼容"
         case .gemini: "Google Gemini"
         }
     }
@@ -166,6 +166,7 @@ struct RankChordAccountUser: Codable, Equatable {
 struct ProviderPreset: Identifiable, Hashable {
     let id: String
     let name: String
+    let englishName: String
     let apiProtocol: ApiProtocol
     let baseUrl: String
     let defaultModel: String
@@ -174,6 +175,7 @@ struct ProviderPreset: Identifiable, Hashable {
         ProviderPreset(
             id: "deepseek",
             name: "DeepSeek 官方 (Anthropic)",
+            englishName: "DeepSeek (Anthropic)",
             apiProtocol: .anthropic,
             baseUrl: "https://api.deepseek.com",
             defaultModel: "deepseek-flash"
@@ -181,6 +183,7 @@ struct ProviderPreset: Identifiable, Hashable {
         ProviderPreset(
             id: "deepseek-openai",
             name: "DeepSeek (OpenAI 兼容)",
+            englishName: "DeepSeek (OpenAI compatible)",
             apiProtocol: .openai,
             baseUrl: "https://api.deepseek.com",
             defaultModel: "deepseek-chat"
@@ -188,6 +191,7 @@ struct ProviderPreset: Identifiable, Hashable {
         ProviderPreset(
             id: "openai",
             name: "OpenAI 兼容中转",
+            englishName: "OpenAI compatible",
             apiProtocol: .openai,
             baseUrl: "https://api.openai.com/v1",
             defaultModel: "gpt-4o-mini"
@@ -195,6 +199,7 @@ struct ProviderPreset: Identifiable, Hashable {
         ProviderPreset(
             id: "anthropic",
             name: "Anthropic 官方",
+            englishName: "Anthropic",
             apiProtocol: .anthropic,
             baseUrl: "https://api.anthropic.com",
             defaultModel: "claude-sonnet-4-20250514"
@@ -202,6 +207,7 @@ struct ProviderPreset: Identifiable, Hashable {
         ProviderPreset(
             id: "gemini",
             name: "Google Gemini 官方",
+            englishName: "Google Gemini",
             apiProtocol: .gemini,
             baseUrl: "https://generativelanguage.googleapis.com",
             defaultModel: "gemini-flash-latest"

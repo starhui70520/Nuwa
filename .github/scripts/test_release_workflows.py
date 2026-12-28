@@ -234,6 +234,36 @@ class ReleaseWorkflows(unittest.TestCase):
                 self.assertEqual(read(path), content)
             self.assertEqual(list((base / "harmony").glob("nuwa-hap-build.*")), [])
 
+    def test_harmony_system_camera_policy_in_standalone_and_invite_builds(self):
+        module = runpy.run_path(str(SCRIPTS / "verify-harmony-hap.py"))
+        app = {"bundleName": "com.rankchord.nuwa", "versionName": "0.6.0",
+               "versionCode": 60000, "debug": False, "buildMode": "release"}
+        with TemporaryDirectory() as directory:
+            hap = Path(directory) / "entry.hap"
+            pack = Path(directory) / "nuwa.app"
+            for allowed, permissions in [
+                (True, [{"name": "ohos.permission.MICROPHONE"}]),
+                (False, [{"name": "ohos.permission.INTERNET"}, {"name": "ohos.permission.CAMERA"}]),
+                (False, ["ohos.permission.CAMERA"]), (False, None),
+            ]:
+                manifest = {"app": app, "module": {"name": "entry", "requestPermissions": permissions}}
+                with zipfile.ZipFile(hap, "w") as archive:
+                    archive.writestr("module.json", json.dumps(manifest))
+                with zipfile.ZipFile(pack, "w") as outer:
+                    outer.write(hap, "entry-default.hap")
+                for check, path in [(module["verify_hap"], hap), (module["verify_invite_app"], pack)]:
+                    if allowed:
+                        check(path, "0.6.0", "60000")
+                    else:
+                        with self.assertRaises(ValueError):
+                            check(path, "0.6.0", "60000")
+            with zipfile.ZipFile(pack, "w") as outer:
+                outer.writestr("pack.info", "{}")
+            with self.assertRaises(ValueError):
+                module["verify_invite_app"](pack, "0.6.0", "60000")
+        pipeline = read(WORKFLOWS / "huawei-test-upload.yml")
+        self.assertLess(pipeline.index("verify-harmony-hap.py --app"), pipeline.index("sign-app \\"))
+
     def test_harmony_hap_checks_actual_container_not_filename(self):
         spec = importlib.util.spec_from_file_location("hap_check", SCRIPTS / "verify-harmony-hap.py")
         module = importlib.util.module_from_spec(spec)

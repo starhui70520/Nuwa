@@ -2,7 +2,7 @@
 
 模块职责：
 - 验证 `firebase-history.py`（Android 300k 压测、时间线遍历、双向滑动帧率、角色工坊、外部 UI 探针、跨目录防拼凑及历史任务重验）。
-- 验证 `firebase-ios-metrics.py`（iOS 10 用例矩阵、基准跳转要求、云端非零退出码透传、重复/冲突 XML 拦截及诊断信息脱敏）。
+- 验证 `firebase-ios-metrics.py`（iOS 11 用例矩阵、历史版本重采、基准跳转要求、云端非零退出码透传、重复/冲突 XML 拦截及诊断信息脱敏）。
 
 调用链与依赖：
 - 上游：`firebase-test-lab.yml` 前置自检步骤或本地 `unittest` 运行。
@@ -631,11 +631,13 @@ class AndroidProfileTest(unittest.TestCase):
 
 
 class IOSMetricsTest(unittest.TestCase):
-    """iOS 真机 10 用例压测矩阵与性能基准采集校验契约测试集。"""
+    """iOS 真机 11 用例压测矩阵与性能基准采集校验契约测试集。"""
     def setUp(self):
         names = sorted(IOS["STRESS"] | {entry[0] for entry in IOS["PROFILES"].values()})
         self.xml = "<testsuite>" + "".join(
             f'<testcase name="{name}" status="run" time="45"/>' for name in names) + "</testsuite>"
+        self.composer = f'<testcase name="{IOS["COMPOSER_CASE"]}" status="run" time="45"/>'
+        self.legacy_xml = self.xml.replace(self.composer, "")
         self.bad = self.xml.replace('time="45"/>', 'time="45"><failure>synthetic</failure></testcase>', 1)
         self.url = "https://console.cloud.google.com/storage/browser/test-lab-offline/2026-12-01_08:00:00.000_abc/"
         self.prefix = "gs://test-lab-offline/2026-12-01_08:00:00.000_abc/"
@@ -656,6 +658,127 @@ class IOSMetricsTest(unittest.TestCase):
                                  "average: 80.0, relative standard deviation: 4.0%")
         self.log = "\n".join(lines)
 
+    def test_regular_and_studio_suites_match_the_swift_methods(self):
+        source = ROOT.parents[1] / "ios/NuwaUITests"
+
+        def methods(name):
+            return re.findall(r"(?m)^\s*func\s+(test\w+)\s*\(", (source / name).read_text(encoding="utf-8"))
+
+        self.assertCountEqual(methods("StressTests.swift"), IOS["STRESS"])
+        self.assertCountEqual(methods("ScaleHistoryUITests.swift"), [p[0] for p in IOS["PROFILES"].values()])
+        self.assertCountEqual(methods("StudioScaleUITests.swift"), [IOS["STUDIO_CASE"]])
+        self.assertEqual(len(IOS["REGULAR_CASES"]), 11)
+        self.assertEqual(IOS["REGULAR_CASES"] - IOS["LEGACY_CASES"],
+                         {"test09_ComposerAttachmentSeparationAndQuotaSettings"})
+
+    def test_all_eleven_named_cases_are_individually_required_once(self):
+        cases = IOS["parse_cases"](self.xml)
+        _, scale = IOS["parse_log"](self.log)
+        for i, row in enumerate(cases):
+            others = cases[:i] + cases[i + 1:]
+            for replacement in ([], [others[0]], [dict(row, passed=False)], [dict(row, name="unexpected")]):
+                with self.subTest(name=row["name"], replacement=replacement), self.assertRaises(ValueError):
+                    IOS["verify"](others + replacement, scale)
+            with self.assertRaises(ValueError):
+                IOS["verify"](cases + [row], scale)
+        for status in ("skipped", "failed", "notrun"):
+            xml = self.xml.replace(self.composer, self.composer.replace('status="run"', f'status="{status}"'))
+            with self.assertRaises(ValueError):
+                IOS["verify"](IOS["parse_cases"](xml), scale)
+
+    def test_composer_diagnostics_and_failed_reports_do_not_publish_private_text(self):
+        name = IOS["COMPOSER_CASE"]
+        failure = self.composer.replace('/>', '><failure>private snapshot</failure></testcase>')
+        xml = self.xml.replace(self.composer, failure + self.composer + '<testcase name="private-name"/>')
+        log = (self.log + f"\nTest Case '-[NuwaUITests.StressTests {name}]' started.\n"
+               "private-path/StressTests.swift:570: error: XCTAssertTrue failed - private draft\n"
+               f"Test Case '-[NuwaUITests.StressTests {name}]' failed (2 seconds).\n"
+               "Test Case '-[NuwaUITests.StressTests private-name]' measured [private memory] "
+               "average: 1.0, relative standard deviation: 2.0%")
+        diag = IOS["diagnostics"](xml, log)
+        self.assertEqual(diag["missingOrFailed"], [name])
+        self.assertEqual(diag["duplicateCases"], [name])
+        self.assertEqual(diag["unknownCases"], 1)
+        self.assertEqual(diag["events"][name], dict(started=1, passed=0, failed=1))
+        self.assertEqual(diag["signals"][name]["lines"], [570])
+        self.assertNotIn("private", str(diag))
+        fn = IOS["main"]
+        with patch.dict(os.environ, GITHUB_SHA="a" * 40), \
+             patch.object(sys, "argv", ["collector", "tier1", "Test", "fixture", "18.3", "0", "offline"]), \
+             patch.object(Path, "read_text", return_value=self.url), patch.object(Path, "write_text") as write, \
+             patch.dict(fn.__globals__, fetch=lambda _: (xml, log)), redirect_stdout(StringIO()), \
+             self.assertRaises(SystemExit):
+            fn()
+        raw = write.call_args.args[0]
+        self.assertNotIn("private", raw)
+        result = json.loads(raw)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["expected_case_count"], 11)
+        self.assertEqual(result["case_issues"]["duplicateCases"], [name])
+
+    @patch.dict("os.environ", GITHUB_REPOSITORY="test/offline", GITHUB_REF_NAME="test")
+    def test_recollection_binds_case_count_to_original_revision_and_success(self):
+        fn = IOS["main"]
+        meta = dict(head_branch="test", name="Tier 1 (flagship) · iPhone / 18.3",
+                    workflow_name="Nuwa Firebase Test Lab Stress Tests", head_sha="a" * 40,
+                    status="completed", conclusion="success")
+
+        def swift(methods):
+            return "\n".join(f"    func {name}() {{}}" for name in sorted(methods)).encode()
+
+        old = swift(IOS["STRESS"] - {IOS["COMPOSER_CASE"]})
+        current = swift(IOS["STRESS"])
+        axis = "│ Passed │ iphone16pro-18.3-zh_CN-portrait │ {} test cases passed │"
+        for count, source, xml, expected in [
+            (10, old, self.legacy_xml, "passed"), (11, current, self.xml, "passed"),
+            (11, current, self.legacy_xml, "failed"), (10, old, self.xml, "failed"),
+            (10, old, self.legacy_xml.replace('status="run"', 'status="failed"', 1), "failed"),
+        ]:
+            text = (self.url + "\n" + axis.format(count)).encode()
+            with self.subTest(count=count, expected=expected), patch.object(sys, "argv", ["c", "--recollect", "123456"]), \
+                 patch.object(subprocess, "check_output", side_effect=[json.dumps(meta).encode(), b"", text, source]) as gh, \
+                 patch.object(Path, "write_text") as write, patch.dict(fn.__globals__, fetch=lambda _: (xml, self.log)), \
+                 redirect_stdout(StringIO()), self.assertRaises(SystemExit) as exit_code:
+                fn()
+            report = json.loads(write.call_args.args[0])
+            self.assertEqual(report["status"], expected)
+            self.assertEqual(exit_code.exception.code == 0, expected == "passed")
+            self.assertEqual(report["expected_case_count"], count)
+            if count == 10:
+                self.assertTrue(gh.call_args.args[0][-1].endswith("StressTests.swift?ref=" + meta["head_sha"]))
+        for changes, summary, source in [
+            ({"conclusion": "failure"}, axis.format(11), current),
+            ({"conclusion": "cancelled"}, axis.format(10), old),
+            ({"status": "in_progress"}, axis.format(11), current),
+            ({}, axis.format(10), current), ({}, axis.format(10), b""),
+            ({}, axis.format(10), subprocess.TimeoutExpired("gh", 60)),
+            ({}, axis.format(11) + "\n" + axis.format(10), old),
+            ({}, axis.format(11) + "\n" + axis.format(11).replace("Passed", "Failed"), current),
+        ]:
+            responses = [json.dumps(dict(meta, **changes)).encode(), b"", (self.url + "\n" + summary).encode(), source]
+            with patch.object(subprocess, "check_output", side_effect=responses), self.assertRaises(ValueError):
+                IOS["previous_result"]("123456")
+
+    @patch.dict("os.environ", GITHUB_REPOSITORY="test/offline", GITHUB_REF_NAME="test")
+    def test_failed_job_can_be_diagnosed_against_its_original_suite(self):
+        fn = IOS["main"]
+        meta = dict(head_branch="test", name="Tier 2 (Downgrade 4GB)",
+                    workflow_name="Nuwa Firebase Test Lab Stress Tests", head_sha="a" * 40,
+                    status="completed", conclusion="failure")
+        for legacy in (True, False):
+            methods = IOS["STRESS"] - {IOS["COMPOSER_CASE"]} if legacy else IOS["STRESS"]
+            swift = "\n".join(f"    func {name}() {{}}" for name in methods).encode()
+            responses = [json.dumps(meta).encode(), b"", self.url.encode(), swift]
+            with patch.object(sys, "argv", ["c", "--diagnose", "123456"]), \
+                 patch.object(subprocess, "check_output", side_effect=responses), \
+                 patch.object(Path, "write_text") as write, redirect_stdout(StringIO()), \
+                 patch.dict(fn.__globals__, fetch=lambda _: (self.legacy_xml, self.log)):
+                fn()
+            report = json.loads(write.call_args.args[0])
+            self.assertEqual(report["expected_case_count"], 10 if legacy else 11)
+            self.assertEqual(report["missingOrFailed"], [] if legacy else [IOS["COMPOSER_CASE"]])
+            self.assertNotIn("status", report)
+
     def test_complete_ios_data_and_identical_repeated_lines(self):
         fn = IOS["fetch"]
         files = {self.prefix + "test_result.xml": self.xml, self.prefix + "xcodebuild_output.log": self.log}
@@ -671,10 +794,13 @@ class IOSMetricsTest(unittest.TestCase):
         _, scale = IOS["parse_log"](self.log)
         legacy = [row.replace(" jump_verified=1 jump_ui_ms=70", "") if "profile=baseline" in row else row
                   for row in scale]
-        IOS["verify"](cases, legacy)
+        old_cases = IOS["parse_cases"](self.legacy_xml)
+        IOS["verify"](old_cases, legacy, legacy=True)
         with self.assertRaises(ValueError):
-            IOS["verify"](cases, legacy, require_baseline_jump=True)
-        IOS["verify"](cases, scale, require_baseline_jump=True)
+            IOS["verify"](old_cases, legacy, legacy=True, require_baseline_jump=True)
+        with self.assertRaises(ValueError):
+            IOS["verify"](cases, legacy)
+        IOS["verify"](cases, scale)
 
     def test_valid_ios_measurements_do_not_hide_cloud_failure(self):
         fn = IOS["main"]
@@ -693,6 +819,7 @@ class IOSMetricsTest(unittest.TestCase):
     def test_ios_failed_status_duplicate_case_and_conflicting_metrics(self):
         metrics, scale = IOS["parse_log"](self.log)
         for xml in (self.bad, self.xml.replace('status="run"', 'status="failed"', 1),
+                    self.xml.replace("<testsuite>", '<testsuite tests="10">'),
                     self.xml.replace("<testsuite>", '<testsuite failures="1">')):
             with self.assertRaises(ValueError):
                 IOS["verify"](IOS["parse_cases"](xml), scale)
