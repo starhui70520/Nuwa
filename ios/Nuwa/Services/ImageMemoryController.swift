@@ -130,7 +130,8 @@ extension ChatStore {
 
     /// The first send can race a newly cloned chat's first disk write. Missing owner
     /// records must fail closed, never turn a protected original into a legacy attachment.
-    func persistedImageNotes(session: UUID, owner: String, character: String?, claim: ChatMessage? = nil) async throws -> [ImageMemoryNote] {
+    func persistedImageNotes(session: UUID, owner: String, character: String?,
+                             claim: ChatMessage? = nil, includeShared: Bool = false) async throws -> [ImageMemoryNote] {
         let url = Self.storageURL
         let pending = pendingBranchImages[session] ?? []
         return try await onPersistenceQueue { db in
@@ -141,7 +142,7 @@ extension ChatStore {
                 }) }) else { throw ImageMemoryError.changed }
             }
             if let claim { try db.claimImages(claim, session: session, owner: owner, legacyURL: url) }
-            return try db.imageNotes(session: session, owner: owner, character: character, legacyURL: url)
+            return try db.imageNotes(session: session, owner: includeShared ? owner : "", character: character, legacyURL: url)
         }
     }
 
@@ -151,12 +152,18 @@ extension ChatStore {
         let generation = settings.providerGeneration
         let character = imageCharacter(session)
         let hasCurrent = question?.files.contains(where: \.isImage) == true
+        let consultShared = includeShared && (question.map {
+            ImageRecallRanker.mayNeedSharedSources($0.content, hasNewPicture: hasCurrent)
+        } ?? true)
+        if !consultShared && !hasCurrent && !history.contains(where: { $0.files.contains(where: \.isImage) }) {
+            return ImageMemory.Catalog()
+        }
         if hasCurrent || pendingBranchImages[session] != nil { flushPendingSave() }
-        let notes = try await persistedImageNotes(session: session, owner: includeShared || hasCurrent ? owner : "",
-                                                  character: character, claim: hasCurrent ? question : nil)
+        let notes = try await persistedImageNotes(session: session, owner: owner, character: character,
+                                                  claim: hasCurrent ? question : nil, includeShared: consultShared)
         try Task.checkCancellation()
         var shared = [ImageMemoryKey: FileAttachment]()
-        if includeShared {
+        if consultShared {
             let bySource = Dictionary(grouping: notes.filter { $0.key.session != session }, by: { $0.key.session })
             for (source, grants) in bySource {
                 guard sessionIndex(for: source) != nil else { continue }

@@ -532,9 +532,97 @@ extension ProviderSelectionTests {
         XCTAssertFalse(oldBackup.current(settings))
         settings.signOutDeepSeekAccount()
         XCTAssertTrue(fixture.open().automaticImageDescriptions)
+        XCTAssertEqual(settings.quotaOrderLabel, "RankChord → API")
         settings.clearRankChordAuthLocal()
         XCTAssertEqual(settings.authMode, .apiKey)
+        XCTAssertFalse(settings.quotaOrderLabel.contains("→"))
         XCTAssertFalse(settings.automaticImageDescriptions)
+    }
+
+    @MainActor
+    func testAccountIdentityAndRoleSummaryPermissionFollowTheSelectedAccount() throws {
+        let fixture = Fixture()
+        let settings = try fixture.configureAll()
+        let firstOwner = settings.imageMemoryOwner
+        settings.autoCompactEnabled = false
+        let source = ChatSession()
+        XCTAssertTrue(settings.shouldAutoCompact(source, character: true))
+        XCTAssertFalse(settings.shouldAutoCompact(source))
+        XCTAssertTrue(settings.signInDeepSeekAccount(token: UUID().uuidString,
+            label: " Mira ", email: " mira@example.invalid "))
+        XCTAssertNotEqual(settings.imageMemoryOwner, firstOwner)
+        XCTAssertEqual(NuwaAccountIdentity(settings).title, "Mira")
+        XCTAssertEqual(NuwaAccountIdentity(settings).subtitle, "mira@example.invalid")
+        XCTAssertEqual(NuwaAccountIdentity(fixture.open()), NuwaAccountIdentity(settings))
+        XCTAssertFalse(settings.shouldAutoCompact(source, character: true))
+        settings.allowExternalCompaction = true
+        XCTAssertTrue(settings.shouldAutoCompact(source, character: true))
+        XCTAssertTrue(settings.signInDeepSeekAccount(token: UUID().uuidString,
+            label: "mira@example.invalid", email: "mira@example.invalid"))
+        XCTAssertEqual(NuwaAccountIdentity(settings).title, "DeepSeek")
+        XCTAssertFalse(settings.shouldAutoCompact(source, character: true))
+        XCTAssertTrue(settings.selectSavedChannel(.rankaiFree))
+        XCTAssertEqual(settings.imageMemoryOwner, firstOwner)
+    }
+
+    @MainActor
+    func testSwipingAnInactiveBalanceNeverChangesTheChatProvider() async throws {
+        let fixture = Fixture()
+        let settings = try fixture.configureAll()
+        let account = settings.authMode
+        let generation = settings.providerGeneration
+        let owner = settings.imageMemoryOwner
+        let previous = settings.accountBalance
+        _ = await settings.balanceForCard(.deepseekAccount)
+        _ = await settings.balanceForCard(.apiKey)
+        XCTAssertEqual(settings.authMode, account)
+        XCTAssertEqual(settings.providerGeneration, generation)
+        XCTAssertEqual(settings.imageMemoryOwner, owner)
+        XCTAssertEqual(settings.accountBalance?.formatted, previous?.formatted)
+        XCTAssertEqual(settings.chatQuotaOrder, [.rankaiFree])
+        let requested = fixture.balances.withLock { $0 }
+        XCTAssertTrue(requested.contains(AIClient.deepSeekOrigin))
+        XCTAssertTrue(requested.contains(settings.apiBaseUrl))
+    }
+
+    @MainActor
+    func testMissingManagedKeyWithOptedInBackupKeepsDraftLocalUntilSend() async throws {
+        let fixture = Fixture()
+        let settings = fixture.open()
+        try fixture.installKey(settings)
+        let user = fixture.user
+        let signIn = RankChordAuthOutcome(
+            accessToken: UUID().uuidString, refreshToken: UUID().uuidString,
+            expiresIn: 3600, sessionId: UUID().uuidString, isNewUser: false,
+            user: RankChordAccountUser(id: user, username: user, nickname: user, primaryEmail: "")
+        )
+        try settings.applyRankChordAuth(signIn, activate: true, expected: settings.rankChordGeneration)
+        XCTAssertFalse(settings.hasActiveCredential)
+        XCTAssertFalse(settings.hasChatCredential)
+        settings.setAutoUseOtherQuotas(true)
+        XCTAssertTrue(settings.hasChatCredential)
+        XCTAssertEqual(settings.chatQuotaOrder, [.rankaiFree, .apiKey])
+        let store = DraftStore { _, _, _ in
+            XCTFail("An attachment must not be uploaded until a usable route is selected")
+            return "unexpected"
+        }
+        let session = UUID()
+        let fileTask = try XCTUnwrap(store.addFile(
+            data: Data("test".utf8), fileName: "note.txt", isImage: false,
+            for: session, settings: settings, onToast: { _ in }
+        ))
+        let queued = await fileTask.value
+        XCTAssertTrue(queued)
+        let file = try XCTUnwrap(store.draft(for: session).attachments.first)
+        let local = try XCTUnwrap(AttachmentStore.localURL(for: file.file))
+        defer { try? FileManager.default.removeItem(at: local) }
+        XCTAssertEqual(file.status, .done)
+        XCTAssertNil(file.file.serverId)
+        var failed = file
+        failed.status = .failed("retry")
+        store.drafts[session.uuidString] = DraftEntry(text: "", attachments: [failed])
+        XCTAssertNil(store.retryAttachment(fileId: file.id, for: session, settings: settings, onToast: { _ in }))
+        XCTAssertTrue(store.canSend(for: session, isBusy: false))
     }
 
     func testQuotaCannotAdvanceAfterAnyServerEventOrAmbiguousFailure() {

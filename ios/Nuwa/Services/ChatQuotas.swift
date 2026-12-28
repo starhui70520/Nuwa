@@ -111,6 +111,26 @@ extension SettingsStore {
         return configuredChannels.contains(authMode) ? [authMode] : []
     }
 
+    var quotaOrderLabel: String {
+        guard autoUseOtherQuotas else { return "RankChord → DeepSeek → API" }
+        let modes = chatQuotaOrder
+        guard modes.count >= 2 else { return locale == .enUS ? "No backup configured" : "暂无备用渠道" }
+        return modes.map { mode -> String in
+            switch mode {
+            case .rankaiFree: return "RankChord"
+            case .deepseekAccount: return "DeepSeek"
+            case .apiKey: return "API"
+            case .unselected: return ""
+            }
+        }.joined(separator: " → ")
+    }
+
+    func quotaLabel(_ mode: AuthMode) -> String {
+        if mode == .apiKey, !apiKey.isEmpty, ProviderRouting.isDeepSeek(apiBaseUrl) { return "DeepSeek API" }
+        if mode == .deepseekAccount { return "DeepSeek Harness" }
+        return mode.quotaName(english: locale == .enUS)
+    }
+
     var hasChatCredential: Bool {
         hasActiveCredential || (autoUseOtherQuotas && chatQuotaOrder.count > 1)
     }

@@ -257,7 +257,7 @@ final class DraftStore: ObservableObject {
                        current.attachments.contains(where: { $0.sourcePhotoAssetId == assetId }) {
                         return false
                     }
-                    guard settings.hasActiveCredential, context == expectedContext else {
+                    guard settings.hasChatCredential, context == expectedContext else {
                         let reason = "当前渠道已改变，请确认后重试上传"
                         current.attachments.append(DraftAttachment(id: file.id, file: file, status: .failed(reason), sourcePhotoAssetId: sourcePhotoAssetId))
                         self.drafts[k] = current
@@ -302,7 +302,7 @@ final class DraftStore: ObservableObject {
         guard var entry = drafts[k],
               let idx = entry.attachments.firstIndex(where: { $0.id == fileId })
         else { return nil }
-        guard settings.hasActiveCredential else { onToast("请先选择可用渠道"); return nil }
+        guard settings.hasChatCredential else { onToast("请先选择可用渠道"); return nil }
         let file = entry.attachments[idx].file
         do { try AttachmentPolicy(settings: settings).validateForDelivery(name: file.name, isImage: file.isImage, bytes: file.size) }
         catch { onToast(error.localizedDescription); return nil }
@@ -317,7 +317,7 @@ final class DraftStore: ObservableObject {
                 AIClient.clearOpenAIFileCapability(for: context.baseURL)
             }
         }
-        if AIClient.shouldPrepareAttachmentLocally(file, in: context) {
+        if settings.chatQuotaOrder.count > 1 || AIClient.shouldPrepareAttachmentLocally(file, in: context) {
             entry.attachments[idx].file.serverId = nil
             entry.attachments[idx].file.serverIdScope = nil
             entry.attachments[idx].status = .done

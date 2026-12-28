@@ -237,7 +237,7 @@ struct OnboardingScreenView: View {
         let title: String = {
             if saved.isEmpty { return en ? "Sign in with RankChord" : "使用 RankChord 登录" }
             if saved.count == 1 {
-                let name = saved[0].quotaName(english: en)
+                let name = settings.quotaLabel(saved[0])
                 return en ? "Continue with \(name)" : "继续使用 \(name)"
             }
             return en ? "Continue with a saved account" : "使用已保存的登录方式"
@@ -296,7 +296,7 @@ struct OnboardingScreenView: View {
                         } label: {
                             HStack {
                                 NuwaProviderMark(mode: mode, size: 32,
-                                                 officialAPI: AIClient.isDeepSeekHost(settings.apiBaseUrl))
+                                                 officialAPI: ProviderRouting.isDeepSeek(settings.apiBaseUrl))
                                 Text(settings.savedChannelLabel(mode))
                             }
                         }
@@ -313,13 +313,21 @@ struct OnboardingScreenView: View {
                     Button { pendingDeepSeek = true; methodMenu = nil } label: {
                         HStack {
                             NuwaProviderMark(mode: .deepseekAccount, size: 32)
-                            Text(en ? "DeepSeek account" : "DeepSeek 账号")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("DeepSeek Harness")
+                                Text(en ? "Sign in with your DeepSeek account" : "使用 DeepSeek 账号登录")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                     Button { methodMenu = nil; choose(.deepseekKey) } label: {
                         HStack {
                             NuwaProviderMark(mode: .apiKey, size: 32, officialAPI: true)
-                            Text("DeepSeek API Key")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("DeepSeek API")
+                                Text(en ? "Paste your API key" : "粘贴 API Key")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                     Button { methodMenu = nil; choose(.thirdParty) } label: {

@@ -466,11 +466,11 @@ final class StressTests: XCTestCase {
         XCTAssertTrue(charRow.waitForExistence(timeout: 6), "Created character row not shown in sidebar")
         charRow.tap()
 
-        // Verify 1v1 Character IM mode header & hidden context ring / new-chat button.
+        // A new character session has no completed turns or image history yet.
         let headerTitle = app.staticTexts["nuwa.header.title"]
         XCTAssertTrue(headerTitle.waitForExistence(timeout: 6), "Character chat header title missing")
         XCTAssertEqual(headerTitle.label, "沈听澜")
-        XCTAssertFalse(app.buttons["nuwa.header.contextButton"].exists, "Context ring must stay hidden in 1v1 character chat")
+        XCTAssertFalse(app.buttons["nuwa.header.contextButton"].exists, "Context ring should stay hidden until the first completed turn")
         XCTAssertFalse(app.buttons["nuwa.header.newChatButton"].exists, "New chat button must stay hidden in 1v1 character chat")
 
         // Send a message -> offline stress simulator streams LINE-style multi-bubbles!
@@ -497,6 +497,16 @@ final class StressTests: XCTestCase {
         charShot.name = "08_CharacterIM_MultiBubbleChat"
         charShot.lifetime = .keepAlways
         add(charShot)
+
+        let characterContext = app.buttons["nuwa.header.contextButton"]
+        XCTAssertTrue(waitForVisibleButton(characterContext), "Character image memory is unreachable after the first reply")
+        characterContext.tap()
+        let closeContext = app.buttons["nuwa.contextSheet.closeButton"]
+        XCTAssertTrue(waitForVisibleButton(closeContext))
+        let memory = app.buttons["nuwa.imageMemory.expand"]
+        XCTAssertTrue(memory.waitForExistence(timeout: 5), "Missing image memory control in character session")
+        closeContext.tap()
+        assertDismissed(closeContext, "Character settings did not dismiss")
 
         // Tap character avatar in chat timeline -> opens Character Card editor!
         let chatAvatar = app.buttons.matching(identifier: "nuwa.character.chatAvatarButton").element(boundBy: 0)
@@ -544,6 +554,41 @@ final class StressTests: XCTestCase {
             )
         }
         assertAppAlive("Completed Character Studio, Project & Bottom-Left Bleed E2E verification")
+    }
+
+    /// Check the two trailing actions without granting photo or microphone access.
+    func test09_ComposerAttachmentSeparationAndQuotaSettings() {
+        let attach = app.buttons["nuwa.composer.attachmentButton"]
+        let voice = app.buttons["nuwa.composer.voiceButton"]
+        let send = app.buttons["nuwa.composer.sendButton"]
+        let stop = app.buttons["nuwa.composer.stopButton"]
+        XCTAssertTrue(waitForVisibleButton(attach))
+        XCTAssertTrue(waitForVisibleButton(voice))
+        XCTAssertFalse(send.exists)
+        XCTAssertFalse(stop.exists)
+        attach.tap()
+        let photos = app.buttons["nuwa.composer.gallery"]
+        let documents = app.buttons["nuwa.composer.documents"]
+        XCTAssertTrue(waitForVisibleButton(photos))
+        XCTAssertTrue(waitForVisibleButton(documents))
+        XCTAssertFalse(photos.frame.intersects(documents.frame))
+        attach.tap()
+        assertDismissed(photos, "Photo picker action should close with the tray")
+        let drawer = app.buttons["nuwa.header.drawerButton"]
+        openSettings(drawerButton: drawer)
+        openPreferencePage("account")
+        let quota = app.switches["nuwa.settings.autoQuotas"]
+        XCTAssertTrue(quota.waitForExistence(timeout: 6), "Missing opt-in quota switch")
+        closeSettingsAndDrawer(drawerButton: drawer)
+        let input = composerInputElement()
+        XCTAssertTrue(input.waitForExistence(timeout: 6))
+        input.tap()
+        input.typeText("Draft")
+        XCTAssertTrue(waitForVisibleButton(attach))
+        XCTAssertTrue(waitForVisibleButton(send))
+        XCTAssertFalse(voice.exists)
+        XCTAssertFalse(stop.exists)
+        XCTAssertFalse(attach.frame.intersects(send.frame))
     }
 
     /// 统一执行 3 轮 `XCTClockMetric`、`XCTCPUMetric` 与 `XCTMemoryMetric` 度量闭环（快滑 -> 切 600 轮卷 -> 快滑 -> 切回 1,200 轮卷 -> 开关上下文记忆抽屉）。

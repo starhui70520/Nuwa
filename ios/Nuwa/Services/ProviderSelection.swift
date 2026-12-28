@@ -85,6 +85,9 @@ extension SettingsStore {
         case .rankaiFree: return english ? "Use saved RankChord account" : "使用已登录的 RankChord 账号"
         case .deepseekAccount: return english ? "Use saved DeepSeek account" : "使用已登录的 DeepSeek 账号"
         case .apiKey:
+            if ProviderRouting.isDeepSeek(apiBaseUrl) {
+                return english ? "Use saved DeepSeek API key" : "使用已保存的 DeepSeek API Key"
+            }
             let host = URLComponents(string: apiBaseUrl)?.host ?? ""
             let label = english ? "Use saved API key" : "使用已保存的自定义 API Key"
             return host.isEmpty ? label : "\(label) · \(host)"

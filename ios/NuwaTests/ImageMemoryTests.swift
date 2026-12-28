@@ -42,6 +42,16 @@ final class ImageMemoryTests: XCTestCase {
         XCTAssertTrue(ImageRecallRanker.labelsForBatch("这两张都是紫藤花架", count: 2).isEmpty)
     }
 
+    func testUnrelatedPromptsAndLocalPositionsAvoidOpeningOtherChats() {
+        for query in ["继续上一段", "给我写首诗", "第八轮第二张图", "第一张照片是什么", "不要使用之前的图片"] {
+            XCTAssertFalse(ImageRecallRanker.mayNeedSharedSources(query, hasNewPicture: false), query)
+        }
+        for query in ["还记得银月森林吗？", "对比紫藤花架和海边栈桥", "哪张照片上有紫色头发？", "还记得异乡灯塔那张图吗"] {
+            XCTAssertTrue(ImageRecallRanker.mayNeedSharedSources(query, hasNewPicture: false), query)
+        }
+        XCTAssertFalse(ImageRecallRanker.mayNeedSharedSources("这张图片是什么？", hasNewPicture: true))
+    }
+
     func testVisualDescriptionAndOcrRespectWholeTokensAndNewUploads() throws {
         let rows: [ImageRecallRanker.Entry] = [
             .init(key: 1, round: 2, ordinal: 1, slot: 0, caption: "", fileName: "a.png", description: "白色衣服，银色长发，编号５７９６"),

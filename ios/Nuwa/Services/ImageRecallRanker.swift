@@ -136,6 +136,19 @@ enum ImageRecallRanker {
         return !noRecall.has(q) && !refuseHistory.has(q) && (imageCue.has(q) || appearance.has(q))
     }
 
+    /// Cheap gate for source-session I/O. Numeric positions and round references
+    /// are resolved within the current chat. Shared pictures require a name or a
+    /// descriptive cue and are never loaded just to answer an unrelated prompt.
+    static func mayNeedSharedSources(_ query: String, hasNewPicture: Bool) -> Bool {
+        let q = normalize(query)
+        guard !q.isEmpty, !noRecall.has(q), !refuseHistory.has(q),
+              !hasNewPicture || refersToHistory(q) else { return false }
+        if compare.has(q) && separator.has(q) { return true }
+        if roundNumber.has(q) || position.has(q) || reversePosition.has(q) || group.has(q)
+            || latest.has(q) || first.has(q) { return false }
+        return imageCue.has(q) || appearance.has(q) || memoryCue.has(q)
+    }
+
     static func rank(_ query: String, entries: [Entry], recalledRounds: Set<Int> = [],
                      limit: Int = 3, hasNewPicture: Bool = false) -> Result {
         guard limit > 0, !entries.isEmpty else { return none }

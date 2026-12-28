@@ -1698,6 +1698,9 @@ final class ChatStore: ObservableObject {
                     throw AttachmentDeliveryError(fileName: file.name, reason: AIClient.anthropicProxyFilesUnsupportedReason)
                 }
                 if error is AttachmentDeliveryError { throw error }
+                if route.automatic, let failure = error as? URLError, ChatQuotaAttempt.definitelyUnsent(failure.code) {
+                    throw QuotaUnavailable.notSent
+                }
                 if route.automatic, ChatQuotaAttempt().canAdvance(error, hasNext: true) { throw error }
                 throw AttachmentDeliveryError(fileName: file.name, reason: "上传失败，请确认当前渠道和网络后重试")
             }
@@ -2703,7 +2706,7 @@ final class ChatStore: ObservableObject {
                         cachedImageMemory = nil
                         recovery = StreamRecovery(maxRetries: 79, rememberCapabilities: true)
                         materializeLiveReply = nil
-                        let target = routes[routeIndex].mode.quotaName(english: settings.locale == .enUS)
+                        let target = settings.quotaLabel(routes[routeIndex].mode)
                         showToast(settings.locale == .enUS ? "Trying \(target) for this reply." : "本轮尝试使用 \(target)")
                         continue
                     }
@@ -4130,9 +4133,9 @@ final class ChatStore: ObservableObject {
 
         case .chat:
             shareToChatFocusToken += 1
-            guard settings.hasActiveCredential else {
+            guard settings.hasChatCredential else {
                 NuwaShareGroup.removeHandoff(forToken: handoff.manifest.token)
-                showToast("请先登录 DeepSeek 账号或配置 API Key 后再添加到对话")
+                showToast("请先登录账号或配置 API Key 后再添加到对话")
                 return
             }
             let targetSession = activeSessionId
@@ -4356,9 +4359,9 @@ final class ChatStore: ObservableObject {
 
     private func attachIncomingFileToChat(_ request: IncomingFileRequest, settings: SettingsStore, sessionId: UUID?) {
         if pendingIncomingFile?.id == request.id { pendingIncomingFile = nil }
-        guard settings.hasActiveCredential else {
+        guard settings.hasChatCredential else {
             request.cleanup()
-            showToast("请先登录 DeepSeek 账号或配置 API Key 后再添加到对话")
+            showToast("请先登录账号或配置 API Key 后再添加到对话")
             return
         }
         let remainingSlots = max(0, AttachmentStore.maxCount - draftStore.draft(for: sessionId).attachments.count)
@@ -5513,6 +5516,10 @@ final class ChatStore: ObservableObject {
         let accepted: AIClient.StreamParams
         let plan: (preText: String, calls: [ParsedCharacterCall])
         do {
+            for hit in imageMemoryPlan?.hits ?? [] where hit.row.external {
+                try await verifySharedImage(hit.row, session: sessionId, settings: settings)
+            }
+            guard validDirector() else { throw CancellationError() }
             accepted = try await CharacterCreationService.receiveDirectorResponse(
                 pass1Params, validate: validDirector, refresh: refreshDirectorFiles
             ) { ev in

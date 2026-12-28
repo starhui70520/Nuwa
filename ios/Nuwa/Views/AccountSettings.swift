@@ -30,7 +30,7 @@ struct NuwaAccountIdentity: Equatable {
             avatar = .rankaiFree
             avatarURL = user.avatarUrl
         } else {
-            title = mode == nil ? (en ? "Account & API" : "账号与 API") : selected.quotaName(english: en)
+            title = mode == nil ? (en ? "Account & API" : "账号与 API") : settings.quotaLabel(selected)
             if selected == .apiKey, !settings.apiKey.isEmpty {
                 subtitle = URLComponents(string: settings.apiBaseUrl)?.host ?? settings.apiModel
             } else { subtitle = en ? "Not signed in" : "未登录" }
@@ -48,7 +48,7 @@ struct NuwaAccountHeader: View {
         let identity = NuwaAccountIdentity(settings)
         Button(action: open) {
             HStack(spacing: 14) {
-                if identity.avatar == .apiKey, !settings.apiKey.isEmpty, AIClient.isDeepSeekHost(settings.apiBaseUrl) {
+                if identity.avatar == .apiKey, !settings.apiKey.isEmpty, ProviderRouting.isDeepSeek(settings.apiBaseUrl) {
                     NuwaProviderMark(mode: .apiKey, size: 50, officialAPI: true)
                 } else if identity.avatar == .apiKey || identity.avatar == .unselected {
                     NuwaWelcomeProfile(size: 51)
@@ -118,10 +118,10 @@ struct NuwaBalanceCarousel: View {
         let label = free ? L10n.t("apiBalanceFree", locale: settings.locale) : balance?.formatted
         return Button { open(mode) } label: {
             HStack(spacing: 12) {
-                NuwaProviderMark(mode: mode, size: 39, officialAPI: AIClient.isDeepSeekHost(settings.apiBaseUrl))
+                NuwaProviderMark(mode: mode, size: 39, officialAPI: ProviderRouting.isDeepSeek(settings.apiBaseUrl))
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 7) {
-                        Text(mode.quotaName(english: en)).lineLimit(1)
+                        Text(settings.quotaLabel(mode)).lineLimit(1)
                         if settings.authMode == mode {
                             Text(en ? "Active" : "当前").font(.caption2.weight(.medium))
                                 .foregroundStyle(Color.nuwaBrandText)
@@ -162,7 +162,7 @@ struct NuwaQuotaSettings: View {
                 })) {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(en ? "Auto-switch quotas" : "允许自动使用其他配额").font(.body.weight(.medium))
-                        Text("RankChord → DeepSeek → API").font(.caption).foregroundStyle(Color.nuwaLabelSecondary)
+                        Text(settings.quotaOrderLabel).font(.caption).foregroundStyle(Color.nuwaLabelSecondary)
                     }
                 }
                 .tint(Color.nuwaBrand).accessibilityIdentifier("nuwa.settings.autoQuotas")
@@ -194,8 +194,8 @@ struct NuwaQuotaSettings: View {
             }
             Button(en ? "Cancel" : "取消", role: .cancel) { removal = nil }
         } message: { mode in
-            Text(en ? "Only \(mode.quotaName(english: true)) will be removed. Your local chats will remain."
-                    : "仅移除 \(mode.quotaName(english: false))，本地对话和其他登录方式将保留。")
+            Text(en ? "Only \(settings.quotaLabel(mode)) will be removed. Your local chats will remain."
+                    : "仅移除 \(settings.quotaLabel(mode))，本地对话和其他登录方式将保留。")
         }
     }
 
@@ -210,13 +210,13 @@ struct NuwaQuotaSettings: View {
                         RankChordAvatarImage(urlString: identity.avatarURL, size: 42)
                     } else {
                         NuwaProviderMark(mode: mode, size: 42,
-                                         officialAPI: saved && AIClient.isDeepSeekHost(settings.apiBaseUrl))
+                                         officialAPI: saved && ProviderRouting.isDeepSeek(settings.apiBaseUrl))
                     }
                 }
                 .frame(width: 42, height: 42)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 7) {
-                        Text(mode.quotaName(english: en)).font(.body.weight(.semibold)).lineLimit(1)
+                        Text(settings.quotaLabel(mode)).font(.body.weight(.semibold)).lineLimit(1)
                         if mode == .rankaiFree { RankChordRecommendation(english: en) }
                     }
                     if saved {
@@ -225,7 +225,7 @@ struct NuwaQuotaSettings: View {
                             Text(identity.subtitle).font(.footnote).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                         }
                     } else {
-                        Text(en ? "Not connected" : "未配置").font(.footnote).foregroundStyle(.secondary)
+                        Text(methodHint(mode)).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
                 Spacer(minLength: 0)
@@ -261,6 +261,15 @@ struct NuwaQuotaSettings: View {
         .padding(16).background(card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
             .strokeBorder(selected && saved ? Color.nuwaBrand.opacity(0.30) : Color.clear, lineWidth: 1))
+    }
+
+    private func methodHint(_ mode: AuthMode) -> String {
+        switch mode {
+        case .rankaiFree: return en ? "Email code or password" : "邮箱验证码或密码登录"
+        case .deepseekAccount: return en ? "Sign in with your DeepSeek account" : "使用 DeepSeek 账号登录"
+        case .apiKey: return "OpenAI · Anthropic · Gemini"
+        case .unselected: return ""
+        }
     }
 
     private func select(_ mode: AuthMode) {
