@@ -545,7 +545,7 @@ jobs:
           fi
           xcodegen generate
 
-      - name: Check the composer without a container-wide interaction shape
+      - name: Check system Photos and Files and confirm original draft bytes
         if: inputs.run_mode == 'ios-regression' && github.ref == 'refs/heads/qa/v0.6.0-ios-context-first'
         shell: bash
         run: bash scripts/ci/ios-context-probe.sh

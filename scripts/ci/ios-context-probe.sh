@@ -45,78 +45,129 @@ PY
 [[ -n "$sim" ]]
 xcrun simctl boot "$sim"
 xcrun simctl bootstatus "$sim" -b
-xcrun simctl spawn "$sim" defaults write NSGlobalDomain AppleLanguages -array zh-Hans en
-xcrun simctl spawn "$sim" defaults write NSGlobalDomain AppleLocale -string zh_CN
+xcrun simctl spawn "$sim" defaults write NSGlobalDomain AppleLanguages -array en
+xcrun simctl spawn "$sim" defaults write NSGlobalDomain AppleLocale -string en_US
+python3 - "$work" <<'PY'
+from pathlib import Path
+import sys,zlib,struct
+def chunk(tag,body):
+    return struct.pack(">I",len(body))+tag+body+struct.pack(">I",zlib.crc32(tag+body))
+for n,(w,h,a,b) in enumerate([(403,279,b'\x22\x58\xe4',b'\xff\xff\xfe'),(311,397,b'\xff\x94\x31',b'\x21\x22\x35')]):
+    body=b''.join(b'\0'+b''.join(a if (((x//68)+(y//63))%2)==0 else b for x in range(w)) for y in range(h))
+    (Path(sys.argv[1])/f'photo{n}.png').write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(body,8))+chunk(b'IEND',b''))
+PY
+xcrun simctl addmedia "$sim" "$work/photo0.png" "$work/photo1.png"
 python3 - <<'PY'
 from pathlib import Path
-v=Path("Nuwa/Views/ChatComposerView.swift")
-view=v.read_text()
-wide='            .contentShape(RoundedRectangle(cornerRadius: 24))\n'
-assert view.count(wide)==1
-v.write_text(view.replace(wide,''))
-p=Path("NuwaUITests/StressTests.swift")
-s=p.read_text()
-key='func test09_ComposerAttachmentSeparationAndQuotaSettings() {'
-assert s.count(key)==1
-s=s.replace(key,key+r'''
-        func snapshot(_ label: String, _ a: XCUIElement, _ b: XCUIElement) {
-            let left = a.frame
-            let right = b.frame
-            print("NUWA_CONTEXT \(label) left=\(left) right=\(right) intersection=\(left.intersection(right)) screen=\(app.frame) keyboard=\(app.keyboards.firstMatch.exists)")
-            print("NUWA_CONTEXT \(label) hitA=\(a.isHittable) hitB=\(b.isHittable) enabledA=\(a.isEnabled) enabledB=\(b.isEnabled)")
-            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            shot.name = "nuwa060-09_\(label)"
-            shot.lifetime = .keepAlways
-            add(shot)
-        }
-''')
-for needle, snapshot in [
- ('XCTAssertFalse(photos.frame.intersects(documents.frame))','snapshot("tray", photos, documents)'),
- ('XCTAssertFalse(attach.frame.intersects(send.frame))','snapshot("draft", attach, send)'),
-]:
-    assert s.count(needle)==1
-    s=s.replace(needle,snapshot+"\n        "+needle)
-for label in ("voice", "keyboard"):
-    needle = '        assertComposerSlots(action: '+label+')'
-    assert s.count(needle)==1
-    s=s.replace(needle,'        snapshot("'+label+'", attach, '+label+')\n'+needle)
-needle='        assertComposerSlots(action: send)'
+f=Path('NuwaUITests/StressTests.swift')
+s=f.read_text()
+target='app.launchArguments = ["-NUWA_UI_TEST_STRESS"]'
+assert s.count(target)==1
+s=s.replace(target,'app.launchArguments = ["-NUWA_UI_TEST_STRESS", "-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-nuwa.locale", "en-US"]')
+needle='    /// Check the two trailing actions'
 assert s.count(needle)==1
-s=s.replace(needle,needle+r'''
-        let think = app.buttons["nuwa.composer.thinkingToggle"]
-        if (think.value as? String) != "on" { think.tap() }
-        send.tap()
-        XCTAssertTrue(stop.waitForExistence(timeout: 5))
-        let rects = (attach.frame, stop.frame)
-        XCTAssertFalse(rects.0.intersects(rects.1), "Overlap in stop state")
-        print("NUWA_CONTEXT stop attachment=\(rects.0) stop=\(rects.1)")
-        let proof = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        proof.name = "nuwa060-09_stream"
-        proof.lifetime = .keepAlways
-        add(proof)
-        if stop.exists && stop.isHittable { stop.tap() }
+s=s.replace(needle,r'''
+    func test10_SystemPhotoAndDocumentPickers() {
+        let tray = app.buttons["nuwa.composer.attachmentButton"]
+        let gallery = app.buttons["nuwa.composer.gallery"]
+        let documents = app.buttons["nuwa.composer.documents"]
+        let send = app.buttons["nuwa.composer.sendButton"]
+        let stop = app.buttons["nuwa.composer.stopButton"]
+        let voice = app.buttons["nuwa.composer.voiceButton"]
+        func capture(_ name: String) {
+            let item = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            item.name = "nuwa060-10_" + name
+            item.lifetime = .keepAlways
+            add(item)
+        }
+        func describe(_ label: String) {
+            let buttons = app.buttons.allElementsBoundByIndex.prefix(24)
+            let names = buttons.filter { $0.isHittable }.map { String($0.label.prefix(20)) + " " + String(describing: $0.frame) }
+            print("NUWA_PICKER \(label) \(names)")
+        }
+        func match(_ regex: String) -> XCUIElement {
+            app.buttons.matching(NSPredicate(format: "label MATCHES[c] %@", regex)).firstMatch
+        }
+        func pause(_ t: TimeInterval) {
+            RunLoop.current.run(until: Date().addingTimeInterval(t))
+        }
+        func open(_ route: XCUIElement) {
+            XCTAssertTrue(waitForVisibleButton(tray))
+            tray.tap()
+            XCTAssertTrue(waitForVisibleButton(route))
+            route.tap()
+            pause(2)
+        }
+        func cancel() {
+            let button = match("Cancel|Close|Dismiss|取消|关闭")
+            XCTAssertTrue(button.waitForExistence(timeout: 4))
+            button.tap()
+            pause(1)
+            XCTAssertTrue(waitForVisibleButton(send))
+            XCTAssertTrue(send.isEnabled)
+            XCTAssertFalse(stop.exists)
+        }
         XCTAssertTrue(waitForVisibleButton(voice))
-''')
-opened='XCTAssertTrue(memory.waitForExistence(timeout: 5), "Missing image memory control in character session")'
-assert s.count(opened)==1
-s=s.replace(opened,opened+'''
-        let qaOpened = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        qaOpened.name = "nuwa060-08_opened_character_memory"
-        qaOpened.lifetime = .keepAlways
-        add(qaOpened)
-''')
-s=s.replace('name = "08_', 'name = "nuwa060-08_')
-s=s.replace('let frames = controls.map { $0.frame }',r'''let frames = controls.map { $0.frame }
-        print("NUWA_CONTEXT slots=\(frames)")''')
-s=s.replace("        for control in controls {", '        print("NUWA_CONTEXT all=\\(controls.map { $0.frame })")\\n        for control in controls {'.replace('\\n','\n'))
-p.write_text(s)
+        XCTAssertFalse(send.exists)
+        open(gallery)
+        capture("gallery")
+        describe("picker")
+        var tiles: [XCUIElement] = []
+        for kind in [XCUIElement.ElementType.cell, .image, .button, .other] {
+            let elements = app.descendants(matching: kind).allElementsBoundByIndex.prefix(50)
+            let squares = elements.filter { item in
+                let r = item.frame
+                return r.width > 66 && r.width < 185 && abs(r.width - r.height) <= 8 &&
+                    r.midY > 100 && r.midY < app.frame.height - 55 && item.isHittable
+            }
+            if squares.count >= 2 {
+                tiles = Array(squares)
+                print("NUWA_PICKER photo grid kind=\(kind.rawValue) count=\(tiles.count) first=\(tiles[0].frame) next=\(tiles[1].frame)")
+                break
+            }
+        }
+        guard tiles.count >= 2 else { return XCTFail("Expected the Photos image grid") }
+        tiles[0].tap()
+        tiles[1].tap()
+        pause(0.6)
+        capture("chosen")
+        describe("selected")
+        let addPhotos = match("Add.*|Done|Choose.*|Select.*|Confirm|添加.*|完成|选取.*|确认")
+        XCTAssertTrue(addPhotos.waitForExistence(timeout: 5))
+        XCTAssertTrue(addPhotos.isEnabled)
+        addPhotos.tap()
+        XCTAssertTrue(send.waitForExistence(timeout: 15))
+        pause(1.2)
+        XCTAssertTrue(waitForVisibleButton(send))
+        XCTAssertTrue(send.isEnabled)
+        XCTAssertFalse(voice.exists)
+        XCTAssertFalse(stop.exists)
+        assertComposerSlots(action: send)
+        capture("imported")
+        open(documents)
+        capture("documents")
+        describe("document")
+        let visibleFileWords = app.descendants(matching: .any).matching(NSPredicate(format: "label MATCHES[c] %@", "Browse|Recents|On My iPhone|浏览|最近项目|我的 iPhone|iCloud Drive"))
+        XCTAssertTrue(visibleFileWords.firstMatch.waitForExistence(timeout: 6))
+        cancel()
+        open(gallery)
+        capture("reopened")
+        cancel()
+        XCTAssertFalse(voice.exists)
+        assertComposerSlots(action: send)
+        capture("preserved")
+        print("NUWA_PICKER imported, cancelled Files and Photos, still a sendable draft")
+    }
+
+'''+needle)
+f.write_text(s,encoding='utf8')
 PY
 rc=0
 xcodebuild test -project Nuwa.xcodeproj -scheme Nuwa -configuration Debug \
   -derivedDataPath "$work/DerivedData" -resultBundlePath "$work/layout.xcresult" \
   -destination "platform=iOS Simulator,id=$sim" -parallel-testing-enabled NO \
   CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-  -only-testing:NuwaUITests/StressTests/test09_ComposerAttachmentSeparationAndQuotaSettings 2>&1 | tee "$work/probe.log" || rc=$?
+  -only-testing:NuwaUITests/StressTests/test10_SystemPhotoAndDocumentPickers 2>&1 | tee "$work/probe.log" || rc=$?
 if [[ -d "$work/layout.xcresult" ]]; then
   xcrun xcresulttool export attachments --path "$work/layout.xcresult" --output-path "$work/exported"
 fi
@@ -148,7 +199,23 @@ def extract(obj):
         else:
             for child in obj.values(): extract(child)
 extract(meta)
-if len(seen)<5: raise SystemExit(f"Too few named screenshots: {len(seen)}")
+if len(seen)<6: raise SystemExit(f"Too few named screenshots: {len(seen)}")
 PY
 if ! grep -Eq 'Executed [1-9][0-9]* tests?' "$work/probe.log"; then exit 1; fi
+if [[ "$rc" == 0 ]]; then
+  data=$(xcrun simctl get_app_container "$sim" com.rankchord.nuwa data)
+  python3 - "$work" "$data" <<'PY'
+import hashlib,sys
+from pathlib import Path
+work,container=map(Path,sys.argv[1:])
+directory=container/'Library/Application Support/Nuwa/files'
+staged=[f for f in directory.iterdir() if f.is_file() and not f.name.startswith("stress_")]
+def digest(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+expected=sorted(digest(work/f"photo{n}.png") for n in range(2))
+actual=sorted(digest(f) for f in staged)
+print("NUWA_PICKER original hashes",expected,"saved",len(actual),actual[:4])
+assert actual==expected and len(set(actual))==2
+PY
+fi
 exit "$rc"
