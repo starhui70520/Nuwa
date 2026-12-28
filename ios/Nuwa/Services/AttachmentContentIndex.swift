@@ -58,7 +58,10 @@ struct AttachmentContentIndex {
 
     init(files: [FileAttachment] = [], comparingWith candidates: Set<String>? = nil) {
         guard files.count > 1 else { return }
-        var sources = [String: Source]()
+        // Resolve and prepare Application Support once per projection, even for a
+        // large batch. File metadata and digests still belong to each actual file.
+        lazy var directory = AttachmentStore.filesDirectory
+        var sources = [String: Source](minimumCapacity: files.count)
         var reused = Set<String>()
         for file in files where file.excludeFromMemory != true {
             guard !Task.isCancelled, let name = file.localFileName else { continue }
@@ -66,7 +69,8 @@ struct AttachmentContentIndex {
                 reused.insert(name)
                 continue
             }
-            guard let url = AttachmentStore.localURL(for: file), let source = Source(url) else { continue }
+            guard let component = AttachmentStore.localFileComponent(for: file),
+                  let source = Source(directory.appendingPathComponent(component, isDirectory: false)) else { continue }
             sources[name] = source
             sizes[name] = source.size
         }

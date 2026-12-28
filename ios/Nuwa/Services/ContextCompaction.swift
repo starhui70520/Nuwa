@@ -589,22 +589,23 @@ enum ContextCompaction {
                 let round = rounds[rIdx]
                 let files = round.question.files
                 if files.isEmpty { continue }
-                let qTrim = round.question.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                let replyHead = String(round.reply.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines).prefix(320))
-                let roundPriority: Int
-                if matchesRegex(ruleAttachmentSignalRegex, in: qTrim) {
-                    roundPriority = 3
-                } else if rIdx < 3 {
-                    roundPriority = 2
-                } else if qTrim.count <= shortAcknowledgementLimit && matchesRegex(ruleReplyAckRegex, in: replyHead) {
-                    roundPriority = 2
-                } else {
-                    roundPriority = 1
-                }
+                // A re-upload already sent in the tail needs no question or reply scan.
+                lazy var roundPriority: Int = {
+                    let qTrim = round.question.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if matchesRegex(ruleAttachmentSignalRegex, in: qTrim) { return 3 }
+                    if rIdx < 3 { return 2 }
+                    guard qTrim.count <= shortAcknowledgementLimit else { return 1 }
+                    let head = round.reply.fullTextContent.trimmingCharacters(in: .whitespacesAndNewlines).prefix(320)
+                    return matchesRegex(ruleReplyAckRegex, in: String(head)) ? 2 : 1
+                }()
                 for (fIdx, f) in files.enumerated() {
                     if f.excludeFromMemory == true || excludedFileIds.contains(f.id)
                         || originalKey(f).map(supersededSources.contains) == true { continue }
                     let requested = !f.isImage && document.hit?.matches(f, roundIndex: rIdx) == true
+                    guard let key = identities.key(f),
+                          requested || !uncoveredFiles.contains(key),
+                          !excludedDedupKeys.contains(key)
+                    else { continue }
                     var filePriority = matchesRegex(ruleAttachmentSignalRegex, in: f.name) ? 3 : roundPriority
                     let docType = lookupDocType(resolved.span.docTypes, file: f)
                     if let cls = docType {
@@ -620,10 +621,6 @@ enum ContextCompaction {
                         } else if document.blocks(f, roundIndex: rIdx) { continue }
                         if !requested && !isEligibleCarriedDoc(f, priority: filePriority) { continue }
                     }
-                    guard let key = identities.key(f),
-                          requested || !uncoveredFiles.contains(key),
-                          !excludedDedupKeys.contains(key)
-                    else { continue }
                     if f.isImage, rIdx < 3, filePriority >= 2, opening[key] == nil {
                         opening[key] = (filePriority, rIdx, fIdx)
                     }
@@ -1468,18 +1465,14 @@ enum ContextCompaction {
                     let explicitMatches = matchingExplicitFiles(for: file, dedup: dedup)
                     if !explicitMatches.isEmpty {
                         tailCopiesByRule[file.id] = explicitMatches.map(\.id)
-                        let tailDeliverable: Bool
+                        guard let replaceTarget else { continue }
                         if let readRuleText {
-                            tailDeliverable = explicitMatches.contains { candidate in
+                            guard explicitMatches.contains(where: { candidate in
                                 let text = (readRuleText(candidate) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                                return isEligibleRuleOriginal(candidate, text: text, allowShortReplacement: replaceTarget != nil)
-                            }
-                        } else {
-                            tailDeliverable = true
+                                return isEligibleRuleOriginal(candidate, text: text, allowShortReplacement: true)
+                            }) else { continue }
                         }
-                        if tailDeliverable, let replaceTarget {
-                            removeReplaced(replaceTarget, replacingFileId: file.id, replacingSource: source)
-                        }
+                        removeReplaced(replaceTarget, replacingFileId: file.id, replacingSource: source)
                         continue
                     }
 

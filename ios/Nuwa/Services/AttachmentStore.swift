@@ -191,11 +191,16 @@ enum AttachmentStore {
     }
 
     /// 安全解析附件在本地 `filesDirectory` 下的文件 URL（剥离目录前缀并拒绝 `.` / `..` 防路径穿越）。
-    static func localURL(for attachment: FileAttachment) -> URL? {
+    static func localFileComponent(for attachment: FileAttachment) -> String? {
         guard let rawName = attachment.localFileName else { return nil }
         let fileName = (rawName as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !fileName.isEmpty, fileName != ".", fileName != ".." else { return nil }
-        return filesDirectory.appendingPathComponent(fileName)
+        return fileName
+    }
+
+    static func localURL(for attachment: FileAttachment) -> URL? {
+        guard let fileName = localFileComponent(for: attachment) else { return nil }
+        return filesDirectory.appendingPathComponent(fileName, isDirectory: false)
     }
 
     static func cachedThumbnail(for attachment: FileAttachment, maxPixels: Int) -> UIImage? {

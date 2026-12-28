@@ -243,6 +243,32 @@ class MediaMemoryWireCase: XCTestCase {
 }
 
 final class LongRuleMemoryTests: MediaMemoryWireCase {
+    func testBatchIndexResolvesLegacyBasenamesAndRechecksReplacedFiles() async throws {
+        let data = Data("same-size-A".utf8)
+        let a = try save(data, "first.txt")
+        let b = try save(data, "second.txt")
+        let path = try XCTUnwrap(AttachmentStore.localURL(for: b))
+        XCTAssertNotEqual(AttachmentStore.localURL(for: a), path)
+        var legacy = b
+        legacy.localFileName = "/old/documents/" + path.lastPathComponent
+        XCTAssertEqual(AttachmentStore.localURL(for: legacy), path)
+        for name in ["..", " . ", "", "/old/.."] {
+            var invalid = a
+            invalid.localFileName = name
+            XCTAssertNil(AttachmentStore.localURL(for: invalid))
+            XCTAssertNil(AttachmentContentIndex(files: [a, invalid]).verifiedKey(invalid))
+        }
+        let pair = [a, legacy]
+        let before = await Task.detached { AttachmentContentIndex(files: pair) }.value
+        XCTAssertEqual(try XCTUnwrap(before.verifiedKey(a)), try XCTUnwrap(before.verifiedKey(legacy)))
+        try Data("same-size-B".utf8).write(to: path, options: .atomic)
+        let after = await Task.detached { AttachmentContentIndex(files: pair) }.value
+        XCTAssertNotEqual(try XCTUnwrap(after.verifiedKey(a)), try XCTUnwrap(after.verifiedKey(legacy)))
+        try FileManager.default.removeItem(at: path)
+        let missing = await Task.detached { AttachmentContentIndex(files: pair) }.value
+        XCTAssertNil(missing.verifiedKey(legacy))
+    }
+
     private func summary(_ first: ChatMessage, _ last: ChatMessage, rounds: Int, index: Int,
                          types: [String: String]? = nil) -> CompactionSpan {
         let edited = index == 59
