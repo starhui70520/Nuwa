@@ -360,6 +360,22 @@ def diagnostics(xml, log, *, expected=None):
             active = case[1]
             boundaries[active][case[2]] += 1
         flags = [key for key, rule in signals.items() if re.search(rule, line, re.I)]
+        if "undersizedControl" in flags:
+            # Report only the size band, never a literal frame or an arbitrary assertion value.
+            sizes = re.search(
+                r"Trailing action too small: \([^()\n]{1,60}?,\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?)\)",
+                line,
+            )
+            if sizes:
+                shortest = min(float(sizes[1]), float(sizes[2]))
+                if 43.999 <= shortest < 44:
+                    flags.append("subpixelRounding")
+                elif 43.5 <= shortest < 44:
+                    flags.append("withinHalfPoint")
+                elif 39 <= shortest < 43.5:
+                    flags.append("possiblePressScale")
+                elif shortest < 39:
+                    flags.append("smallActionArea")
         if flags:
             counters = categories.setdefault(active, {})
             for flag in flags:

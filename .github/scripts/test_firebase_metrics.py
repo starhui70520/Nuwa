@@ -866,12 +866,15 @@ class IOSMetricsTest(unittest.TestCase):
                "StressTests.swift:607: error: XCTAssertTrue failed - Composer action is not tappable: nuwa.composer.voiceButton\n"
                "Composer action is not tappable: nuwa.composer.privateName\n"
                "Overlapping composer controls: private-frame\nTrailing action too small: private-size\n"
+               "Trailing action too small: (333.500, 302.25, 43.9999999, 44.0)\n"
                "Previous app process did not terminate before relaunch\n")
         diag = IOS["diagnostics"](xml, log)
         flags = diag["signals"][name]
         self.assertEqual(flags["lines"], [607])
-        for key in ["notTappable_voiceButton", "overlappingControls", "undersizedControl", "processExit"]:
+        for key in ["notTappable_voiceButton", "overlappingControls", "subpixelRounding", "processExit"]:
             self.assertEqual(flags[key], 1)
+        self.assertEqual(flags["undersizedControl"], 2)
+        self.assertNotIn("333.5", str(diag))
         self.assertNotIn("private", str(diag))
 
     def test_failed_case_stays_failed_and_diagnostics_omit_raw_text(self):
