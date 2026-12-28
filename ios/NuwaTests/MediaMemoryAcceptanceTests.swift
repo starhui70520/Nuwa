@@ -170,7 +170,7 @@ class MediaMemoryWireCase: XCTestCase {
             model: sessionContext.model, customSystemPrompt: role.map { "ROLE_\($0)" } ?? "",
             thinkingEnabled: false, searchEnabled: false, wantsTitle: false, latestReminder: nil,
             omitExtendedFor1M: true, rejectedFileIds: [], imageCap: 5, openAIForceInlineFallback: inlineOnly,
-            imageMemory: lookup.plan
+            imageMemory: lookup.plan, originalDocumentQuery: query
         )
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [FixtureSSE.self]
@@ -658,6 +658,140 @@ final class MediaDocumentRecallTests: MediaMemoryWireCase {
                 XCTAssertTrue(wire.userText.contains(prefix + c.tag))
                 XCTAssertTrue(wire.userText.contains(prefix + b.tag),
                     "\(role ?? "ordinary") lost \(prefix + b.tag) while replacing two different attachment IDs")
+            }
+        }
+    }
+}
+
+/// Regression checks for retrieval beyond the automatic four-document carry budget.
+final class DocumentRecallRegressionTests: MediaMemoryWireCase {
+    private func compact(_ messages: [ChatMessage], types: [String: String], through end: Int? = nil) throws -> ChatSession {
+        var chat = ChatSession(messages: messages)
+        chat.ensureTreeNormalized()
+        let rounds = ContextCompaction.contextRounds(in: chat.visibleMessages())
+        let covered = end ?? rounds.count
+        let first = try XCTUnwrap(rounds.first)
+        let last = try XCTUnwrap(rounds.prefix(covered).last)
+        chat.compactions = [CompactionSpan(id: UUID(), startMessageId: first.question.id, endMessageId: last.reply.id,
+            title: "阶段摘要", summary: "SAVED_SUMMARY", keywords: nil, editedByUser: nil, source: .manual,
+            coveredRounds: covered, originalTokensEstimate: 2000, summaryTokensEstimate: 5,
+            model: nil, createdAt: Date(), updatedAt: Date(), docTypes: types)]
+        return chat
+    }
+
+    private func originals(_ chat: ChatSession, _ query: String, api: ApiProtocol = .anthropic) -> [FileAttachment] {
+        let request = DocumentRecall(query: query, context: context(api))
+        let items = ContextCompaction.projectContextItems(history: chat.visibleMessages(), compactions: chat.compactions,
+            documentRequest: request, readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) })
+        return items.flatMap { item -> [FileAttachment] in
+            switch item {
+            case .round(let q, _): return q.files
+            case .compaction(_, let files): return files
+            }
+        }.filter { !$0.isImage }
+    }
+
+    func testRepeatedCardNamesAcross380RoundsRestoreTheNamedPairAndDocumentPositions() async throws {
+        let positions = [4, 79, 154, 229, 304, 379]
+        let labels = ["晨雾", "流星", "竹林", "海浪", "星河", "落日"]
+        let colors: [UIColor] = [.red, .green, .blue, .purple, .orange, .cyan]
+        var cards = [BundleFiles]()
+        var messages = [ChatMessage]()
+        for n in 1...380 {
+            if let i = positions.firstIndex(of: n) {
+                let card = try makeFiles("TRACE\(n)X", color: colors[i], api: .anthropic, stem: "card")
+                cards.append(card)
+                messages.append(ChatMessage(role: .user,
+                    content: "这组图片与文档的名称是「\(labels[i])」。请收存。", files: [card.photo, card.plain]))
+            } else {
+                messages.append(ChatMessage(role: .user, content: "条目 \(n)"))
+            }
+            messages.append(ChatMessage(role: .assistant, content: "收到。"))
+        }
+        let url = databaseURL()
+        var chat = ChatSession(messages: messages)
+        chat.ensureTreeNormalized()
+        let rounds = ContextCompaction.contextRounds(in: chat.visibleMessages())
+        var spans = [CompactionSpan]()
+        for start in stride(from: 0, to: 372, by: 24) {
+            let slice = Array(rounds[start..<min(start + 24, 372)])
+            let target = ContextCompaction.buildTarget(rawSlice: slice, startOffset: start, previousSummaries: [])
+            let types = Dictionary(uniqueKeysWithValues: slice.flatMap { $0.question.files }
+                .filter { !$0.isImage }.map { ($0.id, "reference") })
+            let json = try JSONSerialization.data(withJSONObject: ["doc_types": types])
+            let raw = String(decoding: json, as: UTF8.self) + "\n材料已分类存档。"
+            spans.append(try ContextCompaction.validateSummary(raw, target: target, source: .auto, model: "fixture"))
+        }
+        chat.compactions = spans
+        chat = try reopen(chat, at: url)
+        XCTAssertEqual(originals(chat, "继续").map(\.id), Array(cards.dropFirst().map { $0.plain.id }))
+        let checks = [
+            ("回看第4轮交给你的「晨雾」图片和 TXT 文档", 0),
+            ("最早发的「晨雾」那份 TXT 原文的项目核验码是什么？", 0),
+            ("晨雾 TXT", 0), ("第2份文档", 1), ("最早的那份文档", 0), ("第４轮的 TXT", 0)
+        ]
+        for (query, idx) in checks {
+            let wire = try await capture(.anthropic, chat: chat, url: url, query: query, role: "Keeper")
+            XCTAssertTrue(wire.userText.contains("原对话第\(positions[idx])轮第1份"), query)
+            XCTAssertEqual(wire.omitted, 0, query)
+            for (i, file) in cards.enumerated() {
+                XCTAssertEqual(wire.userText.components(separatedBy: "PLAIN_\(file.tag)").count - 1,
+                               i == idx ? 1 : 0, query)
+            }
+            if query.contains("图片") {
+                XCTAssertEqual(wire.images, [cards[idx].png])
+                XCTAssertEqual(wire.recalled, [cards[idx].photo.id])
+            }
+        }
+    }
+
+    func testAutomaticByteBoundariesStillAllowExplicitInPolicyRetrieval() async throws {
+        for rule in [false, true] {
+            let limit = rule ? 81_920 : 40_960
+            for size in [limit, limit + 1] {
+                let url = databaseURL()
+                let marker = "SIZE_\(size)_END"
+                let data = Data((String(repeating: "x", count: size - marker.utf8.count) + marker).utf8)
+                let file = try save(data, "ledger.txt")
+                let q = ChatMessage(role: .user, content: "请收存。", files: [file])
+                let a = ChatMessage(role: .assistant, content: "收到。")
+                let chat = try reopen(compact([q, a], types: [file.id: rule ? "rule_or_persona" : "reference"]), at: url)
+                XCTAssertEqual(originals(chat, "继续").map(\.id), size == limit ? [file.id] : [])
+                let wire = try await capture(.anthropic, chat: chat, url: url, query: "查找第一轮的 ledger.txt")
+                XCTAssertTrue(wire.userText.contains(marker), "size=\(size)")
+                XCTAssertTrue(wire.userText.contains("SAVED_SUMMARY"))
+                XCTAssertEqual(wire.omitted, 0)
+            }
+        }
+    }
+
+    func testMissingExcludedOneOffAndDeclinedDocumentsNeverFallThroughToANamesake() async throws {
+        let url = databaseURL()
+        let first = try save(Data("FIRST_ORIGINAL".utf8), "card.txt")
+        let other = try save(Data("OTHER_ORIGINAL".utf8), "card.txt")
+        let answer = ChatMessage(role: .assistant, content: "明白。")
+        for (index, state) in ["excluded", "one_off", "declined", "missing"].enumerated() {
+            var source = first
+            if state == "excluded" { source.excludeFromMemory = true }
+            if state == "missing" {
+                source.serverId = "file-stale"
+                source.serverIdScope = "unrelated-scope"
+                try FileManager.default.removeItem(at: XCTUnwrap(AttachmentStore.localURL(for: source)))
+            }
+            let q = ChatMessage(role: .user, content: "资料一", files: [source])
+            let otherQ = ChatMessage(role: .user, content: "资料二", files: [other])
+            let types = [source.id: state == "one_off" ? "one_off" : "reference", other.id: "reference"]
+            let stored = try compact([q, answer, otherQ, ChatMessage(role: .assistant, content: "好的。")], types: types)
+            let chat = try reopen(stored, at: url, revision: UInt64(index + 1))
+            let query = state == "declined" ? "不要再使用之前的文档。" : "第1份文档的编号是什么？"
+            for api in protocols {
+                let wire = try await capture(api, chat: chat, url: url, query: query)
+                XCTAssertEqual(wire.omitted, state == "declined" ? 0 : 1, "\(api.rawValue) \(state)")
+                XCTAssertTrue(wire.ids.isEmpty)
+                XCTAssertTrue(wire.userText.contains("SAVED_SUMMARY"))
+                XCTAssertFalse(wire.json.contains("FIRST_ORIGINAL"))
+                XCTAssertFalse(wire.json.contains("OTHER_ORIGINAL"))
+                XCTAssertFalse(wire.json.contains("file-stale"))
             }
         }
     }

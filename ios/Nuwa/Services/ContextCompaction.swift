@@ -549,7 +549,8 @@ enum ContextCompaction {
         rounds: [(question: ChatMessage, reply: ChatMessage)],
         active: [ResolvedCompaction],
         excludedFileIds: Set<String> = [],
-        excludedDedupKeys: Set<String> = []
+        excludedDedupKeys: Set<String> = [],
+        document: DocumentRecall.Selection = .init()
     ) -> [Int: [FileAttachment]] {
         guard !active.isEmpty, !rounds.isEmpty else { return [:] }
         // An explicit original in the uncovered history wins over a carried copy.
@@ -557,7 +558,9 @@ enum ContextCompaction {
         for span in active { covered.formUnion(span.startRoundIndex...span.endRoundIndex) }
         var uncoveredFiles = Set<String>()
         for index in rounds.indices where !covered.contains(index) {
-            uncoveredFiles.formUnion(rounds[index].question.files.compactMap(attachmentDedupKey))
+            for file in rounds[index].question.files where !document.blocks(file, roundIndex: index) {
+                if let key = attachmentDedupKey(file) { uncoveredFiles.insert(key) }
+            }
         }
         var dedupedDocs: [String: CarriedAttachmentCandidate] = [:]
         var dedupedImgs: [String: CarriedAttachmentCandidate] = [:]
@@ -582,13 +585,17 @@ enum ContextCompaction {
                     roundPriority = 1
                 }
                 for (fIdx, f) in files.enumerated() {
-                    if excludedFileIds.contains(f.id) { continue }
+                    if f.excludeFromMemory == true || excludedFileIds.contains(f.id) { continue }
                     var filePriority = matchesRegex(ruleAttachmentSignalRegex, in: f.name) ? 3 : roundPriority
                     if let cls = lookupDocType(resolved.span.docTypes, file: f) {
                         if cls == "one_off" { continue }
                         if cls == "rule_or_persona" || cls.hasPrefix("rule_replace:") { filePriority = 3 }
                     }
-                    if !f.isImage && !isEligibleCarriedDoc(f, priority: filePriority) { continue }
+                    let requested = !f.isImage && document.hit?.matches(f, roundIndex: rIdx) == true
+                    if !f.isImage {
+                        if document.blocks(f, roundIndex: rIdx) { continue }
+                        if !requested && !isEligibleCarriedDoc(f, priority: filePriority) { continue }
+                    }
                     guard let key = attachmentDedupKey(f),
                           !uncoveredFiles.contains(key),
                           !excludedDedupKeys.contains(key)
@@ -599,6 +606,8 @@ enum ContextCompaction {
                             spanIndex: spanIdx, roundIndex: rIdx, fileOrder: fIdx, priority: merged, file: f
                         )
                     } else {
+                        if let existing = dedupedDocs[key],
+                           document.hit?.matches(existing.file, roundIndex: existing.roundIndex) == true { continue }
                         let merged = max(dedupedDocs[key]?.priority ?? 0, filePriority)
                         dedupedDocs[key] = CarriedAttachmentCandidate(
                             spanIndex: spanIdx, roundIndex: rIdx, fileOrder: fIdx, priority: merged, file: f
@@ -623,6 +632,14 @@ enum ContextCompaction {
             if let anchor = ordered.lastIndex(where: { $0.priority >= 3 }) {
                 let initial = ordered.remove(at: anchor)
                 ordered.insert(initial, at: 0)
+            }
+            // A named reference consumes a slot inside the original budget. Moving it
+            // ahead of the normal ranking also keeps the opening rule in the next slot.
+            if let hit = document.hit, let index = ordered.firstIndex(where: {
+                hit.matches($0.file, roundIndex: $0.roundIndex)
+            }) {
+                let original = ordered.remove(at: index)
+                ordered.insert(original, at: 0)
             }
             return Array(ordered.prefix(cap))
         }
@@ -687,14 +704,22 @@ enum ContextCompaction {
     static func projectContextItems(
         history: [ChatMessage],
         compactions: [CompactionSpan]?,
+        documentRequest: DocumentRecall? = nil,
+        onDocumentSelected: ((FileAttachment) -> Void)? = nil,
+        onDocumentOmitted: (() -> Void)? = nil,
         readRuleText: ((FileAttachment) -> String?)? = nil
     ) -> [ProjectedContextItem] {
-        let rounds = AIClient.contextRounds(history)
+        var rounds = AIClient.contextRounds(history)
+        let decline = documentRequest?.declinesDocuments == true
+        if decline {
+            for i in rounds.indices { rounds[i].question.files.removeAll { !$0.isImage } }
+        }
         let rawActive = resolveActiveCompactions(rounds: rounds, compactions: compactions)
         if rawActive.isEmpty {
             return rounds.map { .round(question: $0.question, reply: $0.reply) }
         }
         let active = deduplicateOralRuleSections(rawActive)
+        var document = documentRequest?.select(history: history, rounds: rounds) ?? .init()
         let ruleResolution: RuleDocumentResolution
         let carriedBySpanIdx: [Int: [FileAttachment]]
         if readRuleText != nil {
@@ -705,14 +730,28 @@ enum ContextCompaction {
                 readRuleText: readRuleText
             )
             let excludedIds = Set(ruleResolution.anchored.map(\.fileId)).union(ruleResolution.supersededIds)
+            if let hit = document.hit, let request = documentRequest {
+                let source = active.first { ($0.startRoundIndex...$0.endRoundIndex).contains(hit.round - 1) }
+                let replaced = ruleResolution.supersededIds.contains(hit.file.id)
+                    || attachmentDedupKey(hit.file).map(ruleResolution.supersededDedupKeys.contains) == true
+                let anchored = ruleResolution.anchored.contains { $0.fileId == hit.file.id }
+                let once = lookupDocType(source?.span.docTypes, file: hit.file) == "one_off"
+                if replaced || once || (!anchored && !request.canAttempt(hit.file)) {
+                    document = .init(blockedNames: [DocumentRecall.normalized(hit.file.name)], missing: true)
+                }
+            }
             carriedBySpanIdx = selectCarriedAttachmentsBySpan(
                 rounds: rounds,
                 active: active,
                 excludedFileIds: excludedIds,
-                excludedDedupKeys: ruleResolution.supersededDedupKeys
+                excludedDedupKeys: ruleResolution.supersededDedupKeys,
+                document: document
             )
         } else {
-            let initialCarried = selectCarriedAttachmentsBySpan(rounds: rounds, active: active)
+            if let hit = document.hit, documentRequest?.canAttempt(hit.file) != true {
+                document = .init(blockedNames: [DocumentRecall.normalized(hit.file.name)], missing: true)
+            }
+            let initialCarried = selectCarriedAttachmentsBySpan(rounds: rounds, active: active, document: document)
             ruleResolution = resolveRuleDocuments(
                 rounds: rounds,
                 active: active,
@@ -726,7 +765,8 @@ enum ContextCompaction {
                     rounds: rounds,
                     active: active,
                     excludedFileIds: ruleResolution.supersededIds,
-                    excludedDedupKeys: ruleResolution.supersededDedupKeys
+                    excludedDedupKeys: ruleResolution.supersededDedupKeys,
+                    document: document
                 )
             }
         }
@@ -738,20 +778,34 @@ enum ContextCompaction {
         }
 
         var projected: [ProjectedContextItem] = []
+        if document.missing { onDocumentOmitted?() }
+        var selectedDocument: ProjectedContextItem?
         if !anchored.isEmpty, let first = active.first?.span {
             projected.append(.compaction(makeAnchoredRuleSpan(anchored, first: first), carriedFiles: []))
         }
         var i = 0
         while i < rounds.count {
             if let (hit, sIdx) = byStart[i] {
-                let carried = (carriedBySpanIdx[sIdx] ?? []).filter { !excludedCarriedIds.contains($0.id) }
+                var carried = (carriedBySpanIdx[sIdx] ?? []).filter { !excludedCarriedIds.contains($0.id) }
+                if let target = document.hit,
+                   (hit.startRoundIndex...hit.endRoundIndex).contains(target.round - 1),
+                   let fileIndex = carried.firstIndex(where: { $0 == target.file }) {
+                    // A separate turn binds the retrieved bytes to their original occurrence.
+                    // Never label a whole group of same-named attachments as the selected one.
+                    let original = carried.remove(at: fileIndex)
+                    onDocumentSelected?(original)
+                    selectedDocument = target.turn(original)
+                }
                 projected.append(.compaction(hit.span, carriedFiles: carried))
                 i = hit.endRoundIndex + 1
             } else {
-                projected.append(.round(question: rounds[i].question, reply: rounds[i].reply))
+                var question = rounds[i].question
+                question.files.removeAll { document.blocks($0, roundIndex: i) }
+                projected.append(.round(question: question, reply: rounds[i].reply))
                 i += 1
             }
         }
+        if let selectedDocument { projected.append(selectedDocument) }
         return projected
     }
 
@@ -950,21 +1004,22 @@ enum ContextCompaction {
         func removeReplaced(_ target: String, replacingFileId: String, replacingDedupKey: String?) {
             let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return }
-            // Expand replacement across all aliases (fileId / dedupKey / fileName) of any matched old rule document
-            // so duplicate copies of the superseded rule uploaded under different IDs are eliminated together.
+            // A filename is only a legacy lookup hint. Never let a precise ID expand to a
+            // different original merely because two uploads have the same display name.
+            // An ambiguous legacy name cannot establish which original was replaced.
+            let previous = seenDocs.filter { $0.fileId != replacingFileId }
             var aliasKeys: Set<String> = [clean]
+            if !previous.contains(where: { $0.keys.contains(clean) }) {
+                let named = previous.filter { $0.name == clean }
+                guard let first = named.first else { return }
+                aliasKeys = first.keys
+                guard named.allSatisfy({ !$0.keys.isDisjoint(with: aliasKeys) }) else { return }
+            }
             var expanded = true
             while expanded {
                 expanded = false
-                for (_, doc) in anchored where doc.fileId != replacingFileId {
-                    if !aliasKeys.isDisjoint(with: doc.keys) || aliasKeys.contains(doc.fileId) || aliasKeys.contains(doc.name) {
-                        for k in doc.keys where !k.isEmpty && k != replacingFileId && k != replacingDedupKey {
-                            if aliasKeys.insert(k).inserted { expanded = true }
-                        }
-                    }
-                }
-                for doc in seenDocs where doc.fileId != replacingFileId {
-                    if !aliasKeys.isDisjoint(with: doc.keys) || aliasKeys.contains(doc.fileId) || aliasKeys.contains(doc.name) {
+                for doc in previous {
+                    if !aliasKeys.isDisjoint(with: doc.keys) {
                         for k in doc.keys where !k.isEmpty && k != replacingFileId && k != replacingDedupKey {
                             if aliasKeys.insert(k).inserted { expanded = true }
                         }
@@ -972,8 +1027,7 @@ enum ContextCompaction {
                 }
             }
             let staleAnchored = anchored.filter { _, doc in
-                doc.fileId != replacingFileId &&
-                    (!aliasKeys.isDisjoint(with: doc.keys) || aliasKeys.contains(doc.fileId) || aliasKeys.contains(doc.name))
+                doc.fileId != replacingFileId && !aliasKeys.isDisjoint(with: doc.keys)
             }.map(\.key)
             for key in staleAnchored {
                 if let removed = anchored.removeValue(forKey: key) {
@@ -981,8 +1035,8 @@ enum ContextCompaction {
                 }
                 order.removeAll { $0 == key }
             }
-            for doc in seenDocs where doc.fileId != replacingFileId {
-                if !aliasKeys.isDisjoint(with: doc.keys) || aliasKeys.contains(doc.fileId) || aliasKeys.contains(doc.name) {
+            for doc in previous {
+                if !aliasKeys.isDisjoint(with: doc.keys) {
                     supersededIds.insert(doc.fileId)
                     if let dKey = doc.dedupKey, dKey != replacingDedupKey {
                         supersededDedupKeys.insert(dKey)
@@ -1009,8 +1063,9 @@ enum ContextCompaction {
                 for file in rounds[roundIndex].question.files {
                     if file.isImage || file.excludeFromMemory == true { continue }
                     let dedup = attachmentDedupKey(file)
-                    var docKeys: Set<String> = [file.id, file.name]
+                    var docKeys: Set<String> = [file.id]
                     if let dedup { docKeys.insert(dedup) }
+                    if let local = file.localFileName, !local.isEmpty { docKeys.insert("path:\(local)") }
                     defer {
                         seenDocs.append(SeenRuleDoc(fileId: file.id, name: file.name, dedupKey: dedup, keys: docKeys))
                     }

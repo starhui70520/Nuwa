@@ -20,7 +20,8 @@ enum ImageRecallRanker {
         var ambiguous = false
     }
 
-    private struct Pattern {
+    // Shared with document recall so full-width digits and Chinese ordinals agree.
+    struct Pattern {
         let regex: NSRegularExpression
         init(_ expression: String) {
             // Compile the static, bounded patterns once. ICU works on iOS 15.

@@ -1112,6 +1112,8 @@ enum AIClient {
         var maxOutputTokens: Int? = nil
         var imageMemory: ImageMemoryPlan? = nil
         var markUnsent = false
+        /// User-authored text before recall, role knowledge or director synthesis is prefixed.
+        var originalDocumentQuery: String? = nil
 
         /// Inspect the provider's reason before mapping it to the chat UI's stop reasons.
         func validateFinish(_ reason: String?) throws {
@@ -1266,9 +1268,9 @@ enum AIClient {
             anthropicRuleTextCache[file.id] = loaded
             return loaded
         }
-        let projected = params.projectedItems(
-            readRuleText: cachedAnthropicRuleText
-        )
+        var omittedByProjection = 0
+        let projected = params.projectedItems(onDocumentOmitted: { omittedByProjection += 1 },
+                                              readRuleText: cachedAnthropicRuleText)
 
         let currentEffectiveQuestion = TurnContext.current(
             params, hasRounds: !projected.isEmpty, includeReminder: !isDeepSeekTarget
@@ -1340,7 +1342,7 @@ enum AIClient {
             }
         }
 
-        let postBudgetAnthropicAnchor: CompactionSpan? = (params.compactions?.contains(where: { $0.disabled != true }) == true)
+        let postBudgetAnthropicAnchor: CompactionSpan? = (params.compactions?.contains(where: { $0.disabled != true }) == true && !params.documentRequest.declinesDocuments)
             ? ContextCompaction.buildAnchoredRuleSpan(
                 history: params.history,
                 compactions: params.compactions,
@@ -1476,7 +1478,7 @@ enum AIClient {
             case .compaction(_, let carried): return count + carried.count
             }
         }
-        let omittedHistory = max(0, totalRequestedAttachments - actuallyDeliveredTotal)
+        let omittedHistory = omittedByProjection + max(0, totalRequestedAttachments - actuallyDeliveredTotal)
 
         var body: [String: Any] = [
             "model": params.model,
@@ -1933,9 +1935,9 @@ enum AIClient {
             openAIRuleTextCache[file.id] = loaded
             return loaded
         }
-        let projected = params.projectedItems(
-            readRuleText: cachedOpenAIRuleText
-        )
+        var omittedHistory = 0
+        let projected = params.projectedItems(onDocumentOmitted: { omittedHistory += 1 },
+                                              readRuleText: cachedOpenAIRuleText)
         let images = scope.beginImages()
         let includeUsage = scope.allows(.usage)
         var totalImageBudget = max(0, params.imageCap)
@@ -1957,7 +1959,6 @@ enum AIClient {
         )
         usedFileBlocks = usedFileBlocks || currentTurn.usedFileBlock
 
-        var omittedHistory = 0
         var historyContentByItem: [Int: Any] = [:]
         var historyImageSlotsByItem: [Int: [Int: HistoryImageRejection.WireImageSlot]] = [:]
         for idx in stride(from: projected.count - 1, through: 0, by: -1) {
@@ -2018,7 +2019,7 @@ enum AIClient {
             }
         }
 
-        let postBudgetOpenAIAnchor: CompactionSpan? = (params.compactions?.contains(where: { $0.disabled != true }) == true)
+        let postBudgetOpenAIAnchor: CompactionSpan? = (params.compactions?.contains(where: { $0.disabled != true }) == true && !params.documentRequest.declinesDocuments)
             ? ContextCompaction.buildAnchoredRuleSpan(
                 history: params.history,
                 compactions: params.compactions,
@@ -2620,7 +2621,9 @@ enum AIClient {
             throw AIClientError.invalidURL
         }
 
+        var omittedHistory = 0
         let projected = params.projectedItems(
+            onDocumentOmitted: { omittedHistory += 1 },
             readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
         )
         let images = scope.beginImages()
@@ -2636,7 +2639,6 @@ enum AIClient {
         let currentParts = currentGeminiTurn.parts
         let currentImageSlots = currentGeminiTurn.imageSlots
 
-        var omittedHistory = 0
         var historyPartsByItem: [Int: [[String: Any]]] = [:]
         var historyImageSlotsByItem: [Int: [Int: HistoryImageRejection.WireImageSlot]] = [:]
         for idx in stride(from: projected.count - 1, through: 0, by: -1) {

@@ -188,8 +188,17 @@ struct ImageMemoryPlan {
 }
 
 extension AIClient.StreamParams {
-    func projectedItems(readRuleText: ((FileAttachment) -> String?)? = nil) -> [ProjectedContextItem] {
-        let items = ContextCompaction.projectContextItems(history: history, compactions: compactions, readRuleText: readRuleText)
+    var documentRequest: DocumentRecall {
+        let context = AttachmentRequestContext(apiProtocol: apiProtocol, useAccount: useAccount,
+            baseURL: baseUrl, secret: secret, model: model)
+        let inline = context.isOpenAI && (openAIForceInlineFallback || AIClient.openAIFileCapability(for: baseUrl) == .unsupported)
+        return DocumentRecall(query: originalDocumentQuery ?? question.content, context: context, inlineOnly: inline)
+    }
+
+    func projectedItems(onDocumentOmitted: (() -> Void)? = nil,
+                        readRuleText: ((FileAttachment) -> String?)? = nil) -> [ProjectedContextItem] {
+        let items = ContextCompaction.projectContextItems(history: history, compactions: compactions,
+            documentRequest: documentRequest, onDocumentOmitted: onDocumentOmitted, readRuleText: readRuleText)
         return imageMemory?.project(items, history: history, current: question.files, imageCap: imageCap) ?? items
     }
 }

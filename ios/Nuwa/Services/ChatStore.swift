@@ -1707,11 +1707,15 @@ final class ChatStore: ObservableObject {
         }
 
         let latestCap = isOpenAIMode ? AIClient.openAIFileCapability(for: baseUrl) : .deepseekFlat
-        if !isOpenAIMode || latestCap == .deepseekFlat || latestCap == .openaiNested {
-            let activeCompactions = sessions.first(where: { $0.id == sessionId })?.compactions
+        let activeCompactions = sessions.first(where: { $0.id == sessionId })?.compactions
+        let namedOnly = isOpenAIMode && latestCap == .unknown
+        if latestCap != .unsupported && (!namedOnly || activeCompactions?.isEmpty == false) {
+            var requestedDocument: FileAttachment?
             let originalProjection = ContextCompaction.projectContextItems(
                 history: liveHistory,
                 compactions: activeCompactions,
+                documentRequest: DocumentRecall(query: liveQuestion.content, context: context, preparingUpload: true),
+                onDocumentSelected: { requestedDocument = $0 },
                 readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
             )
             let projectedHistory = imageMemory?.project(originalProjection, history: liveHistory,
@@ -1727,6 +1731,11 @@ final class ChatStore: ObservableObject {
                     itemFiles = carriedFiles
                 }
                 for file in itemFiles.reversed() {
+                    // Unknown OpenAI-compatible routes only probe a specifically requested
+                    // non-inline document, never unrelated history or photos.
+                    if namedOnly && (requestedDocument != file || AIClient.readInlineTextFile(for: file) != nil) {
+                        continue
+                    }
                     if isOpenAIMode && AIClient.openAIFileCapability(for: baseUrl) == .unsupported {
                         break
                     }
@@ -1779,12 +1788,13 @@ final class ChatStore: ObservableObject {
     private func refreshSentFiles(
         _ targetIDs: Set<String>, in prepared: (history: [ChatMessage], question: ChatMessage),
         sessionId: UUID, context: AttachmentRequestContext, secret: String, settings: SettingsStore,
-        route: ChatQuotaRoute, imageMemory: ImageMemoryPlan?
+        route: ChatQuotaRoute, imageMemory: ImageMemoryPlan?, originalDocumentQuery: String? = nil
     ) async throws -> (history: [ChatMessage], question: ChatMessage)? {
         guard let idx = sessionIndex(for: sessionId) else { return nil }
         let standard = ContextCompaction.projectContextItems(
             history: prepared.history,
             compactions: sessions[idx].compactions,
+            documentRequest: DocumentRecall(query: originalDocumentQuery ?? prepared.question.content, context: context),
             readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
         )
         let projected = imageMemory?.project(standard, history: prepared.history, current: prepared.question.files,
@@ -2176,6 +2186,7 @@ final class ChatStore: ObservableObject {
                         if !hasUrlInQuestion {
                             let historySnapshot = prepared.history
                             let questionText = requestQuestion.content
+                            let documentRequest = DocumentRecall(query: prepared.question.content, context: attachmentContext)
                             let currentFiles = requestQuestion.files
                             let compactionsUpdatedAt = latestSessionForStats?.compactionsUpdatedAt
                             let isCurrently1M = sessionsRequiring1M.contains(sessionId)
@@ -2191,6 +2202,7 @@ final class ChatStore: ObservableObject {
                                     let projected = ContextCompaction.projectContextItems(
                                         history: historySnapshot,
                                         compactions: sessionCompactions,
+                                        documentRequest: documentRequest,
                                         readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
                                     )
                                     release = ContextCompaction.shouldRelease1MMode(
@@ -2249,7 +2261,8 @@ final class ChatStore: ObservableObject {
                         openAIIncludeThinking: activeOpenAIIncludeThinking,
                         requestScope: recovery.scope,
                         maxOutputTokens: settings.maxOutputTokens,
-                        imageMemory: cachedImageMemory, markUnsent: hasNextQuota
+                        imageMemory: cachedImageMemory, markUnsent: hasNextQuota,
+                        originalDocumentQuery: prepared.question.content
                     )
 
                     guard let initSIdx = sessions.firstIndex(where: { $0.id == sessionId }),
@@ -5382,7 +5395,8 @@ final class ChatStore: ObservableObject {
             guard validDirector() else { throw CancellationError() }
             return try await refreshSentFiles(
                 ids, in: (request.history, request.question), sessionId: sessionId,
-                context: attachmentContext, secret: secret, settings: settings, route: route, imageMemory: request.imageMemory
+                context: attachmentContext, secret: secret, settings: settings, route: route, imageMemory: request.imageMemory,
+                originalDocumentQuery: request.originalDocumentQuery
             )
         }
         func recordOptions(_ request: AIClient.StreamParams) {
@@ -5509,7 +5523,8 @@ final class ChatStore: ObservableObject {
             openAIFileBlockStyle: fileStyle,
             openAISearchMode: openAISearchMode,
             openAIIncludeThinking: openAIIncludeThinking,
-            maxOutputTokens: settings.maxOutputTokens, imageMemory: imageMemoryPlan, markUnsent: hasNextQuota
+            maxOutputTokens: settings.maxOutputTokens, imageMemory: imageMemoryPlan, markUnsent: hasNextQuota,
+            originalDocumentQuery: rawQuestionText
         )
 
         let accepted: AIClient.StreamParams
