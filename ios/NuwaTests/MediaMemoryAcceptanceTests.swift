@@ -90,7 +90,7 @@ class MediaMemoryWireCase: XCTestCase {
         var all: [FileAttachment] { [photo, plain, word, paper] }
     }
 
-    fileprivate func makeFiles(_ tag: String, color: UIColor, api: ApiProtocol) throws -> BundleFiles {
+    fileprivate func makeFiles(_ tag: String, color: UIColor, api: ApiProtocol, stem: String = "same") throws -> BundleFiles {
         let bounds = CGRect(x: 0, y: 0, width: 16, height: 16)
         let png = UIGraphicsImageRenderer(bounds: bounds).pngData { renderer in
             renderer.cgContext.setFillColor(color.cgColor)
@@ -101,10 +101,10 @@ class MediaMemoryWireCase: XCTestCase {
             ("PAPER_\(tag)" as NSString).draw(at: CGPoint(x: 12, y: 22), withAttributes: nil)
         }
         let suffix = String(repeating: "后续对话应完整保留以下约束。", count: 6)
-        let photo = try save(png, "same.png", image: true)
-        let plain = try save(Data("PLAIN_\(tag) \(suffix)".utf8), "same.txt")
-        var word = try save(docx("WORD_\(tag) \(suffix)"), "same.docx")
-        var paper = try save(pdf, "same.pdf")
+        let photo = try save(png, "\(stem).png", image: true)
+        let plain = try save(Data("PLAIN_\(tag) \(suffix)".utf8), "\(stem).txt")
+        var word = try save(docx("WORD_\(tag) \(suffix)"), "\(stem).docx")
+        var paper = try save(pdf, "\(stem).pdf")
         XCTAssertTrue(try XCTUnwrap(AttachmentStore.readCompleteRuleOriginal(for: word)).contains("WORD_\(tag)"))
         if api != .gemini {
             word.serverId = "file-word-\(tag)"
@@ -291,6 +291,70 @@ final class MediaMemoryAcceptanceTests: MediaMemoryWireCase {
         }
     }
 
+    func testThirtyRoundAutomaticCompactionRestoresImageBeyondCarryLimitWithDocuments() async throws {
+        let url = databaseURL()
+        let wanted = try makeFiles("GARDEN", color: .magenta, api: .gemini)
+        var messages = [ChatMessage]()
+        var images = [FileAttachment]()
+        for round in 1...30 {
+            var attachments = [FileAttachment]()
+            if round == 5 {
+                attachments = wanted.all
+            } else if round <= 12 {
+                let bounds = CGRect(x: 0, y: 0, width: 16, height: 16)
+                let png = UIGraphicsImageRenderer(bounds: bounds).pngData { ctx in
+                    let gray = CGFloat(round) / 14
+                    ctx.cgContext.setFillColor(UIColor(white: gray, alpha: 1).cgColor)
+                    ctx.fill(bounds)
+                }
+                attachments = [try save(png, "same.png", image: true)]
+            }
+            images.append(contentsOf: attachments.filter(\.isImage))
+            let prompt = "第\(round)次观察记录。" + String(repeating: "记录日期和地貌特征。", count: 5)
+            messages.append(ChatMessage(role: .user, content: prompt, files: attachments))
+            messages.append(ChatMessage(role: .assistant, content: "这一条观察记录已归档，等待下一份。"))
+        }
+        XCTAssertEqual(images.count, 12)
+        var chat = ChatSession(messages: messages)
+        chat.ensureTreeNormalized()
+        let history = chat.visibleMessages()
+        let target = try XCTUnwrap(ContextCompaction.selectCompactionTarget(
+            visibleMessages: history, compactions: nil, source: .auto))
+        XCTAssertEqual(target.startRoundNumber, 1)
+        XCTAssertGreaterThanOrEqual(target.endRoundNumber, 12)
+        XCTAssertLessThanOrEqual(target.endRoundNumber, 30 - ContextCompaction.protectedTailRounds)
+        let transcript = ContextCompaction.formatTranscriptForCompaction(target,
+            attachmentTextResolver: { AttachmentStore.readTextForCompaction(for: $0) })
+        for token in ["WORD_GARDEN", "PLAIN_GARDEN", wanted.word.id, wanted.plain.id] {
+            XCTAssertTrue(transcript.contains(token))
+        }
+        let summary = """
+        {"doc_types":{"\(wanted.plain.id)":"rule_or_persona","\(wanted.word.id)":"rule_or_persona"}}
+        已记录多次观察和归档要求，继续核对先前的观察资料。
+        """
+        let span = try ContextCompaction.validateSummary(summary, target: target, source: .auto, model: "fixture")
+        XCTAssertTrue(ContextCompaction.canCommit(target, currentRevision: 1, expectedRevision: 1,
+                                                   current: chat, expectedSpans: nil))
+        chat.compactions = [span]
+        chat = try reopen(chat, at: url)
+        let rounds = ContextCompaction.contextRounds(in: chat.visibleMessages())
+        let active = ContextCompaction.resolveActiveCompactions(rounds: rounds, compactions: chat.compactions)
+        let carried = ContextCompaction.selectCarriedAttachmentsBySpan(rounds: rounds, active: active)
+        let autoImages = carried.values.flatMap { $0 }.filter(\.isImage)
+        XCTAssertEqual(autoImages.count, ContextCompaction.maxCarriedCompactionImages)
+        XCTAssertFalse(autoImages.contains { $0.id == wanted.photo.id })
+        let wire = try await capture(.gemini, chat: chat, url: url, query: "第五张图片是什么颜色？")
+        XCTAssertEqual(wire.recalled, [wanted.photo.id])
+        XCTAssertEqual(wire.images, [wanted.png])
+        XCTAssertEqual(wire.papers, [wanted.pdf])
+        XCTAssertTrue(wire.ids.isEmpty)
+        XCTAssertEqual(wire.omitted, 0)
+        for token in ["PLAIN_GARDEN", "WORD_GARDEN"] {
+            XCTAssertEqual(wire.userText.components(separatedBy: token).count - 1, 1)
+        }
+        XCTAssertTrue(wire.userText.contains("第30次观察记录"))
+    }
+
     func testCharacterGrantSharesOnlyImageThenRevokesItAfterReopen() async throws {
         let url = databaseURL()
         let files = try makeFiles("PRIVATE", color: .purple, api: .openai)
@@ -468,6 +532,132 @@ final class MediaMemoryFindingTests: MediaMemoryWireCase {
                 XCTAssertTrue(wire.userText.contains("COSTUME_NEW"), ext)
                 XCTAssertEqual(wire.userText.components(separatedBy: "SPEECH_UNCHANGED").count - 1, 1,
                     "\(ext) replace=\(replace): an ID-specific wardrobe update also removed the independent speech rule")
+            }
+        }
+    }
+}
+
+/// Six references are inside one span. All six are deliverable over this route.
+/// A successful answer requires first-round evidence even when newer names collide.
+final class MediaDocumentRecallTests: MediaMemoryWireCase {
+    private let modes: [String?] = [nil, "Archivist"]
+
+    private func twentyRounds(first: [FileAttachment], second: [FileAttachment], role: String?) -> ChatSession {
+        var messages = [ChatMessage]()
+        if role != nil { messages.append(ChatMessage(role: .assistant, content: "欢迎来到资料室。")) }
+        for index in 1...20 {
+            let files = index == 1 ? first : (index == 2 ? second : [])
+            // Use enough neutral text for the real summary savings check, without copying any file facts.
+            let question = index <= 2 ? "请查收这批资料，稍后我会根据轮次逐份核对。" : "讨论下一项日程，序号 \(index)。"
+            let reply = index <= 2 ? String(repeating: "这批材料已经收到，稍后可以继续逐项核对。", count: 25) : "好的。"
+            messages.append(ChatMessage(role: .user, content: question, files: files))
+            messages.append(ChatMessage(role: .assistant, content: reply))
+        }
+        var chat = ChatSession(messages: messages)
+        chat.ensureTreeNormalized()
+        return chat
+    }
+
+    private func compactFirstTwo(_ chat: ChatSession, types: [String: String], url: URL) throws -> ChatSession {
+        let rounds = ContextCompaction.contextRounds(in: chat.visibleMessages())
+        XCTAssertEqual(rounds.count, 20)
+        let firstTwo = Array(rounds.prefix(2))
+        XCTAssertEqual(Set(firstTwo.flatMap { $0.question.files.map(\.id) }), Set(types.keys))
+        let target = ContextCompaction.buildTarget(rawSlice: firstTwo, startOffset: 0, previousSummaries: [])
+        let classification = try JSONSerialization.data(withJSONObject: ["doc_types": types])
+        let output = String(decoding: classification, as: UTF8.self) + "\n前两轮收到了两批材料，稍后继续核对。"
+        let span = try ContextCompaction.validateSummary(output, target: target, source: .manual, model: "fixture")
+        XCTAssertEqual(span.coveredRounds, 2)
+        XCTAssertEqual(span.summary, "前两轮收到了两批材料，稍后继续核对。")
+        var compacted = chat
+        compacted.compactions = [span]
+        let restored = try reopen(compacted, at: url, revision: 2)
+        XCTAssertEqual(restored.compactions?.first?.docTypes, types)
+        return restored
+    }
+
+    private func checkReferences(role: String?, includePDF: Bool) async throws {
+        let url = databaseURL()
+        let a = try makeFiles("A7248", color: .blue, api: .anthropic, stem: "sample")
+        let b = try makeFiles("B3651", color: .red, api: .anthropic, stem: "sample")
+        let first = includePDF ? [a.plain, a.word, a.paper] : [a.plain, a.word]
+        let second = includePDF ? [b.plain, b.word, b.paper] : [b.plain, b.word]
+        XCTAssertEqual(first.map(\.name), second.map(\.name))
+        let documents = first + second
+        XCTAssertEqual(Set(documents.map(\.id)).count, documents.count)
+        XCTAssertEqual(Set(documents.compactMap(\.localFileName)).count, documents.count)
+        let original = try reopen(twentyRounds(first: first, second: second, role: role), at: url)
+        let docxQuery = "请查第一轮的 sample.docx，里面的核验编号是什么？"
+        let txtQuery = "请查第1轮的 TXT，里面的核验编号是什么？"
+        let before = try await capture(.anthropic, chat: original, url: url, query: docxQuery, role: role)
+        XCTAssertEqual(before.ids, ["file-word-\(a.tag)", "file-word-\(b.tag)"])
+        XCTAssertEqual(before.papers, includePDF ? [a.pdf, b.pdf] : [])
+        XCTAssertEqual(before.omitted, 0)
+        for doc in [a, b] {
+            XCTAssertTrue(before.userText.contains("PLAIN_\(doc.tag)"))
+        }
+        let types = Dictionary(uniqueKeysWithValues: documents.map { ($0.id, "reference") })
+        let chat = try compactFirstTwo(original, types: types, url: url)
+        let queries = includePDF ? [docxQuery, txtQuery, "请查第一轮的 sample.pdf，里面的核验编号是什么？"]
+                                 : [docxQuery, txtQuery]
+        for query in queries {
+            let wire = try await capture(.anthropic, chat: chat, url: url, query: query, role: role)
+            let txtA = wire.userText.contains("PLAIN_\(a.tag)")
+            let txtB = wire.userText.contains("PLAIN_\(b.tag)")
+            let wordA = wire.ids.contains("file-word-\(a.tag)") || wire.userText.contains("WORD_\(a.tag)")
+            let wordB = wire.ids.contains("file-word-\(b.tag)") || wire.userText.contains("WORD_\(b.tag)")
+            let pdfA = wire.papers.contains(a.pdf), pdfB = wire.papers.contains(b.pdf)
+            let info = "\(role ?? "ordinary"), \(documents.count) references, \(query) " +
+                "TXT(A,B)=\(txtA),\(txtB) DOCX(A,B)=\(wordA),\(wordB) PDF(A,B)=\(pdfA),\(pdfB) omitted=\(wire.omitted)"
+            XCTAssertEqual(wire.omitted, 0, info)
+            XCTAssertTrue(wire.userText.contains("序号 20。"), info)
+            if query == docxQuery {
+                XCTAssertTrue(wordA, info)
+            } else if query == txtQuery {
+                XCTAssertTrue(txtA, info)
+            } else {
+                XCTAssertTrue(pdfA, info)
+            }
+            if !includePDF {
+                XCTAssertTrue(txtA && txtB && wordA && wordB, info)
+                XCTAssertTrue(wire.papers.isEmpty, info)
+            }
+        }
+    }
+
+    func testFourReferencesKeepFirstRoundTXTAndWordInBothModes() async throws {
+        for role in modes { try await checkReferences(role: role, includePDF: false) }
+    }
+
+    func testSixReferencesHonorFirstRoundInOrdinaryChat() async throws {
+        try await checkReferences(role: nil, includePDF: true)
+    }
+
+    func testSixReferencesHonorFirstRoundInCharacterChat() async throws {
+        try await checkReferences(role: "Archivist", includePDF: true)
+    }
+
+    func testIDSpecificReplacementsKeepOtherSameNamedRulesAfterTwentyRounds() async throws {
+        for role in modes {
+            let url = databaseURL()
+            let a = try makeFiles("OLD7248", color: .blue, api: .anthropic, stem: "sample")
+            let b = try makeFiles("KEEP3651", color: .red, api: .anthropic, stem: "sample")
+            let c = try makeFiles("NEW9012", color: .green, api: .anthropic, stem: "revision")
+            let original = twentyRounds(first: [a.plain, a.word], second: [b.plain, b.word, c.plain, c.word], role: role)
+            let types = [
+                a.plain.id: "rule_or_persona", a.word.id: "rule_or_persona",
+                b.plain.id: "rule_or_persona", b.word.id: "rule_or_persona",
+                c.plain.id: "rule_replace:\(a.plain.id)", c.word.id: "rule_replace:\(a.word.id)"
+            ]
+            let chat = try compactFirstTwo(original, types: types, url: url)
+            let wire = try await capture(.anthropic, chat: chat, url: url,
+                query: "第二轮的两份 sample 原文和两份修订后的约定分别是什么？", role: role)
+            XCTAssertEqual(wire.omitted, 0)
+            XCTAssertFalse(wire.json.contains(a.tag))
+            for prefix in ["PLAIN_", "WORD_"] {
+                XCTAssertTrue(wire.userText.contains(prefix + c.tag))
+                XCTAssertTrue(wire.userText.contains(prefix + b.tag),
+                    "\(role ?? "ordinary") lost \(prefix + b.tag) while replacing two different attachment IDs")
             }
         }
     }
