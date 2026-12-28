@@ -98,11 +98,22 @@ final class MobileVisualTests: XCTestCase {
             guard title.label.contains("潮汐钟楼") else { throw failure("Expected the synthetic 1,200-turn history") }
             let attachment = app.buttons["nuwa.composer.attachmentButton"]
             try ready(attachment)
+            try checkComposer(last: "voiceButton")
             try capture("chat-portrait")
             try rotate(landscape: true, anchor: attachment)
             XCTAssertTrue(timeline.frame.intersects(app.frame))
+            try checkComposer(last: "voiceButton")
             try capture("chat-landscape", landscape: true)
+            try tap("nuwa.composer.voiceButton")
+            try checkComposer(last: "keyboardButton")
             try rotate(landscape: false, anchor: attachment)
+            try checkComposer(last: "keyboardButton")
+            try tap("nuwa.composer.keyboardButton")
+            try checkComposer(last: "voiceButton")
+            try tap("nuwa.composer.attachmentButton")
+            try ready(app.buttons["nuwa.composer.documents"])
+            try tap("nuwa.composer.attachmentButton")
+            try wait("Attachment panel did not close") { !self.app.buttons["nuwa.composer.documents"].exists }
 
             try tap("nuwa.header.contextButton")
             let close = app.buttons["nuwa.contextSheet.closeButton"]
@@ -194,6 +205,20 @@ final class MobileVisualTests: XCTestCase {
             let control = app.buttons[id]
             try ready(control)
             control.tap()
+        }
+
+        private func checkComposer(last: String) throws {
+            let ids = ["thinkingToggle", "searchToggle", "attachmentButton", last]
+            let controls = ids.map { app.buttons["nuwa.composer." + $0] }
+            try ready(controls[3])
+            for action in controls { try ready(action) }
+            let frames = controls.map { $0.frame }
+            print("NUWA_SLOTS \(en ? "en" : "zh") \(app.frame) \(last) \(frames)")
+            for (a, b) in zip(frames, frames.dropFirst()) { XCTAssertLessThan(a.maxX, b.minX) }
+            for f in frames.suffix(2) {
+                XCTAssertGreaterThanOrEqual(min(f.width, f.height), 44)
+                XCTAssertTrue(app.frame.contains(f))
+            }
         }
 
         private func hittable(_ element: XCUIElement) -> Bool {
