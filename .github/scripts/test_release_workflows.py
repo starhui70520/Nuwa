@@ -164,6 +164,21 @@ class ReleaseWorkflows(unittest.TestCase):
                     self.assertNotIn("*", step["with"]["files"])
                     self.assertEqual(step["with"]["fail_on_unmatched_files"], "true")
 
+    def test_portal_changelog_restore_cannot_republish_or_rebuild(self):
+        jobs = workflow("android-apk")["jobs"]
+        self.assertIn("inputs.notes_tag == ''", jobs["build-apk"]["if"])
+        correction = jobs["restore-portal-notes"]
+        for part in ["github.event_name == 'workflow_dispatch'", "github.ref == 'refs/heads/main'", "inputs.notes_tag != ''"]:
+            self.assertIn(part, correction["if"])
+        self.assertEqual(set(re.findall(r"secrets\.(\w+)", json.dumps(correction))), {"NUWA_PORTAL_TOKEN"})
+        self.assertNotIn("permissions", correction)
+        self.assertNotIn("publish-android-portal.sh", json.dumps(correction))
+        for jp in ("publish-apk", "restore-portal-notes"):
+            checkout, = [step for step in jobs[jp]["steps"] if "actions/checkout@" in step.get("uses", "")]
+            self.assertEqual(checkout["with"]["ref"], "$" + "{{ github.sha }}")
+            self.assertEqual(checkout["with"]["fetch-depth"], "0")
+            self.assertEqual(checkout["with"]["persist-credentials"], "false")
+
     def test_android_release_never_falls_back_to_debug(self):
         jobs = workflow("android-apk")["jobs"]
         build = require_step(jobs["build-apk"], "build")["run"]

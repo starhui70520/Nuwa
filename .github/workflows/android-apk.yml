@@ -2,7 +2,7 @@
 # 工作流职责：Android 原生客户端单元测试、未签名 Release / 隔离 Debug APK 构建与离线签名发布流水线。
 # 触发条件：
 #   - `push`：`main` 分支（涉及 `android-native/**` 或本工作流/版本脚本变更）及 `v*` 版本标签
-#   - `workflow_dispatch`：手动触发
+#   - `workflow_dispatch`：默认构建。仅在 main 指定 notes_tag 时，单独核对标签与 APK 并修复当前版本的更新说明。
 # 权限与密钥隔离：
 #   - `build-apk`（只读权限，零 Secrets）：解析语义化版本，运行 `testDebugUnitTest`；在 `v*` 标签或 `main` 手动触发时产出未签名 Release APK，其余场景产出独立包名的 Debug APK。
 #   - `publish-apk`（`contents: write`，仅对未签名 Release 产物运行）：校验 Portal 配置 -> 调用 `sign-android-apk.sh` 离线签名与双向清单核验 -> 挂载 GitHub Release -> 调用 `publish-android-portal.sh` 推送至 Nuwa Portal。
@@ -21,8 +21,15 @@ on:
       - '.github/scripts/resolve-release-version.mjs'
       - '.github/scripts/sign-android-apk.sh'
       - '.github/scripts/publish-android-portal.sh'
+      - '.github/scripts/restore-portal-notes.mjs'
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      notes_tag:
+        description: 'Only restore the current Portal changelog from an annotated tag (vX.Y.Z). Leave blank to build.'
+        type: string
+        default: ''
+        required: false
 
 permissions:
   contents: read
@@ -33,6 +40,7 @@ concurrency:
 
 jobs:
   build-apk:
+    if: github.event_name != 'workflow_dispatch' || inputs.notes_tag == ''
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
@@ -104,6 +112,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Check out the commit, leaving the annotated tag fetched with its own object ID.
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-java@v4
@@ -151,3 +161,31 @@ jobs:
         env:
           NUWA_PORTAL_TOKEN: ${{ secrets.NUWA_PORTAL_TOKEN }}
         run: bash .github/scripts/publish-android-portal.sh
+
+  restore-portal-notes:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.notes_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      NOTES_TAG: ${{ inputs.notes_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Read the matching published APK metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$NOTES_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$NOTES_TAG" --json tagName,isDraft,isPrerelease,assets > "$RUNNER_TEMP/nuwa-release.json"
+      - name: Restore only the Portal changelog
+        env:
+          NUWA_PORTAL_URL: ${{ vars.NUWA_PORTAL_URL || 'https://dl.rankchord.com' }}
+          NUWA_PORTAL_TOKEN: ${{ secrets.NUWA_PORTAL_TOKEN }}
+        run: node .github/scripts/restore-portal-notes.mjs "$RUNNER_TEMP/nuwa-release.json"
