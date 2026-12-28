@@ -171,8 +171,8 @@ struct ChatComposerView: View {
                     }
                 }
 
-                // Bottom action row — 31pt outlined capsules on left, 30pt touch buttons (23.5pt circle rings / 30pt send fill) on right
-                HStack(spacing: 8) {
+                // Keep the 31 pt pills flexible and reserve two independent 44 pt hit targets.
+                HStack(spacing: 0) {
                     HStack(spacing: 8) {
                         togglePill(
                             title: L10n.t("thinking", locale: locale),
@@ -199,11 +199,11 @@ struct ChatComposerView: View {
                         .accessibilityIdentifier("nuwa.composer.searchToggle")
                     }
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 10)
 
                     // One trailing action slot. A selected image also counts as a sendable draft.
                     let hasPayload = hasTextContent || hasAttachmentOrPendingPhoto
-                    HStack(spacing: 10) {
+                    HStack(spacing: 4) {
                         attachmentMenuButton
                         Group {
                             if isGenerating { stopButton }
@@ -212,11 +212,14 @@ struct ChatComposerView: View {
                         }
                         .transition(.identity)
                     }
+                    .fixedSize()
                     .transaction { transaction in transaction.animation = nil }
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, isHoldBarMode ? 10 : 8)
-                .padding(.bottom, 12)
+                // The larger targets use the old padding. Keep the row height and trailing glyph center.
+                .padding(.leading, 12)
+                .padding(.trailing, 5)
+                .padding(.top, isHoldBarMode ? 3.5 : 1.5)
+                .padding(.bottom, 5.5)
             }
             .background {
                 // Keep the text editor's hit area and selection geometry stationary.
@@ -443,7 +446,7 @@ struct ChatComposerView: View {
                     .minimumScaleFactor(0.8)
             }
             .foregroundStyle(selected ? Color.nuwaBrandText : Color.nuwaLabelPrimary)
-            .padding(.horizontal, 10.5)
+            .padding(.horizontal, fontScale > 1.2 ? 8 : 10.5)
             .frame(height: 31)
             .background(fillColor, in: Capsule())
             .overlay(
@@ -517,7 +520,7 @@ struct ChatComposerView: View {
             .rotationEffect(.degrees(isAttachmentPanelOpen ? 45 : 0))
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isAttachmentPanelOpen)
             .frame(width: 30, height: 30)
-            .contentShape(Circle())
+            .composerActionTarget()
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
         .accessibilityIdentifier("nuwa.composer.attachmentButton")
@@ -815,7 +818,7 @@ struct ChatComposerView: View {
             } label: {
                 NuwaCircledComposerGlyph(kind: .keyboard, color: Color.nuwaLabelPrimary)
                     .frame(width: 30, height: 30)
-                    .contentShape(Circle())
+                    .composerActionTarget()
             }
             .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
             .accessibilityLabel(locale == .enUS ? "Switch to keyboard" : "切换键盘输入")
@@ -828,7 +831,7 @@ struct ChatComposerView: View {
             .frame(width: 30, height: 30)
             .scaleEffect(voiceBtnTouchActive && !reduceMotion ? 0.90 : 1.0)
             .animation(.spring(response: 0.18, dampingFraction: 0.72), value: voiceBtnTouchActive)
-            .contentShape(Circle())
+            .composerActionTarget()
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
@@ -909,7 +912,7 @@ struct ChatComposerView: View {
                 .foregroundStyle(.white)
                 .frame(width: 30, height: 30)
                 .background((effectiveCanSend && !isRecording && !isTranscribing) ? Color.nuwaBrand : Color.nuwaBrand.opacity(0.35), in: Circle())
-                .contentShape(Circle())
+                .composerActionTarget()
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
         .disabled(!effectiveCanSend || isRecording || isTranscribing)
@@ -924,11 +927,18 @@ struct ChatComposerView: View {
                 .frame(width: 10.5, height: 10.5)
                 .frame(width: 30, height: 30)
                 .background(Color.nuwaBrand, in: Circle())
-                .contentShape(Circle())
+                .composerActionTarget()
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
         .accessibilityIdentifier("nuwa.composer.stopButton")
         .accessibilityLabel("停止生成")
+    }
+}
+
+private extension View {
+    /// Keep transforms on the glyph inside a stable target, including the voice drag gesture.
+    func composerActionTarget() -> some View {
+        frame(width: 44, height: 44).contentShape(Rectangle())
     }
 }
 
