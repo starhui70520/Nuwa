@@ -1,6 +1,6 @@
 """HarmonyOS Release HAP 安装包容器完整性与内嵌清单校验脚本。
 
-模块职责：
+- 邀测包中的 HAP 与独立 HAP 共用版本、权限与构建模式校验，拒绝直接申请相机权限。
 - 直接打开 `.hap` ZIP 容器执行 CRC 完整性校验 (`testzip()`) 并解析唯一内嵌的 `module.json`。
 - 强制核验模块名 (`entry`)、包名 (`com.rankchord.nuwa`)、Release 构建模式、`debug == False` 以及与预期严格一致的 `versionName` 和整数型 `versionCode`。
 
@@ -11,6 +11,7 @@
 核心约束：`versionCode` 必须使用 `type(...) is int` 严格校验，拒绝布尔值或字符串伪造。
 """
 
+import io
 import json
 import os
 import sys
@@ -23,6 +24,15 @@ def verify_hap(path, version, code):
         if archive.namelist().count("module.json") != 1 or archive.testzip() is not None:
             raise ValueError("Invalid HAP archive")
         metadata = json.loads(archive.read("module.json"))
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("module"), dict):
+        raise ValueError("Invalid module metadata")
+    permissions = metadata["module"].get("requestPermissions", [])
+    if not isinstance(permissions, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("name"), str) for item in permissions
+    ):
+        raise ValueError("Invalid permission list")
+    if any(item["name"] == "ohos.permission.CAMERA" for item in permissions):
+        raise ValueError("Use the system camera picker without requesting CAMERA")
     app = metadata["app"]
     if (
         metadata["module"]["name"] != "entry"
@@ -36,8 +46,22 @@ def verify_hap(path, version, code):
         raise ValueError("Unexpected release manifest")
 
 
+def verify_invite_app(path, version, code):
+    """Check the actual embedded entry module before signing and submitting the invite package."""
+    with zipfile.ZipFile(path) as pack:
+        entries = [name for name in pack.namelist() if name.endswith(".hap")]
+        if len(entries) != 1 or pack.testzip() is not None:
+            raise ValueError("Expected a single Nuwa entry HAP in the invite package")
+        verify_hap(io.BytesIO(pack.read(entries[0])), version, code)
+
+
 if __name__ == "__main__":
     try:
-        verify_hap(sys.argv[1], os.environ["VER"], os.environ["VER_CODE"])
+        if len(sys.argv) == 3 and sys.argv[1] == "--app":
+            verify_invite_app(sys.argv[2], os.environ["VER"], os.environ["VER_CODE"])
+        elif len(sys.argv) == 2:
+            verify_hap(sys.argv[1], os.environ["VER"], os.environ["VER_CODE"])
+        else:
+            raise ValueError("Unexpected arguments")
     except (OSError, KeyError, IndexError, TypeError, ValueError, zipfile.BadZipFile):
-        sys.exit("::error::HAP is corrupt or does not match the expected release version and mode.")
+        sys.exit("::error::Check HAP integrity, version, release mode and system camera permissions.")
