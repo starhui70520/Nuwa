@@ -49,14 +49,6 @@ xcrun simctl spawn "$sim" defaults write NSGlobalDomain AppleLanguages -array zh
 xcrun simctl spawn "$sim" defaults write NSGlobalDomain AppleLocale -string zh_CN
 python3 - <<'PY'
 from pathlib import Path
-v=Path("Nuwa/Views/ChatComposerView.swift")
-view=v.read_text()
-wide='            .contentShape(RoundedRectangle(cornerRadius: 24))\n'
-assert view.count(wide)==1
-view=view.replace(wide,'')
-assert view.count('                    .fixedSize()\n                    .transaction')==1
-view=view.replace('                    .fixedSize()\n                    .transaction','                    .fixedSize()\n                    .accessibilityElement(children: .contain)\n                    .transaction')
-v.write_text(view)
 p=Path("NuwaUITests/StressTests.swift")
 s=p.read_text()
 key='func test09_ComposerAttachmentSeparationAndQuotaSettings() {'
@@ -81,11 +73,13 @@ for needle, snapshot in [
     s=s.replace(needle,snapshot+"\n        "+needle)
 for label in ("voice", "keyboard"):
     needle = '        assertComposerSlots(action: '+label+')'
-    assert s.count(needle)==1
-    s=s.replace(needle,'        snapshot("'+label+'", attach, '+label+')\n'+needle)
+    assert s.count(needle)>=1
+    s=s.replace(needle,'        snapshot("'+label+'", attach, '+label+')\n'+needle,1)
 needle='        assertComposerSlots(action: send)'
-assert s.count(needle)==1
-s=s.replace(needle,needle+r'''
+assert s.count(needle)>=1
+last=s.rindex(needle)
+assert s[last+len(needle):].startswith('\n    }')
+s=s[:last]+needle+r'''
         let think = app.buttons["nuwa.composer.thinkingToggle"]
         if (think.value as? String) != "on" { think.tap() }
         send.tap()
@@ -99,7 +93,9 @@ s=s.replace(needle,needle+r'''
         add(proof)
         if stop.exists && stop.isHittable { stop.tap() }
         XCTAssertTrue(waitForVisibleButton(voice))
-''')
+'''+s[last+len(needle):]
+s=s.replace('        for control in controls {', r'''        print("NUWA_CONTEXT all=\(controls.map { $0.frame })")
+        for control in controls {''')
 opened='XCTAssertTrue(memory.waitForExistence(timeout: 5), "Missing image memory control in character session")'
 assert s.count(opened)==1
 s=s.replace(opened,opened+'''
@@ -109,9 +105,6 @@ s=s.replace(opened,opened+'''
         add(qaOpened)
 ''')
 s=s.replace('name = "08_', 'name = "nuwa060-08_')
-s=s.replace('let frames = controls.map { $0.frame }',r'''let frames = controls.map { $0.frame }
-        print("NUWA_CONTEXT slots=\(frames)")''')
-s=s.replace("        for control in controls {", '        print("NUWA_CONTEXT all=\\(controls.map { $0.frame })")\\n        for control in controls {'.replace('\\n','\n'))
 p.write_text(s)
 PY
 rc=0
@@ -119,6 +112,7 @@ xcodebuild test -project Nuwa.xcodeproj -scheme Nuwa -configuration Debug \
   -derivedDataPath "$work/DerivedData" -resultBundlePath "$work/layout.xcresult" \
   -destination "platform=iOS Simulator,id=$sim" -parallel-testing-enabled NO \
   CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+  -only-testing:NuwaUITests/StressTests/test08_CharacterStudioProjectAndSidebarBleedVerification \
   -only-testing:NuwaUITests/StressTests/test09_ComposerAttachmentSeparationAndQuotaSettings 2>&1 | tee "$work/probe.log" || rc=$?
 if [[ -d "$work/layout.xcresult" ]]; then
   xcrun xcresulttool export attachments --path "$work/layout.xcresult" --output-path "$work/exported"
@@ -151,7 +145,7 @@ def extract(obj):
         else:
             for child in obj.values(): extract(child)
 extract(meta)
-if len(seen)<5: raise SystemExit(f"Too few named screenshots: {len(seen)}")
+if len(seen)<8: raise SystemExit(f"Too few named screenshots: {len(seen)}")
 PY
 if ! grep -Eq 'Executed [1-9][0-9]* tests?' "$work/probe.log"; then exit 1; fi
 exit "$rc"
