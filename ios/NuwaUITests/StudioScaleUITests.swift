@@ -45,8 +45,15 @@ final class StudioScaleUITests: XCTestCase {
         try openDrawer()
         try setProject(expanded: true)
         try scrollAndOpen(project: true)
+        // Match the recovery suite's device teardown budget. This is outside
+        // all measured intervals. Never relaunch while the old process is alive.
+        let terminating = ProcessInfo.processInfo.systemUptime
         app.terminate()
-        XCTAssertTrue(app.wait(for: .notRunning, timeout: 5), "Previous app process did not terminate before relaunch")
+        guard app.wait(for: .notRunning, timeout: 20) else {
+            return XCTFail("Previous app process did not terminate before relaunch")
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - terminating
+        print("[NUWA_PROCESS_EXIT] elapsed_ms=\(Int(elapsed * 1000))")
 
         try launch(run, reopen: true)
         try setProject(expanded: false)
