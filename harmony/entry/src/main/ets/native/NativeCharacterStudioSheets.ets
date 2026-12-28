@@ -359,7 +359,9 @@ export struct NativeCharacterStudioSheet {
       for (let i = 0; i < c.aliases.length; i++) {
         if (c.aliases[i].toLowerCase().indexOf(q) >= 0) return true;
       }
-      return combinedCharacterPersona(c).toLowerCase().indexOf(q) >= 0;
+      if (combinedCharacterPersona(c).toLowerCase().includes(q) || c.openingGreeting.toLowerCase().includes(q)) return true;
+      return c.memories.some((entry: CharacterMemoryEntry): boolean =>
+        entry.content.toLowerCase().includes(q) || entry.keywords.some((key: string): boolean => key.toLowerCase().includes(q)));
     });
   }
 
@@ -371,6 +373,8 @@ export struct NativeCharacterStudioSheet {
     if (this.stagedAvatar && !this.savingCard) this.onDiscardAvatar?.(this.stagedAvatar);
     this.stagedAvatar = '';
     this.editing = false;
+    this.avatarPending = false;
+    this.expandedText = '';
     this.editingId = '';
     this.nameInput = '';
     this.aliasesInput = '';
@@ -447,7 +451,8 @@ export struct NativeCharacterStudioSheet {
 
   /** 拉起系统相册单选图片作为角色自定义头像（带 `avatarGeneration` 防过期竞态保护）。 */
   private async pickAvatarPhoto(): Promise<void> {
-    if (!this.onSaveAvatarFromUri || this.savingCard || this.importingBusy) return;
+    if (!this.onSaveAvatarFromUri || this.savingCard || this.importingBusy || this.avatarPending) return;
+    this.avatarPending = true;
     const generation = ++this.avatarGeneration;
     try {
       const photoPicker = new photoAccessHelper.PhotoViewPicker();
@@ -466,7 +471,11 @@ export struct NativeCharacterStudioSheet {
         this.setDraftAvatar(saved);
       }
     } catch {
-      if (this.onToast) this.onToast(this.label('无法读取所选头像图片', 'Unable to read selected photo'));
+      if (generation === this.avatarGeneration && this.onToast) {
+        this.onToast(this.label('无法读取所选头像图片', 'Unable to read selected photo'));
+      }
+    } finally {
+      if (generation === this.avatarGeneration) this.avatarPending = false;
     }
   }
 
@@ -519,11 +528,13 @@ export struct NativeCharacterStudioSheet {
     }
   }
 
-  private savingCard: boolean = false;
+  @State private savingCard: boolean = false;
+  @State private avatarPending: boolean = false;
+  @State private expandedText: string = '';
 
   /** 校验并异步提交保存当前新建或编辑的角色卡（含随卡导入的内嵌世界书词条）。 */
   private async commitSave(): Promise<void> {
-    if (!this.editing || this.savingCard || this.importingBusy || !this.onSaveCharacter) return;
+    if (!this.editing || this.savingCard || this.importingBusy || this.avatarPending || !this.onSaveCharacter) return;
     const cleanName = this.nameInput.trim();
     if (!cleanName) {
       if (this.onToast) this.onToast(this.label('请先输入角色名称', 'Please enter a character name'));
@@ -560,6 +571,7 @@ export struct NativeCharacterStudioSheet {
     if (!saved || generation !== this.editorGeneration) return;
     this.stagedAvatar = '';
     this.resetEditor();
+    if (this.initialCharacterId || this.openNewEditor) this.onClose?.();
     if (this.onToast) this.onToast(this.label('角色卡已保存', 'Character saved'));
   }
 
@@ -616,12 +628,13 @@ export struct NativeCharacterStudioSheet {
   private rosterView() {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
-        Text(this.label('角色工坊', 'Characters'))
-          .fontSize(this.fs(18))
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.native_chat_primary'))
-          .layoutWeight(1)
-        Button(this.label('新建角色', 'New'), { type: ButtonType.Capsule })
+        Column({ space: 3 }) {
+          Text(this.label('角色卡中心', 'Characters')).fontSize(this.fs(18)).fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.native_chat_primary'))
+          Text(this.label('管理角色设定与长期记忆', 'Profiles and long-term memory')).fontSize(this.fs(12))
+            .fontColor($r('app.color.native_chat_secondary')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        Button(this.label('新建', 'New'), { type: ButtonType.Capsule })
           .height(32)
           .fontSize(this.fs(13))
           .backgroundColor($r('app.color.native_chat_blue'))
@@ -636,7 +649,7 @@ export struct NativeCharacterStudioSheet {
       .width('100%')
 
       Row({ space: 8 }) {
-        TextInput({ text: this.searchQuery, placeholder: this.label('搜索角色名、别名或设定…', 'Search characters…') })
+        TextInput({ text: this.searchQuery, placeholder: this.label('搜索名称、别名、设定或记忆…', 'Search profiles and memories…') })
           .height(38)
           .layoutWeight(1)
           .fontSize(this.fs(14))
@@ -659,7 +672,7 @@ export struct NativeCharacterStudioSheet {
           .fontColor($r('app.color.native_chat_blue_text'))
           .enabled(!this.importingBusy)
           .onClick(() => { void this.importFromPhotoCard(); })
-        Button(this.label('从文件导入 PNG/CHARX/JSON', 'From Files'), { type: ButtonType.Capsule })
+        Button(this.label('从文件导入卡片', 'From Files'), { type: ButtonType.Capsule })
           .height(34)
           .layoutWeight(1)
           .fontSize(this.fs(12.5))
@@ -759,17 +772,42 @@ export struct NativeCharacterStudioSheet {
   }
 
   @Builder
+  private expandedEditor() {
+    Column({ space: 14 }) {
+      Row({ space: 8 }) {
+        Text(this.expandedText === 'persona' ? this.label('角色设定', 'Character profile') : this.label('开场白', 'Opening greeting'))
+          .fontSize(this.fs(18)).fontWeight(FontWeight.Bold).fontColor($r('app.color.native_chat_primary')).layoutWeight(1)
+        Button(this.label('完成', 'Done'), { type: ButtonType.Capsule }).height(36).fontSize(this.fs(14))
+          .backgroundColor($r('app.color.native_chat_blue')).fontColor(Color.White)
+          .onClick(() => { this.expandedText = ''; })
+      }.width('100%')
+      TextArea({ text: this.expandedText === 'persona' ? this.personaInput : this.openingInput })
+        .width('100%').layoutWeight(1).fontSize(this.fs(16)).fontColor($r('app.color.native_chat_primary'))
+        .backgroundColor($r('app.color.native_chat_field')).borderRadius(18).padding(16)
+        .onChange((value: string): void => {
+          if (this.expandedText === 'persona') this.personaInput = value;
+          else if (this.expandedText === 'opening') this.openingInput = value;
+        })
+    }.width('100%').height('100%').padding(16)
+  }
+
+  @Builder
   private editorView() {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
-        Button(this.label('返回列表', 'Back'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+        Button(this.initialCharacterId || this.openNewEditor ? this.label('关闭', 'Close') : this.label('返回', 'Back'),
+          { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
           .height(32)
           .fontSize(this.fs(13))
           .fontColor($r('app.color.native_chat_secondary'))
-          .onClick(() => { if (!this.savingCard) this.resetEditor(); })
-        Text(this.editingId ? this.label('编辑角色卡', 'Edit Character') : this.label('新建角色卡', 'New Character'))
-          .fontSize(this.fs(16.5))
-          .fontWeight(FontWeight.Medium)
+          .enabled(!this.savingCard)
+          .onClick(() => {
+            if (this.initialCharacterId || this.openNewEditor) this.onClose?.();
+            else this.resetEditor();
+          })
+        Text(this.editingId ? this.label('角色卡设置', 'Character settings') : this.label('新建角色卡', 'New character'))
+          .fontSize(this.fs(17))
+          .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.native_chat_primary'))
           .layoutWeight(1)
           .textAlign(TextAlign.Center)
@@ -778,6 +816,7 @@ export struct NativeCharacterStudioSheet {
           .fontSize(this.fs(13))
           .backgroundColor($r('app.color.native_chat_blue'))
           .fontColor('#FFFFFF')
+          .enabled(!!this.nameInput.trim() && !this.importingBusy && !this.avatarPending && !this.savingCard)
           .onClick(() => { void this.commitSave(); })
       }
       .width('100%')
@@ -805,6 +844,7 @@ export struct NativeCharacterStudioSheet {
                     .height(30)
                     .fontSize(this.fs(12))
                     .fontColor($r('app.color.native_chat_secondary'))
+                    .enabled(!this.avatarPending && !this.savingCard)
                     .onClick(() => { if (!this.savingCard) { this.avatarGeneration++; this.setDraftAvatar(''); } })
                 }
               }
@@ -829,7 +869,7 @@ export struct NativeCharacterStudioSheet {
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
           }
-          .width('100%')
+          .width('100%').padding(12).borderRadius(18).backgroundColor($r('app.color.native_chat_surface'))
 
           Column({ space: 6 }) {
             Text(this.label('角色名称', 'Name'))
@@ -849,11 +889,11 @@ export struct NativeCharacterStudioSheet {
           .alignItems(HorizontalAlign.Start)
 
           Column({ space: 6 }) {
-            Text(this.label('称呼与别名（逗号分隔，可选）', 'Aliases (optional)'))
+            Text(this.label('称呼与别名', 'Aliases'))
               .fontSize(this.fs(13))
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.native_chat_secondary'))
-            TextInput({ text: this.aliasesInput, placeholder: this.label('例如：阿澜, 沈师兄', 'Aliases') })
+            TextInput({ text: this.aliasesInput, placeholder: this.label('用逗号分隔，选填', 'Optional, separated by commas') })
               .height(40)
               .fontSize(this.fs(14))
               .fontColor($r('app.color.native_chat_primary'))
@@ -866,10 +906,13 @@ export struct NativeCharacterStudioSheet {
           .alignItems(HorizontalAlign.Start)
 
           Column({ space: 6 }) {
-            Text(this.label('人物设定与性格', 'Persona & Personality'))
-              .fontSize(this.fs(13))
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.native_chat_secondary'))
+            Row({ space: 6 }) {
+              Text(this.label('角色设定', 'Character profile')).fontSize(this.fs(14)).fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.native_chat_primary')).layoutWeight(1)
+              Button(this.label('展开编辑', 'Expand'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                .height(30).fontSize(this.fs(13)).fontColor($r('app.color.native_chat_blue_text'))
+                .onClick(() => { this.expandedText = 'persona'; })
+            }.width('100%')
             TextArea({
               text: this.personaInput,
               placeholder: this.label('描述角色的身份背景、性格脾气、说话习惯、价值观与边界…', 'Describe background, personality, tone…'),
@@ -886,10 +929,13 @@ export struct NativeCharacterStudioSheet {
           .alignItems(HorizontalAlign.Start)
 
           Column({ space: 6 }) {
-            Text(this.label('开场白（可选，首次进入单聊自动发出）', 'Opening Greeting (optional)'))
-              .fontSize(this.fs(13))
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.native_chat_secondary'))
+            Row({ space: 6 }) {
+              Text(this.label('开场白', 'Opening greeting')).fontSize(this.fs(14)).fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.native_chat_primary')).layoutWeight(1)
+              Button(this.label('展开编辑', 'Expand'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                .height(30).fontSize(this.fs(13)).fontColor($r('app.color.native_chat_blue_text'))
+                .onClick(() => { this.expandedText = 'opening'; })
+            }.width('100%')
             TextArea({
               text: this.openingInput,
               placeholder: this.label('角色对你说出的第一句话…', 'First greeting message…'),
@@ -910,7 +956,7 @@ export struct NativeCharacterStudioSheet {
 
             Row({ space: 8 }) {
               Column({ space: 2 }) {
-                Text(this.label('角色双轨记忆库', 'Dual-Track Character Memory'))
+                Text(this.label('角色长期记忆', 'Long-term memory'))
                   .fontSize(this.fs(14.5))
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.native_chat_primary'))
@@ -1073,7 +1119,9 @@ export struct NativeCharacterStudioSheet {
 
   build() {
     Column() {
-      if (this.editing) {
+      if (this.editing && this.expandedText) {
+        this.expandedEditor()
+      } else if (this.editing) {
         this.editorView()
       } else {
         this.rosterView()
@@ -1112,6 +1160,7 @@ export struct NativeCreationProjectSheet {
   onClose?: () => void;
 
   @State private activeTab: number = 0;
+  @State private savingProject: boolean = false;
   private projectBaseline?: CreationGroup;
   @State private resolvedGroupId: string = '';
   @State private nameInput: string = '';
@@ -1203,6 +1252,7 @@ export struct NativeCreationProjectSheet {
 
   /** 校验并保存创作项目基础信息与参演角色名单。 */
   private async commitSaveGroup(closeAfter: boolean): Promise<CreationGroup | undefined> {
+    if (this.savingProject) return undefined;
     const name = this.nameInput.trim();
     if (!name) {
       if (this.onToast) this.onToast(this.label('请填写项目名称', 'Please enter a project name'));
@@ -1218,7 +1268,12 @@ export struct NativeCreationProjectSheet {
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now,
     };
-    if (!this.onSaveGroup || !await this.onSaveGroup(grp, this.projectBaseline)) return undefined;
+    this.savingProject = true;
+    try {
+      if (!this.onSaveGroup || !await this.onSaveGroup(grp, this.projectBaseline)) return undefined;
+    } finally {
+      this.savingProject = false;
+    }
     if (this.onToast) this.onToast(this.label('创作项目已保存', 'Project saved'));
     if (closeAfter && this.onClose) this.onClose();
     return grp;
@@ -1357,24 +1412,6 @@ export struct NativeCreationProjectSheet {
           }
         }
         .width('100%').alignItems(HorizontalAlign.Start)
-
-        Row({ space: 8 }) {
-          Button(this.label('开启创作会话', 'New Session'), { type: ButtonType.Capsule })
-            .height(38).layoutWeight(1).fontSize(this.fs(13.5))
-            .backgroundColor($r('app.color.native_chat_blue')).fontColor('#FFFFFF')
-            .onClick(async () => {
-              const saved = await this.commitSaveGroup(false);
-              if (saved && this.onStartCreationSession) {
-                if (!await this.onStartCreationSession(saved)) return;
-                if (this.onClose) this.onClose();
-              }
-            })
-          Button(this.label('保存设置', 'Save'), { type: ButtonType.Capsule })
-            .height(38).layoutWeight(1).fontSize(this.fs(13.5))
-            .backgroundColor($r('app.color.native_chat_selected')).fontColor($r('app.color.native_chat_blue_text'))
-            .onClick(() => { void this.commitSaveGroup(false); })
-        }
-        .width('100%')
 
         Row({ space: 8 }) {
           Button(this.label('导入世界书 / 项目包', 'Import JSON'), { type: ButtonType.Capsule })
@@ -1649,36 +1686,60 @@ export struct NativeCreationProjectSheet {
     .width('100%')
   }
 
+  private async submitProject(): Promise<void> {
+    if (this.savingProject) return;
+    if (!this.existingGroup() || this.activeTab === 0) {
+      if (await this.commitSaveGroup(false)) this.activeTab = 1;
+      return;
+    }
+    const group = this.existingGroup();
+    if (!group || !this.onStartCreationSession) return;
+    this.savingProject = true;
+    try {
+      if (await this.onStartCreationSession(group)) this.onClose?.();
+    } finally {
+      this.savingProject = false;
+    }
+  }
+
+  @Builder
+  private tabButton(index: number, title: string) {
+    Button(title, { type: ButtonType.Normal })
+      .height(42).borderRadius(12).padding({ left: 4, right: 4 }).layoutWeight(1).fontSize(this.fs(13))
+      .labelStyle({ maxLines: 2 })
+      .backgroundColor(this.activeTab === index ? $r('app.color.native_chat_selected') : Color.Transparent)
+      .fontColor(this.activeTab === index ? $r('app.color.native_chat_blue_text') : $r('app.color.native_chat_primary'))
+      .enabled(!this.savingProject)
+      .onClick(() => {
+        this.getUIContext().getFocusController().clearFocus();
+        this.activeTab = index;
+      })
+  }
+
   build() {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
-        Text(this.existingGroup() ? (this.nameInput || this.label('创作项目', 'Creation Project')) : this.label('新建创作项目', 'New Project'))
-          .fontSize(this.fs(17.5)).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary')).layoutWeight(1)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Button(this.label('完成', 'Done'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-          .height(32).fontSize(this.fs(13)).fontColor($r('app.color.native_chat_secondary'))
-          .onClick(() => { if (this.onClose) this.onClose(); })
+        Button(this.label('关闭', 'Close'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(36).padding({ left: 6, right: 6 }).fontSize(this.fs(14))
+          .fontColor($r('app.color.native_chat_secondary')).enabled(!this.savingProject)
+          .onClick(() => { this.onClose?.(); })
+        Text(this.existingGroup() ? (this.nameInput || this.label('创作项目', 'Project')) : this.label('创建项目', 'Create project'))
+          .fontSize(this.fs(18)).fontWeight(FontWeight.Bold).fontColor($r('app.color.native_chat_primary')).layoutWeight(1)
+          .textAlign(TextAlign.Center).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Button(!this.existingGroup() ? this.label('创建', 'Create') : this.activeTab === 0
+          ? this.label('保存', 'Save') : this.label('开始创作', 'Start writing'), { type: ButtonType.Capsule })
+          .height(36).padding({ left: 14, right: 14 }).fontSize(this.fs(14))
+          .backgroundColor($r('app.color.native_chat_blue')).fontColor(Color.White)
+          .enabled(!this.savingProject && (this.activeTab !== 0 || this.nameInput.trim().length > 0))
+          .onClick(() => { void this.submitProject(); })
+      }.width('100%')
+      if (this.existingGroup()) {
+        Row({ space: 4 }) {
+          this.tabButton(0, this.label('项目与角色', 'Project & cast'))
+          this.tabButton(1, this.label('世界书 (' + this.groupEntries().length + ')', 'Lore (' + this.groupEntries().length + ')'))
+          this.tabButton(2, this.label('知识库实测', 'Test knowledge'))
+        }.width('100%').padding(4).borderRadius(16).backgroundColor($r('app.color.native_chat_surface'))
       }
-      .width('100%')
-
-      Row({ space: 6 }) {
-        Button(this.label('项目信息', 'Project'), { type: ButtonType.Capsule })
-          .height(32).layoutWeight(1).fontSize(this.fs(12.5))
-          .backgroundColor(this.activeTab === 0 ? $r('app.color.native_chat_blue') : $r('app.color.native_chat_field'))
-          .fontColor(this.activeTab === 0 ? '#FFFFFF' : $r('app.color.native_chat_primary'))
-          .onClick(() => { this.activeTab = 0; })
-        Button(this.label(`世界书 (${this.groupEntries().length})`, `Lore (${this.groupEntries().length})`), { type: ButtonType.Capsule })
-          .height(32).layoutWeight(1).fontSize(this.fs(12.5))
-          .backgroundColor(this.activeTab === 1 ? $r('app.color.native_chat_blue') : $r('app.color.native_chat_field'))
-          .fontColor(this.activeTab === 1 ? '#FFFFFF' : $r('app.color.native_chat_primary'))
-          .onClick(() => { this.activeTab = 1; })
-        Button(this.label('检索沙盒', 'Sandbox'), { type: ButtonType.Capsule })
-          .height(32).layoutWeight(1).fontSize(this.fs(12.5))
-          .backgroundColor(this.activeTab === 2 ? $r('app.color.native_chat_blue') : $r('app.color.native_chat_field'))
-          .fontColor(this.activeTab === 2 ? '#FFFFFF' : $r('app.color.native_chat_primary'))
-          .onClick(() => { this.activeTab = 2; })
-      }
-      .width('100%')
 
       if (this.activeTab === 0) {
         this.infoTab()

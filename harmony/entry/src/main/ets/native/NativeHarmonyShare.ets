@@ -14,8 +14,11 @@ import { util } from '@kit.ArkTS';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { harmonyShare, systemShare } from '@kit.ShareKit';
+import { copyBackupFile } from './NativeBackupFiles';
 import { NativeChatBackup, NATIVE_BACKUP_EXPORT_CHANGED, NATIVE_BACKUP_UNREADABLE_CONVERSATION } from './NativeChatBackup';
-import { formatNativeSessionAsMarkdown } from './NativeContextCompaction';
+import {
+  defaultNativeMarkdownExportOptions, formatNativeSessionAsMarkdown, NativeMarkdownExportOptions,
+} from './NativeContextCompaction';
 import { NativeConversation, visibleMessages } from './NativeConversation';
 import { ensureNativeDirectory } from './NativeFileSystem';
 import { triggerNativeHaptic } from './NativeImmersiveUI';
@@ -362,7 +365,7 @@ export async function exportMarkdownDocument(
 
 /**
  * 流式将一条或多条会话导出为 `.md` 文档（逐条按需加载 `unloaded` 会话体并分块写入，避免全量历史在内存中拼接巨型字符串）：
- * 支持通过系统分享面板发送（`viaShare === true`）或通过系统文件选择器保存到本地文件目录。
+ * 支持通过系统分享面板发送（`viaShare === true`）或通过系统文件选择器保存到本地文件目录；`options` 透传给会话格式化函数（深度思考/发送时间导出选项），缺省为默认选项。
  */
 export async function exportSessionsAsMarkdown(
   context: common.UIAbilityContext,
@@ -370,7 +373,8 @@ export async function exportSessionsAsMarkdown(
   viaShare: boolean,
   locale: NativeLocale,
   loadBody?: (id: string) => Promise<NativeConversation>,
-  checkCurrent?: () => boolean
+  checkCurrent?: () => boolean,
+  options: NativeMarkdownExportOptions = defaultNativeMarkdownExportOptions()
 ): Promise<boolean> {
   if (sessions.length === 0) return false;
   const isEn = locale === 'en-US';
@@ -381,18 +385,19 @@ export async function exportSessionsAsMarkdown(
   const fileName = safeTitle + '.md';
   const encoder = new util.TextEncoder();
 
+  const assertCurrent = (): void => {
+    if (checkCurrent && !checkCurrent()) throw new Error(NATIVE_BACKUP_EXPORT_CHANGED);
+  };
   const streamToFd = async (fd: number): Promise<void> => {
     let writtenCount = 0;
     for (let i = 0; i < sessions.length; i++) {
-      if (checkCurrent && !checkCurrent()) {
-        throw new Error(NATIVE_BACKUP_EXPORT_CHANGED);
-      }
+      assertCurrent();
       const row = sessions[i];
       const loaded = row.unloaded && loadBody ? await loadBody(row.id) : row;
       if (loaded.id !== row.id || loaded.unreadable || loaded.unloaded) {
         throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
       }
-      const chunk = (writtenCount > 0 ? '\n---\n\n' : '') + formatNativeSessionAsMarkdown(loaded, locale);
+      const chunk = (writtenCount > 0 ? '\n---\n\n' : '') + formatNativeSessionAsMarkdown(loaded, locale, options);
       const encoded = encoder.encodeInto(chunk);
       const buf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
       await writeFullBuffer(fd, buf);
@@ -401,21 +406,29 @@ export async function exportSessionsAsMarkdown(
     await fileIo.fsync(fd);
   };
 
-  if (viaShare) {
-    const baseDir = (context.cacheDir || context.filesDir) + '/' + SHARE_EXPORT_DIR;
-    await ensureNativeDirectory(baseDir);
-    void cleanupStaleShareExports(baseDir);
-    const tempPath = baseDir + '/Nuwa-' + util.generateRandomUUID(true).slice(0, 8) + '-' + fileName;
+  // Avoid truncating a user document while a cold row can still fail or the catalog can change.
+  const baseDir = (context.cacheDir || context.filesDir) + '/' + SHARE_EXPORT_DIR;
+  await ensureNativeDirectory(baseDir);
+  void cleanupStaleShareExports(baseDir);
+  const tempPath = baseDir + '/Nuwa-' + util.generateRandomUUID(true).slice(0, 8) + '-' + fileName;
+  let shared = false;
+  try {
     const tempFile = await fileIo.open(tempPath,
       fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     try {
       await streamToFd(tempFile.fd);
-    } catch (err) {
-      await fileIo.close(tempFile).catch(() => {});
-      await fileIo.unlink(tempPath).catch(() => {});
-      throw err as Error;
+    } finally {
+      await fileIo.close(tempFile);
     }
-    await fileIo.close(tempFile);
+    assertCurrent();
+    if (!viaShare) {
+      const saveOpts = new picker.DocumentSaveOptions();
+      saveOpts.newFileNames = [fileName];
+      const selected = await new picker.DocumentViewPicker(context).save(saveOpts);
+      if (!selected[0]) return false;
+      await copyBackupFile(tempPath, selected[0], assertCurrent);
+      return true;
+    }
     const data = new systemShare.SharedData({
       utd: uniformTypeDescriptor.UniformDataType.MARKDOWN,
       uri: fileUri.getUriFromPath(tempPath),
@@ -429,23 +442,11 @@ export async function exportSessionsAsMarkdown(
       selectionMode: systemShare.SelectionMode.SINGLE,
       previewMode: systemShare.SharePreviewMode.DETAIL,
     });
+    shared = true;
     return true;
-  }
-
-  const saveOpts = new picker.DocumentSaveOptions();
-  saveOpts.newFileNames = [fileName];
-  const selected = await new picker.DocumentViewPicker(context).save(saveOpts);
-  if (!selected[0]) {
-    return false;
-  }
-  const destFile = await fileIo.open(selected[0],
-    fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-  try {
-    await streamToFd(destFile.fd);
   } finally {
-    await fileIo.close(destFile);
+    if (!shared) await fileIo.unlink(tempPath).catch(() => {});
   }
-  return true;
 }
 
 /** 近场分享协调器向宿主页面查询上下文、当前窗口 ID 及待分享活跃会话的回调接口。 */

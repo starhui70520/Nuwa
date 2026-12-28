@@ -1,17 +1,17 @@
 'use strict'
 
 /**
- * 模块职责：HarmonyOS 原生硬件与系统资源生命周期回归测试套件（HMY-05/06/07/08），覆盖跨设备流转（Continuity）状态净化、远端下载中断句柄单次关闭、动图 AVIF 像素帧释放以及内联相机全链路故障清理。
+ * 模块职责：HarmonyOS 原生硬件与系统资源生命周期回归测试套件（HMY-05/06/07/08），覆盖跨设备流转（Continuity）状态净化、远端下载中断句柄单次关闭、动图 AVIF 像素帧释放以及系统相机拍照回填与临时文件清理。
  * 调用链与依赖：通过 `node:test` 执行，依赖 `./native-test-runtime.cjs` 提取并验证 `NativeContinuity`、`NativeShareImport`/`NativeRemoteDownload`、`NativeAvifImage`、`NativeCameraCapture` 与 `NativeInlineCamera` 的组件方法。
  * 核心约束：
  * 1. 跨设备接续发送与接收必须将 `pending`/`streaming` 助手消息收敛为 `stopped` 并剥离瞬态 `serverId`/`serverBinding`，且不得污染发送端内存中的在途会话对象。
- * 2. 相机启动在任一步骤失败或底层驱动 `release()`/`close()` 抛错时，必须确保所有已获取硬件句柄全部尝试释放且重入安全；下载中断后迟到的 `dataReceive` 分片严禁写入已关闭文件。
+ * 2. 系统相机拍照确认后才导入，取消或各阶段抛错后释放暂存文件；下载中断后迟到的 `dataReceive` 分片严禁写入已关闭文件。
  */
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const { join } = require('node:path')
 const { readFileSync } = require('node:fs')
-const { componentMethods, sandbox, context, conversation, gate, native } = require('./native-test-runtime.cjs')
+const { componentMethods, sandbox, context, conversation, native } = require('./native-test-runtime.cjs')
 
 test('HMY-05 sender and receiver settle pending and streaming without altering the live branch', async () => {
   const { api, load } = sandbox({ '@kit.AbilityKit': {
@@ -115,106 +115,78 @@ test('HMY-08 poster and animated frames retain one visibility observer and relea
 })
 
 /** 构造注入了模拟 `@kit.CameraKit` 与 `@kit.ImageKit` 常量的内联相机测试运行时。 */
-function cameraRuntime() {
-  const camera = { SceneMode: { NORMAL_PHOTO: 1 }, CameraPosition: { CAMERA_POSITION_FRONT: 'front' } }
-  const image = { ComponentType: { JPEG: 1 } }
-  const { load, fileIo } = sandbox({ '@kit.CameraKit': { camera }, '@kit.ImageKit': { image } })
-  const api = load('./NativeCameraCapture')
-  return { camera, image, api, fileIo }
+function cameraRuntime(stage) {
+  const events = []
+  const context = { cacheDir: '/private' }
+  const file = {}
+  let path
+  const fileIo = {
+    OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
+    async open(target) {
+      path = target
+      assert.match(path, /^\/private\/camera_[a-zA-Z0-9-]+\.jpg$/)
+      events.push('open')
+      if (stage === 'open') throw new Error(stage)
+      return file
+    },
+    async close(target) {
+      assert.equal(target, file)
+      events.push('close')
+      if (stage === 'close') throw new Error(stage)
+    },
+    async unlink(target) {
+      assert.equal(target, path)
+      events.push('unlink')
+    },
+  }
+  const cameraPicker = {
+    PickerMediaType: { PHOTO: 1 },
+    async pick(ctx, types, profile) {
+      assert.equal(ctx, context)
+      assert.deepEqual(types, [1])
+      assert.deepEqual(profile, { cameraPosition: 2, saveUri: 'file://' + path })
+      events.push('picker')
+      if (stage === 'picker') throw new Error(stage)
+      if (stage === 'unavailable') return { resultCode: 2097152, resultUri: '' }
+      return { resultCode: stage === 'cancel' ? -1 : 0, resultUri: stage === 'fallback' ? '' : 'file://confirmed.jpg' }
+    },
+  }
+  const fileUri = { getUriFromPath(p) { if (stage === 'uri') throw new Error(stage); return 'file://' + p } }
+  const camera = { CameraPosition: { CAMERA_POSITION_BACK: 2 } }
+  const env = sandbox({ '@kit.CameraKit': { camera, cameraPicker }, '@kit.CoreFileKit': { fileIo, fileUri } })
+  const { importSystemCameraPhoto } = env.load('./NativeSystemCamera')
+  return {
+    events,
+    start: () => importSystemCameraPhoto(context, async uri => {
+      assert.equal(uri, stage === 'fallback' ? 'file://' + path : 'file://confirmed.jpg')
+      events.push('import')
+      await Promise.resolve()
+      assert.equal(events.includes('unlink'), false)
+      if (stage === 'import') throw new Error(stage)
+      return [{ id: 'draft' }]
+    }),
+  }
 }
 
-test('HMY-06 every camera startup failure releases all acquired hardware even when a previous release throws', async () => {
-  const { camera, api } = cameraRuntime()
-  const methods = ['startCameraSession', 'openCameraSession', 'closeActiveCamera', 'releaseCameraSession']
-  const card = componentMethods({ ...api, camera }, 'NativeInlineCamera', 'NativeInlineCameraCard', methods)
-  for (const failure of ['open', 'preview', 'photo', 'listen', 'session', 'begin', 'input', 'output', 'commit', 'start', 'ok']) {
-    const acquired = [], released = []
-    const step = name => { if (failure === name) throw new Error('fault ' + name) }
-    const manager = {
-      getSupportedOutputCapability: () => ({}),
-      createCameraInput() {
-        acquired.push('input')
-        return { async open() { step('open') }, async close() { released.push('input'); throw new Error('driver') } }
-      },
-      createPreviewOutput() {
-        step('preview')
-        acquired.push('preview')
-        return { release() { released.push('preview'); throw new Error('driver') } }
-      },
-      createPhotoOutput() {
-        step('photo')
-        acquired.push('photo')
-        return { on() { step('listen') }, off() { throw new Error('driver') }, async release() { released.push('photo') } }
-      },
-      createSession() {
-        step('session')
-        acquired.push('session')
-        return { beginConfig: () => step('begin'), addInput: () => step('input'), addOutput: () => step('output'),
-          commitConfig: async () => step('commit'), start: async () => step('start'), stop() { throw new Error('driver') },
-          async release() { released.push('session') } }
-      },
-    }
-    camera.getCameraManager = () => manager
-    Object.assign(card, {
-      permissionState: 'authorized', capturedPhoto: null, mounted: true, pageVisible: true, surfaceId: 'fixture',
-      lifecycleToken: 0, cameraTransition: Promise.resolve(), hostContext: context,
-      selectCameraDevice: () => ({}), selectPreviewProfile: () => ({ size: { width: 640, height: 480 } }),
-      selectPhotoProfile: () => ({}), configureFocusAndFlash() {},
-    })
-    await card.startCameraSession()
-    assert.ok(acquired.length)
-    if (failure !== 'ok') assert.equal(card.permissionState, 'unavailable')
-    else assert.equal(released.length, 0)
-    await Promise.all([card.releaseCameraSession(), card.releaseCameraSession()])
-    assert.deepEqual(released.sort(), acquired.sort(), failure)
+test('HMY-06 system camera keeps its temporary JPEG until the confirmed draft has been imported', async () => {
+  for (const stage of ['success', 'fallback']) {
+    const test = cameraRuntime(stage)
+    assert.deepEqual(await test.start(), [{ id: 'draft' }])
+    assert.deepEqual(test.events, ['open', 'close', 'picker', 'import', 'unlink'])
   }
 })
 
-test('HMY-06 disk faults unblock the shutter, cancellation during save removes the staged original', async () => {
-  const { api, fileIo } = cameraRuntime()
-  const ctx = { cacheDir: '/synthetic' }
-  fileIo.dirs.add(ctx.cacheDir)
-  fileIo.write = async () => 0
-  await assert.rejects(api.saveAndDownscaleCapturedJpeg(ctx, new ArrayBuffer(12)), /Incomplete/)
-  assert.equal(fileIo.data.size, 0)
-  for (const phase of ['cancel', 'failure', 'success', 'decode']) {
-    const entered = gate(), release = gate()
-    const photo = { main: {
-      async getComponent() {
-        if (phase === 'decode') throw new Error('decoder')
-        return { byteBuffer: new ArrayBuffer(2) }
-      },
-      async release() { ++this.released }, released: 0,
-    }, async release() { ++this.released }, released: 0 }
-    const removed = []
-    const card = componentMethods({ ...api, nativeSpringCurve() {},
-      async saveAndDownscaleCapturedJpeg() {
-        entered.resolve()
-        await release.promise
-        if (phase === 'failure') throw new Error('storage full')
-        return { id: 'saved', filePath: 'camera.jpg' }
-      },
-      cleanupCapturedCameraPhoto: async saved => removed.push(saved.id),
-    }, 'NativeInlineCamera', 'NativeInlineCameraCard', ['receiveCapture', 'releaseCameraSession', 'closeActiveCamera'])
-    const notices = []
-    Object.assign(card, {
-      cameraTransition: Promise.resolve(), lifecycleToken: 4, isCapturing: true, pageVisible: true, mounted: true,
-      capturedPhoto: null, hostContext: () => ctx, text: zh => zh,
-      getUIContext: () => ({ animateTo(opt, run) { run() }, getPromptAction: () => ({ showToast(msg) { notices.push(msg) } }) }),
-    })
-    const pending = card.receiveCapture(4, null, photo)
-    if (phase !== 'decode') await entered.promise
-    if (phase === 'cancel') {
-      card.mounted = false
-      await card.releaseCameraSession()
-    }
-    release.resolve()
-    await pending
-    assert.equal(photo.released, 1)
-    assert.equal(photo.main.released, 1)
-    assert.equal(card.isCapturing, false)
-    assert.equal(card.capturedPhoto?.id, phase === 'success' ? 'saved' : undefined)
-    assert.deepEqual(removed, phase === 'cancel' ? ['saved'] : [])
-    assert.equal(notices.length, ['failure', 'decode'].includes(phase) ? 1 : 0)
+test('HMY-06 cancelling the camera removes the JPEG without importing any photo', async () => {
+  const test = cameraRuntime('cancel')
+  assert.deepEqual(await test.start(), [])
+  assert.deepEqual(test.events, ['open', 'close', 'picker', 'unlink'])
+})
+
+test('HMY-06 file, picker and import errors release every staged photo exactly once', async () => {
+  for (const stage of ['open', 'close', 'uri', 'picker', 'unavailable', 'import']) {
+    const test = cameraRuntime(stage)
+    await assert.rejects(test.start(), new RegExp(stage))
+    assert.equal(test.events.filter(x => x === 'unlink').length, stage === 'open' ? 0 : 1)
+    assert.equal(test.events.filter(x => x === 'import').length, stage === 'import' ? 1 : 0)
   }
 })

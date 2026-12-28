@@ -1,7 +1,7 @@
 'use strict'
 
 /**
- * 模块职责：针对 2026-12-18 复核确认的 HarmonyOS 残留缺陷提供定向回归测试，覆盖分支归档/工具时间线、缩进 Markdown 切分、前后摄及横竖屏对焦映射、草稿隐私字段校验、图标回退接线与重试快照恢复。
+ * 模块职责：针对 2026-12-18 复核确认的 HarmonyOS 残留缺陷提供定向回归测试，覆盖分支归档/工具时间线、缩进 Markdown 切分、系统相机和相册的独立入口、草稿隐私字段校验、图标回退接线与重试快照恢复。
  * 调用链与依赖：基于 `node:test` 运行，依赖 `./native-test-runtime.cjs` 加载真实 `.ets` 模块；Markdown 切分探针仅执行编译后的纯函数，不触网也不写仓库文件。
  * 核心约束：测试必须断言修复后的可观察结果而非仅匹配实现文本；拒绝损坏的草稿附件，且源会话工具状态在克隆后保持不变。
  */
@@ -73,33 +73,15 @@ test('streaming Markdown never commits a split before an indented list continuat
   assert.equal(findStreamingMarkdownSplitOffset('前言段落\n\n| 列 | 值 |\n| --- | --- |'), 0)
 })
 
-test('tap-to-focus mapping covers all display rotations and mirrors the front preview before rotation', () => {
-  const env = sandbox({
-    '@kit.CameraKit': { camera: {}, cameraPicker: {} },
-    '@kit.ImageKit': { image: { ComponentType: { JPEG: 1 } } },
-  })
-  const { mapNativeCameraFocusPoint: map } = env.load('./NativeInlineCamera')
-  const corners = [[0, 0], [1, 0], [0, 1], [1, 1]]
-  const rear = [
-    [{ x: 0, y: 1 }, { x: 0, y: 0 }, { x: 1, y: 1 }, { x: 1, y: 0 }],
-    [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 0, y: 1 }, { x: 1, y: 1 }],
-    [{ x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 0 }, { x: 0, y: 1 }],
-    [{ x: 1, y: 1 }, { x: 0, y: 1 }, { x: 1, y: 0 }, { x: 0, y: 0 }],
-  ]
-  const front = [
-    [{ x: 0, y: 0 }, { x: 0, y: 1 }, { x: 1, y: 0 }, { x: 1, y: 1 }],
-    [{ x: 1, y: 0 }, { x: 0, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }],
-    [{ x: 1, y: 1 }, { x: 1, y: 0 }, { x: 0, y: 1 }, { x: 0, y: 0 }],
-    [{ x: 0, y: 1 }, { x: 1, y: 1 }, { x: 0, y: 0 }, { x: 1, y: 0 }],
-  ]
-  for (let rotation = 0; rotation < 4; rotation++) {
-    corners.forEach(([u, v], index) => {
-      assert.deepEqual(map(u, v, rotation, false), rear[rotation][index])
-      assert.deepEqual(map(u, v, rotation, true), front[rotation][index])
-    })
-    assert.deepEqual(map(0.25, 0.5, rotation, false), map(0.25, 0.5, rotation + 4, false))
-  }
-  assert.deepEqual(map(-4, 9, 0, false), map(0, 1, 0, false))
+test('Harmony captures through the system picker with no camera access in the package', () => {
+  const manifest = JSON.parse(readFileSync(join(ets, '../module.json5'), 'utf8'))
+  assert.ok(!manifest.module.requestPermissions.some(p => p.name === 'ohos.permission.CAMERA'))
+  assert.equal(manifest.module.abilities.find(a => a.name === 'EntryAbility').orientation, 'auto_rotation_restricted')
+  const chat = readFileSync(join(ets, 'pages/NativeChat.ets'), 'utf8')
+  assert.match(chat, /importSystemCameraPhoto\(context/)
+  assert.match(chat, /PhotoViewPicker\(\)\.select\(options\)/)
+  assert.match(chat, /this\.attachments\.pick\(context/)
+  assert.ok(!chat.includes('openInlineCamera'))
 })
 
 test('draft storage rejects non-boolean excludeFromMemory instead of restoring a tampered privacy flag', async () => {

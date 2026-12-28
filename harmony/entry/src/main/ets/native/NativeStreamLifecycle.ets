@@ -15,6 +15,7 @@ const MAX_ERROR_BODY_BYTES: number = 8192;
 const MAX_BYTES_AWAITING_HEADERS: number = 1024 * 1024;
 
 interface HttpErrorDetail {
+  code?: string;
   message?: string;
 }
 
@@ -33,6 +34,10 @@ function httpErrorMessage(bytes: Uint8Array, fallback: string): string {
       ? (parsed as HttpErrorBody[])[0]
       : (parsed as HttpErrorBody);
     const message = body?.error?.message ?? body?.message;
+    const code = body?.error?.code;
+    if (typeof code === 'string' && /^(?:insufficient_quota|insufficient_balance|model_not_available|model_not_found)$/i.test(code)) {
+      return code + (typeof message === 'string' ? ' ' + message : '');
+    }
     if (typeof message === 'string' && message.trim()) {
       return message;
     }
@@ -84,6 +89,8 @@ export interface NativeStreamFailure {
   status: number;
   receivedContent: boolean;
   receivedEvent: boolean;
+  notSent?: boolean;
+  replayUnsafe?: boolean;
 }
 
 /** 单次流式模型请求的增量输出、原始事件、标题推送与终态关闭观察者接口。 */
@@ -106,6 +113,7 @@ export class NativeStreamLifecycle {
   private readonly errorBody: Uint8Array = new Uint8Array(MAX_ERROR_BODY_BYTES);
   private errorLength: number = 0;
   private errorTruncated: boolean = false;
+  private replayUnsafe: boolean = false;
   private pendingChunks: ArrayBuffer[] = [];
   private pendingBytes: number = 0;
   private overflowed: boolean = false;
@@ -128,7 +136,9 @@ export class NativeStreamLifecycle {
   headers(headers: Object): void {
     if (this.closed || !headers || typeof headers !== 'object' || Array.isArray(headers)) return;
     const head = streamResponseHead(headers);
-    if (head.interim || (this.head?.status ?? 0) >= 500) return;
+    if (head.interim) return;
+    if (this.head?.status && head.status && this.head.status !== head.status) this.replayUnsafe = true;
+    if ((this.head?.status ?? 0) >= 500) return;
     this.head = head;
     if (head.stream && this.overflowed) {
       this.streamError = new NativeReplyStreamError('protocol', '无法读取模型回复');
@@ -168,6 +178,7 @@ export class NativeStreamLifecycle {
   finish(status: number): void {
     if (this.closed) return;
     const reported = this.head?.status ?? 0;
+    if (reported && reported !== status) this.replayUnsafe = true;
     // A conflicting success or validation status cannot make a gateway failure eligible for replay.
     if (reported >= 500 || status >= 500) {
       this.failHttp(reported >= 500 ? reported : status);
@@ -196,6 +207,8 @@ export class NativeStreamLifecycle {
   disconnect(code: number, message: string): void {
     if (this.closed) return;
     const status = this.head?.status ?? 0;
+    // An interrupted HTTP exchange is never proof that the model did not process the request.
+    if (this.head || this.errorLength > 0) this.replayUnsafe = true;
     if (status !== 0 && !successfulStatus(status)) {
       this.failHttp(status);
     } else if (this.streamError) {
@@ -206,13 +219,16 @@ export class NativeStreamLifecycle {
     } else if (this.head) {
       this.fail('protocol', message || '无法读取模型回复', status);
     } else {
-      this.fail('network', `无法连接模型服务 (${code})`, 0);
+      // NetStack only proves that no HTTP body reached the server for DNS / connect failures.
+      this.fail('network', `无法连接模型服务 (${code})`, 0,
+        !this.errorLength && (code === 2300006 || code === 2300007));
     }
   }
 
   /** 标记底层请求在建连或启动阶段即告失败。 */
-  failedToStart(): void {
-    this.fail('network', '无法发起模型请求', 0);
+  failedToStart(code: number = 0): void {
+    this.fail('network', '无法发起模型请求', 0,
+      !this.head && !this.errorLength && (code === 2300006 || code === 2300007));
   }
 
   /** 主动取消流读取并触发单次关闭通知。 */
@@ -241,12 +257,26 @@ export class NativeStreamLifecycle {
   }
 
   private failHttp(status: number): void {
+    // Never infer permission to resend from a prefix or from a body mixing generated output and an error.
+    const raw = util.TextDecoder.create('utf-8').decodeToString(this.errorBody.subarray(0, this.errorLength)).trim();
+    if (this.errorTruncated || /^\s*(?:data|event):/m.test(raw) ||
+      /"(?:choices|candidates|usage|tool_calls|reasoning_content|thinking|output_text)"\s*:/i.test(raw)) {
+      this.replayUnsafe = true;
+    }
+    if (raw.startsWith('[')) {
+      try {
+        const errors = JSON.parse(raw) as HttpErrorBody[];
+        if (!Array.isArray(errors) || errors.length !== 1) this.replayUnsafe = true;
+      } catch {
+        this.replayUnsafe = true;
+      }
+    }
     this.fail('http', this.errorMessage(`服务端请求失败 (HTTP ${status})`), status);
   }
 
-  private fail(kind: NativeModelErrorKind, message: string, status: number): void {
+  private fail(kind: NativeModelErrorKind, message: string, status: number, notSent: boolean = false): void {
     this.close({
-      kind, message, status,
+      kind, message, status, notSent, replayUnsafe: this.replayUnsafe,
       receivedContent: this.parser.receivedContent,
       receivedEvent: this.parser.receivedEvent || /^(?:data|event):/m.test(message),
     });

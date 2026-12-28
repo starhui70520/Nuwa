@@ -5,10 +5,11 @@
  * 1. 凭据通道绝对隔离：任何时候严禁将 `accountToken` 与另一渠道的 `apiKey` 混用组装进同一份 `NativeChatConfig`。
  * 2. 渠道变更重置授权：每当切换账号、密钥或网关地址时 `attachmentBinding` 均会轮换；自动压缩、角色自动记忆（付费自配 API）与第三方渠道的地理位置提醒必须与当前 `attachmentBinding` 精确匹配才允许生效，杜绝静默向新第三方端点发送用户上下文或位置。
  */
+import { normalizedNativeOutputTokens } from './NativeOutputTokens';
 import { secureNativeKeyEndpoint } from './NativeCredentialBoundary';
 import { allowsKeylessNativeApi } from './NativeApiCredential';
-import { isRankAINativeHost, NativeChatConfig, NativeModelError } from './NativeChatClient';
-import type { NativeSettings } from './NativeSettings';
+import { isRankAINativeHost, NativeChatClient, NativeChatConfig, NativeModelError } from './NativeChatClient';
+import type { NativeAuthMode, NativeSettings } from './NativeSettings';
 
 export const NATIVE_RANKAI_TITLE_MODEL: string = 'MiniCPM-V-4.7-35B-A3B';
 const NATIVE_RANKAI_FALLBACK_MODEL: string = 'deepseek-v4.1-flash';
@@ -31,20 +32,18 @@ export function canRequestNativeModel(config: NativeChatConfig): boolean {
 // Chat and character memory always use the active channel. Compaction has its own explicit policy.
 // Never combine an account token with an API key from a different channel.
 export function activeNativeModelRoute(settings: NativeSettings, accountToken: string,
-  managedKey: string, managedBase: string, managedModel: string): NativeChatConfig {
-  if (settings.signedOut || settings.authMode === 'unselected') return { baseUrl: '', model: '', apiKey: '' };
-  const maxOutputTokens: number | undefined = (typeof settings.maxOutputTokens === 'number' &&
-    settings.maxOutputTokens >= 256 && settings.maxOutputTokens <= 131072)
-    ? Math.floor(settings.maxOutputTokens)
-    : undefined;
-  if (settings.authMode === 'rankai-free') {
+  managedKey: string, managedBase: string, managedModel: string,
+  mode: NativeAuthMode = settings.authMode): NativeChatConfig {
+  if (settings.signedOut || mode === 'unselected') return { baseUrl: '', model: '', apiKey: '' };
+  const maxOutputTokens = normalizedNativeOutputTokens(settings.maxOutputTokens);
+  if (mode === 'rankai-free') {
     return {
       baseUrl: managedBase, model: managedModel, apiKey: managedKey,
       protocol: 'openai', thinking: settings.thinking, search: settings.search, accountToken: '',
       maxOutputTokens: maxOutputTokens,
     };
   }
-  if (settings.authMode === 'deepseek-account') {
+  if (mode === 'deepseek-account') {
     return {
       baseUrl: '', model: 'deepseek-flash', apiKey: '', accountToken: accountToken,
       protocol: 'anthropic', thinking: settings.thinking, search: settings.search,
@@ -205,4 +204,53 @@ export function sanitizeNativeGeneratedTitle(raw: string): string {
   if (NATIVE_TITLE_PLACEHOLDERS.includes(cleaned.toLowerCase())) return '';
   const chars = Array.from(cleaned);
   return chars.length > 32 ? chars.slice(0, 32).join('').trim() : cleaned;
+}
+
+const TITLE_TIMEOUT_MS = 25_000;
+const TITLE_RETRY_DELAY_MS = 1_200;
+const TITLE_OUTPUT_MAX_CHARS = 2_048;
+
+/** 自动和手动标题共用一次总时限。流取消会正常返回，过期时必须丢弃部分输出并阻止重试或模型回退。 */
+export async function requestNativeSessionTitle(client: NativeChatClient, candidates: NativeChatConfig[],
+  question: string, retryTransient: boolean, isCurrent: () => boolean): Promise<string> {
+  const prompt = buildNativeChatTitleUserPrompt(question);
+  const deadline = Date.now() + TITLE_TIMEOUT_MS;
+  let expired = false;
+  const timer = setTimeout((): void => {
+    expired = true;
+    client.cancel();
+  }, TITLE_TIMEOUT_MS);
+  const active = (): boolean => !expired && Date.now() < deadline && isCurrent();
+  let model = 0;
+  let retried = false;
+  try {
+    while (active() && model < candidates.length) {
+      let raw = '';
+      try {
+        await client.send(candidates[model], [{ role: 'user', content: prompt }], (delta: string): void => {
+          if (raw.length < TITLE_OUTPUT_MAX_CHARS) raw += delta.slice(0, TITLE_OUTPUT_MAX_CHARS - raw.length);
+        });
+        if (!active()) return '';
+        const cleaned = sanitizeNativeGeneratedTitle(raw);
+        if (cleaned) return cleaned;
+      } catch (error) {
+        if (!active()) return '';
+        if (error instanceof Error && model + 1 < candidates.length && isNativeTitleModelUnavailableError(error)) {
+          model++;
+          continue;
+        }
+        if (error instanceof NativeModelError && (error.status === 401 || error.status === 402 || error.status === 403)) {
+          return '';
+        }
+      }
+      if (!retryTransient || retried || !active() || Date.now() + TITLE_RETRY_DELAY_MS >= deadline) return '';
+      retried = true;
+      await new Promise<void>((resolve: () => void): void => {
+        setTimeout((): void => { resolve(); }, TITLE_RETRY_DELAY_MS);
+      });
+    }
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
 }

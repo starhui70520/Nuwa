@@ -2,11 +2,12 @@
  * 模块职责：Anthropic 官方 Claude API 协议端点识别、请求头注入与 Messages 请求体构造工具。
  * 调用链与依赖：
  * - 上游：由 `NativeApiCredential.ets`（连通性校验）、`NativeChatClient.ets`（对话流式请求）及文件上传模块调用；
- * - 下游：仅依赖 `@kit.ArkTS` 的 `url.URL` 标准解析器。
+ * - 下游：使用 `@kit.ArkTS` 的 `url.URL` 解析端点，通过 `NativeOutputTokens.ets` 规范输出上限。
  * 核心约束：
  * 1. 三态分流：`official` 仅限 trim 后 host 为 `api.anthropic.com`（HTTPS、端口空或 443、无 userinfo/hash），路径重写为 `/v1/{models|messages|files}`；`deepseek_ext` 覆盖账号令牌、`deepseek-account`、`rankai-free`、`*.deepseek.com`、`*.rankchord.com` 以及路径以 `/anthropic` 或 `/anthropic/v1` 结尾的网关，注入 `/anthropic/v1/{resource}` 并保留 DeepSeek 私有字段；其余为 `standard_proxy`，禁止注入 `/anthropic`，保留 `/v1/{resource}`。
  * 2. `official` 与 `standard_proxy` 固定携带 `x-api-key` 与 `anthropic-version: 2023-06-01`，默认 `max_tokens: 8192`，开启思考时分配 `budget_tokens: 1024`，开启联网搜索时挂载 `web_search_20250305`；二者都剥离 `safety_check`、`deepseek_web_search`、`deepseek_read_url` 与 DeepSeek 默认系统提示。图片走标准 Base64。
  */
+import { normalizedNativeOutputTokens } from './NativeOutputTokens';
 import { url } from '@kit.ArkTS';
 
 /**
@@ -142,8 +143,7 @@ export function buildNativeClaudeRequest<T>(
   model: string, messages: T[], system: string | undefined, thinking: boolean, search: boolean,
   maxOutputTokens?: number
 ): NativeClaudeRequest<T> {
-  const configuredMax: number = (typeof maxOutputTokens === 'number' &&
-    maxOutputTokens >= 256 && maxOutputTokens <= 131072) ? Math.floor(maxOutputTokens) : 8192;
+  const configuredMax = normalizedNativeOutputTokens(maxOutputTokens) ?? 8192;
   const budgetTokens: number = 1024;
   const resolvedMaxTokens: number = thinking ? Math.max(configuredMax, budgetTokens + 1024) : configuredMax;
   const body: NativeClaudeRequest<T> = {

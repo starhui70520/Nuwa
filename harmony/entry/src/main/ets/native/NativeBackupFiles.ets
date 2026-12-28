@@ -221,8 +221,9 @@ export async function writeBackupFile(uri: string, create: boolean,
 }
 
 /** 按 256KiB 分块将本地备份临时文件流式复制到已创建的目标导出 URI（含 `fsync`）。 */
-export async function copyBackupFile(from: string, to: string): Promise<void> {
+export async function copyBackupFile(from: string, to: string, beforeWrite?: () => void): Promise<void> {
   await withBackupInput<void>(from, async (input: NativeBackupZipInput): Promise<void> => {
+    beforeWrite?.();
     await writeBackupFile(to, false, async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
       for (let offset = 0; offset < input.size; offset += IO_CHUNK) {
         await write(await input.read(offset, Math.min(IO_CHUNK, input.size - offset)));
@@ -235,13 +236,6 @@ export async function copyBackupFile(from: string, to: string): Promise<void> {
 export interface StagedBackupImage {
   id: string;
   header: Uint8Array;
-}
-
-/** 将 ZIP 流式图片条目直接暂存写入 `nuwa-history-images` 目录并返回分配的 UUID `blobId`。 */
-export async function stageBackupImage(context: common.UIAbilityContext,
-  entry: NativeBackupZipStreamEntry): Promise<string> {
-  return stageBackupBlob(context, entry.size, (write: (chunk: Uint8Array) => Promise<void>): Promise<void> =>
-    entry.consume(write));
 }
 
 /**

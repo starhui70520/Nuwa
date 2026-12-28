@@ -285,11 +285,6 @@ export function setNativeHapticEnabled(enabled: boolean): void {
   nativeHapticEnabled = enabled;
 }
 
-/** 查询全局触觉振动反馈当前是否启用。 */
-export function isNativeHapticEnabled(): boolean {
-  return nativeHapticEnabled;
-}
-
 function resolveHapticCandidates(style: NativeHapticStyle): string[] {
   switch (style) {
     case 'medium':

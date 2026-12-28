@@ -603,6 +603,39 @@ export function replaceConversationAttachment(session: NativeConversation, attac
   return next;
 }
 
+/**
+ * Change only this occurrence. Other messages may share the same local bytes, including hidden branches.
+ * The normal post-commit reference scan owns physical deletion.
+ */
+export function editNativePhotoOccurrence(session: NativeConversation, messageId: string, file: NativeAttachment,
+  remove: boolean): NativeConversation {
+  const source = visibleMessages(session).find((item: NativeConversationMessage): boolean =>
+    item.role === 'user' && item.id === messageId);
+  if (!source || !source.files?.some((item: NativeAttachment): boolean => item.id === file.id && item.isImage &&
+    item.createdAt === file.createdAt && item.size === file.size)) return session;
+  const replacement = copyMessage(source);
+  const remaining: NativeAttachment[] = [];
+  for (const item of source.files) {
+    if (item.id !== file.id || !item.isImage) remaining.push(item);
+    else if (!remove) {
+      const restored: NativeAttachment = {
+        id: item.id, name: item.name, size: item.size, isImage: true, mimeType: item.mimeType,
+        purpose: item.purpose, createdAt: item.createdAt, serverId: item.serverId, serverBinding: item.serverBinding,
+        archiveId: item.archiveId, nativeAvifPreview: item.nativeAvifPreview, local: item.local, excludeFromMemory: false,
+      };
+      remaining.push(restored);
+    }
+  }
+  replacement.files = remaining;
+  if (remove && !remaining.length && !replacement.content.trim()) replacement.content = '[图片已删除]';
+  const next = copyConversation(session);
+  next.messages = session.messages.map((item: NativeConversationMessage): NativeConversationMessage =>
+    item.id === source.id ? replacement : item);
+  next.updatedAt = Date.now();
+  next.compactionsUpdatedAt = next.updatedAt;
+  return next;
+}
+
 /** 切换全局会话状态中的当前选中 `activeId`（若目标不存在且非 `null` 则保持原状态不变）。 */
 export function selectConversation(state: NativeConversationState, id: string | null): NativeConversationState {
   if (id === state.activeId || (id !== null && !state.sessions.some((session: NativeConversation): boolean =>

@@ -19,10 +19,6 @@
     {
       "name": "microphone_permission_reason",
       "value": "Nuwa uses the microphone to turn speech into text when you tap voice input."
-    },
-    {
-      "name": "camera_permission_reason",
-      "value": "Nuwa uses the camera when you take a photo to attach to a chat."
     }
   ]
 }

@@ -5,6 +5,9 @@
  */
 import { NativeLocale } from './NativeLocation';
 
+/** 持久化校验和上传、回复错误构造使用同一详情上限。 */
+export const NATIVE_FAILURE_DETAIL_MAX_CHARS = 512;
+
 /** 助手消息失败大类：网络中断、附件上传失败、模型响应错误、不支持或损坏的图片格式。 */
 export type NativeReplyFailureKind = 'network' | 'upload' | 'response' | 'unsupported-image';
 

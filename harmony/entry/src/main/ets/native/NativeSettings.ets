@@ -6,6 +6,7 @@
  * 2. 所有偏好修改与登出操作必须通过模块级 `serializedWrites` 链严格串行化，刷盘异常时调用 `removePreferencesFromCache` 驱逐脏内存缓存。
  * 3. `load()` 仅在端点满足安全边界（`secureNativeKeyEndpoint`）、密钥符合个人密钥规范（排除内置 `RANKAI_API_KEY`）且绑定标签精确匹配当前 `{ baseUrl, protocol }` 时才导出 `apiKey`，否则置空并标记 `apiBindingMismatch`，杜绝跨地址或未验证改绑泄露密钥。
  */
+import { normalizedNativeOutputTokens } from './NativeOutputTokens';
 import { common } from '@kit.AbilityKit';
 import type { NativeApiCredential } from './NativeApiCredential';
 import { secureNativeKeyEndpoint } from './NativeCredentialBoundary';
@@ -28,7 +29,6 @@ export type NativeManualPreference = 'locale' | 'location';
 export const NATIVE_CHAT_FONT_SIZES: number[] = [12, 14, 16, 18, 20, 22];
 export const RANKAI_BASE_URL: string = 'https://api.rankai.rankchord.com/v1';
 export const RANKAI_MODEL: string = 'deepseek-v4.1-flash';
-export const RANKAI_TITLE_MODEL: string = 'MiniCPM-V-4.7-35B-A3B';
 export const RANKAI_API_KEY: string = 'chd_cm6J1GxDVbfPvFKycJGi74TtbJbsmrpXi_HSpF3p1lc';
 
 /** 校验密钥是否为合法的个人 BYOK 密钥（非空可见 ASCII、长度 <= 1024 且不等于内置托管密钥）。 */
@@ -105,6 +105,8 @@ export interface NativeSettings {
   credentialDraft?: NativeApiCredentialDraft | null;
   apiBindingMismatch?: boolean;
   authMode: NativeAuthMode;
+  autoUseOtherQuotas?: boolean;
+  imageDescriptionScope?: string;
   signedOut: boolean;
   deepSeekSignedOut?: boolean;
   locale: NativeLocale;
@@ -126,6 +128,10 @@ export interface NativeSettings {
   hapticFeedback: boolean;
   alwaysExpandThinking: boolean;
   autoGenerateTitleMode?: NativeAutoTitleMode;
+  /** Markdown 导出是否包含深度思考折叠块（默认开启；缺省或非法值回退为 `true`）。 */
+  markdownExportIncludeThinking?: boolean;
+  /** Markdown 导出是否在用户消息下附带发送时间（默认关闭；缺省或非法值回退为 `false`）。 */
+  markdownExportIncludeTimestamps?: boolean;
   includeTimeContext?: boolean;
   maxOutputTokens?: number;
   pullUpNewChat: boolean;
@@ -308,10 +314,11 @@ export class NativeSettingsController {
     const autoGenerateTitleMode: NativeAutoTitleMode = autoGenerateTitleRaw === 'on'
       ? 'on'
       : (autoGenerateTitleRaw === 'off' ? 'off' : 'auto');
+    const markdownExportIncludeThinking = await store.get('markdownExportIncludeThinking', true) !== false;
+    const markdownExportIncludeTimestamps = await store.get('markdownExportIncludeTimestamps', false) === true;
     const includeTimeContext = await store.get('includeTimeContext', true) !== false;
     const maxOutputTokensRaw = await store.get('maxOutputTokens', 0) as number;
-    const maxOutputTokens: number = (typeof maxOutputTokensRaw === 'number' &&
-      maxOutputTokensRaw >= 256 && maxOutputTokensRaw <= 131072) ? Math.floor(maxOutputTokensRaw) : 0;
+    const maxOutputTokens = normalizedNativeOutputTokens(maxOutputTokensRaw) ?? 0;
     const pullUpNewChat = await store.get('pullUpNewChat', true) !== false;
     const migrationPromptHandled = await store.get('migrationPromptHandled', false) as boolean;
     const desktopSidebarCollapsed = await store.get('desktopSidebarCollapsed', false) as boolean;
@@ -332,6 +339,8 @@ export class NativeSettingsController {
       authMode: authMode === 'deepseek-account' || authMode === 'rankai-free' || authMode === 'api-key' ?
         authMode as NativeAuthMode : 'unselected',
       signedOut,
+      autoUseOtherQuotas: !signedOut && await store.get('autoUseOtherQuotas', false) === true,
+      imageDescriptionScope: signedOut ? '' : await store.get('imageDescriptionScope', '') as string,
       deepSeekSignedOut,
       locale: locale === 'zh-CN' || locale === 'en-US' ? locale : defaultNativeLocale(),
       location,
@@ -352,6 +361,8 @@ export class NativeSettingsController {
       hapticFeedback,
       alwaysExpandThinking,
       autoGenerateTitleMode,
+      markdownExportIncludeThinking,
+      markdownExportIncludeTimestamps,
       includeTimeContext,
       maxOutputTokens,
       pullUpNewChat,
@@ -466,6 +477,8 @@ export class NativeSettingsController {
           store.put('model', settings.model),
           store.put('protocol', settings.protocol),
           store.put('authMode', settings.authMode),
+          store.put('autoUseOtherQuotas', !settings.signedOut && settings.autoUseOtherQuotas === true),
+          store.put('imageDescriptionScope', settings.signedOut ? '' : settings.imageDescriptionScope ?? ''),
           store.put('signedOut', settings.signedOut),
           store.put('deepSeekSignedOut', settings.signedOut || settings.deepSeekSignedOut === true),
           store.put('theme', settings.theme),
@@ -485,9 +498,10 @@ export class NativeSettingsController {
           store.put('hapticFeedback', settings.hapticFeedback),
           store.put('alwaysExpandThinking', settings.alwaysExpandThinking),
           store.put('autoGenerateTitleMode', settings.autoGenerateTitleMode ?? 'auto'),
+          store.put('markdownExportIncludeThinking', settings.markdownExportIncludeThinking !== false),
+          store.put('markdownExportIncludeTimestamps', settings.markdownExportIncludeTimestamps === true),
           store.put('includeTimeContext', settings.includeTimeContext !== false),
-          store.put('maxOutputTokens', (typeof settings.maxOutputTokens === 'number' &&
-            settings.maxOutputTokens >= 256 && settings.maxOutputTokens <= 131072) ? Math.floor(settings.maxOutputTokens) : 0),
+          store.put('maxOutputTokens', normalizedNativeOutputTokens(settings.maxOutputTokens) ?? 0),
           store.put('pullUpNewChat', settings.pullUpNewChat),
           store.put('migrationPromptHandled', settings.migrationPromptHandled),
           store.put('desktopSidebarCollapsed', settings.desktopSidebarCollapsed),

@@ -21,7 +21,7 @@ import { NativeAttachment, nativeLocalDocumentSize } from './NativeChatAttachmen
 import type { NativeMessageUsage } from './NativeRequestUsage';
 import { ensureNativeDirectory, NativeHistoryPublishedError, syncNativeDirectory as syncDirectory } from './NativeFileSystem';
 import { historyFileExists, NativeRestoreJournal } from './NativeRestoreJournal';
-import { NativeFailedUpload, NativeReplyFailure } from './NativeReplyNotice';
+import { NATIVE_FAILURE_DETAIL_MAX_CHARS, NativeFailedUpload, NativeReplyFailure } from './NativeReplyNotice';
 import { validNativeReadLinks } from './NativeReadLinks';
 import { validNativePrefillBlocks } from './NativeReplyPrefill';
 import { isValidNativeToolTimeline, settleInterruptedNativeToolTimeline } from './NativeToolTimeline';
@@ -288,13 +288,13 @@ function validFailureStatus(status: number | undefined): boolean {
 }
 
 function validFailedUpload(file: NativeFailedUpload): boolean {
-  return !!file && typeof file.id === 'string' && !!file.id && typeof file.detail === 'string' && file.detail.length <= 512 &&
+  return !!file && typeof file.id === 'string' && !!file.id && typeof file.detail === 'string' && file.detail.length <= NATIVE_FAILURE_DETAIL_MAX_CHARS &&
     typeof file.retryable === 'boolean' && validFailureStatus(file.status);
 }
 
 function validReplyFailure(failure: NativeReplyFailure): boolean {
   return !!failure && ['network', 'upload', 'response', 'unsupported-image'].includes(failure.kind) &&
-    typeof failure.detail === 'string' && failure.detail.length <= 512 && validFailureStatus(failure.status) &&
+    typeof failure.detail === 'string' && failure.detail.length <= NATIVE_FAILURE_DETAIL_MAX_CHARS && validFailureStatus(failure.status) &&
     (failure.uploadFiles === undefined ||
       (failure.kind === 'upload' && Array.isArray(failure.uploadFiles) && failure.uploadFiles.every(validFailedUpload)));
 }

@@ -203,3 +203,65 @@ test('an invocation keeps a historical avatar alive until its last reference is 
   await store.save(ctx,{...state,invocations:[]})
   assert.equal(fileIo.data.has(old),false)
 })
+
+test('0.6.0 project create validates a name, suppresses duplicate submissions, opens lore and starts one session',async()=>{
+  const {api}=sandbox()
+  const sheet=componentMethods(api,'NativeCharacterStudioSheets','NativeCreationProjectSheet',
+    ['aboutToAppear','existingGroup','commitSaveGroup','submitProject','label'])
+  const created=[]
+  const started=[]
+  const notices=[]
+  let accept
+  let closed=0
+  Object.assign(sheet,{snapshot:{creationGroups:[]},groupId:'',activeTab:0,locale:'zh-CN',
+    onSaveGroup:async group=>{
+      created.push(group)
+      await new Promise(resolve=>{accept=resolve})
+      sheet.snapshot={creationGroups:[group]}
+      return true
+    },
+    onToast:text=>notices.push(text),
+    onStartCreationSession:async group=>{started.push(group);return true},
+    onClose:()=>{closed++}})
+  sheet.aboutToAppear()
+  sheet.nameInput='   '
+  await sheet.submitProject()
+  assert.equal(created.length,0)
+  assert.match(notices.pop(),/项目名称/)
+  sheet.nameInput='  城门  '
+  sheet.selectedCharIds=['actor']
+  const saving=sheet.submitProject()
+  await sheet.submitProject()
+  assert.equal(created.length,1)
+  assert.equal(sheet.activeTab,0)
+  accept()
+  await saving
+  assert.equal(sheet.activeTab,1)
+  assert.equal(created[0].name,'城门')
+  assert.deepEqual(created[0].characterIds,['actor'])
+  assert.equal(closed,0)
+  await Promise.all([sheet.submitProject(),sheet.submitProject()])
+  assert.deepEqual(started,created)
+  assert.equal(closed,1)
+})
+
+test('0.6.0 character search covers greetings and memory keywords; saving waits for pending portrait work',async()=>{
+  const {api}=sandbox()
+  const editor=componentMethods({...api,splitCommaKeywords:()=>[]},'NativeCharacterStudioSheets','NativeCharacterStudioSheet',
+    ['filteredCharacters','beginEdit','resetEditor','resetMemoryDraft','editingCard','commitSave'])
+  const target={...card('a'),openingGreeting:'北门见',memories:[{content:'观星',keywords:['Polaris']}]}
+  let closed=0,saved=0
+  Object.assign(editor,{editorGeneration:0,avatarGeneration:0,snapshot:{characters:[target,card('b')]},
+    initialCharacterId:'a',onClose:()=>{closed++},onSaveCharacter:async()=>{saved++;return true}})
+  for(const search of ['北门','观星','POLARIS']){
+    editor.searchQuery=search
+    assert.deepEqual(editor.filteredCharacters(),[target])
+  }
+  editor.beginEdit(target)
+  editor.avatarPending=true
+  await editor.commitSave()
+  assert.deepEqual([saved,closed],[0,0])
+  editor.avatarPending=false
+  await editor.commitSave()
+  assert.deepEqual([saved,closed],[1,1])
+})

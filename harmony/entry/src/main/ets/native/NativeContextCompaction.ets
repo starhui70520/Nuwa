@@ -1,5 +1,5 @@
 /**
- * 模块职责：HarmonyOS 长对话上下文记忆压缩（Context Compaction）核心算法、状态统计、投影组装、跨会话交接（Handoff）与并发摘要执行器。
+ * 模块职责：HarmonyOS 长对话上下文记忆压缩（Context Compaction）核心算法、状态统计、投影组装、跨会话交接（Handoff）与并发摘要执行器，并提供整会话/多会话/自选轮次的 Markdown 导出格式化（含深度思考与发送时间导出选项）。
  * 调用链与依赖：
  * - 上游由聊天请求编排器（`NativeReplyStream.ets` 等）、记忆管理面板（`NativeContextMemorySheet.ets`）及会话导出/新建衔接流程调用；
  * - 下游依赖 `NativeChatClient.ets`（发起无思考/无联网的模型摘要请求）、`NativeConversation.ets`、`NativeContextRecall.ets`（被覆盖历史按需召回）、`NativeCompactionRecovery.ets`（错误分类与二分拆块决策）、`NativeDocumentExcerpt.ets` 与 `NativeBackupZip.ets`。
@@ -216,7 +216,7 @@ export const MAX_VERBATIM_RULE_ANCHOR_DOCS: number = 3;
 /** 单次投影静态锚定规则原文的总字符预算（按去除首尾空白后的 UTF-16 长度计）。 */
 export const MAX_VERBATIM_RULE_ANCHOR_CHARS: number = 16_000;
 
-const RULE_ATTACHMENT_SIGNAL_REGEX: RegExp =
+export const RULE_ATTACHMENT_SIGNAL_REGEX: RegExp =
   /格式|规则|设定|人设|模板|注意事项|禁忌|文风|字数|环境描写|提示词|指令|世界观|角色卡|大纲|禁止|切记|规范|遵守|strict|rule|format|prompt|style|guideline/i;
 const DOC_CLASSIFICATION_EXCLUDED_EXTS: Set<string> = new Set<string>(['xlsx', 'xls', 'csv', 'tsv', 'jsonl', 'log']);
 const VALID_DOC_CLASSIFICATION: RegExp = /^(?:rule_or_persona|reference|one_off|rule_replace:[^\s"']{1,200})$/;
@@ -1541,13 +1541,6 @@ function buildTarget(rawSlice: NativeContextRound[], startOffset: number, previo
   };
 }
 
-/** 选择单次自动压缩的首个待处理分块目标（无需自动压缩时返回 `null`）。 */
-export function selectAutoNativeCompactionTarget(session: NativeConversation | undefined,
-  openingGreeting?: NativeConversationMessage): NativeCompactionTarget | null {
-  const targets = selectAutoNativeCompactionTargets(session, openingGreeting);
-  return targets.length > 0 ? targets[0] : null;
-}
-
 /** 计算使会话回到自动压缩阈值以下所需的最小连续自动压缩分块目标列表。 */
 export function selectAutoNativeCompactionTargets(session: NativeConversation | undefined,
   openingGreeting?: NativeConversationMessage): NativeCompactionTarget[] {
@@ -2194,34 +2187,129 @@ export function enableDisabledNativeCompactionSpans(
   return { spans: next, count: count };
 }
 
-/** 将用户在记忆面板勾选的若干对话轮次导出为双语适配的 Markdown 文本。 */
+/** Markdown 文档导出选项：是否输出助手深度思考折叠块、是否在用户消息下附带本地发送时间。 */
+export interface NativeMarkdownExportOptions {
+  includeThinking: boolean;
+  includeTimestamps: boolean;
+}
+
+/** 返回与既有导出行为完全一致的默认 Markdown 导出选项（包含深度思考、不附带消息时间）。 */
+export function defaultNativeMarkdownExportOptions(): NativeMarkdownExportOptions {
+  return { includeThinking: true, includeTimestamps: false };
+}
+
+/** 两位以内数字左侧补零（月、日、时、分共用）。 */
+function padNativeMarkdownTimePart(value: number): string {
+  return value < 10 ? `0${value}` : `${value}`;
+}
+
+/**
+ * 将毫秒时间戳格式化为本地时区 24 小时制的 `YYYY-MM-DD HH:mm`；入参非有限正数（或超出 `Date` 可表示范围）时返回空串，
+ * 调用方据此跳过时间行。
+ */
+export function formatNativeMarkdownExportTime(epochMs: number): string {
+  if (!Number.isFinite(epochMs) || epochMs <= 0) return '';
+  const date = new Date(epochMs);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${date.getFullYear()}-${padNativeMarkdownTimePart(date.getMonth() + 1)}-` +
+    `${padNativeMarkdownTimePart(date.getDate())} ${padNativeMarkdownTimePart(date.getHours())}:` +
+    `${padNativeMarkdownTimePart(date.getMinutes())}`;
+}
+
+/** 生成文档头元信息行：`> 导出时间：YYYY-MM-DD HH:mm · 共 N 轮对话`（英文 `> Exported at YYYY-MM-DD HH:mm · N rounds`）。 */
+function nativeMarkdownExportHeader(roundCount: number, locale: NativeLocale): string {
+  const exportedAt = formatNativeMarkdownExportTime(Date.now());
+  return locale === 'en-US'
+    ? `> Exported at ${exportedAt} · ${roundCount} rounds`
+    : `> 导出时间：${exportedAt} · 共 ${roundCount} 轮对话`;
+}
+
+/**
+ * 追加用户消息块：`**用户：**` 标签行、可选发送时间行 `*YYYY-MM-DD HH:mm*`、附件名引用行与正文
+ * （整会话导出与自选轮次导出共用同一结构）。
+ */
+function pushNativeMarkdownUserBlock(lines: string[], msg: NativeConversationMessage, locale: NativeLocale,
+  options: NativeMarkdownExportOptions): void {
+  const isEn = locale === 'en-US';
+  lines.push(isEn ? '**User:**' : '**用户：**', '');
+  if (options.includeTimestamps) {
+    const sentAt = formatNativeMarkdownExportTime(msg.createdAt);
+    if (sentAt) {
+      lines.push(`*${sentAt}*`, '');
+    }
+  }
+  const files = msg.files ?? [];
+  if (files.length > 0) {
+    const names: string[] = [];
+    for (let f = 0; f < files.length; f++) {
+      const name = files[f].name.trim();
+      if (name) names.push(name);
+    }
+    if (names.length > 0) {
+      lines.push(isEn ? `> Attachments: ${names.join(', ')}` : `> 附件：${names.join('、')}`, '');
+    }
+  }
+  const qText = msg.content.trim();
+  if (qText) {
+    lines.push(qText, '');
+  } else if (files.length === 0) {
+    lines.push(isEn ? '*(Empty)*' : '*（无文本）*', '');
+  }
+}
+
+/**
+ * 追加助手消息块：`**助手：**` 标签行、可选深度思考折叠块（与 Web / Android / iOS 四端统一，固定位于标签行之后、正文之前；
+ * `includeThinking === false` 时完全不输出）与回复正文。
+ */
+function pushNativeMarkdownAssistantBlock(lines: string[], msg: NativeConversationMessage, locale: NativeLocale,
+  options: NativeMarkdownExportOptions): void {
+  const isEn = locale === 'en-US';
+  lines.push(isEn ? '**Assistant:**' : '**助手：**', '');
+  const reasoning = (msg.reasoning || '').trim();
+  if (options.includeThinking && reasoning) {
+    lines.push('<details>');
+    lines.push(isEn ? '<summary>Deep Thinking</summary>' : '<summary>深度思考</summary>');
+    lines.push('', reasoning, '', '</details>', '');
+  }
+  const body = assistantContextText(msg).trim() || msg.content.trim();
+  lines.push(body ? body : (isEn ? '*(No response)*' : '*（无正文内容）*'), '');
+}
+
+/**
+ * 将用户在记忆面板勾选的若干对话轮次导出为双语适配的 Markdown 文本：
+ * 结构与整会话导出一致（文档头、`## 第 k 轮` 自 1 重新编号、`**用户：**`、可选时间行、附件名、用户正文、
+ * `**助手：**`、可选深度思考折叠块、助手正文），每轮以 `---` 分隔；`options` 缺省时等同于默认导出选项。
+ */
 export function exportSelectedNativeRoundsMarkdown(session: NativeConversation,
-  roundIndices: number[], locale: NativeLocale): string {
+  roundIndices: number[], locale: NativeLocale,
+  options: NativeMarkdownExportOptions = defaultNativeMarkdownExportOptions()): string {
   const rounds = extractNativeContextRounds(session);
   const validIndices: number[] = roundIndices
     .filter((idx: number): boolean => idx >= 0 && idx < rounds.length)
     .sort((a: number, b: number): number => a - b);
   const isEn = locale === 'en-US';
   const title = session.title.trim() ? session.title.trim() : (isEn ? 'Untitled Chat' : '未命名对话');
-  const lines: string[] = [`# ${title}`, ''];
-  for (const idx of validIndices) {
-    const round = rounds[idx];
-    lines.push(isEn ? `## Round ${idx + 1}` : `## 第 ${idx + 1} 轮`, '');
-    lines.push(isEn ? '### User' : '### 用户');
-    const qText = round.question.content.trim();
-    lines.push(qText ? qText : (isEn ? '*(Attachment)*' : '*（附件）*'), '');
-    lines.push(isEn ? '### Assistant' : '### 助手');
-    lines.push(assistantContextText(round.reply).trim(), '');
+  const lines: string[] = [`# ${title}`, '', nativeMarkdownExportHeader(validIndices.length, locale), ''];
+  for (let i = 0; i < validIndices.length; i++) {
+    const round = rounds[validIndices[i]];
+    lines.push(isEn ? `## Round ${i + 1}` : `## 第 ${i + 1} 轮`, '');
+    pushNativeMarkdownUserBlock(lines, round.question, locale, options);
+    pushNativeMarkdownAssistantBlock(lines, round.reply, locale, options);
+    lines.push('---', '');
   }
-  return lines.join('\n');
+  return lines.join('\n').trimEnd() + '\n';
 }
 
-/** 将整条会话的可见消息链格式化为可读 Markdown 文档（含标题、轮次、附件名称及折叠思考过程）。 */
-export function formatNativeSessionAsMarkdown(session: NativeConversation, locale: NativeLocale): string {
+/**
+ * 将整条会话的可见消息链格式化为可读 Markdown 文档（含标题、导出时间与轮数文档头、轮次、可选发送时间、
+ * 附件名称及折叠思考过程）；`options` 缺省时输出 = 既有结构 + 文档头一行。
+ */
+export function formatNativeSessionAsMarkdown(session: NativeConversation, locale: NativeLocale,
+  options: NativeMarkdownExportOptions = defaultNativeMarkdownExportOptions()): string {
   const isEn = locale === 'en-US';
   const title = session.title.trim() ? session.title.trim() : (isEn ? 'Untitled Chat' : '未命名对话');
   const path = visibleMessages(session);
-  const lines: string[] = [`# ${title}`, ''];
+  const lines: string[] = [];
   let roundNum = 0;
   let openRound = false;
   for (let i = 0; i < path.length; i++) {
@@ -2230,49 +2318,29 @@ export function formatNativeSessionAsMarkdown(session: NativeConversation, local
       roundNum += 1;
       openRound = true;
       lines.push(isEn ? `## Round ${roundNum}` : `## 第 ${roundNum} 轮`, '');
-      lines.push(isEn ? '**User:**' : '**用户：**', '');
-      const files = msg.files ?? [];
-      if (files.length > 0) {
-        const names: string[] = [];
-        for (let f = 0; f < files.length; f++) {
-          const name = files[f].name.trim();
-          if (name) names.push(name);
-        }
-        if (names.length > 0) {
-          lines.push(isEn ? `> Attachments: ${names.join(', ')}` : `> 附件：${names.join('、')}`, '');
-        }
-      }
-      const qText = msg.content.trim();
-      if (qText) {
-        lines.push(qText, '');
-      } else if (files.length === 0) {
-        lines.push(isEn ? '*(Empty)*' : '*（无文本）*', '');
-      }
+      pushNativeMarkdownUserBlock(lines, msg, locale, options);
     } else if (msg.role === 'assistant') {
       if (!openRound) {
         roundNum += 1;
         lines.push(isEn ? `## Round ${roundNum}` : `## 第 ${roundNum} 轮`, '');
       }
       openRound = false;
-      const reasoning = (msg.reasoning || '').trim();
-      if (reasoning) {
-        lines.push('<details>');
-        lines.push(isEn ? '<summary>Deep Thinking</summary>' : '<summary>深度思考</summary>');
-        lines.push('', reasoning, '', '</details>', '');
-      }
-      lines.push(isEn ? '**Assistant:**' : '**助手：**', '');
-      const body = assistantContextText(msg).trim() || msg.content.trim();
-      lines.push(body ? body : (isEn ? '*(No response)*' : '*（无正文内容）*'), '');
+      pushNativeMarkdownAssistantBlock(lines, msg, locale, options);
     }
   }
-  return lines.join('\n').trimEnd() + '\n';
+  const documentLines: string[] = [`# ${title}`, '', nativeMarkdownExportHeader(roundNum, locale), ''];
+  for (let i = 0; i < lines.length; i++) {
+    documentLines.push(lines[i]);
+  }
+  return documentLines.join('\n').trimEnd() + '\n';
 }
 
-/** 将多条会话合并格式化为单份 Markdown 文档（会话间以 `---` 分隔）。 */
-export function formatNativeSessionsAsMarkdown(sessions: NativeConversation[], locale: NativeLocale): string {
+/** 将多条会话合并格式化为单份 Markdown 文档（会话间以 `---` 分隔；`options` 透传给每条会话，缺省为默认选项）。 */
+export function formatNativeSessionsAsMarkdown(sessions: NativeConversation[], locale: NativeLocale,
+  options: NativeMarkdownExportOptions = defaultNativeMarkdownExportOptions()): string {
   const parts: string[] = [];
   for (let i = 0; i < sessions.length; i++) {
-    parts.push(formatNativeSessionAsMarkdown(sessions[i], locale).trimEnd());
+    parts.push(formatNativeSessionAsMarkdown(sessions[i], locale, options).trimEnd());
   }
   return parts.length > 0 ? parts.join('\n\n---\n\n') + '\n' : '';
 }

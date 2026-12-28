@@ -7,6 +7,7 @@
  * 1. 端点变更即时擦除输入密钥：`editEndpoint` 在检测到协议或 Base URL 发生实质变化时立即清空输入框内的 `apiKey`，防止将用户刚粘贴的密钥误发往新切换的预设网关。
  * 2. 异步验证一致性复核：`verifyNativeApiCredential` 返回后再次比对当前子视图、密钥与端点未被并发改动，通过后才触发 `onConnect` 并立即擦除组件内存中的明文 `apiKey`。
  */
+import { NativeProviderMark } from './NativeProviderMark';
 import { LengthMetrics } from '@kit.ArkUI';
 import { NATIVE_PROVIDER_PRESETS, NativeApiProtocol, NativeAuthMode, NativeProviderPreset, personalNativeKey } from './NativeSettings';
 import { sameNativeEndpoint } from './NativeCredentialBoundary';
@@ -17,7 +18,7 @@ import { NativeRankChordSession } from './NativeRankChordAccount';
 import { NativeRankChordLoginForm } from './NativeRankChordLogin';
 
 /** 欢迎引导页内部的子视图路由状态。 */
-export type NativeOnboardingView = 'home' | 'rankchord-account' | 'deepseek-key' | 'third-party';
+export type NativeOnboardingView = 'home' | 'rankchord-account' | 'deepseek-key' | 'third-party' | 'methods' | 'saved';
 const DEEPSEEK_BASE = 'https://api.deepseek.com';
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com';
 const GEMINI_DEFAULT_MODEL = 'gemini-flash-latest';
@@ -56,6 +57,7 @@ export function nativeCredentialError(error: Error, locale: NativeLocale): strin
 export struct NativeOnboarding {
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop compact: boolean = false;
+  @Prop landscape: boolean = false;
   @Prop fontScale: number = 1;
   @Prop busy: boolean = false;
   @Prop savedApi: boolean = false;
@@ -166,7 +168,7 @@ export struct NativeOnboarding {
       Text(label()).fontSize(this.fontSize(12)).lineHeight(16)
         .fontColor($r('app.color.native_chat_secondary')).padding({ left: 6 })
       TextInput({ text: value(), placeholder: hint() })
-        .width('100%').height(this.compact ? 36 : 46).type(input).fontSize(this.fontSize(14)).borderRadius(999)
+        .width('100%').height(this.compact ? 40 : 48).type(input).fontSize(this.fontSize(15)).borderRadius(15)
         .border({ width: 1, color: $r('app.color.native_chat_stroke') })
         .backgroundColor($r('app.color.native_chat_sidebar')).fontColor($r('app.color.native_chat_primary'))
         .placeholderColor($r('app.color.native_chat_caption'))
@@ -178,12 +180,100 @@ export struct NativeOnboarding {
     .width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private savedCount(): number {
+    return (this.savedRankChord ? 1 : 0) + (this.savedDeepSeek ? 1 : 0) + (this.savedApi ? 1 : 0);
+  }
+
+  private mainActionTitle(): string {
+    if (this.savedCount() === 0) return this.text('使用 RankChord 登录', 'Sign in with RankChord');
+    if (this.savedCount() > 1) return this.text('选择已保存的登录方式', 'Choose a saved login');
+    const label = this.savedRankChord ? 'RankChord' : this.savedDeepSeek ? 'DeepSeek Harness' : this.text('自定义 API', 'Custom API');
+    return this.text('继续使用 ', 'Continue with ') + label;
+  }
+
+  private mainAction(): void {
+    if (this.savedCount() === 0) this.switchView('rankchord-account');
+    else if (this.savedCount() > 1) this.switchView('saved');
+    else this.onUseSaved(this.savedRankChord ? 'rankai-free' : this.savedDeepSeek ? 'deepseek-account' : 'api-key');
+  }
+
+  @Builder
+  private loginHome() {
+    Button({ type: ButtonType.Capsule }) {
+      Row({ space: 8 }) {
+        if (!this.savedCount() || (this.savedCount() === 1 && this.savedRankChord)) {
+          Image($r('app.media.native_rankchord_mark')).width(22).height(22).fillColor(Color.White).draggable(false)
+        }
+        Text(this.mainActionTitle()).fontSize(this.fontSize(16, 15)).fontWeight(FontWeight.Medium)
+          .fontColor(Color.White).minFontSize(12).maxFontSize(this.fontSize(16, 15)).maxLines(1).flexShrink(1)
+        if (this.savedCount() === 0) {
+          Text(this.text('推荐', 'Recommended')).fontSize(this.fontSize(11, 11)).fontColor(Color.White)
+            .padding({ left: 6, right: 6, top: 3, bottom: 3 }).backgroundColor('#32FFFFFF').borderRadius(6)
+        }
+      }.alignItems(VerticalAlign.Center).justifyContent(FlexAlign.Center)
+    }
+    .width('100%').height(this.compact ? 42 : 54).backgroundColor($r('app.color.native_chat_blue'))
+    .enabled(!this.busy).clickEffect(NATIVE_CARD_CLICK_EFFECT).onClick((): void => this.mainAction())
+    this.action(() => this.savedCount() > 0 ? this.text('其他登录方式', 'Other sign-in options') :
+      this.text('DeepSeek 或自定义 API', 'DeepSeek or a custom API'), false,
+      () => !this.busy, () => { this.switchView('methods'); })
+  }
+
+  @Builder
+  private loginOption(name: string, caption: string, kind: string, tap: () => void, recommended: boolean = false) {
+    Row({ space: 12 }) {
+      NativeProviderMark({ kind: kind, markSize: this.compact ? 38 : 44 })
+      Column({ space: 4 }) {
+        Row({ space: 6 }) {
+          Text(name).fontWeight(FontWeight.Medium).fontSize(this.fontSize(16, 15))
+            .fontColor($r('app.color.native_chat_primary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+          if (recommended) {
+            Text(this.text('推荐', 'Recommended')).fontSize(this.fontSize(11, 10)).fontColor($r('app.color.native_chat_blue_text'))
+              .backgroundColor($r('app.color.native_chat_selected')).padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(6)
+          }
+        }
+        Text(caption).fontSize(this.fontSize(13, 13)).fontColor($r('app.color.native_chat_secondary')).maxLines(2)
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      Image($r('app.media.native_chevron_right')).width(16).height(16).opacity(0.6).draggable(false)
+    }.width('100%').padding({ top: 14, bottom: 14, left: 14, right: 14 }).borderRadius(18)
+      .backgroundColor($r('app.color.native_chat_sidebar')).enabled(!this.busy).onClick(tap)
+  }
+
+  @Builder
+  private loginOptions() {
+    if (this.view === 'saved') {
+      if (this.savedRankChord) {
+        this.loginOption('RankChord', this.text('使用已登录的账号', 'Use the signed-in account'),
+          'rankai-free', (): void => this.onUseSaved('rankai-free'), true)
+      }
+      if (this.savedDeepSeek) {
+        this.loginOption('DeepSeek Harness', this.text('使用已登录的账号', 'Use the signed-in account'),
+          'deepseek-account', (): void => this.onUseSaved('deepseek-account'))
+      }
+      if (this.savedApi) {
+        this.loginOption(this.text('自定义 API', 'Custom API'), this.text('使用已保存的密钥', 'Use the saved key'),
+          'api-key', (): void => this.onUseSaved('api-key'))
+      }
+    } else {
+      if (this.savedCount() > 0) {
+        this.loginOption('RankChord', this.text('邮箱验证码或密码登录', 'Email code or password'),
+          'rankai-free', (): void => this.switchView('rankchord-account'), true)
+      }
+      this.loginOption('DeepSeek Harness', this.text('使用 DeepSeek 账号登录', 'Sign in with your DeepSeek account'),
+        'deepseek-account', this.onAccount)
+      this.loginOption('DeepSeek API', this.text('粘贴 API Key', 'Paste your API key'),
+        'deepseek-key', (): void => this.switchView('deepseek-key'))
+      this.loginOption(this.text('自定义 API', 'Custom API'), this.text('填写服务地址、模型和密钥', 'Set the endpoint, model and key'),
+        'api-key', (): void => this.switchView('third-party'))
+    }
+  }
+
   @Builder
   private form() {
     Column({ space: this.compact ? 8 : 10 }) {
       if (this.view === 'third-party') {
         Column({ space: 6 }) {
-          Text(this.text('快捷预设', 'Quick Presets'))
+          Text(this.text('服务商预设', 'Provider presets'))
             .width('100%')
             .fontSize(this.fontSize(12))
             .fontColor($r('app.color.native_chat_secondary'))
@@ -299,6 +389,50 @@ export struct NativeOnboarding {
     .width('100%')
   }
 
+  @Builder
+  private wordmark() {
+    Image($r('app.media.native_welcome_logo')).width(this.landscape ? 78 : this.compact ? 60 : 94).height(this.landscape ? 78 : this.compact ? 60 : 94)
+      .borderRadius(this.landscape ? 20 : this.compact ? 15 : 24).shadow({ radius: 22, color: '#193D84C8', offsetY: 8 })
+      .draggable(false).accessibilityText('Nuwa')
+    Image($r('app.media.native_nuwa_lumen')).width(this.landscape ? 96 : this.compact ? 82 : 114).aspectRatio(2559 / 789)
+      .objectFit(ImageFit.Contain).draggable(false).accessibilityText('Nuwa')
+  }
+
+  @Builder
+  private heading() {
+    Text(this.view === 'rankchord-account' ? this.text('登录 RankChord', 'Sign in to RankChord') :
+      this.view === 'third-party' ? this.text('自定义 API', 'Custom API') : this.view === 'deepseek-key' ?
+      'DeepSeek API' : this.view === 'saved' ? this.text('已保存的登录方式', 'Saved logins') :
+      this.text('选择登录方式', 'Sign-in options'))
+      .fontWeight(FontWeight.Bold).fontSize(this.fontSize(22, 20)).fontColor($r('app.color.native_chat_primary'))
+      .textAlign(TextAlign.Center).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+  }
+
+  @Builder
+  private actions() {
+    if (this.view === 'home') {
+      this.loginHome()
+    } else if (this.view === 'methods' || this.view === 'saved') {
+      this.loginOptions()
+    } else if (this.view === 'rankchord-account') {
+      NativeRankChordLoginForm({
+        locale: this.locale,
+        compact: this.compact,
+        fontScale: this.fontScale,
+        onAuthenticated: (session: NativeRankChordSession, isNewUser: boolean): Promise<void> =>
+          this.onRankChordAuthenticated(session, isNewUser),
+        onOpenLink: (target: string): void => { this.onOpenLink(target); },
+        onToast: (message: string): void => { this.onToast(message); },
+      })
+    } else {
+      this.form()
+    }
+    Text(this.text('凭据与历史对话仅保存在本地设备',
+      'Credentials and chat history are stored locally on your device'))
+      .width('100%').fontSize(this.fontSize(12, 11)).lineHeight(this.compact ? 14 : 18).textAlign(TextAlign.Center)
+      .fontColor($r('app.color.native_chat_action')).padding({ top: this.compact ? 0 : 8 })
+  }
+
   build() {
     Column() {
       Row() {
@@ -306,7 +440,9 @@ export struct NativeOnboarding {
           Button(this.text('← 返回', '← Back'), { buttonStyle: ButtonStyleMode.TEXTUAL })
             .height(this.compact ? 24 : 36).fontSize(this.fontSize(14, 12))
             .padding({ left: this.compact ? 4 : 8, right: this.compact ? 4 : 8 })
-            .fontColor($r('app.color.native_chat_action')).onClick(() => { this.switchView('home'); })
+            .fontColor($r('app.color.native_chat_action')).onClick(() => {
+              this.switchView(this.view === 'third-party' || this.view === 'deepseek-key' ? 'methods' : 'home');
+            })
         }
         Blank().layoutWeight(1)
         Button(this.text('帮助', 'Help'), { buttonStyle: ButtonStyleMode.TEXTUAL })
@@ -316,58 +452,43 @@ export struct NativeOnboarding {
       }
       .width('100%').height(this.compact ? 24 : 36)
       Scroll() {
-        Column() {
-          Column({ space: this.compact ? 6 : 14 }) {
-            Image($r('app.media.native_welcome_logo')).width(this.compact ? 44 : 76).height(this.compact ? 44 : 76)
-              .borderRadius(this.compact ? 12 : 20).shadow({ radius: 24, color: '#14000000', offsetY: 8 })
-              .draggable(false).accessibilityText('Nuwa')
-            Text('Nuwa').fontSize(this.fontSize(28, 18)).fontWeight(FontWeight.Bold).letterSpacing(0.4)
-              .fontColor($r('app.color.native_chat_primary')).lineHeight(this.compact ? 22 : 34)
-          }
-          .width('100%').layoutWeight(this.compact ? 0 : 1).constraintSize({ minHeight: this.compact ? 90 : 160 })
-          .justifyContent(FlexAlign.Center).padding({ top: this.compact ? 6 : 12, bottom: 12 })
-          Column({ space: this.compact ? 8 : 12 }) {
-            if (this.view === 'home') {
-              if (this.savedRankChord) {
-                this.action(() => this.text('使用已登录的 RankChord 账号', 'Use saved RankChord account'), false,
-                  () => !this.busy, () => { this.onUseSaved('rankai-free'); })
+        if (this.landscape) {
+          Row({ space: 24 }) {
+            Column({ space: 12 }) {
+              if (this.view === 'home') {
+                this.wordmark()
+              } else {
+                this.heading()
               }
-              if (this.savedDeepSeek) {
-                this.action(() => this.text('使用已登录的 DeepSeek API 账号', 'Use saved DeepSeek API account'), false,
-                  () => !this.busy, () => { this.onUseSaved('deepseek-account'); })
-              }
-              if (this.savedApi) {
-                this.action(() => this.text('使用已保存的自配接口', 'Use saved custom API'), false,
-                  () => !this.busy, () => { this.onUseSaved('api-key'); })
-              }
-              this.action(() => this.text('使用 RankChord 账号登录', 'Sign in with RankChord Account'), true,
-                () => !this.busy, () => { this.switchView('rankchord-account'); })
-              this.action(() => this.text('DeepSeek API 账号登录', 'Sign in with DeepSeek API'), false, () => !this.busy, this.onAccount)
-              this.action(() => this.text('使用 DeepSeek API Key', 'Use DeepSeek API Key'), false, () => !this.busy,
-                () => { this.switchView('deepseek-key'); })
-              this.action(() => this.text('配置第三方兼容 API', 'Configure 3rd-Party API'), false, () => !this.busy,
-                () => { this.switchView('third-party'); })
-            } else if (this.view === 'rankchord-account') {
-              NativeRankChordLoginForm({
-                locale: this.locale,
-                compact: this.compact,
-                fontScale: this.fontScale,
-                onAuthenticated: (session: NativeRankChordSession, isNewUser: boolean): Promise<void> =>
-                  this.onRankChordAuthenticated(session, isNewUser),
-                onOpenLink: (target: string): void => { this.onOpenLink(target); },
-                onToast: (message: string): void => { this.onToast(message); },
-              })
-            } else {
-              this.form()
             }
-            Text(this.text('凭据与历史对话仅保存在本地设备',
-              'Credentials and chat history are stored locally on your device'))
-              .width('100%').fontSize(this.fontSize(12, 11)).lineHeight(this.compact ? 14 : 18).textAlign(TextAlign.Center)
-              .fontColor($r('app.color.native_chat_action')).padding({ top: this.compact ? 0 : 8 })
+            .layoutWeight(0.84).justifyContent(FlexAlign.Center)
+            Column({ space: this.compact ? 8 : 12 }) {
+              this.actions()
+            }
+            .layoutWeight(1).constraintSize({ maxWidth: this.view === 'home' ? 352 : 460 })
           }
-          .width('100%').constraintSize({ maxWidth: 344 })
+          .width('100%').constraintSize({ maxWidth: 800, minHeight: '100%' })
+          .alignItems(VerticalAlign.Center).justifyContent(FlexAlign.Center)
+          .padding({ top: 4, bottom: 8 })
+        } else {
+          Column() {
+            Column({ space: this.compact ? 8 : 16 }) {
+              if (this.view === 'home') {
+                this.wordmark()
+              } else {
+                this.heading()
+              }
+            }
+            .width('100%').layoutWeight(this.compact || this.view !== 'home' ? 0 : 1)
+            .constraintSize({ minHeight: this.view !== 'home' ? (this.compact ? 54 : 80) : this.compact ? 118 : 215 })
+            .justifyContent(FlexAlign.Center).padding({ top: 8, bottom: this.view === 'home' ? 24 : 12 })
+            Column({ space: this.compact ? 8 : 12 }) {
+              this.actions()
+            }
+            .width('100%').constraintSize({ maxWidth: this.view === 'home' ? 360 : 460 })
+          }
+          .width('100%').constraintSize({ minHeight: this.compact ? undefined : '100%' })
         }
-        .width('100%').constraintSize({ minHeight: this.compact ? undefined : '100%' })
       }
       .layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Off)
     }

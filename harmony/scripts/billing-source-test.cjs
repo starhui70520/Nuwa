@@ -76,3 +76,25 @@ test('resuming a failed upload rebinds billing, mixed continuation usage is reta
     assert.equal(api.updateConversationMessage(session, patch).messages.at(-1).billingSource, patch.billingSource)
   }
 })
+
+test('H-09 Beijing peak hours, holidays and make-up weekends use one calendar policy', () => {
+  const api = billing()
+  const period = (day, time) => api.getNativeBillingPeriod(Date.parse(day + 'T' + time + ':00+08:00'))
+  const friday = '2026-12-25', saturday = '2026-12-26'
+  for (const [at, expected] of [
+    ['08:59', 'off_peak'], ['09:00', 'peak'], ['11:59', 'peak'], ['12:00', 'off_peak'],
+    ['13:59', 'off_peak'], ['14:00', 'peak'], ['17:59', 'peak'], ['18:00', 'off_peak'],
+  ]) assert.equal(period(friday, at), expected, at)
+  assert.equal(period(saturday, '10:00'), 'off_peak')
+  try {
+    api.setNativeChinaCalendarResolver(key => key === friday ? 'holiday' : key === saturday ? 'workday' : null)
+    assert.equal(period(friday, '10:00'), 'off_peak')
+    assert.equal(period(saturday, '14:00'), 'peak')
+    assert.equal(period(saturday, '18:00'), 'off_peak')
+    assert.equal(period('2026-12-27', '10:00'), 'off_peak')
+  } finally {
+    api.setNativeChinaCalendarResolver(null)
+  }
+  assert.equal(period(friday, '10:00'), 'peak')
+  assert.equal(period(saturday, '14:00'), 'off_peak')
+})

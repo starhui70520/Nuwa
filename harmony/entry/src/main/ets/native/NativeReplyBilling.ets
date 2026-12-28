@@ -57,6 +57,12 @@ const PEAK_PRO_RATES: NativeTierPriceRates = { cacheHit: 0.3, cacheMiss: 9.0, ou
 const OFF_PEAK_FLASH_RATES: NativeTierPriceRates = { cacheHit: 0.02, cacheMiss: 1.0, output: 4.0 };
 const OFF_PEAK_PRO_RATES: NativeTierPriceRates = { cacheHit: 0.15, cacheMiss: 4.5, output: 13.5 };
 
+// 北京时间，左闭右开。测试同时覆盖默认周末和调休日历。
+const PEAK_MORNING_START_HOUR = 9;
+const PEAK_MORNING_END_HOUR = 12;
+const PEAK_AFTERNOON_START_HOUR = 14;
+const PEAK_AFTERNOON_END_HOUR = 18;
+
 let chinaCalendarResolver: NativeChinaCalendarResolver | null = null;
 
 /** 注入中国法定节假日与调休补班日历解析器（未注入时默认按常规周末判定空闲时段）。 */
@@ -90,7 +96,8 @@ export function getNativeBillingPeriod(timestampMs: number): NativeBillingPeriod
   }
 
   const hour = bjt.getUTCHours();
-  const isPeakHour = (hour >= 9 && hour < 12) || (hour >= 14 && hour < 18);
+  const isPeakHour = (hour >= PEAK_MORNING_START_HOUR && hour < PEAK_MORNING_END_HOUR) ||
+    (hour >= PEAK_AFTERNOON_START_HOUR && hour < PEAK_AFTERNOON_END_HOUR);
   return isPeakHour ? 'peak' : 'off_peak';
 }
 

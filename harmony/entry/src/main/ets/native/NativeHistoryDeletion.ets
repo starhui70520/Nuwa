@@ -39,7 +39,8 @@ async function hasLocalFiles(path: string): Promise<boolean> {
 // the entire library alive until the delete, draft save and cleanup had finished.
 export async function collectDeletionReferences(context: common.UIAbilityContext, rows: NativeConversation[],
   deleted: Set<string>, drafts: Map<string, NativeAttachment[]>,
-  loadBody: (id: string) => Promise<NativeConversation>, checkCurrent: () => boolean): Promise<NativeDeletionReferences> {
+  loadBody: (id: string) => Promise<NativeConversation>, checkCurrent: () => boolean,
+  prunedFiles: NativeAttachment[] = []): Promise<NativeDeletionReferences> {
   const candidates = new Map<string, NativeAttachment>();
   const retained = new Set<string>();
   const releasedImages = new Set<string>();
@@ -51,10 +52,12 @@ export async function collectDeletionReferences(context: common.UIAbilityContext
       retained.add(file.id);
     }
   };
+  // A pruned branch is no longer in rows. Check its files against all retained rows.
+  for (const file of prunedFiles) keep(file, true);
   drafts.forEach((files: NativeAttachment[], id: string): void => {
     for (const file of files) keep(file, deleted.has(id));
   });
-  const filesOnDisk = await hasLocalFiles(chatAttachmentDirectory(context)) ||
+  const filesOnDisk = prunedFiles.length > 0 || await hasLocalFiles(chatAttachmentDirectory(context)) ||
     await hasLocalFiles(backupImageDirectory(context));
   let tick = Date.now();
   for (let pass = 0; pass < 2; pass++) {
@@ -88,6 +91,7 @@ export async function collectDeletionReferences(context: common.UIAbilityContext
           if (remove || candidates.has(file.id)) keep(file, remove);
         }
       }
+      if (!remove && !releasedImages.size) continue;
       const ids = checkedBackupImageIds(body.archiveJson);
       if (!ids && !remove) releasedImages.clear();
       for (const id of ids ?? []) {

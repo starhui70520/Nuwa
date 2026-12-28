@@ -9,6 +9,7 @@
  * 3. 协议自适应降级缓存：按端点与模型缓存 OpenAI 文件块风格（`deepseek-flat` / `openai-nested` / `unsupported`）、联网搜索工具形态及 `thinking` 字段支持度（RankAI 负缓存 TTL 2 分钟，其余端点 10 分钟）；当第三方 OpenAI 网关在未吐字前拒绝 `stream_options.include_usage`（HTTP 400/422）时自动透明重试无 `stream_options` 请求；
  * 4. 请求图片硬上限：`limitNativeRequestImages` 从最新用户消息向前倒序保留最多 `600` 张图片，被裁掉全部图片的空文本消息自动补占位符 `'[图片]'` 保持轮次合法。
  */
+import { normalizedNativeOutputTokens } from './NativeOutputTokens';
 import { NativeFileOrigin, NativeRejectedImage, NativeWireImages } from './NativeWireImages';
 import {
   buildNativeClaudeRequest, NativeAnthropicMode, NativeClaudeRequest, resolveNativeAnthropicEndpoint,
@@ -517,6 +518,8 @@ export class NativeModelError extends Error {
   readonly fileIds: string[];
   readonly rejectedImage?: NativeRejectedImage;
   readonly receivedEvent: boolean;
+  readonly notSent: boolean;
+  readonly replayUnsafe: boolean;
   readonly maxImagesLimit: number;
   readonly sentImageCount: number;
   readonly searchParamRejected: boolean;
@@ -527,7 +530,7 @@ export class NativeModelError extends Error {
 
   constructor(message: string, status: number, receivedContent: boolean, apiKey: string, accountToken: string,
     kind: NativeModelErrorKind = status === 0 ? 'network' : 'http',
-    wire?: NativeWireImages, receivedEvent: boolean = false) {
+    wire?: NativeWireImages, receivedEvent: boolean = false, notSent: boolean = false, replayUnsafe: boolean = false) {
     super(redactCredentials(message, apiKey, accountToken));
     this.kind = kind;
     this.status = status;
@@ -536,6 +539,8 @@ export class NativeModelError extends Error {
     this.invalidFile = (status === 400 || status === 422) && /file_ids? do(?:es)? not exist or (?:are|is) not created under your account|file data not found for file_id|(?:\.source)?\.?file_id[:\s]+invalid file_id|invalid file_id/i.test(message);
     this.fileIds = this.invalidFile ? Array.from(new Set(message.match(/file-(?:api|rk)-[\w-]+|\bfile-[a-zA-Z0-9_-]{12,}\b/g) ?? [])) : [];
     this.receivedEvent = receivedEvent;
+    this.notSent = notSent;
+    this.replayUnsafe = replayUnsafe;
     this.rejectedImage = kind === 'http' ? wire?.rejection(message, status) : undefined;
     const tooMany = /Too many images:\s*max\s+(\d+)\s+images/i.exec(message);
     const parsedMax = tooMany ? Number.parseInt(tooMany[1], 10) : -1;
@@ -933,7 +938,7 @@ export class NativeChatClient {
       if (operation === this.operation && config.allowUsageFallback !== false &&
         !config.accountToken && (config.protocol ?? 'openai') === 'openai' &&
         error instanceof NativeModelError && error.kind === 'http' && !error.receivedContent &&
-        !error.receivedEvent && !error.rejectedImage &&
+        !error.receivedEvent && !error.replayUnsafe && !error.rejectedImage &&
         (error.status === 400 || error.status === 422) && /\b(?:stream_options|include_usage)\b/i.test(error.message) &&
         /unsupported|not supported|not allowed|not permitted|unknown|unrecognized|unexpected|invalid|extra_forbidden|extra inputs|不支持|无法识别/i.test(error.message)) {
         return this.sendOnce(config, messages, false, onDelta, onAnthropicEvent, onTitle);
@@ -987,10 +992,7 @@ export class NativeChatClient {
       else headers['authorization'] = `Bearer ${apiKey}`;
     }
     const wire = new NativeWireImages(protocol === 'gemini');
-    const clampedMaxOut: number | undefined = (typeof config.maxOutputTokens === 'number' &&
-      config.maxOutputTokens >= 256 && config.maxOutputTokens <= 131072)
-      ? Math.floor(config.maxOutputTokens)
-      : undefined;
+    const clampedMaxOut = normalizedNativeOutputTokens(config.maxOutputTokens);
     let body: ChatRequestBody | AnthropicRequestBody | GeminiRequestBody | NativeClaudeRequest<AnthropicChatMessage>;
     if (standardAnthropic) {
       const turns: AnthropicChatMessage[] = [];
@@ -1258,7 +1260,7 @@ export class NativeChatClient {
           }
           if (failure) {
             reject(new NativeModelError(failure.message, failure.status, failure.receivedContent, apiKey, accountToken,
-              failure.kind, wire, failure.receivedEvent));
+              failure.kind, wire, failure.receivedEvent, failure.notSent, failure.replayUnsafe));
           } else {
             resolve(outcome);
           }
@@ -1271,8 +1273,8 @@ export class NativeChatClient {
         request.on('dataReceive', (bytes: ArrayBuffer): void => stream.data(bytes));
         request.requestInStream(endpoint, options).then((status: number): void => stream.finish(status),
           (error: BusinessError): void => stream.disconnect(error.code, error.message));
-      } catch {
-        stream.failedToStart();
+      } catch (error) {
+        stream.failedToStart((error as BusinessError)?.code ?? 0);
       }
     });
   }

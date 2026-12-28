@@ -189,12 +189,6 @@ export interface KnowledgeRetrievalResult {
   blockedSecretTitles: string[];
 }
 
-/** 统计知识检索结果中命中的世界书词条与角色记忆总条数。 */
-export function retrievalTotalHitCount(res: KnowledgeRetrievalResult): number {
-  return res.pinnedLore.length + res.triggeredLore.length + res.ftsRecalledLore.length +
-    res.pinnedMemories.length + res.activeStateMemories.length + res.recalledMemories.length;
-}
-
 /** 提取本次知识检索命中的所有去重世界书词条标题列表。 */
 export function retrievalMatchedLoreTitles(res: KnowledgeRetrievalResult): string[] {
   const seen = new Set<string>();

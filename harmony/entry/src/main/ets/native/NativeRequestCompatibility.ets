@@ -86,7 +86,7 @@ export class NativeRequestCompatibility {
    * 判断模型错误是否满足无副作用的参数形状协商重试条件。
    */
   canRetry(error: NativeModelError): boolean {
-    if (this.emitted || error.receivedContent || error.receivedEvent || error.kind !== 'http') return false;
+    if (this.emitted || error.replayUnsafe || error.receivedContent || error.receivedEvent || error.kind !== 'http') return false;
     // Only explicit client-side validation failures can negotiate shape. Never replay a gateway failure.
     return error.status === 400 || error.status === 422 ||
       (error.status === 413 && (error.inputLimit || error.maxImagesLimit > 0)) ||

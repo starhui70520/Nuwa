@@ -269,8 +269,10 @@ export interface NativeDocumentTextReadResult {
 
 /** 标准 Anthropic 兼容代理图片/PDF Base64 内联的请求总字节上限。 */
 export const MAX_NATIVE_ANTHROPIC_INLINE_BYTES: number = 18 * 1024 * 1024;
-/** 标准 Anthropic 兼容代理纯文本内联的累计字节预算。 */
-export const MAX_NATIVE_ANTHROPIC_INLINE_TEXT_BYTES: number = 1_500_000;
+/** 单次请求的内联总预算，和单个文本附件的读取上限分开。 */
+export const NATIVE_INLINE_TEXT_BUDGET_BYTES = 1_500_000;
+export const NATIVE_INLINE_IMAGE_BUDGET = 16;
+export const NATIVE_GEMINI_BINARY_BUDGET_BYTES = 24 * 1024 * 1024;
 
 /**
  * 从随机访问字节源提取附件文本并返回完整性标记：
@@ -742,13 +744,13 @@ function rejectCanceled(transfer: AttachmentTransfer): void {
 
 let imageConversionQueue: Promise<void> = Promise.resolve();
 
-function queueImageConversion(file: UploadFile, transfer: AttachmentTransfer): Promise<UploadFile> {
+function queueImageConversion(file: UploadFile, transfer: AttachmentTransfer, removeMetadata: boolean = false): Promise<UploadFile> {
   const conversion = imageConversionQueue.then(async (): Promise<UploadFile> => {
     rejectCanceled(transfer);
     const cached = file.mimeType === 'image/avif' ? existingNativeAvifPreview(file.localPath) : '';
     // Preserve the original. RankAI expands the processed image for vision and
     // has a separate limit from the file picker and regular document uploads.
-    const repack = usesRankAIFileLimit(transfer.config) && (await fileIo.stat(file.localPath)).size > VISION_IMAGE_BYTES;
+    const repack = removeMetadata || (usesRankAIFileLimit(transfer.config) && (await fileIo.stat(file.localPath)).size > VISION_IMAGE_BYTES);
     const converted = await convertImage(file, cached || file.localPath, repack);
     if (converted.temporary || cached || file.mimeType !== 'image/avif') return converted;
     rejectCanceled(transfer);
@@ -1212,7 +1214,7 @@ export class NativeChatAttachments {
 
   /** 经单槽图像转换队列将本地图片校正旋转/缩放（`<= 20 MiB`）后编码为 Base64 DataURL（供无 Files API 的多模态端点内联发送）。 */
   async encodeImageDataUrl(context: common.UIAbilityContext, item: NativeAttachment,
-    config?: NativeChatConfig): Promise<string | null> {
+    config?: NativeChatConfig, removeMetadata: boolean = false): Promise<string | null> {
     if (!item.local || !item.isImage) {
       return null;
     }
@@ -1225,7 +1227,10 @@ export class NativeChatAttachments {
       temporary: false,
     };
     try {
-      file = await queueImageConversion(file, transfer);
+      file = await queueImageConversion(file, transfer, removeMetadata);
+      // Repacking through PixelMap removes location and other EXIF. Never silently fall back
+      // to the unmodified file for cross-chat sharing if the image decoder failed.
+      if (removeMetadata && !file.temporary) return null;
       const handle = await fileIo.open(file.localPath, fileIo.OpenMode.READ_ONLY);
       try {
         const size = (await fileIo.stat(handle.fd)).size;

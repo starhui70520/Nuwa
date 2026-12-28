@@ -14,6 +14,8 @@ import { NativeAuthMode, NativeSettings, NativeSettingsController } from './Nati
 import { loadNativeAccount, saveNativeAccount } from './NativeAccountStore';
 import { clearNativeRankChordSession, hasNativeRankChordHistory, loadNativeRankChordSession,
   NativeRankChordSession } from './NativeRankChordSessionStore';
+import { util } from '@kit.ArkTS';
+import { nativePreferredQuota } from './NativeChatQuotas';
 import { savedNativeApiAvailable } from './NativeModelRoute';
 
 /** 渠道鉴权恢复完成后的聚合快照（设置、DeepSeek 账号、RankAI 会话及是否弹出免费渠道升级引导）。 */
@@ -51,6 +53,15 @@ export async function restoreNativeChannelAccess(context: common.UIAbilityContex
     if (available.length === 1 && (session || !await hasNativeRankChordHistory(context).catch(() => true)) &&
       await controller.restoreMissingMode(context, available[0])) {
       settings.authMode = available[0];
+    }
+  }
+  if (settings.autoUseOtherQuotas && accountReadable) {
+    const preferred = nativePreferredQuota(settings, !!session, account?.token ?? '');
+    if (settings.authMode !== preferred) {
+      settings.authMode = preferred;
+      settings.attachmentBinding = util.generateRandomUUID(true);
+      settings.imageDescriptionScope = '';
+      await controller.save(context, settings);
     }
   }
   // Users of the old anonymous option have no account record. A logout marker is a record too.

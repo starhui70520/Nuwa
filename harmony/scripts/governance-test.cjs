@@ -2989,21 +2989,25 @@ test('the actual export and selection actions distinguish success, cancellation,
   const page = pageMethods({
     ...api,
     shareSessionsWithSystemPanel: async () => { events.push('shared') },
-    exportSessionsAsMarkdown: async (context, rows, viaShare, _locale, loadBody, current) => {
+    exportSessionsAsMarkdown: async (context, rows, viaShare, _locale, loadBody, current, options) => {
       assert.equal(context, ctx)
       assert.ok(current())
       for (const row of rows) assert.equal((await loadBody(row.id)).id, row.id)
+      // Markdown 导出在选项对话框确认后按设置构造选项透传（设置缺省 → 默认选项）
+      assert.deepEqual(options, { includeThinking: true, includeTimestamps: false })
       if (viaShare) events.push('shared-md')
       return !cancel
     },
   },
-    ['exportChatHistory', 'exportSidebarSelection', 'historyExportError', 'showHistoryExportCount'])
+    ['exportChatHistory', 'exportSidebarSelection', 'historyExportError', 'showHistoryExportCount', 'currentMarkdownExportOptions'])
   let choice = 1
   let cancel = false
+  let optionsConfirmed = 0
   Object.assign(page, {
     loaded: true, storage, history, settings: {locale: 'zh-CN'}, selectedIds: sessions.map(s => s.id),
     toast(message) { events.push(message) }, label(zh) { return zh }, trimConversationCache() {},
     getUIContext: () => ({ getPromptAction: () => ({showDialog: async () => ({index: choice})}) }),
+    confirmMarkdownExportOptions: async () => { optionsConfirmed++; return true },
     host: () => ctx, historyWithPartialReplies: () => history, resetSelection() { events.push('cleared') },
     loadHistoryBodies: () => assert.fail('No all-body load during export'),
     backup: {async exportToPicker(context, rows, locale, loadBody, current) {
@@ -3021,13 +3025,16 @@ test('the actual export and selection actions distinguish success, cancellation,
   cancel = true
   await page.exportSidebarSelection()
   assert.deepEqual(events, [])
+  assert.equal(optionsConfirmed, 0)
   cancel = false
   await page.exportSidebarSelection()
   assert.deepEqual(events.splice(0), ['已导出 1 个对话，已跳过 1 个无法读取的对话', 'cleared'])
+  assert.equal(optionsConfirmed, 0)
   choice = 2
   await page.exportSidebarSelection()
   assert.equal(events.length, 1)
   assert.match(events.pop(), /无法读取/)
+  assert.equal(optionsConfirmed, 1)
   fileIo.readText = async () => { throw new Error('Storage unavailable') }
   await page.exportChatHistory()
   assert.equal(events.length, 1)

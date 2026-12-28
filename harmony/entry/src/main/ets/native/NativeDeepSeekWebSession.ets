@@ -55,20 +55,6 @@ export function nativeMigrationDownloadAllowed(source: string, original: string,
   return originalOnChat && nativeHuaweiObsEndpoint(current);
 }
 
-/** 复制出站头时，OBS 目标丢弃 Cookie 与 Referer，避免跨站转发登录态。 */
-export function nativeMigrationOutboundHeaders(target: string, inbound: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = {};
-  const obs = nativeHuaweiObsEndpoint(target);
-  const keys = Object.keys(inbound);
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const lower = key.toLowerCase();
-    if (obs && (lower === 'cookie' || lower === 'referer')) continue;
-    headers[key] = inbound[key];
-  }
-  return headers;
-}
-
 /**
  * 清空应用内 ArkWeb 维护的 DeepSeek 登录 Cookie 与 WebStorage（同时清理持久化与隐私模式存储），返回是否全部成功无异常。
  */

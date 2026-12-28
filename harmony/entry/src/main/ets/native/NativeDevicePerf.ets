@@ -40,11 +40,6 @@ export function setHarmonyVisualEffectMode(mode: NativeVisualEffectMode): void {
   currentVisualEffectMode = mode;
 }
 
-/** 读取当前全局配置的视觉特效偏好模式。 */
-export function getHarmonyVisualEffectMode(): NativeVisualEffectMode {
-  return currentVisualEffectMode;
-}
-
 /** 根据指定模式及设备低配/低内存状态解析最终生效的渲染档位。 */
 export function resolveHarmonyVisualTier(mode: NativeVisualEffectMode = currentVisualEffectMode): NativeVisualTier {
   if (mode === 'smooth') return 'smooth';

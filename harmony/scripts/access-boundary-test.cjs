@@ -191,7 +191,8 @@ function channelPage(env, overrides = {}) {
   }
   const page = pageMethods(deps, [
     'accountToken', 'isRankChordSignedIn', 'isUsingRankAIFree', 'activeRankAISecret', 'authenticated',
-    'refreshBalance', 'resetBalance', 'requestConfig', 'settingsSnapshot', 'saveSettings', 'stopChannelRequests',
+    'refreshBalance', 'resetBalance', 'clearAccountBalances', 'refreshAccountBalances', 'fetchAccountBalance',
+    'requestConfig', 'settingsSnapshot', 'saveSettings', 'stopChannelRequests', 'setQuotaFallback', 'quotaRoutes',
     'restoreChannelAccess', 'disconnectActiveChannel', 'activateSavedChannel', 'syncRankChordOnActive',
     'logoutRankChord', 'logoutAccount', 'disconnectDeepSeek', 'rankChordAccessExpired', 'reloadMigratedSettings',
     'enableApiKeyMode', 'enableAccount', 'enableRankAIFree', 'promptLegacyRankAIFreeUpgrade', 'editSettingsEndpoint',
@@ -199,6 +200,7 @@ function channelPage(env, overrides = {}) {
   ])
   Object.assign(page, {
     settings: { attachmentBinding: 'boot' }, account: null, rcSession: null, balanceRefreshEnabled: true,
+    accountBalanceRequests: [], refreshDraftRetriesForChannelChange() {},
     settingsStore: env.settings, host: () => ctx, label: zh => zh, cancelAllReplies() { ++counts.cancels },
     stopVoice() { ++counts.voices }, setDrawer() {}, toast() { ++counts.toasts }, applyTheme() {},
     refreshVisualModifiers() {}, refreshSidebarHistory() {}, commitCredentialFields() {}, offerMigrationPrompt() {},
@@ -639,4 +641,112 @@ test('SYS-01 a DeepSeek logout marker survives loss of access to both asset reco
   assert.equal(!!restart.page.settings.apiKey, true)
   await restart.page.enableApiKeyMode()
   assert.equal(restart.page.authenticated(), true)
+})
+
+test('0.6.0 old settings keep the manual channel until opt-in, including restart and independent logouts', async () => {
+  const d=device()
+  const before=d.boot()
+  await before.signIn()
+  await before.ds.saveNativeAccount({...account,email:'fixture@example.invalid'})
+  await before.save({...api,authMode:byok},true)
+  d.stored().delete('autoUseOtherQuotas')
+  d.stored().delete('imageDescriptionScope')
+  const seeded=channelPage(d.boot())
+  await seeded.page.restoreChannelAccess(ctx)
+  const initial=seeded.page.settings.attachmentBinding
+  assert.equal(seeded.page.settings.authMode,byok)
+  assert.equal(seeded.page.settings.autoUseOtherQuotas,false)
+  assert.deepEqual(seeded.page.quotaRoutes(),[])
+  assert.equal(seeded.page.account.email,'fixture@example.invalid')
+  seeded.page.settings.imageDescriptionScope='old-scope'
+  await seeded.page.setQuotaFallback(true)
+  assert.equal(seeded.page.settings.authMode,managed)
+  assert.equal(seeded.page.settings.imageDescriptionScope,'')
+  assert.notEqual(seeded.page.settings.attachmentBinding,initial)
+  assert.deepEqual(seeded.page.quotaRoutes().map(r=>r.mode),[managed,deepseek,byok])
+  await seeded.page.enableApiKeyMode()
+  assert.equal(seeded.page.settings.authMode,managed)
+  const restarted=channelPage(d.boot())
+  await restarted.page.restoreChannelAccess(ctx)
+  assert.deepEqual(restarted.page.quotaRoutes().map(r=>r.mode),[managed,deepseek,byok])
+  const active=restarted.page.settings.attachmentBinding
+  await restarted.page.logoutRankChord()
+  assert.equal(restarted.page.settings.authMode,deepseek)
+  assert.notEqual(restarted.page.settings.attachmentBinding,active)
+  assert.equal(restarted.page.settings.apiKey,api.apiKey)
+  assert.equal(restarted.page.account.token,account.token)
+  const afterRank=channelPage(d.boot())
+  await afterRank.page.restoreChannelAccess(ctx)
+  assert.deepEqual(afterRank.page.quotaRoutes().map(r=>r.mode),[deepseek,byok])
+  await afterRank.page.logoutAccount()
+  assert.equal(afterRank.page.settings.authMode,byok)
+  assert.equal(afterRank.page.requestConfig().apiKey,api.apiKey)
+  const afterDeep=channelPage(d.boot())
+  await afterDeep.page.restoreChannelAccess(ctx)
+  assert.equal(afterDeep.page.settings.authMode,byok)
+  assert.deepEqual(afterDeep.page.quotaRoutes().map(r=>r.mode),[byok])
+  assert.equal(afterDeep.page.settings.deepSeekSignedOut,true)
+  await afterDeep.page.setQuotaFallback(false)
+  const manual=channelPage(d.boot())
+  await manual.page.restoreChannelAccess(ctx)
+  assert.equal(manual.page.settings.autoUseOtherQuotas,false)
+  assert.equal(manual.page.settings.authMode,byok)
+})
+
+test('0.6.0 automatic priority changes never silently rebind saved API credentials; failed consent is not persisted', async () => {
+  const d=device()
+  const first=d.boot()
+  await first.signIn()
+  await first.ds.saveNativeAccount(account)
+  await first.save({...api,authMode:deepseek,autoUseOtherQuotas:true,imageDescriptionScope:'old-model'},true)
+  const {page}=channelPage(d.boot())
+  await page.restoreChannelAccess(ctx)
+  assert.equal(page.settings.authMode,managed)
+  assert.equal(page.settings.imageDescriptionScope,'')
+  await page.setQuotaFallback(false)
+  await page.enableAccount()
+  const snapshot=page.settings.attachmentBinding
+  assert.equal(page.settings.authMode,deepseek)
+  const restart=channelPage(d.boot())
+  await restart.page.restoreChannelAccess(ctx)
+  assert.equal(restart.page.settings.authMode,deepseek)
+  assert.equal(restart.page.settings.attachmentBinding,snapshot)
+  assert.equal(restart.page.settings.apiKey,api.apiKey)
+  d.faults.flush=settingsName
+  await restart.page.setQuotaFallback(true)
+  assert.equal(restart.page.settings.autoUseOtherQuotas,false)
+  assert.equal(restart.page.settings.authMode,deepseek)
+  d.faults.flush=''
+  const last=channelPage(d.boot())
+  await last.page.restoreChannelAccess(ctx)
+  assert.equal(last.page.settings.autoUseOtherQuotas,false)
+  assert.equal(last.page.settings.authMode,deepseek)
+})
+
+test('0.6.0 a late balance preview cannot cross an account change or contaminate the active cache', async () => {
+  const d=device()
+  const e=d.boot()
+  await e.signIn()
+  await e.ds.saveNativeAccount(account)
+  await e.save({...api,authMode:managed},true)
+  let settle
+  const waits=new Promise(resolve=>{settle=resolve})
+  const seen=[]
+  const {page}=channelPage(e,{NativeBalanceRequest:class {
+    cancel(){}
+    async fetch(base,key,token){seen.push([base,key,token]); return waits}
+  }})
+  await page.restoreChannelAccess(ctx)
+  page.settingsVisible=true
+  page.balance={formatted:'managed'}
+  const deep=page.fetchAccountBalance(deepseek)
+  const key=page.fetchAccountBalance(byok)
+  assert.deepEqual(seen,[['','',account.token],[api.baseUrl,api.apiKey,'']])
+  page.clearAccountBalances()
+  page.account={...account,token:'replacement'}
+  settle({formatted:'old-balance'})
+  await Promise.all([deep,key])
+  assert.equal(page.apiBalanceText,'')
+  assert.equal(page.deepBalanceText,'')
+  assert.equal(page.balance.formatted,'managed')
 })

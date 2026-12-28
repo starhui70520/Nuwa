@@ -341,38 +341,3 @@ function isCurrencyPair(input: string, begin: number, end: number): boolean {
   if (/\d/.test(after)) return true;
   return /^\d+(?:[.,]\d+)*[,.:;!?]?\s/.test(input.slice(begin, end)) && /\s/.test(input.charAt(end - 1));
 }
-
-/** 从 Markdown 行数组的指定行索引处匹配完整闭合的独立块级数学公式围栏（`$$...$$` 或 `\[...\]`）。 */
-export function findNativeDisplayMath(lines: string[], index: number): NativeMathMatch | null {
-  const first = lines[index].trim();
-  const dollarFence = first.match(/^\$\$+/)?.[0] ?? '';
-  const texFence = first.startsWith('\\[');
-  if (!dollarFence && !texFence) return null;
-  const sameLine = findNativeInlineMath(first);
-  if (sameLine?.start === 0) {
-    // The tagged Markdown parser treats paired dollars on one line as inline math.
-    return texFence && sameLine.end === first.length ?
-      { start: index, end: index + 1, formula: sameLine.formula } : null;
-  }
-  let length = texFence ? first.length - 2 : 0;
-  for (let end = index + 1; end < lines.length; end++) {
-    const line = lines[end];
-    const last = line.trimEnd();
-    const texClose = texFence && last.endsWith('\\]') &&
-      findClosingMath(last, 0, '\\[', '\\]') === last.length - 2;
-    const dollarClose = !texFence && /^\$\$+$/.test(last.trim()) && last.trim().length >= dollarFence.length;
-    if (texClose || dollarClose) {
-      const formulaLines = lines.slice(index + 1, end);
-      if (texClose) {
-        formulaLines.unshift(first.slice(2));
-        formulaLines.push(last.slice(0, -2));
-      }
-      const formula = formulaLines.join('\n').trim();
-      if (formula.length > MAX_FORMULA) return null;
-      return formula ? { start: index, end: end + 1, formula } : null;
-    }
-    length += line.length + 1;
-    if (length > MAX_FORMULA) return null;
-  }
-  return null;
-}

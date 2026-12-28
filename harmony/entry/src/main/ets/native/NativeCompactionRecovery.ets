@@ -48,7 +48,7 @@ export function nativeCompactionRecovery(error: Error): NativeCompactionDecision
     return { action: pause ? 'pause' : 'fail', reason: error.reason };
   }
   if (!(error instanceof NativeModelError)) return { action: 'pause', reason: 'failed' };
-  if (error.receivedContent || error.receivedEvent) return { action: 'pause', reason: 'incomplete' };
+  if (error.replayUnsafe || error.receivedContent || error.receivedEvent) return { action: 'pause', reason: 'incomplete' };
   if (error.kind === 'network') return { action: 'pause', reason: 'network' };
   if (error.kind !== 'http') return { action: 'pause', reason: 'incomplete' };
   const status = error.status;

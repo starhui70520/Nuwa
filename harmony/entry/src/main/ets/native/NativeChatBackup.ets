@@ -1065,12 +1065,6 @@ export async function readImportedCompactionDocumentResult(context: common.UIAbi
   }
 }
 
-/** 从历史归档保留的文档原件中提取供上下文记忆压缩使用的纯文本摘要（返回字符串的兼容入口）。 */
-export async function readImportedCompactionDocument(context: common.UIAbilityContext, session: NativeConversation,
-  item: NativeAttachment, maxChars: number = 6_000): Promise<string | null> {
-  return (await readImportedCompactionDocumentResult(context, session, item, maxChars)).text;
-}
-
 function nativeFiles(message: ArchiveMessage): NativeAttachment[] | undefined {
   const result: NativeAttachment[] = [];
   for (const fragment of message.fragments) {

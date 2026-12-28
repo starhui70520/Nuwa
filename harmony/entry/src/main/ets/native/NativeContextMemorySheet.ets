@@ -5,8 +5,10 @@
  * - 下游依赖 `NativeContextCompaction.ets`（轮次提取与容量格式化）、`NativeConversation.ets`、`NativeImmersiveUI.ets`（弹簧曲线与触觉反馈）及 `NativeLocation.ets`（双语区域设置）。
  * 核心约束：
  * 1. 纯受控 UI 状态同步：压缩进度（`compactProgress`）、统计指标（`stats`）与开关均通过 `@Prop` 单向流入，所有变更通过回调事件上抛给宿主 Store 持久化。
- * 2. 破坏性/长耗时二次确认：自选轮次导出（Markdown / ZIP）必须弹窗由用户显式选择“保存到文件”或“系统分享”，编辑记忆摘要须非空才允许保存。
+ * 2. 破坏性/长耗时二次确认：自选轮次导出（Markdown / ZIP）必须弹窗由用户显式选择“保存到文件”或“系统分享”（Markdown 模式先经宿主弹出“Markdown 导出选项”对话框），编辑记忆摘要须非空才允许保存。
  */
+import { NativeImageMemoryPanel } from './NativeImageMemoryPanel';
+import { NativeImageRow, NativeImageVisibility } from './NativeImageMemory';
 import { pasteboard } from '@kit.BasicServicesKit';
 import {
   assistantContextText,
@@ -149,6 +151,16 @@ export struct NativeContextMemorySheet {
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop fontScale: number = 1;
   @Prop compact: boolean = false;
+  @Prop imageRevision: number = 0;
+  @Prop automaticPhotos: boolean = false;
+  loadPhotoRows: () => Promise<NativeImageRow[]> = async (): Promise<NativeImageRow[]> => [];
+  savePhoto: (row: NativeImageRow, alias: string, mode: NativeImageVisibility) => Promise<boolean> =
+    async (_row: NativeImageRow, _alias: string, _mode: NativeImageVisibility): Promise<boolean> => false;
+  changeOriginal: (row: NativeImageRow, remove: boolean) => Promise<boolean> =
+    async (_row: NativeImageRow, _remove: boolean): Promise<boolean> => false;
+  describePhoto: (row: NativeImageRow) => Promise<void> = async (_row: NativeImageRow): Promise<void> => {};
+  togglePhotos: (enabled: boolean) => Promise<void> = async (_enabled: boolean): Promise<void> => {};
+  previewPhoto: (row: NativeImageRow) => void = (_row: NativeImageRow): void => {};
 
   onClose: () => void = () => {};
   onToggleTtsMuted: () => void = () => {};
@@ -160,11 +172,13 @@ export struct NativeContextMemorySheet {
   onStartHandoffChat: () => void = () => {};
   onExportRounds: (roundIndices: number[], asMarkdown: boolean, viaShare: boolean) => void =
     (_indices: number[], _md: boolean, _share: boolean) => {};
+  /** Markdown 导出前请求宿主弹出“Markdown 导出选项”对话框（深度思考/消息时间）；宿主未提供时视为直接确认。 */
+  onConfirmMarkdownExportOptions: () => Promise<boolean> = (): Promise<boolean> => Promise.resolve(true);
   onUpdateSpanSummary: (spanId: string, summary: string) => void = (_id: string, _summary: string) => {};
   onDisableSpan: (spanId: string) => void = (_id: string) => {};
   onUndoDisableSpans: () => void = () => {};
 
-  @State private subPage: 'main' | 'rounds' = 'main';
+  @State private subPage: 'main' | 'rounds' | 'photos' = 'main';
   @State private selectedRoundIndices: number[] = [];
   @State private expandedSpanIds: string[] = [];
   @State private editingSpanId: string = '';
@@ -218,6 +232,13 @@ export struct NativeContextMemorySheet {
     }
   }
 
+  /** 自选轮次导出入口：Markdown 模式先交由宿主确认导出选项，确认（或 ZIP 模式）后再弹出“保存到文件 / 系统分享”选择。 */
+  private async exportSelectedRounds(asMarkdown: boolean): Promise<void> {
+    if (this.selectedRoundIndices.length === 0) return;
+    if (asMarkdown && !await this.onConfirmMarkdownExportOptions()) return;
+    this.promptExportMode(asMarkdown);
+  }
+
   private promptExportMode(asMarkdown: boolean): void {
     if (this.selectedRoundIndices.length === 0) return;
     void this.getUIContext().getPromptAction().showDialog({
@@ -245,7 +266,7 @@ export struct NativeContextMemorySheet {
   @Builder
   private headerBar() {
     Row({ space: 10 }) {
-      if (this.subPage === 'rounds') {
+      if (this.subPage !== 'main') {
         Button({ type: ButtonType.Circle }) {
           Text('‹').fontSize(20).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
         }
@@ -266,7 +287,7 @@ export struct NativeContextMemorySheet {
 
       Text(this.subPage === 'rounds'
         ? this.label('自选轮次导出', 'Export Selected Rounds')
-        : this.label('会话设置', 'Chat Settings'))
+        : this.subPage === 'photos' ? this.label('图片记忆', 'Image memory') : this.label('会话设置', 'Chat Settings'))
         .layoutWeight(1)
         .textAlign(TextAlign.Center)
         .fontSize(this.scaled(16))
@@ -871,7 +892,7 @@ export struct NativeContextMemorySheet {
           .clickEffect(NATIVE_PILL_CLICK_EFFECT)
           .onClick(() => {
             triggerNativeHaptic('light');
-            this.promptExportMode(true);
+            void this.exportSelectedRounds(true);
           })
 
         Button(this.label('导出归档 (.zip)', 'Export .zip'), { type: ButtonType.Capsule })
@@ -886,7 +907,7 @@ export struct NativeContextMemorySheet {
           .clickEffect(NATIVE_PILL_CLICK_EFFECT)
           .onClick(() => {
             triggerNativeHaptic('light');
-            this.promptExportMode(false);
+            void this.exportSelectedRounds(false);
           })
       }
       .width('100%')
@@ -903,11 +924,28 @@ export struct NativeContextMemorySheet {
       this.headerBar()
       if (this.subPage === 'rounds') {
         this.selectiveRoundsPage()
+      } else if (this.subPage === 'photos') {
+        NativeImageMemoryPanel({
+          locale: this.locale, fontScale: this.fontScale, revision: this.imageRevision, automatic: this.automaticPhotos,
+          loadRows: this.loadPhotoRows, saveRow: this.savePhoto, editOriginal: this.changeOriginal,
+          describeRow: this.describePhoto, setAutomatic: this.togglePhotos, previewRow: this.previewPhoto,
+        })
       } else {
         Scroll() {
           Column({ space: 10 }) {
-            this.voiceReadoutCard()
             this.contextPressureCard()
+            Row({ space: 12 }) {
+              Image($r('app.media.native_attachment_image')).width(34).height(34).borderRadius(10)
+              Column({ space: 4 }) {
+                Text(this.label('图片记忆', 'Image memory')).fontSize(this.scaled(15)).fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.native_chat_primary'))
+                Text(this.label('管理别名、描述和共享范围', 'Names, descriptions and sharing'))
+                  .fontSize(this.scaled(12)).fontColor($r('app.color.native_chat_secondary'))
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Image($r('app.media.native_chevron_right')).width(16).height(16).opacity(0.65)
+            }.width('100%').padding(14).backgroundColor($r('app.color.native_chat_surface')).borderRadius(16)
+              .onClick((): void => { this.subPage = 'photos'; })
+            this.voiceReadoutCard()
             this.autoCompactCard()
             this.sessionActionsCard()
             this.undoDisabledBanner()

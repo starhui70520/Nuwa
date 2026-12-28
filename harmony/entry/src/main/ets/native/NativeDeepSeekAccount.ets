@@ -28,6 +28,7 @@ export interface NativeDeepSeekAuthChallenge {
 export interface NativeDeepSeekAccount {
   token: string;
   label: string;
+  email?: string;
 }
 
 /** 授权码换取账号令牌阶段失败时抛出的专用异常类型。 */
@@ -294,7 +295,9 @@ export class NativeDeepSeekAccountController {
       if (!token) {
         throw new Error('DeepSeek 未返回账号令牌');
       }
-      const account: NativeDeepSeekAccount = { token: token, label: extractUserLabel(result.user) };
+      const account: NativeDeepSeekAccount = {
+        token: token, label: extractUserLabel(result.user), email: result.user?.email?.trim() ?? '',
+      };
       this.completed = true;
       this.clearFlow();
       return account;
