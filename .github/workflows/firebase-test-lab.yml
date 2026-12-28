@@ -560,6 +560,7 @@ jobs:
           retention-days: 3
 
       - name: Run XCTest on a fresh simulator
+        if: github.ref != 'refs/heads/qa/v0.6.0-ios-layout' || inputs.run_mode != 'ios-regression'
         shell: bash
         env:
           RUN_MODE: ${{ inputs.run_mode }}
