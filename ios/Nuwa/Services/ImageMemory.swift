@@ -156,7 +156,14 @@ enum ImageMemory {
         var round = 0, ordinal = 0
         for (i, question) in history.enumerated() where question.role == .user {
             let reply = i + 1 < history.count ? history[i + 1] : nil
-            guard safeAnswer(reply) else { continue }
+            guard safeAnswer(reply) else {
+                // A refused/template turn can still occur in raw history and in a
+                // compaction's carried attachments. Never let either path re-send it.
+                for file in question.files where file.isImage {
+                    result.blocked.insert(ImageMemoryPlan.key(file))
+                }
+                continue
+            }
             let complete = reply.map { $0.role == .assistant && ($0.status == .done || $0.status == .stopped) && !$0.fullTextContent.isEmpty } ?? false
             if complete { round += 1 }
             let images = question.files.filter(\.isImage)

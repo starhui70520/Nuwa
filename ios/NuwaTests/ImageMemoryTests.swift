@@ -101,7 +101,17 @@ final class ImageMemoryTests: XCTestCase {
         XCTAssertTrue(reply.reasoning.isEmpty)
         note.visibility = .session
         XCTAssertFalse(note.mayShare(owner: owner, character: "role", sourceCharacter: "role"))
-        XCTAssertNil(ImageMemory.source(key, in: [question, ChatMessage(role: .assistant, content: "blocked", stopReason: "refusal")]))
+        let refused = [question, ChatMessage(role: .assistant, content: "blocked", stopReason: "refusal")]
+        XCTAssertNil(ImageMemory.source(key, in: refused))
+        for viewer in [owner, other] {
+            let hidden = ImageMemory.catalog(session: original, history: refused, owner: viewer, character: nil,
+                                             notes: [note], isReadable: { _ in true })
+            XCTAssertTrue(hidden.rows.isEmpty)
+            XCTAssertTrue(hidden.blocked.contains(ImageMemoryPlan.key(file)))
+            let filtered = ImageMemoryPlan.excluding(hidden.blocked, from: refused)
+            XCTAssertEqual(filtered.first?.files.first?.excludeFromMemory, true)
+            XCTAssertNotEqual(refused.first?.files.first?.excludeFromMemory, true)
+        }
     }
 
     func testDurabilityRevocationStaleCallbackAndDeletionInSourceTransaction() throws {
