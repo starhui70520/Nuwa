@@ -28,7 +28,7 @@ for rt in usable:
     ids += [m["deviceTypeIdentifier"] for m in all_devices.get(rid, []) if ".iPhone-" in m.get("deviceTypeIdentifier","")]
     ids = list(dict.fromkeys(ids))
     def order(m):
-        return next((n for n, suffix in enumerate(("-16-Pro", "-16", "-17-Pro", "-17", "-SE-3rd-generation")) if m.endswith(suffix)), 100)
+        return next((n for n, suffix in enumerate(("-SE-3rd-generation", "-13-mini", "-16-Pro", "-16")) if m.endswith(suffix)), 100)
     for device in sorted(ids, key=order):
         try:
             created = control("create", "Nuwa UI verification", device, rid).strip()
@@ -51,39 +51,27 @@ python3 - <<'PY'
 from pathlib import Path
 p=Path("NuwaUITests/StressTests.swift")
 s=p.read_text()
-key='let characterContext = app.buttons["nuwa.header.contextButton"]'
+key='func test09_ComposerAttachmentSeparationAndQuotaSettings() {'
 assert s.count(key)==1
-s=s.replace(key,key+"""
-        let qaRings = app.descendants(matching: .any).matching(identifier: "nuwa.header.contextButton")
-        print("NUWA_CONTEXT components=\\(qaRings.count) buttons=\\(app.buttons.matching(identifier: "nuwa.header.contextButton").count)")
-        if characterContext.exists {
-            print("NUWA_CONTEXT hittable=\\(characterContext.isHittable) frame=\\(characterContext.frame) screen=\\(app.frame)")
+s=s.replace(key,key+r'''
+        func snapshot(_ label: String, _ a: XCUIElement, _ b: XCUIElement) {
+            let left = a.frame
+            let right = b.frame
+            print("NUWA_CONTEXT \(label) left=\(left) right=\(right) intersection=\(left.intersection(right)) screen=\(app.frame) keyboard=\(app.keyboards.firstMatch.exists)")
+            print("NUWA_CONTEXT \(label) hitA=\(a.isHittable) hitB=\(b.isHittable) enabledA=\(a.isEnabled) enabledB=\(b.isEnabled)")
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = "nuwa060-09_\(label)"
+            shot.lifetime = .keepAlways
+            add(shot)
         }
-""")
-beforeFailure='return XCTFail("Character image memory is unreachable after the first reply.'
-assert s.count(beforeFailure)==1
-s=s.replace(beforeFailure, r'''if exists && !tappable && !frame.isEmpty {
-                print("NUWA_CONTEXT failed frame: header=\(headerTitle.frame) tts=\(tts.frame) enabled=\(characterContext.isEnabled)")
-                let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-                    .withOffset(CGVector(dx: frame.midX - app.frame.minX, dy: frame.midY - app.frame.minY))
-                center.tap()
-                let actuallyOpened = app.buttons["nuwa.contextSheet.closeButton"].waitForExistence(timeout: 3)
-                print("NUWA_CONTEXT direct center opened=\(actuallyOpened)")
-                let qaShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-                qaShot.name = "nuwa060-08_after_hit_failure"
-                qaShot.lifetime = .keepAlways
-                add(qaShot)
-            }
-            '''+beforeFailure)
-opened='XCTAssertTrue(memory.waitForExistence(timeout: 5), "Missing image memory control in character session")'
-assert s.count(opened)==1
-s=s.replace(opened,opened+'''
-        let qaOpened = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        qaOpened.name = "nuwa060-08_opened_character_memory"
-        qaOpened.lifetime = .keepAlways
-        add(qaOpened)
 ''')
-s=s.replace('name = "08_', 'name = "nuwa060-08_')
+for needle, snapshot in [
+ ('XCTAssertFalse(photos.frame.intersects(documents.frame))','snapshot("tray", photos, documents)'),
+ ('XCTAssertFalse(attach.frame.intersects(send.frame))','snapshot("draft", attach, send)'),
+]:
+    assert s.count(needle)==1
+    s=s.replace(needle,needle+"\n        "+snapshot)
+s=s.replace('        attach.tap()\n        let photos = ', '        snapshot("empty", attach, voice)\n        attach.tap()\n        let photos = ')
 p.write_text(s)
 PY
 rc=0
@@ -91,7 +79,7 @@ xcodebuild test -project Nuwa.xcodeproj -scheme Nuwa -configuration Debug \
   -derivedDataPath "$work/DerivedData" -resultBundlePath "$work/layout.xcresult" \
   -destination "platform=iOS Simulator,id=$sim" -parallel-testing-enabled NO \
   CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-  -only-testing:NuwaUITests/StressTests/test08_CharacterStudioProjectAndSidebarBleedVerification 2>&1 | tee "$work/probe.log" || rc=$?
+  -only-testing:NuwaUITests/StressTests/test09_ComposerAttachmentSeparationAndQuotaSettings 2>&1 | tee "$work/probe.log" || rc=$?
 if [[ -d "$work/layout.xcresult" ]]; then
   xcrun xcresulttool export attachments --path "$work/layout.xcresult" --output-path "$work/exported"
 fi
