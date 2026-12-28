@@ -84,7 +84,7 @@ def extract(obj):
         else:
             for child in obj.values(): extract(child)
 extract(meta)
-if len(seen)<3: raise SystemExit(f"Too few named screenshots: {len(seen)}")
+if len(seen)!=30: raise SystemExit(f"Expected 30 named screenshots, received: {len(seen)}")
 PY
 if ! grep -Eq 'Executed [1-9][0-9]* tests?' "$work/probe.log"; then exit 1; fi
 exit "$rc"

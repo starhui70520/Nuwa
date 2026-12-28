@@ -40,7 +40,7 @@ final class MobileVisualTests: XCTestCase {
             app.launch()
             try wait("App did not reach the foreground", timeout: 30) { self.app.state == .runningForeground }
             if offline { try chatAndSettings() } else { try onboarding() }
-            XCTAssertEqual(captured.count, offline ? 8 : 5)
+            XCTAssertEqual(captured.count, offline ? 10 : 5)
         }
 
         private func onboarding() throws {
@@ -65,6 +65,8 @@ final class MobileVisualTests: XCTestCase {
             let back = app.buttons[en ? "Back" : "返回"].firstMatch
             try ready(back)
             try exists(app.textFields.firstMatch, "Missing RankChord email form")
+            try exists(app.buttons[en ? "Nuwa Privacy Policy" : "Nuwa 隐私政策"].firstMatch,
+                       "The application and account privacy policies must be distinguishable")
             try capture("rankchord-empty")
             back.tap()
             try ready(more)
@@ -83,6 +85,9 @@ final class MobileVisualTests: XCTestCase {
             try exists(verify, "Missing API verification action")
             XCTAssertFalse(verify.isEnabled, "A blank API key must not be submitted")
             try capture("custom-api-empty")
+            for name in en ? ["OpenAI compatible", "Anthropic compatible", "Google Gemini"] : ["OpenAI 兼容", "Anthropic 兼容", "Google Gemini"] {
+                try exists(app.buttons[name].firstMatch, "Missing localized protocol \(name)")
+            }
         }
 
         private func chatAndSettings() throws {
@@ -122,11 +127,18 @@ final class MobileVisualTests: XCTestCase {
             try exists(app.staticTexts[en ? "Account & API" : "账号与 API"].firstMatch, "Missing account page")
             try exists(app.switches["nuwa.settings.autoQuotas"].firstMatch, "Missing automatic quota switch")
             try capture("account-api")
+            let settingsBack = app.buttons["nuwa.settings.backButton"]
+            try rotate(landscape: true, anchor: settingsBack)
+            try capture("account-landscape", landscape: true)
+            try rotate(landscape: false, anchor: settingsBack)
 
             try revealAndTap("nuwa.settings.connect.api-key")
             try exists(app.staticTexts[en ? "API settings" : "API 设置"].firstMatch, "Missing API settings")
             try exists(app.secureTextFields.firstMatch, "Missing API key editor")
             try capture("api-editor")
+            for label in en ? ["Base URL", "Model"] : ["API 地址 (Base URL)", "模型名称"] {
+                try exists(app.staticTexts[label].firstMatch, "Missing API field \(label)")
+            }
             try tap("nuwa.settings.backButton")
             try exists(app.switches["nuwa.settings.autoQuotas"].firstMatch, "API editor did not return to account settings")
             try tap("nuwa.settings.backButton")
@@ -136,6 +148,9 @@ final class MobileVisualTests: XCTestCase {
             try exists(app.descendants(matching: .any).matching(identifier: "nuwa.settings.about.brand").firstMatch,
                        "Missing Nuwa version and brand")
             try capture("about")
+            try rotate(landscape: true, anchor: settingsBack)
+            try capture("about-landscape", landscape: true)
+            try rotate(landscape: false, anchor: settingsBack)
         }
 
         private func capture(_ slug: String, landscape: Bool = false) throws {
