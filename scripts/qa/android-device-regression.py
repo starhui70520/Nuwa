@@ -1,7 +1,8 @@
 """Run the Nuwa offline lab suites on one explicitly selected Android phone.
 
 The target must already contain the exact pair of APKs supplied on the command line.
-Never install, uninstall, clear data, modify device settings or collect device logs here.
+Never install, uninstall, clear app data or modify device settings here.
+The opt-in --history runs retain only NuwaScale counters from the synthetic workload.
 Tests can reset their own isolated scalelab databases. Do not store real data in that app.
 """
 import argparse
@@ -9,6 +10,7 @@ from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -50,15 +52,71 @@ def strip_comments(java):
     return CI["_REGRESSION"]["strip_kotlin_comments"](java)
 
 
+HISTORY_RUNS = {
+    "scroll": ("android-scroll", "archive"),
+    "studio": ("android-profile", "pairs"),
+    "roundtrip": ("android-backup", "archive"),
+}
+
+
+def history(options, shell, report, save):
+    """Seed and verify a fresh synthetic 300k database using the cloud workload checks."""
+    harness = runpy.run_path(str(ROOT / "android-native/scripts/verify-history.py"))
+    checks = harness["CHECKS"]
+    if harness["LAB"] != APP or harness["INSTRUMENT"] != CI["RUNNER"]:
+        raise RuntimeError("Unexpected history test target")
+    mode, shape = HISTORY_RUNS[options.history]
+    flags = checks["mode_flags"](mode, shape)
+    profile = flags["PROFILE"] == "true"
+    debug = re.search(r"(?m)^\s*(?:pkgFlags|flags)=\[[^\]]*\bDEBUGGABLE\b", shell("dumpsys", "package", APP))
+    if bool(debug) == profile:
+        raise RuntimeError("Install the offline benchmark pair for scroll/studio or debug pair for roundtrip")
+    os.environ.update(flags, LAB_MODE=mode, SHAPE=shape, DEVICE_API=report["sdk"], LAB_TIMELINE=flags["STUDIO"])
+    params = dict(phase="all", sessions="300000", samples="24", shape=shape, runUi="true",
+                  uiRepeats="3" if profile else "1", uiScroll=flags["SCROLL"], verifyStudio=flags["STUDIO"],
+                  verifyTimeline=flags["STUDIO"], timelineRounds="2000", verifyAtomic=flags["PROFILE"],
+                  checkCoverage="true", roundTrip=flags["ROUND_TRIP"])
+    args = [value for key, val in params.items() for value in ("-e", key, val)]
+    report.update(history=options.history, parameters=params, expected=1, passed=0, all_selected_passed=False)
+    save()
+    print("START", options.history, "300000", shape, flush=True)
+    started = time.monotonic()
+    records = []
+    try:
+        # Only the application's synthetic NuwaScale counters between fresh UUID sentinels.
+        def log_marker(command, *parts):
+            if command != "shell" or parts[:3] != ("log", "-t", "NuwaScale"):
+                raise RuntimeError("Unexpected device marker command")
+            shell(*parts)
+
+        with harness["collect"]([options.adb, "-s", options.serial], log_marker) as records:
+            raw = shell("am", "instrument", "-w", "-r", *args, "-e", "class", checks["TEST"],
+                        CI["RUNNER"], timeout=7200)
+        CI["verify"](raw, {(checks["TEST"], checks["CASE"])})
+        report["instrumentation_passed"] = True
+        checks["validate"](records, [True], allow_legacy_pages=False)
+        if checks["page_evidence"](records) != "scroll_prefetch_timed":
+            raise RuntimeError("Timed prefetch evidence missing")
+        report.update(passed=1, all_selected_passed=True)
+    finally:
+        report.update(results=records, elapsed_s=round(time.monotonic() - started, 2),
+                      finished_utc=datetime.now(timezone.utc).isoformat())
+        save()
+    print("Verified", options.history, len(records), "measurements", flush=True)
+
+
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plan", action="store_true")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--plan", action="store_true")
+    selection.add_argument("--history", choices=HISTORY_RUNS,
+                           help="replace the isolated test database with a synthetic 300k-session fixture")
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--serial")
     parser.add_argument("--app", type=Path)
     parser.add_argument("--tests", type=Path)
     parser.add_argument("--report", type=Path)
-    parser.add_argument("--only", nargs="+", help="run selected groups and mark the report as partial")
+    selection.add_argument("--only", nargs="+", help="run selected groups and mark the report as partial")
     options = parser.parse_args()
     suites = plan()
     if options.plan:
@@ -103,7 +161,7 @@ def run():
     if re.search(r"^\s+android\.permission\.INTERNET(?:$|:)", shell("dumpsys", "package", APP), re.M):
         raise RuntimeError("Offline lab must not have INTERNET")
     data = {
-        "started_utc": datetime.now(timezone.utc).isoformat(), "partial": bool(options.only),
+        "started_utc": datetime.now(timezone.utc).isoformat(), "partial": bool(options.only or options.history),
         "app": APP, "version": shell("pm", "list", "packages", "--show-versioncode", APP).splitlines(),
         "model": shell("getprop", "ro.product.model"), "sdk": shell("getprop", "ro.build.version.sdk"),
         "app_sha256": app_hash, "test_sha256": test_hash,
@@ -116,6 +174,9 @@ def run():
         tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp.replace(options.report)
 
+    if options.history:
+        history(options, shell, data, save)
+        return
     save()
     for label, args, expected in suites:
         entry = {"group": label, "expected": len(expected), "pass": False}
