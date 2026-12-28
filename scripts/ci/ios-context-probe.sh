@@ -115,9 +115,16 @@ s=s.replace(needle,r'''
         func cancel(photos: Bool) {
             let button = match("Cancel|Close|Dismiss|取消|关闭")
             if photos { point(38, 110) }
-            else if button.waitForExistence(timeout: 5) { button.tap() }
-            else { return XCTFail("Files close button missing") }
-            pause(1)
+            else if button.exists && button.isHittable { button.tap() }
+            else {
+                // This is a remote sheet. With no accessible Cancel button, use
+                // the normal pull-down dismissal, then require the draft to return.
+                let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.085))
+                let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.94))
+                top.press(forDuration: 0.13, thenDragTo: bottom)
+            }
+            pause(1.7)
+            capture(photos ? "photo_cancelled" : "file_cancelled")
             XCTAssertTrue(waitForVisibleButton(send))
             XCTAssertTrue(send.isEnabled)
             XCTAssertFalse(stop.exists)
@@ -154,9 +161,16 @@ s=s.replace(needle,r'''
         open(documents)
         capture("documents")
         let visibleFileWords = app.descendants(matching: .any).matching(NSPredicate(format: "label MATCHES[c] %@", "Browse|Recents|On My iPhone|浏览|最近项目|我的 iPhone|iCloud Drive"))
-        XCTAssertTrue(visibleFileWords.firstMatch.waitForExistence(timeout: 6))
+        let fileAX = visibleFileWords.firstMatch.waitForExistence(timeout: 24)
+        capture("files_waited")
+        if !fileAX { pause(14) }
+        print("NUWA_PICKER System Files text in host accessibility tree: \(fileAX)")
+        // Require a visible system Files label in this capture using macOS Vision
+        // after exporting the xcresult. AX does not expose every remote service.
+        capture("files_ready")
         cancel(photos: false)
         open(gallery)
+        pause(1.8)
         capture("reopened")
         cancel(photos: true)
         XCTAssertFalse(voice.exists)
@@ -223,5 +237,28 @@ actual=sorted(digest(f) for f in staged)
 print("NUWA_PICKER original hashes",expected,"saved",len(actual),actual[:4])
 assert actual==expected and len(set(actual))==2
 PY
+fi
+if [[ "$rc" -eq 0 ]]; then
+  cat > "$work/verify.swift" <<'SWIFT'
+import Foundation
+import Vision
+let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+func verify(_ prefix: String, _ phrases: [String]) throws {
+    let candidates = files.filter { $0.lastPathComponent.hasPrefix("nuwa060-10_" + prefix + "_") }
+    guard candidates.count == 1 else { throw NSError(domain:"NuwaExpectedPickerCapture", code:1) }
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.recognitionLanguages = ["en-US"]
+    try VNImageRequestHandler(url: candidates[0], options: [:]).perform([request])
+    let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string.lowercased() }
+    let hits = phrases.filter { p in lines.contains { $0.contains(p) } }
+    print("NUWA_PICKER verified picker \(prefix) markers=\(hits.count)")
+    guard !hits.isEmpty else { throw NSError(domain:"NuwaExpectedPickerLabels", code:2) }
+}
+try verify("files_ready", ["recents", "browse", "on my iphone", "icloud drive", "locations", "no recent files", "downloads"])
+try verify("reopened", ["photos", "select up to", "collections"])
+SWIFT
+  xcrun swift "$work/verify.swift" "$target"
 fi
 exit "$rc"
