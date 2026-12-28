@@ -2867,7 +2867,8 @@ struct NativeChat {
     const index = this.messageList.totalCount() - 1 + Number(this.earlierCount > 0);
     if (index < 0 || this.listViewportHeight <= 0) return index < 0;
     const frame = this.scroller.getItemRect(index);
-    return frame.height > 0 && frame.y + frame.height - this.listViewportHeight < CHAT_STICKY_THRESHOLD;
+    const padEnd = this.transcriptEndInset(this.floatingImmersiveChat());
+    return frame.height > 0 && frame.y + frame.height + padEnd - this.listViewportHeight < CHAT_STICKY_THRESHOLD;
   }
 
   private nearListStart(): boolean {
@@ -3110,20 +3111,32 @@ struct NativeChat {
     }
   }
 
+  private canFollowLatest(): boolean {
+    return this.visible && this.followLatest && this.laterCount === 0 && !this.editId &&
+      !this.pendingJumpMessageId && this.anchorTimer < 0 && this.smoothScrollMode !== 'top';
+  }
+
+  // A short response can settle before the first throttled stream paint. The final Markdown
+  // and actions may then grow the row after the List itself has already finished resizing.
+  private followSettledReply(messageId: string): void {
+    if (this.messagePath[this.messagePath.length - 1]?.id === messageId && this.canFollowLatest()) {
+      this.scrollToLatest();
+    }
+  }
+
   /**
    * 在下一帧布局完成后将消息列表贴底跟随；流式生成期间采用渐进式阻尼微步滚动以避免大段输出时视口剧烈跳变。
    */
   private scrollToLatest(): void {
     const session = this.session();
-    if (!session || session.unloaded || session.unreadable || !this.visible || !this.followLatest ||
-      this.laterCount > 0 || this.latestScrollQueued) return;
+    if (!session || session.unloaded || session.unreadable || !this.canFollowLatest() || this.latestScrollQueued) return;
     const generation = this.latestScrollGeneration;
     const id = session.id;
     this.latestScrollQueued = true;
     this.getUIContext().postFrameCallback(new AfterRenderCallback((): void => {
       if (generation !== this.latestScrollGeneration) return;
       this.latestScrollQueued = false;
-      if (this.visible && this.history.activeId === id && this.followLatest && this.laterCount === 0) {
+      if (this.history.activeId === id && this.canFollowLatest()) {
         if (this.reply() && this.listViewportHeight > 0 && !this.scroller.isAtEnd()) {
           const lastIdx = Math.max(0, this.messageList.totalCount() - 1 + Number(this.earlierCount > 0));
           const rect = this.scroller.getItemRect(lastIdx);
@@ -7487,6 +7500,9 @@ struct NativeChat {
         }
       }
       this.replies = this.replies.filter((item: NativeReply): boolean => item.sessionId !== reply.sessionId);
+      if (this.followLatest && settledMessage && this.history.activeId === session.id) {
+        this.followSettledReply(settledMessage.id);
+      }
       if (!this.replies.length) this.cancelStreamCheckpoint();
       this.syncReplyKeepAlive();
       this.queueBalanceRefresh(reply.attachmentBinding);
@@ -10909,14 +10925,6 @@ struct NativeChat {
     };
   }
 
-  private followLandscapeReplyControls(messageId: string): void {
-    // The settled toolbar adds 54vp after the last stream tick, without resizing the List itself.
-    if (!this.landscapeChat() || !this.followLatest || this.laterCount > 0 || this.editId ||
-      this.pendingJumpMessageId || this.smoothScrollMode === 'top' ||
-      this.messagePath[this.messagePath.length - 1]?.id !== messageId) return;
-    this.scrollToLatest();
-  }
-
   /**
    * 构建已完成（或出错/停止）助手回复下方的网页来源胶囊、错误修复引导按钮及复制/朗读/续写/重试/计费估算/分支切换工具栏。
    */
@@ -11035,7 +11043,6 @@ struct NativeChat {
       }
     }
     .width('100%').offset({ x: -6 }).padding({ top: 12, bottom: 10 })
-    .onAppear(() => { this.followLandscapeReplyControls(message.id); })
   }
 
   private resetSettingsScroll(): void {
@@ -14667,6 +14674,11 @@ struct NativeChat {
             }
             .width('100%')
             .borderRadius(10)
+            .onSizeChange((before: SizeOptions, after: SizeOptions) => {
+              if (Number(after.height) > Number(before.height) && this.history.activeId === id && !this.reply()) {
+                this.followSettledReply(row.message.id);
+              }
+            })
             .backgroundColor(
               this.blinkingJumpMessageId === row.message.id && this.blinkingJumpPhaseOn
                 ? 'rgba(37, 99, 235, 0.14)'
