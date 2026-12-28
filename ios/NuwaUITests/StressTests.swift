@@ -640,9 +640,12 @@ final class StressTests: XCTestCase {
             XCTAssertFalse(left.intersects(right), "Overlapping composer controls: \(left), \(right)",
                            file: file, line: line)
         }
+        // During keyboard layout iOS 18 reports fractional coordinates. A 44 pt
+        // frame can be just below 44 after conversion to screen coordinates.
+        let pointTolerance: CGFloat = 0.001
         for slot in frames.suffix(2) {
-            XCTAssertGreaterThanOrEqual(min(slot.width, slot.height), 44, "Trailing action too small: \(slot)",
-                                        file: file, line: line)
+            XCTAssertGreaterThanOrEqual(min(slot.width, slot.height), 44 - pointTolerance,
+                                        "Trailing action too small: \(slot)", file: file, line: line)
         }
     }
 
