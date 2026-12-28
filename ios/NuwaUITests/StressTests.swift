@@ -254,6 +254,7 @@ final class StressTests: XCTestCase {
             timeline.swipeDown(velocity: .fast)
             timeline.swipeUp(velocity: .fast)
             assertAppAlive("Re-layout 1,200 turns at font size \(fontId)px")
+            assertComposerSlots(action: app.buttons["nuwa.composer.voiceButton"])
         }
 
         for themeId in ["dark", "light", "system"] {
@@ -577,6 +578,7 @@ final class StressTests: XCTestCase {
         let stop = app.buttons["nuwa.composer.stopButton"]
         XCTAssertTrue(waitForVisibleButton(attach))
         XCTAssertTrue(waitForVisibleButton(voice))
+        assertComposerSlots(action: voice)
         XCTAssertFalse(send.exists)
         XCTAssertFalse(stop.exists)
         attach.tap()
@@ -593,6 +595,12 @@ final class StressTests: XCTestCase {
         let quota = app.switches["nuwa.settings.autoQuotas"]
         XCTAssertTrue(quota.waitForExistence(timeout: 6), "Missing opt-in quota switch")
         closeSettingsAndDrawer(drawerButton: drawer)
+        XCTAssertTrue(waitForVisibleButton(voice))
+        voice.tap()
+        let keyboard = app.buttons["nuwa.composer.keyboardButton"]
+        XCTAssertTrue(waitForVisibleButton(keyboard))
+        assertComposerSlots(action: keyboard)
+        keyboard.tap()
         let input = composerInputElement()
         XCTAssertTrue(input.waitForExistence(timeout: 6))
         input.tap()
@@ -602,6 +610,27 @@ final class StressTests: XCTestCase {
         XCTAssertFalse(voice.exists)
         XCTAssertFalse(stop.exists)
         XCTAssertFalse(attach.frame.intersects(send.frame))
+        assertComposerSlots(action: send)
+    }
+
+    private func assertComposerSlots(action: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        let thinking = app.buttons["nuwa.composer.thinkingToggle"]
+        let search = app.buttons["nuwa.composer.searchToggle"]
+        let attach = app.buttons["nuwa.composer.attachmentButton"]
+        let controls = [thinking, search, attach, action]
+        for control in controls {
+            XCTAssertTrue(waitForVisibleButton(control), "Composer action is not tappable: \(control.identifier)",
+                          file: file, line: line)
+        }
+        let frames = controls.map { $0.frame }
+        for (left, right) in zip(frames, frames.dropFirst()) {
+            XCTAssertFalse(left.intersects(right), "Overlapping composer controls: \(left), \(right)",
+                           file: file, line: line)
+        }
+        for slot in frames.suffix(2) {
+            XCTAssertGreaterThanOrEqual(min(slot.width, slot.height), 44, "Trailing action too small: \(slot)",
+                                        file: file, line: line)
+        }
     }
 
     /// 统一执行 3 轮 `XCTClockMetric`、`XCTCPUMetric` 与 `XCTMemoryMetric` 度量闭环（快滑 -> 切 600 轮卷 -> 快滑 -> 切回 1,200 轮卷 -> 开关上下文记忆抽屉）。
