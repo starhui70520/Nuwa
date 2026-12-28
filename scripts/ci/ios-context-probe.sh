@@ -94,8 +94,15 @@ s=s.replace(needle,r'''
         }
         func open(_ route: XCUIElement) {
             XCTAssertTrue(waitForVisibleButton(tray))
+            let bounds = tray.frame
+            pause(0.5)
+            XCTAssertEqual(tray.frame, bounds)
+            print("NUWA_PICKER open at \(bounds)")
             tray.tap()
-            XCTAssertTrue(waitForVisibleButton(route))
+            guard waitForVisibleButton(route) else {
+                capture("tray_missing")
+                return XCTFail("Picker actions were not visible after the attachment tap")
+            }
             route.tap()
             pause(2)
             let loading = app.staticTexts.matching(NSPredicate(format: "label MATCHES[c] %@", "正在载入.*|Loading.*|正在加载.*")).firstMatch
@@ -117,8 +124,12 @@ s=s.replace(needle,r'''
         }
         XCTAssertTrue(waitForVisibleButton(voice))
         XCTAssertFalse(send.exists)
+        XCTAssertTrue(app.staticTexts["nuwa.header.title"].waitForExistence(timeout: 12))
+        assertComposerSlots(action: voice)
+        capture("initial")
         open(gallery)
         capture("gallery")
+        pause(2)
         capture("ready")
         point(62, 364)
         pause(0.35)
@@ -126,7 +137,10 @@ s=s.replace(needle,r'''
         pause(0.8)
         capture("chosen")
         point(337, 110)
-        XCTAssertTrue(send.waitForExistence(timeout: 15))
+        guard send.waitForExistence(timeout: 15) else {
+            capture("no_import")
+            return XCTFail("No image attachment was imported")
+        }
         pause(1.2)
         XCTAssertTrue(waitForVisibleButton(send))
         XCTAssertTrue(send.isEnabled)
