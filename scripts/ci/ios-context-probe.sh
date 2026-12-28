@@ -83,7 +83,7 @@ s=s[:last]+needle+r'''
         let think = app.buttons["nuwa.composer.thinkingToggle"]
         if (think.value as? String) != "on" { think.tap() }
         send.tap()
-        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        XCTAssertTrue(stop.exists || stop.waitForExistence(timeout: 5))
         let rects = (attach.frame, stop.frame)
         XCTAssertFalse(rects.0.intersects(rects.1), "Overlap in stop state")
         print("NUWA_CONTEXT stop attachment=\(rects.0) stop=\(rects.1)")
@@ -91,8 +91,19 @@ s=s[:last]+needle+r'''
         proof.name = "nuwa060-09_stream"
         proof.lifetime = .keepAlways
         add(proof)
-        if stop.exists && stop.isHittable { stop.tap() }
         XCTAssertTrue(waitForVisibleButton(voice))
+        XCTAssertFalse(stop.exists)
+        // Use a new reply so that the simulator's short offline response cannot
+        // finish while XCTest encodes the previous screenshot and reads frames.
+        input.tap()
+        input.typeText("Stop this reply")
+        XCTAssertTrue(waitForVisibleButton(send))
+        send.tap()
+        XCTAssertTrue(stop.exists || stop.waitForExistence(timeout: 5))
+        stop.tap()
+        XCTAssertTrue(waitForVisibleButton(voice))
+        XCTAssertFalse(stop.exists)
+        print("NUWA_CONTEXT second stream stopped by button and returned to voice")
 '''+s[last+len(needle):]
 s=s.replace('        for control in controls {', r'''        print("NUWA_CONTEXT all=\(controls.map { $0.frame })")
         for control in controls {''')
