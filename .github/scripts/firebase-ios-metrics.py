@@ -42,6 +42,11 @@ PROFILES = {
 }
 REGULAR_CASES = STRESS | {spec[0] for spec in PROFILES.values()}
 LEGACY_CASES = REGULAR_CASES - {COMPOSER_CASE}
+# The isolated media-memory XCUITest build must pass the cold relaunch probe
+# in addition to all 11 regular tests. Keep every other suite unchanged.
+if os.getenv("GITHUB_REF_NAME") == "qa/v060-iosmemftl":
+    REGULAR_CASES = REGULAR_CASES | {"testCompactedOriginalsSurviveRelaunch"}
+
 BENCHMARKS = ("Clock Monotonic Time, s", "CPU Time (nuwa), s", "Memory Peak Physical (nuwa), kB")
 STUDIO_CASE = "testStudioDrawer300kSessions270kBindings"
 STUDIO_COUNTS = {"catalog": 300000, "bindings": 270000, "ordinary": 30000,
