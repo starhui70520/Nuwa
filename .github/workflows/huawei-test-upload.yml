@@ -22,6 +22,7 @@ on:
       - '.github/workflows/huawei-test-upload.yml'
       - '.github/scripts/upload-huawei-test-package.mjs'
       - '.github/scripts/resolve-release-version.mjs'
+      - '.github/scripts/verify-harmony-hap.py'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -238,6 +239,8 @@ jobs:
           "$NODE_24" scripts/prepare-offline-english.mjs
           ohpm install --all
           hvigorw assembleApp --mode project -p product=default -p buildMode=release --no-daemon
+          VER="$RESOLVED_VERSION_NAME" VER_CODE="${TEST_PACKAGE_LABEL%%-*}" \
+            python3 ../.github/scripts/verify-harmony-hap.py --app build/outputs/default/*.app
 
       - name: Sign and verify release APP pack
         if: inputs.submit_version_id == ''

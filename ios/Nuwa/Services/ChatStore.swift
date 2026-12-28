@@ -2806,7 +2806,7 @@ final class ChatStore: ObservableObject {
             var answerText = ""
             let isCharChat = self.studioStore.isCharacterSession(sessionId)
             let answerChunks: [String] = isCharChat
-                ? ["先别急，我刚把咖啡端过来。\n\n", "你刚才说的那件事我记下了，今晚一起核对。"]
+                ? NuwaUITestMode.simulatedCharacterChunks
                 : NuwaUITestMode.simulatedAnswerChunks(for: question.content)
             for chunk in answerChunks {
                 guard self.generationID == generation, !Task.isCancelled else { return }
@@ -2821,10 +2821,9 @@ final class ChatStore: ObservableObject {
             }
 
             guard self.generationID == generation, !Task.isCancelled else { return }
-            draft.status = .done
             let fallbackTitle = question.content.trimmingCharacters(in: .whitespacesAndNewlines)
             self.commitReply(
-                draft,
+                NuwaUITestMode.finishedReply(draft),
                 sessionId: sessionId,
                 title: fallbackTitle.isEmpty ? "压测新对话" : String(fallbackTitle.prefix(24))
             )
