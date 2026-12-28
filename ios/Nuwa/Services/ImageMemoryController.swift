@@ -64,7 +64,7 @@ final class ImageMemoryController: ObservableObject {
         let previous = last
         let english = settings.locale == .enUS
         jobs.insert(row.id)
-        let task = Task { [weak store] in
+        let task = Task { @MainActor [weak store] in
             defer {
                 tasks.removeValue(forKey: row.id)
                 jobs.remove(row.id)
@@ -73,7 +73,7 @@ final class ImageMemoryController: ObservableObject {
             }
             await previous?.value
             guard let store else { return }
-            func valid() -> Bool {
+            @MainActor func valid() -> Bool {
                 route.current(settings) && settings.imageDescriptionScope == scope &&
                     (manual || settings.automaticImageDescriptions) && !Task.isCancelled &&
                     store.session(withId: row.id.session) != nil

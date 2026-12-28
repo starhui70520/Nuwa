@@ -79,6 +79,19 @@ enum SettingsSubpage {
     case location
     case changelog
     case feedback
+    case apiEditor
+    case chat
+    case interface
+    case voice
+    case about
+
+    var parent: SettingsSubpage {
+        switch self {
+        case .apiEditor: return .account
+        case .changelog: return .about
+        default: return .root
+        }
+    }
 }
 
 /// 远程版本发布历史与更新说明条目模型。
@@ -188,7 +201,12 @@ struct SettingsView: View {
         let loc = settings.locale
         switch page {
         case .root: return L10n.t("settings", locale: loc)
-        case .account: return L10n.t("accountManage", locale: loc)
+        case .account: return loc == .enUS ? "Account & API" : "账号与 API"
+        case .apiEditor: return loc == .enUS ? "API settings" : "API 设置"
+        case .chat: return loc == .enUS ? "Chat & memory" : "对话与记忆"
+        case .interface: return loc == .enUS ? "Interface & gestures" : "界面与交互"
+        case .voice: return loc == .enUS ? "Speech & voice" : "语音与朗读"
+        case .about: return loc == .enUS ? "About Nuwa" : "关于 Nuwa"
         case .balance: return L10n.t("balanceManage", locale: loc)
         case .data: return L10n.t("dataManage", locale: loc)
         case .location: return L10n.t("location", locale: loc)
@@ -211,7 +229,7 @@ struct SettingsView: View {
                             } else {
                                 Button {
                                     activeDropdown = nil
-                                    withAnimation(.easeInOut(duration: 0.2)) { page = .root }
+                                    withAnimation(.easeInOut(duration: 0.2)) { page = page.parent }
                                 } label: {
                                     Image(systemName: "chevron.left")
                                         .font(.system(size: 15, weight: .semibold))
@@ -251,6 +269,11 @@ struct SettingsView: View {
                                 switch page {
                                 case .root: rootPage
                                 case .account: accountPage
+                                case .apiEditor: apiEditor
+                                case .chat: chatPage
+                                case .interface: interfacePage
+                                case .voice: voicePage
+                                case .about: aboutPage
                                 case .balance: RankAIBalanceView(settings: settings, accountGeneration: settings.rankChordGeneration,
                                                                 cardBg: cardBg, onToast: { chatStore.showToast($0) })
                                     .id(settings.rankChordGeneration)
@@ -260,10 +283,13 @@ struct SettingsView: View {
                                 case .feedback: FeedbackReportView(settings: settings, cardBg: cardBg, fieldBg: sheetBg)
                                 }
                             }
+                            .frame(maxWidth: 760)
+                            .frame(maxWidth: .infinity)
                             .padding(.horizontal, 16)
                             .padding(.top, 4)
                             .padding(.bottom, 32)
                         }
+                        .id(page)
                         .clipped()
                         .nuwaNoScrollEdgeEffect()
                     }
@@ -301,11 +327,11 @@ struct SettingsView: View {
             await settings.refreshBalance()
         }
         .sheet(isPresented: $showDeepSeekAuth) {
-            DeepSeekAuthSheet { token, accountLabel, error in
+            DeepSeekAuthSheet { token, accountLabel, email, error in
                 showDeepSeekAuth = false
                 if let token, !token.isEmpty {
                     guard settings.providerGeneration == deepSeekAuthGeneration else { return }
-                    if settings.signInDeepSeekAccount(token: token, label: accountLabel, expected: deepSeekAuthGeneration) {
+                    if settings.signInDeepSeekAccount(token: token, label: accountLabel, email: email, expected: deepSeekAuthGeneration) {
                         chatStore.showToast("已登录 DeepSeek API 账号")
                     } else {
                         chatStore.showToast("无法保存登录凭据，请重试")
@@ -521,50 +547,63 @@ struct SettingsView: View {
     @ViewBuilder
     private var rootPage: some View {
         let loc = settings.locale
-        groupTitle(L10n.t("groupAccount", locale: loc))
+        let en = loc == .enUS
         groupCard {
-            navRow(
-                icon: "person",
-                label: L10n.t("accountManage", locale: loc),
-                value: settings.profileDisplayName
-            ) {
-                syncAccountDrafts()
-                withAnimation(.easeInOut(duration: 0.2)) { page = .account }
-            }
-            .accessibilityIdentifier("nuwa.settings.row.account")
-            if settings.isRankAIChannelActive || settings.isDeepSeekChannelActive || settings.visibleBalanceText != nil {
+            NuwaAccountHeader(settings: settings) { navigate(.account) }
+            if !settings.configuredChannels.isEmpty {
                 rowDivider
-                navRow(
-                    icon: "creditcard",
-                    label: L10n.t("apiBalance", locale: loc),
-                    value: (settings.isUsingRankAIFree && !settings.shouldShowRankAIGiftUi)
-                        ? L10n.t("apiBalanceFree", locale: loc)
-                        : (settings.visibleBalanceText ?? L10n.t("topUp", locale: loc)),
-                    valueAccent: (settings.isUsingRankAIFree && !settings.shouldShowRankAIGiftUi) || settings.visibleBalanceText != nil,
-                    valueDanger: (!settings.isUsingRankAIFree || settings.shouldShowRankAIGiftUi) && settings.isBalanceLow
-                ) {
-                    if settings.isRankAIChannelActive {
-                        withAnimation(.easeInOut(duration: 0.2)) { page = .balance }
-                    } else if settings.isDeepSeekChannelActive {
-                        openURL(topUpURL)
-                    } else {
-                        syncAccountDrafts()
-                        withAnimation(.easeInOut(duration: 0.2)) { page = .account }
-                    }
-                }
+                NuwaBalanceCarousel(settings: settings, open: openBalance)
+                    .id(settings.providerGeneration)
             }
-            rowDivider
-            navRow(
-                icon: "externaldrive",
-                label: L10n.t("dataManage", locale: loc),
-                value: "\(chatStore.sessions.count) 条对话"
-            ) {
-                withAnimation(.easeInOut(duration: 0.2)) { page = .data }
-            }
-            .accessibilityIdentifier("nuwa.settings.row.data")
         }
+        .padding(.top, 8)
 
         groupTitle(L10n.t("groupApp", locale: loc))
+        groupCard {
+            navRow(icon: "bubble.left.and.bubble.right", label: en ? "Chat & memory" : "对话与记忆", value: nil) { navigate(.chat) }
+                .accessibilityIdentifier("nuwa.settings.row.chat")
+            rowDivider
+            navRow(icon: "paintbrush", label: en ? "Interface & gestures" : "界面与交互", value: nil) { navigate(.interface) }
+                .accessibilityIdentifier("nuwa.settings.row.interface")
+            rowDivider
+            navRow(icon: "waveform", label: en ? "Speech & voice" : "语音与朗读", value: nil) { navigate(.voice) }
+                .accessibilityIdentifier("nuwa.settings.row.voice")
+            rowDivider
+            navRow(icon: "location", label: L10n.t("location", locale: loc),
+                   value: LocationCatalog.displayName(for: settings.location, locale: loc)) { navigate(.location) }
+                .accessibilityIdentifier("nuwa.settings.row.location")
+            rowDivider
+            navRow(icon: "externaldrive", label: L10n.t("dataManage", locale: loc),
+                   value: en ? "\(chatStore.sessions.count) chats" : "\(chatStore.sessions.count) 条对话") { navigate(.data) }
+                .accessibilityIdentifier("nuwa.settings.row.data")
+        }
+        groupCard {
+            navRow(icon: "exclamationmark.bubble", label: L10n.t("feedbackReport", locale: loc), value: nil) { navigate(.feedback) }
+                .accessibilityIdentifier("nuwa.settings.row.feedback")
+            rowDivider
+            navRow(icon: "info.circle", label: en ? "About Nuwa" : "关于 Nuwa",
+                   value: "v\(AppUpdateService.currentVersion)") { navigate(.about) }
+                .accessibilityIdentifier("nuwa.settings.row.about")
+        }
+        .padding(.top, 16)
+    }
+
+    private func navigate(_ destination: SettingsSubpage) {
+        activeDropdown = nil
+        if destination == .apiEditor { syncAccountDrafts() }
+        withAnimation(.easeInOut(duration: 0.2)) { page = destination }
+    }
+
+    private func openBalance(_ mode: AuthMode) {
+        if mode == .rankaiFree, settings.isRankChordSignedIn { navigate(.balance) }
+        else if mode == .deepseekAccount || (mode == .apiKey && AIClient.isDeepSeekHost(settings.apiBaseUrl)) {
+            openURL(topUpURL)
+        } else { navigate(.account) }
+    }
+
+    @ViewBuilder
+    private var interfacePage: some View {
+        let loc = settings.locale
         groupCard {
             selectRow(
                 icon: "globe",
@@ -626,16 +665,35 @@ struct SettingsView: View {
                 }
             )
             .accessibilityIdentifier("nuwa.settings.row.fontSize")
-            rowDivider
-            navRow(
-                icon: "sparkles",
-                label: L10n.t("location", locale: loc),
-                value: LocationCatalog.displayName(for: settings.location, locale: loc)
-            ) {
-                withAnimation(.easeInOut(duration: 0.2)) { page = .location }
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                let title = loc == .enUS ? "Haptic feedback" : "触感反馈"
+                rowDivider
+                pickerRow(icon: "waveform.path", label: title) {
+                    Toggle(title, isOn: $settings.hapticFeedbackEnabled)
+                        .labelsHidden()
+                        .accessibilityIdentifier("hapticFeedback")
+                }
             }
-            .accessibilityIdentifier("nuwa.settings.row.location")
             rowDivider
+            pickerRow(
+                icon: "plus.bubble",
+                label: loc == .enUS ? "Pull up for new chat" : "上滑创建新会话"
+            ) {
+                Toggle(
+                    loc == .enUS ? "Pull up for new chat" : "上滑创建新会话",
+                    isOn: $settings.pullUpNewChatEnabled
+                )
+                .labelsHidden()
+                .accessibilityIdentifier("nuwa.settings.toggle.pullUpNewChat")
+            }
+        }
+
+    }
+
+    @ViewBuilder
+    private var chatPage: some View {
+        let loc = settings.locale
+        groupCard {
             pickerRow(
                 icon: "clock",
                 label: loc == .enUS ? "Include date & context" : "附带日期与环境上下文"
@@ -683,29 +741,21 @@ struct SettingsView: View {
                 .labelsHidden()
                 .accessibilityIdentifier("nuwa.settings.toggle.autoGenerateTitle")
             }
-            if UIDevice.current.userInterfaceIdiom == .phone {
-                let title = loc == .enUS ? "Haptic feedback" : "触感反馈"
-                rowDivider
-                pickerRow(icon: "waveform.path", label: title) {
-                    Toggle(title, isOn: $settings.hapticFeedbackEnabled)
-                        .labelsHidden()
-                        .accessibilityIdentifier("hapticFeedback")
-                }
-            }
-            rowDivider
-            pickerRow(
-                icon: "plus.bubble",
-                label: loc == .enUS ? "Pull up for new chat" : "上滑创建新会话"
-            ) {
-                Toggle(
-                    loc == .enUS ? "Pull up for new chat" : "上滑创建新会话",
-                    isOn: $settings.pullUpNewChatEnabled
-                )
-                .labelsHidden()
-                .accessibilityIdentifier("nuwa.settings.toggle.pullUpNewChat")
+        }
+        groupTitle(loc == .enUS ? "Memory" : "记忆")
+        ImageMemorySection(store: chatStore, settings: settings, controller: chatStore.imageMemory,
+                           session: chatStore.activeSessionId)
+            .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var voicePage: some View {
+        let loc = settings.locale
+        groupCard {
+            pickerRow(icon: "speaker.wave.2", label: loc == .enUS ? "Read replies aloud" : "回复自动语音朗读") {
+                Toggle("", isOn: Binding(get: { !settings.ttsMuted }, set: { settings.ttsMuted = !$0 })).labelsHidden()
             }
         }
-
         groupTitle(L10n.t("groupVoice", locale: loc))
         groupCard {
             selectRow(
@@ -738,31 +788,27 @@ struct SettingsView: View {
                 }
             )
         }
-        Text("自动模式仅在使用 DeepSeek 官方 API Key 时启用云端语音。账号登录时使用 iOS 原生语音。")
+        Text(loc == .enUS ? "Auto uses cloud recognition only with an official DeepSeek API key. Account sign-in uses iOS speech recognition." : "自动模式仅在使用 DeepSeek 官方 API Key 时启用云端语音。账号登录时使用 iOS 原生语音。")
             .font(NuwaFont.badge(fontScale))
             .foregroundStyle(Color.nuwaLabelTertiary)
             .padding(.horizontal, 12)
             .padding(.top, 6)
 
-        groupTitle(L10n.t("groupAbout", locale: loc))
+    }
+
+    @ViewBuilder
+    private var aboutPage: some View {
+        let loc = settings.locale
+        VStack(spacing: 12) {
+            NuwaWelcomeProfile(size: 116)
+            NuwaLumen(width: 102)
+            Text("v\(AppUpdateService.currentVersion) (\(AppUpdateService.buildNumber))")
+                .font(.subheadline).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 24)
+        .frame(maxWidth: .infinity)
+        .accessibilityIdentifier("nuwa.settings.about.brand")
         groupCard {
-            HStack(spacing: 12) {
-                Image(systemName: "info.circle")
-                    .font(NuwaFont.sized(16, scale: fontScale))
-                    .foregroundStyle(Color.nuwaLabelSecondary)
-                    .frame(width: 22)
-                Text(L10n.t("version", locale: loc))
-                    .font(NuwaFont.rowTitle(fontScale))
-                    .foregroundStyle(Color.nuwaLabelPrimary)
-                Spacer()
-                Text("v\(AppUpdateService.currentVersion) (\(AppUpdateService.buildNumber))")
-                    .font(NuwaFont.control(fontScale))
-                    .foregroundStyle(Color.nuwaLabelTertiary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .frame(minHeight: max(52, 36 + 16 * fontScale))
-            rowDivider
             navRow(
                 icon: "arrow.down.circle",
                 label: isCheckingUpdate ? L10n.t("checkingUpdate", locale: loc) : L10n.t("checkUpdate", locale: loc),
@@ -781,16 +827,8 @@ struct SettingsView: View {
                 withAnimation(.easeInOut(duration: 0.2)) { page = .changelog }
                 Task { await loadChangelog() }
             }
-            rowDivider
-            navRow(
-                icon: "exclamationmark.bubble",
-                label: L10n.t("feedbackReport", locale: loc),
-                value: nil
-            ) {
-                withAnimation(.easeInOut(duration: 0.2)) { page = .feedback }
-            }
-            .accessibilityIdentifier("nuwa.settings.row.feedback")
-            rowDivider
+        }
+        groupCard {
             navRow(
                 icon: "book",
                 label: L10n.t("docs", locale: loc),
@@ -808,29 +846,7 @@ struct SettingsView: View {
             }
         }
 
-        groupCard {
-            Button {
-                showSignOutConfirm = true
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "rectangle.portrait.and.arrow.right")
-                        .font(NuwaFont.sized(16, scale: fontScale))
-                        .foregroundStyle(.red)
-                        .frame(width: 22)
-                    Text(L10n.t("signOut", locale: loc))
-                        .font(NuwaFont.rowTitleMedium(fontScale))
-                        .foregroundStyle(.red)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .frame(minHeight: max(52, 36 + 16 * fontScale))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.99, showHighlightFill: true))
-        }
-        .padding(.top, 16)
-
+        .padding(.top, 14)
         VStack(spacing: 4) {
             Button {
                 if let url = URL(string: "https://beian.miit.gov.cn/") {
@@ -858,100 +874,40 @@ struct SettingsView: View {
         .padding(.bottom, 6)
     }
 
-    // MARK: - Subpage: 账号管理
-
     @ViewBuilder
     private var accountPage: some View {
         let loc = settings.locale
-        groupCard {
-            VStack(alignment: .leading, spacing: 0) {
-                rankChordAccountSection(locale: loc)
-
-                rowDivider
-
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                if !settings.dshToken.isEmpty {
-                                    Image("DeepSeekLogo")
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 22, height: 22)
-                                        .clipShape(Circle())
-                                        .overlay(Circle().strokeBorder(Color.nuwaControlBorder, lineWidth: 0.75))
-                                }
-                                Text("DeepSeek API 账号")
-                                    .font(NuwaFont.controlMedium(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelPrimary)
-                            }
-                            if !settings.dshToken.isEmpty {
-                                Text(settings.isUsingDeepSeekAccount
-                                     ? "当前生效：\(settings.dshAccountLabel.isEmpty ? "DeepSeek API 账号" : settings.dshAccountLabel)"
-                                     : (settings.isUsingRankAIFree
-                                        ? "已登录（当前使用 RankChord 账号）"
-                                        : "已登录（当前使用自定义 API Key）"))
-                                    .font(NuwaFont.badge(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelTertiary)
-                            } else {
-                                Text("通过 DeepSeek 开放平台授权登录，免手动复制 API Key")
-                                    .font(NuwaFont.badge(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelTertiary)
-                            }
-                        }
-                        Spacer()
-                        if settings.dshToken.isEmpty {
-                            Button {
-                                deepSeekAuthGeneration = settings.providerGeneration
-                                showDeepSeekAuth = true
-                            } label: {
-                                Text("账号登录")
-                                    .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(Color.nuwaBrand, in: Capsule())
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(NuwaTactileButtonStyle())
-                        } else {
-                            HStack(spacing: 8) {
-                                if !settings.isUsingDeepSeekAccount {
-                                    Button("切换使用") {
-                                        _ = settings.selectSavedChannel(.deepseekAccount)
-                                    }
-                                    .font(NuwaFont.captionMedium(fontScale))
-                                    .foregroundStyle(Color.nuwaBrandText)
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .nuwaPillSurface(selected: true)
-                                    .buttonStyle(NuwaTactileButtonStyle())
-                                }
-                                Button("退出") {
-                                    settings.signOutDeepSeekAccount()
-                                }
-                                .font(NuwaFont.captionMedium(fontScale))
-                                .foregroundStyle(.red)
-                                .lineLimit(1)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .nuwaPillSurface(destructive: true)
-                                .buttonStyle(NuwaTactileButtonStyle())
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
+        NuwaQuotaSettings(settings: settings, store: chatStore, card: cardBg,
+                          openRank: { showRankChordAuth = true }, editRank: { showRankChordProfile = true },
+                          openDeepSeek: { deepSeekAuthGeneration = settings.providerGeneration; showDeepSeekAuth = true },
+                          editAPI: { navigate(.apiEditor) })
+        if settings.isUsingRankAIFree && settings.shouldShowRankAIGiftUi, let balance = settings.accountBalance {
+            VStack(alignment: .leading, spacing: 6) {
+                if let granted = balance.grantedBalance, let paid = balance.toppedUpBalance {
+                    Text(L10n.t("rankaiBalanceBreakdown", locale: loc)
+                        .replacingOccurrences(of: "{granted}", with: granted)
+                        .replacingOccurrences(of: "{toppedUp}", with: paid))
                 }
-                .padding(16)
+                if let lot = balance.grantedLots?.first(where: { $0.expiresAt != nil && (Double($0.remainingBalance) ?? 0) > 0 }),
+                   let expiry = formatLotExpiry(lot.expiresAt, locale: loc) {
+                    Text(L10n.t("rankaiBalanceExpiringSoon", locale: loc)
+                        .replacingOccurrences(of: "{amount}", with: lot.remainingBalance)
+                        .replacingOccurrences(of: "{time}", with: expiry))
+                }
             }
+            .font(.footnote).foregroundStyle(Color.nuwaLabelSecondary).padding(12)
         }
-        .padding(.top, 8)
+        Button(loc == .enUS ? "Sign out of all channels" : "退出所有登录方式", role: .destructive) { showSignOutConfirm = true }
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .padding(.top, 16)
+    }
 
+    @ViewBuilder
+    private var apiEditor: some View {
+        let loc = settings.locale
         HStack {
-            Text("自定义 API 配置")
+            Text(loc == .enUS ? "Custom API" : "自定义 API 配置")
                 .font(NuwaFont.sectionHeader(fontScale))
                 .foregroundStyle(Color.nuwaLabelTertiary)
             Spacer()
@@ -973,7 +929,7 @@ struct SettingsView: View {
                 )
             } label: {
                 HStack(spacing: 4) {
-                    Text("填充模板")
+                    Text(loc == .enUS ? "Presets" : "填充模板")
                         .font(NuwaFont.captionMedium(fontScale))
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 10, weight: .semibold))
@@ -1093,7 +1049,7 @@ struct SettingsView: View {
                         if verifyingKey {
                             ProgressView().tint(.white).controlSize(.small)
                         }
-                        Text(verifyingKey ? "正在验证..." : "验证并保存 API Key")
+                        Text(verifyingKey ? (loc == .enUS ? "Verifying…" : "正在验证…") : (loc == .enUS ? "Verify and save" : "验证并保存 API Key"))
                             .font(NuwaFont.sized(14, weight: .semibold, scale: fontScale))
                     }
                     .foregroundStyle(.white)
@@ -1129,7 +1085,7 @@ struct SettingsView: View {
             }
             .padding(16)
         }
-        Text("仅在点击「验证并保存 API Key」并通过校验后才会切换为自定义 API，查看或编辑草稿不会影响当前登录状态。")
+        Text(loc == .enUS ? "Verifying and saving updates this channel. Automatic mode keeps the highest-priority account active." : "验证成功后保存此渠道。开启自动切换时，仍优先使用已登录的 RankChord 或 DeepSeek 账号。")
             .font(NuwaFont.badge(fontScale))
             .foregroundStyle(Color.nuwaLabelTertiary)
             .padding(.horizontal, 12)
@@ -1143,143 +1099,6 @@ struct SettingsView: View {
         .foregroundStyle(Color.nuwaLabelTertiary)
         .padding(.horizontal, 12)
         .padding(.top, 4)
-    }
-
-    /// 渲染账号管理页顶部的 RankChord 账号状态卡（支持登录、启用个人托管密钥、编辑资料、赠金即将到期提醒及登出）。
-    @ViewBuilder
-    private func rankChordAccountSection(locale loc: AppLocale) -> some View {
-        let signedIn = settings.isRankChordSignedIn
-        let isActive = settings.isUsingRankAIFree
-        let showGiftUi = settings.shouldShowRankAIGiftUi
-        let displayName = settings.rcUser?.displayName ?? L10n.t("rcAccountLabel", locale: loc)
-        let soonestLot = (showGiftUi && isActive)
-            ? settings.accountBalance?.grantedLots?.first(where: { $0.expiresAt != nil && (Double($0.remainingBalance) ?? 0) > 0 })
-            : nil
-
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    if signedIn {
-                        RankChordAvatarImage(urlString: settings.rcUser?.avatarUrl, size: 22)
-                    }
-                    Text(signedIn ? displayName : L10n.t("rcAccountLabel", locale: loc))
-                        .font(NuwaFont.controlMedium(fontScale))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                        .lineLimit(1)
-                    if !showGiftUi {
-                        Text(L10n.t("rankaiFreeLimitedBadge", locale: loc))
-                            .font(NuwaFont.sized(11, weight: .semibold, scale: fontScale))
-                            .foregroundStyle(isDarkAppearance
-                                ? Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255)
-                                : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)
-                                    .opacity(isDarkAppearance ? 0.22 : 0.14),
-                                in: Capsule()
-                            )
-                    }
-                }
-
-                if signedIn {
-                    let emailText = settings.rcUser?.primaryEmail.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let activeTarget = emailText.isEmpty ? displayName : emailText
-                    let subLabel = isActive
-                        ? L10n.t("rcAccountActive", locale: loc).replacingOccurrences(of: "{name}", with: activeTarget)
-                        : L10n.t("rcAccountInactive", locale: loc)
-                    Text(subLabel)
-                        .font(NuwaFont.badge(fontScale))
-                        .foregroundStyle(Color.nuwaLabelTertiary)
-                        .lineLimit(1)
-
-                    if showGiftUi, isActive,
-                       let granted = settings.accountBalance?.grantedBalance,
-                       let toppedUp = settings.accountBalance?.toppedUpBalance {
-                        Text(L10n.t("rankaiBalanceBreakdown", locale: loc)
-                            .replacingOccurrences(of: "{granted}", with: granted)
-                            .replacingOccurrences(of: "{toppedUp}", with: toppedUp))
-                            .font(NuwaFont.badge(fontScale))
-                            .foregroundStyle(Color.nuwaLabelTertiary)
-                    }
-
-                    if let lot = soonestLot, let expLabel = formatLotExpiry(lot.expiresAt, locale: loc) {
-                        Text(L10n.t("rankaiBalanceExpiringSoon", locale: loc)
-                            .replacingOccurrences(of: "{amount}", with: lot.remainingBalance)
-                            .replacingOccurrences(of: "{time}", with: expLabel))
-                            .font(NuwaFont.badge(fontScale))
-                            .foregroundStyle(isDarkAppearance
-                                ? Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255)
-                                : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255))
-                    }
-                } else {
-                    Text(L10n.t("rcAccountSignedOutDesc", locale: loc))
-                        .font(NuwaFont.badge(fontScale))
-                        .foregroundStyle(Color.nuwaLabelTertiary)
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            if signedIn {
-                HStack(spacing: 8) {
-                    if !isActive {
-                        Button(L10n.t("rankaiFreeEnableButton", locale: loc)) {
-                            let generation = settings.rankChordGeneration
-                            Task {
-                                if !settings.hasPersonalRankAIKey {
-                                    await RankChordAccountService.exchangeManagedRankAIKey(settings: settings, force: true)
-                                }
-                                guard settings.rankChordGeneration == generation else { return }
-                                chatStore.showToast(settings.enableRankAIFree()
-                                    ? L10n.t("rankaiFreeEnabledToast", locale: loc)
-                                    : (loc == .enUS ? "Unable to obtain your personal key. Please retry." : "暂未取得个人密钥，请重试"))
-                            }
-                        }
-                        .font(NuwaFont.captionMedium(fontScale))
-                        .foregroundStyle(Color.nuwaBrandText)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .nuwaPillSurface(selected: true)
-                        .buttonStyle(NuwaTactileButtonStyle())
-                    } else {
-                        Button(L10n.t("rcAccountEditProfileButton", locale: loc)) {
-                            showRankChordProfile = true
-                        }
-                        .font(NuwaFont.captionMedium(fontScale))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .nuwaPillSurface()
-                        .buttonStyle(NuwaTactileButtonStyle())
-                    }
-
-                    Button(loc == .enUS ? "Out" : "退出") {
-                        RankChordAccountService.logout(settings: settings)
-                        chatStore.showToast(L10n.t("rcAccountLogoutSuccess", locale: loc))
-                    }
-                    .font(NuwaFont.captionMedium(fontScale))
-                    .foregroundStyle(.red)
-                    .lineLimit(1)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .nuwaPillSurface(destructive: true)
-                    .buttonStyle(NuwaTactileButtonStyle())
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            } else {
-                Button(L10n.t("rcAccountSignInButton", locale: loc)) {
-                    showRankChordAuth = true
-                }
-                .font(NuwaFont.sized(13, weight: .semibold, scale: fontScale))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color.nuwaBrand, in: Capsule())
-                .buttonStyle(NuwaTactileButtonStyle())
-            }
-        }
-        .padding(16)
     }
 
     private static let lotFormatterLock = NSLock()

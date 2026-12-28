@@ -88,6 +88,7 @@ final class SettingsStore: ObservableObject {
         static let autoUseOtherQuotas = "nuwa.autoUseOtherQuotas"
         static let imageDescriptionConsent = "nuwa.image.description.consent"
         static let dshAccountLabel = "nuwa.dshAccountLabel"
+        static let dshAccountEmail = "nuwa.dshAccountEmail"
         static let rcAccessExpiresAt = "nuwa.rcAccessExpiresAt"
         static let rcSessionId = "nuwa.rcSessionId"
         static let rcUser = "nuwa.rcUser"
@@ -182,6 +183,10 @@ final class SettingsStore: ObservableObject {
 
     @Published var dshAccountLabel: String {
         didSet { defaults.set(dshAccountLabel, forKey: Keys.dshAccountLabel) }
+    }
+
+    @Published private(set) var dshAccountEmail: String {
+        didSet { defaults.set(dshAccountEmail, forKey: Keys.dshAccountEmail) }
     }
 
     @Published private(set) var rankChord: RankChordSession
@@ -405,6 +410,7 @@ final class SettingsStore: ObservableObject {
         dshToken = loadedToken
         let loadedAccountLabel = defaults.string(forKey: Keys.dshAccountLabel) ?? ""
         dshAccountLabel = loadedAccountLabel
+        dshAccountEmail = loadedToken.isEmpty ? "" : defaults.string(forKey: Keys.dshAccountEmail) ?? ""
 
         var account = RankChordSession()
         if !defaults.bool(forKey: Keys.accountSignedOut) {
@@ -703,7 +709,7 @@ final class SettingsStore: ObservableObject {
 
     /// 保存 DeepSeek 账号登录凭据并切换当前激活通道为 `.deepseekAccount`。
     @discardableResult
-    func signInDeepSeekAccount(token: String, label: String?, expected: UUID? = nil) -> Bool {
+    func signInDeepSeekAccount(token: String, label: String?, email: String? = nil, expected: UUID? = nil) -> Bool {
         guard expected == nil || expected == providerGeneration else { return false }
         let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty, vault.save(value, Keys.dshTokenAccount) else { return false }
@@ -711,6 +717,7 @@ final class SettingsStore: ObservableObject {
         invalidateProvider()
         dshToken = value
         dshAccountLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "DeepSeek API 账号"
+        dshAccountEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if autoUseOtherQuotas { preferAvailableQuota() } else { authMode = .deepseekAccount }
         completeAuthentication()
         return true
@@ -724,6 +731,7 @@ final class SettingsStore: ObservableObject {
         invalidateProvider()
         dshToken = ""
         dshAccountLabel = ""
+        dshAccountEmail = ""
         preferAvailableQuota()
         accountBalance = nil
         defaults.removeObject(forKey: Keys.cachedBalance)
@@ -922,6 +930,21 @@ final class SettingsStore: ObservableObject {
             updateRankChordDailyQuotaMode(mode)
         }
         accountBalance = result
+    }
+
+    // A swipe reads the selected account without changing the chat provider or its balance.
+    func balanceForCard(_ mode: AuthMode) async -> AccountBalance? {
+        guard !NuwaUITestMode.isStressTestEnabled, configuredChannels.contains(mode) else { return nil }
+        if mode == authMode {
+            await refreshBalance()
+            return authMode == mode ? accountBalance : nil
+        }
+        let route = ChatQuotaRoute(settings: self, mode: mode)
+        guard !route.secret.isEmpty, route.context.apiProtocol != .gemini,
+              !ProviderRouting.isAnthropic(route.context.baseURL) else { return nil }
+        let result = await balanceLoader(route.secret, route.context.useAccount, route.context.baseURL, locale)
+        guard route.current(self) else { return nil }
+        return result
     }
 
     private var postReplyBalanceTask: Task<Void, Never>?

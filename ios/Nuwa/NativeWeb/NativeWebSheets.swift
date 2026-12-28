@@ -7,7 +7,7 @@ import UIKit
 
 /// 包装 `PlatformAuthViewController` 的 SwiftUI Sheet 桥接视图，用于执行 DeepSeek 开放平台 PKCE OAuth 授权登录。
 struct DeepSeekAuthSheet: UIViewControllerRepresentable {
-    let onResult: (_ token: String?, _ accountLabel: String?, _ error: String?) -> Void
+    let onResult: (_ token: String?, _ accountLabel: String?, _ email: String?, _ error: String?) -> Void
 
     func makeUIViewController(context: Context) -> PlatformAuthViewController {
         let authVC = PlatformAuthViewController()

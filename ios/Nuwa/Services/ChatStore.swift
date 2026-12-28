@@ -1626,7 +1626,7 @@ final class ChatStore: ObservableObject {
         let baseUrl = route.context.baseURL
         let context = route.context
         let currentScope = context.scope
-        func verifyRoute() throws {
+        @MainActor func verifyRoute() throws {
             guard route.current(settings) else {
                 throw AttachmentDeliveryError(fileName: question.files.first?.name ?? "本轮", reason: "当前渠道已改变，请确认后重新发送")
             }
@@ -5355,7 +5355,7 @@ final class ChatStore: ObservableObject {
         let db = studioStore.knowledgeDb
         let provider = settings.providerGeneration
         let attachmentContext = route.context
-        func validDirector() -> Bool {
+        @MainActor func validDirector() -> Bool {
             generationID == generation && settings.providerGeneration == provider
                 && route.current(settings)
                 && studioStore.activeBinding(for: sessionId)?.groupId == group.id

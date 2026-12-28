@@ -94,11 +94,11 @@ struct OnboardingScreenView: View {
         .onDisappear { keyVerification?.cancel() }
         .nuwaOnChange(of: step) { _ in keyVerification?.cancel() }
         .sheet(isPresented: $showDeepSeekAuth) {
-            DeepSeekAuthSheet { token, accountLabel, error in
+            DeepSeekAuthSheet { token, accountLabel, email, error in
                 showDeepSeekAuth = false
                 if let token, !token.isEmpty {
                     guard settings.providerGeneration == deepSeekAuthGeneration else { return }
-                    if settings.signInDeepSeekAccount(token: token, label: accountLabel, expected: deepSeekAuthGeneration) {
+                    if settings.signInDeepSeekAccount(token: token, label: accountLabel, email: email, expected: deepSeekAuthGeneration) {
                         chatStore.showToast("已登录 DeepSeek API 账号")
                     } else {
                         chatStore.showToast("无法保存登录凭据，请重试")

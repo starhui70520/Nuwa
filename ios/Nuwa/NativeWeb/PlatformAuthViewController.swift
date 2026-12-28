@@ -15,7 +15,7 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
     private static let deviceIdKey = "dsapp_platform_auth.device_id"
 
     /// 授权结束后回调：token 非空为成功；error 非空为失败；均为 nil 为用户取消。
-    var onResult: ((_ token: String?, _ accountLabel: String?, _ error: String?) -> Void)?
+    var onResult: ((_ token: String?, _ accountLabel: String?, _ email: String?, _ error: String?) -> Void)?
 
     private var webView: WKWebView?
     private var statusLabel: UILabel!
@@ -398,12 +398,14 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
             guard let token = bizData["token"] as? String, !token.isEmpty else {
                 throw NSError(domain: "PlatformAuth", code: -1, userInfo: [NSLocalizedDescriptionKey: "empty token"])
             }
-            let label = extractLabel(bizData["user"] as? [String: Any])
+            let user = bizData["user"] as? [String: Any]
+            let label = extractLabel(user)
+            let email = (user?["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             await MainActor.run { [weak self] in
                 guard let self, !self.completed else { return }
                 self.completed = true
                 self.didSendCancel = true
-                self.finish(token: token, label: label)
+                self.finish(token: token, label: label, email: email)
             }
         } catch {
             guard !Task.isCancelled else { return }
@@ -513,12 +515,12 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         if shouldNotify {
             let callback = onResult
             onResult = nil
-            callback?(nil, nil, nil)
+            callback?(nil, nil, nil, nil)
         }
     }
 
     /// 授权流程统一收尾出口：释放 WebKit 资源并幂等触发 `onResult` 交由 SwiftUI 宿主负责关闭 Sheet。
-    private func finish(token: String?, label: String?, error: String? = nil) {
+    private func finish(token: String?, label: String?, email: String? = nil, error: String? = nil) {
         let shouldNotify = !didReportResult
         didReportResult = true
         teardownResources(sendCancelIfNeeded: token == nil)
@@ -526,6 +528,6 @@ final class PlatformAuthViewController: UIViewController, WKNavigationDelegate {
         onResult = nil
         // SwiftUI owns dismissal. Report exactly once even when the sheet is
         // still appearing or another UIKit transition is already under way.
-        if shouldNotify { callback?(token, label, error) }
+        if shouldNotify { callback?(token, label, email, error) }
     }
 }

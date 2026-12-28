@@ -269,16 +269,17 @@ final class StressTests: XCTestCase {
 
         // 3. Cycle through Settings subpages (Account / Data / Location / Feedback).
         openSettings(drawerButton: drawerBtn)
-        for subpage in ["nuwa.settings.row.account", "nuwa.settings.row.data", "nuwa.settings.row.location"] {
+        for subpage in ["nuwa.settings.row.account", "nuwa.settings.row.data", "nuwa.settings.row.location",
+                        "nuwa.settings.row.chat", "nuwa.settings.row.voice", "nuwa.settings.row.about"] {
             let row = app.buttons[subpage]
-            if row.waitForExistence(timeout: 3) && row.isHittable {
-                row.tap()
-                let backBtn = app.buttons["nuwa.settings.backButton"]
-                if backBtn.waitForExistence(timeout: 4) {
-                    app.swipeUp()
-                    backBtn.tap()
-                }
-            }
+            XCTAssertTrue(row.waitForExistence(timeout: 5), subpage)
+            revealSetting(row)
+            row.tap()
+            let backBtn = app.buttons["nuwa.settings.backButton"]
+            XCTAssertTrue(backBtn.waitForExistence(timeout: 5), subpage)
+            app.swipeUp()
+            backBtn.tap()
+            assertDismissed(backBtn, "Settings did not return to root")
             assertAppAlive("Settings subpage \(subpage)")
         }
         closeSettingsAndDrawer(drawerButton: drawerBtn)
@@ -638,6 +639,7 @@ final class StressTests: XCTestCase {
 
     /// 滚动查找并选中指定的视觉模式按钮（`visual` / `smooth` / `auto`）。
     private func chooseVisualMode(_ mode: String) {
+        openPreferencePage("interface")
         let button = app.buttons["nuwa.settings.visualMode.\(mode)"]
         revealSetting(button)
         button.tap()
@@ -646,6 +648,7 @@ final class StressTests: XCTestCase {
 
     /// 切换设置页中的“始终展开思考过程”开关至预期布尔状态。
     private func setThinkingExpanded(_ enabled: Bool) {
+        openPreferencePage("chat")
         let control = app.switches.matching(identifier: "nuwa.settings.toggle.alwaysExpandThinking").firstMatch
         revealSetting(control)
         let expected = enabled ? "1" : "0"
@@ -692,7 +695,16 @@ final class StressTests: XCTestCase {
     }
 
     /// 打开指定设置下拉菜单行并点选给定选项 ID。
+    private func openPreferencePage(_ identifier: String) {
+        let entry = app.buttons["nuwa.settings.row.\(identifier)"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        revealSetting(entry)
+        entry.tap()
+        XCTAssertTrue(app.buttons["nuwa.settings.backButton"].waitForExistence(timeout: 5))
+    }
+
     private func selectSettingsDropdown(rowIdentifier: String, optionId: String) {
+        openPreferencePage("interface")
         let row = app.buttons[rowIdentifier]
         guard row.waitForExistence(timeout: 4) else {
             XCTFail("Missing settings row \(rowIdentifier)")
