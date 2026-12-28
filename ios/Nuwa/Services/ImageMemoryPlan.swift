@@ -45,10 +45,12 @@ struct ImageMemoryPlan {
     }
 
     func project(_ items: [ProjectedContextItem], history: [ChatMessage], current: [FileAttachment],
-                 imageCap: Int) -> [ProjectedContextItem] {
+                 imageCap: Int, identities: AttachmentContentIndex = .init()) -> [ProjectedContextItem] {
+        func content(_ file: FileAttachment) -> String { identities.key(file) ?? Self.key(file) }
         var originals = [UUID: ChatMessage]()
         var protected = Set<String>()
-        var opening = Set<String>()
+        var opening = [String: Int]()
+        var openingRules = Set<String>()
         var index = 0
         let rule = #"规则|设定|角色卡|人物卡|世界观|人设|样式|参考图|\b(?:rule|persona|reference|character sheet)\b"#
         for m in history where m.role == .user {
@@ -57,12 +59,14 @@ struct ImageMemoryPlan {
             originals[m.id] = m
             let text = String(m.content.prefix(1200))
             let hasRule = text.range(of: rule, options: [.regularExpression, .caseInsensitive]) != nil
-            for file in m.files where file.isImage {
-                let key = Self.key(file)
-                if index <= 3 { opening.insert(key) }
-                if hasRule || file.name.range(of: rule, options: [.regularExpression, .caseInsensitive]) != nil {
-                    protected.insert(key)
+            for file in m.files where file.isImage && file.excludeFromMemory != true && !blocked.contains(Self.key(file)) {
+                let key = content(file)
+                let isRule = hasRule || file.name.range(of: rule, options: [.regularExpression, .caseInsensitive]) != nil
+                if index <= 3 && opening[key] == nil {
+                    opening[key] = opening.count
+                    if isRule { openingRules.insert(key) }
                 }
+                if isRule { protected.insert(key) }
             }
         }
         let active = items.compactMap { item -> UUID? in
@@ -70,31 +74,39 @@ struct ImageMemoryPlan {
             return nil
         }
         let keepInPlace = Set(focused ? Array(active.suffix(ContextCompaction.protectedTailRounds)) : active)
-        let explicit = Set(hits.map { Self.key($0.file) })
-        let currentKeys = Set(current.filter(\.isImage).map(Self.key))
+        let explicit = Set(hits.map { content($0.file) })
+        let currentKeys = Set(current.filter(\.isImage).map(content))
         var carryKeys = Set<String>()
         var carries = [String]()
         for item in items.reversed() {
             guard case .compaction(_, let files) = item else { continue }
             for file in files.reversed() where file.isImage {
-                let key = Self.key(file)
-                guard !explicit.contains(key), !blocked.contains(key), !currentKeys.contains(key),
+                let key = content(file)
+                guard !explicit.contains(key), !blocked.contains(Self.key(file)), !currentKeys.contains(key),
                       !(trim || focused) || protected.contains(key), carryKeys.insert(key).inserted else { continue }
                 carries.append(key)
             }
         }
-        func priority(_ key: String) -> Int { protected.contains(key) ? 2 : opening.contains(key) ? 1 : 0 }
+        func priority(_ key: String) -> Int {
+            if openingRules.contains(key) { return 3 }
+            if protected.contains(key) { return 2 }
+            return opening[key] == nil ? 0 : 1
+        }
         let restored = hits.filter { $0.row.external || !keepInPlace.contains($0.row.id.message) }
         let cap = max(0, min(AIClient.maxOpenAIInlineImages, imageCap) - current.filter(\.isImage).count - explicit.count)
         let carryCap = max(0, ContextCompaction.maxCarriedCompactionImages - restored.count)
-        let selectedCarries = Set(carries.sorted { priority($0) > priority($1) }.prefix(min(cap, carryCap)))
+        let selectedCarries = Set(carries.sorted { lhs, rhs in
+            if priority(lhs) != priority(rhs) { return priority(lhs) > priority(rhs) }
+            if openingRules.contains(lhs) { return (opening[lhs] ?? Int.max) < (opening[rhs] ?? Int.max) }
+            return false
+        }.prefix(min(cap, carryCap)))
         var recent = Set<String>()
         if !hits.isEmpty {
             for item in items.reversed() {
                 guard case .round(let question, _) = item else { continue }
                 for file in question.files.reversed() where file.isImage && recent.count < cap - selectedCarries.count {
-                    let key = Self.key(file)
-                    if !blocked.contains(key), !explicit.contains(key), !currentKeys.contains(key),
+                    let key = content(file)
+                    if !blocked.contains(Self.key(file)), !explicit.contains(key), !currentKeys.contains(key),
                        !focused || protected.contains(key) { recent.insert(key) }
                 }
             }
@@ -120,30 +132,33 @@ struct ImageMemoryPlan {
         }
 
         var output = [ProjectedContextItem]()
-        var sent = currentKeys
+        var sent = Set(current.filter(\.isImage).map(AttachmentUploadKey.init))
         for item in items {
             switch item {
             case .compaction(let span, let carried):
                 let files = carried.filter { file in
                     guard file.isImage else { return true }
-                    let key = Self.key(file)
-                    return selectedCarries.contains(key) && sent.insert(key).inserted
+                    return selectedCarries.contains(content(file)) && sent.insert(AttachmentUploadKey(file)).inserted
                 }
-                if !span.summary.isEmpty || !files.isEmpty { output.append(.compaction(span, carriedFiles: files)) }
+                if !span.summary.isEmpty || !span.title.isEmpty || !files.isEmpty {
+                    output.append(.compaction(span, carriedFiles: files))
+                }
             case .round(var question, let reply):
                 let group = hits.filter { !$0.row.external && $0.row.id.message == question.id }
                 let hadFiles = !question.files.isEmpty
                 let questionId = question.id
                 question.files.removeAll { file in
                     guard file.isImage else { return false }
-                    let key = Self.key(file)
-                    if blocked.contains(key) || file.excludeFromMemory == true || sent.contains(key) { return true }
+                    let key = content(file)
+                    let source = Self.key(file)
+                    if blocked.contains(source) || file.excludeFromMemory == true || sent.contains(AttachmentUploadKey(file))
+                        || currentKeys.contains(key) { return true }
                     if explicit.contains(key) {
                         guard keepInPlace.contains(questionId), group.contains(where: { $0.file.id == file.id }) else { return true }
                     } else if (focused && !protected.contains(key)) || (!hits.isEmpty && !recent.contains(key)) {
                         return true
                     }
-                    sent.insert(key)
+                    sent.insert(AttachmentUploadKey(file))
                     return false
                 }
                 if question.files.isEmpty, question.content.isEmpty, hadFiles {
@@ -174,7 +189,8 @@ struct ImageMemoryPlan {
                     }
                 }
                 guard let file, file.excludeFromMemory != true, !blocked.contains(Self.key(file)),
-                      sent.insert(Self.key(file)).inserted else { return nil }
+                      !currentKeys.contains(content(file)),
+                      sent.insert(AttachmentUploadKey(file)).inserted else { return nil }
                 return file
             }
             guard !files.isEmpty else { continue }
@@ -197,9 +213,10 @@ extension AIClient.StreamParams {
     }
 
     func projectedItems(onDocumentOmitted: (() -> Void)? = nil,
+                        onLongTermRules: (() -> Void)? = nil,
                         readRuleText: ((FileAttachment) -> String?)? = nil) -> [ProjectedContextItem] {
-        let items = ContextCompaction.projectContextItems(history: history, compactions: compactions,
-            documentRequest: documentRequest, onDocumentOmitted: onDocumentOmitted, readRuleText: readRuleText)
-        return imageMemory?.project(items, history: history, current: question.files, imageCap: imageCap) ?? items
+        ContextCompaction.projectContextItems(history: history, compactions: compactions,
+            documentRequest: documentRequest, imageMemory: imageMemory, imageCap: imageCap,
+            onLongTermRules: onLongTermRules, onDocumentOmitted: onDocumentOmitted, readRuleText: readRuleText)
     }
 }

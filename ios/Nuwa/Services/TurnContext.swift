@@ -39,12 +39,16 @@ enum TurnContext {
 
     /// 根据流式请求参数、是否已有问答轮次及是否允许携带环境提示生成本轮最终发送的瞬态用户消息。
     static func current(_ params: AIClient.StreamParams, hasRounds: Bool, includeReminder: Bool,
-                        documentUnavailable: Bool = false) -> ChatMessage {
+                        documentUnavailable: Bool = false, hasLongTermRules: Bool = false) -> ChatMessage {
         var current = question(params.question, opening: hasRounds ? nil : opening(in: params.history),
                                reminder: includeReminder ? params.latestReminder : nil)
         if documentUnavailable {
             let notice = "【历史文档未提供】本次未能唯一定位或读取用户指定的原件。请告知用户并请其确认轮次、文件名或重新上传，勿依据其他同名资料猜测。"
             current.content = notice + "\n\n" + current.content
+        }
+        if hasLongTermRules {
+            let reminder = "【历史规则提醒】请核对本次可见材料中用户明确要求长期遵守的规则，仅沿用仍适用的部分，以用户后续修改及本轮要求为准。"
+            current.content = reminder + "\n\n" + current.content
         }
         return current
     }

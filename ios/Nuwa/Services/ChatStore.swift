@@ -1710,17 +1710,15 @@ final class ChatStore: ObservableObject {
         let activeCompactions = sessions.first(where: { $0.id == sessionId })?.compactions
         let namedOnly = isOpenAIMode && latestCap == .unknown
         if latestCap != .unsupported && (!namedOnly || liveHistory.contains(where: { !$0.files.isEmpty })) {
-            var requestedDocument: FileAttachment?
-            let originalProjection = ContextCompaction.projectContextItems(
+            let (projectedHistory, requestedDocument) = await ContextCompaction.deliveryProjection(
                 history: liveHistory,
                 compactions: activeCompactions,
-                documentRequest: DocumentRecall(query: liveQuestion.content, context: context,
-                                                preparingUpload: true, currentFiles: liveQuestion.files),
-                onDocumentSelected: { requestedDocument = $0 },
-                readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
+                request: DocumentRecall(query: liveQuestion.content, context: context,
+                                        preparingUpload: true, currentFiles: liveQuestion.files),
+                imageMemory: imageMemory
             )
-            let projectedHistory = imageMemory?.project(originalProjection, history: liveHistory,
-                current: liveQuestion.files, imageCap: AIClient.maxRequestImages) ?? originalProjection
+            try Task.checkCancellation()
+            try verifyRoute()
             var imageBudget = max(0, AIClient.maxRequestImages - liveQuestion.files.filter(\.isImage).count)
             var anthropicProxyFilesUnsupported = false
             for item in projectedHistory.reversed() {
@@ -1792,15 +1790,15 @@ final class ChatStore: ObservableObject {
         route: ChatQuotaRoute, imageMemory: ImageMemoryPlan?, originalDocumentQuery: String? = nil
     ) async throws -> (history: [ChatMessage], question: ChatMessage)? {
         guard let idx = sessionIndex(for: sessionId) else { return nil }
-        let standard = ContextCompaction.projectContextItems(
+        let (projected, _) = await ContextCompaction.deliveryProjection(
             history: prepared.history,
             compactions: sessions[idx].compactions,
-            documentRequest: DocumentRecall(query: originalDocumentQuery ?? prepared.question.content,
-                                            context: context, currentFiles: prepared.question.files),
-            readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
+            request: DocumentRecall(query: originalDocumentQuery ?? prepared.question.content,
+                                    context: context, currentFiles: prepared.question.files),
+            imageMemory: imageMemory
         )
-        let projected = imageMemory?.project(standard, history: prepared.history, current: prepared.question.files,
-                                             imageCap: AIClient.maxRequestImages) ?? standard
+        try Task.checkCancellation()
+        guard route.current(settings), sessionIndex(for: sessionId) != nil else { return nil }
         // External references belong to a temporary upload, never rewrite them in either transcript.
         if imageMemory?.hits.contains(where: { $0.row.external && targetIDs.contains($0.file.serverId ?? "") }) == true {
             return nil
@@ -3070,6 +3068,7 @@ final class ChatStore: ObservableObject {
             let baseConcurrency = initialTargets.count <= 3 ? 1 : ContextCompaction.batchCompactConcurrency
             var openingAnchorBarrier = initialTargets.count > 3 && initialTargets.first?.startRoundNumber == 1
 
+            let branchSnapshot = visible
             await withTaskGroup(of: (CompactionTarget, SponsoredCompactionWorker.Result).self) { group in
                 func enqueueUpToCapacity(liveSpans: [CompactionSpan]?) {
                     let allowedConcurrency = openingAnchorBarrier ? 1 : baseConcurrency
@@ -3077,10 +3076,10 @@ final class ChatStore: ObservableObject {
                             && !circuitBroken && !queuePaused
                             && inFlight < allowedConcurrency
                             && !queue.isEmpty {
-                        let item = queue.removeFirst().resolvingPrevious(in: visible, spans: liveSpans)
+                        let item = queue.removeFirst().resolvingPrevious(in: branchSnapshot, spans: liveSpans)
                         inFlight += 1
                         group.addTask {
-                            (item.target, await worker.run(item))
+                            (item.target, await worker.run(item, visible: branchSnapshot, compactions: liveSpans))
                         }
                     }
                 }

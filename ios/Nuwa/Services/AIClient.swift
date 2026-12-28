@@ -1262,20 +1262,23 @@ enum AIClient {
             baseUrl: params.baseUrl,
             secret: params.secret
         )
-        var anthropicRuleTextCache: [String: String?] = [:]
+        var anthropicRuleTextCache: [AttachmentUploadKey: String?] = [:]
         let cachedAnthropicRuleText: (FileAttachment) -> String? = { file in
-            if let existing = anthropicRuleTextCache[file.id] { return existing }
+            let key = AttachmentUploadKey(file)
+            if let existing = anthropicRuleTextCache[key] { return existing }
             let loaded = AttachmentStore.readCompleteRuleOriginal(for: file)
-            anthropicRuleTextCache[file.id] = loaded
+            anthropicRuleTextCache[key] = loaded
             return loaded
         }
         var omittedByProjection = 0
-        let projected = params.projectedItems(onDocumentOmitted: { omittedByProjection += 1 },
-                                              readRuleText: cachedAnthropicRuleText)
+        var hasLongTermRules = false
+        let projected = ContextCompaction.groupedForWire(params.projectedItems(
+            onDocumentOmitted: { omittedByProjection += 1 }, onLongTermRules: { hasLongTermRules = true },
+            readRuleText: cachedAnthropicRuleText))
 
         let currentEffectiveQuestion = TurnContext.current(
             params, hasRounds: !projected.isEmpty, includeReminder: !isDeepSeekTarget,
-            documentUnavailable: omittedByProjection > 0
+            documentUnavailable: omittedByProjection > 0, hasLongTermRules: hasLongTermRules
         )
         _ = try buildCurrentAnthropicTurn(
             currentEffectiveQuestion,
@@ -1349,6 +1352,7 @@ enum AIClient {
                 history: params.history,
                 compactions: params.compactions,
                 excludingNames: params.documentRequest.currentOnlyNames,
+                current: params.question.files,
                 readRuleText: cachedAnthropicRuleText,
                 isTailFileDelivered: { fullyDeliveredFileIds.contains($0.id) }
             )
@@ -1931,16 +1935,19 @@ enum AIClient {
         let currentCap = openAIFileCapability(for: params.baseUrl)
         let allowFileBlocks = !params.openAIForceInlineFallback && currentCap != .unsupported
 
-        var openAIRuleTextCache: [String: String?] = [:]
+        var openAIRuleTextCache: [AttachmentUploadKey: String?] = [:]
         let cachedOpenAIRuleText: (FileAttachment) -> String? = { file in
-            if let existing = openAIRuleTextCache[file.id] { return existing }
+            let key = AttachmentUploadKey(file)
+            if let existing = openAIRuleTextCache[key] { return existing }
             let loaded = AttachmentStore.readCompleteRuleOriginal(for: file)
-            openAIRuleTextCache[file.id] = loaded
+            openAIRuleTextCache[key] = loaded
             return loaded
         }
         var omittedHistory = 0
-        let projected = params.projectedItems(onDocumentOmitted: { omittedHistory += 1 },
-                                              readRuleText: cachedOpenAIRuleText)
+        var hasLongTermRules = false
+        let projected = ContextCompaction.groupedForWire(params.projectedItems(
+            onDocumentOmitted: { omittedHistory += 1 }, onLongTermRules: { hasLongTermRules = true },
+            readRuleText: cachedOpenAIRuleText))
         let images = scope.beginImages()
         let includeUsage = scope.allows(.usage)
         var totalImageBudget = max(0, params.imageCap)
@@ -1950,7 +1957,7 @@ enum AIClient {
 
         let currentTurn = try buildOpenAIUserTurn(
             TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true,
-                                documentUnavailable: omittedHistory > 0),
+                                documentUnavailable: omittedHistory > 0, hasLongTermRules: hasLongTermRules),
             isHistory: false,
             currentScope: currentScope,
             allowFileBlocks: allowFileBlocks,
@@ -2028,6 +2035,7 @@ enum AIClient {
                 history: params.history,
                 compactions: params.compactions,
                 excludingNames: params.documentRequest.currentOnlyNames,
+                current: params.question.files,
                 readRuleText: cachedOpenAIRuleText,
                 isTailFileDelivered: { fullyDeliveredFileIds.contains($0.id) }
             )
@@ -2627,17 +2635,19 @@ enum AIClient {
         }
 
         var omittedHistory = 0
-        let projected = params.projectedItems(
+        var hasLongTermRules = false
+        let projected = ContextCompaction.groupedForWire(params.projectedItems(
             onDocumentOmitted: { omittedHistory += 1 },
+            onLongTermRules: { hasLongTermRules = true },
             readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
-        )
+        ))
         let images = scope.beginImages()
         var remainingImages = min(maxOpenAIInlineImages, max(0, params.imageCap))
         var remainingBytes = maxGeminiInlineFileBytes
 
         let currentGeminiTurn = try buildGeminiUserTurnDetails(
             TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true,
-                                documentUnavailable: omittedHistory > 0),
+                                documentUnavailable: omittedHistory > 0, hasLongTermRules: hasLongTermRules),
             isHistory: false,
             remainingImages: &remainingImages,
             remainingBytes: &remainingBytes

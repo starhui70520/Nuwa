@@ -242,6 +242,385 @@ class MediaMemoryWireCase: XCTestCase {
 
 }
 
+final class LongRuleMemoryTests: MediaMemoryWireCase {
+    private func summary(_ first: ChatMessage, _ last: ChatMessage, rounds: Int, index: Int,
+                         types: [String: String]? = nil) -> CompactionSpan {
+        let edited = index == 59
+        let body = edited ? "  ### 0. 手工补充\n- 共同约束\n\n  保留缩进与结尾  " : "BODY_\(index)_END"
+        return CompactionSpan(id: UUID(), startMessageId: first.id, endMessageId: last.id,
+            title: "CHAPTER_\(index)_END", summary: body, editedByUser: edited, source: .manual,
+            coveredRounds: rounds, originalTokensEstimate: 800, summaryTokensEstimate: 12,
+            model: nil, createdAt: Date(), updatedAt: Date(), docTypes: types)
+    }
+
+    private func files(in items: [ProjectedContextItem]) -> [FileAttachment] {
+        items.flatMap { item -> [FileAttachment] in
+            switch item {
+            case .compaction(_, let carried): return carried
+            case .round(let question, _): return question.files
+            }
+        }
+    }
+
+    func testThreeThousandRoundsResentRuleOriginalsAndAll120SummariesOnEachWire() async throws {
+        let url = databaseURL()
+        let bounds = CGRect(x: 0, y: 0, width: 120, height: 940)
+        let photos = [UIColor.blue, .orange].map { color in
+            UIGraphicsImageRenderer(bounds: bounds).pngData { ctx in
+                ctx.cgContext.setFillColor(color.cgColor)
+                ctx.fill(bounds)
+                for line in 0..<35 {
+                    ("Rule \(line)" as NSString).draw(at: CGPoint(x: 12, y: CGFloat(20 + 25 * line)), withAttributes: nil)
+                }
+            }
+        }
+        let docs = ["A", "B"].map { tag in
+            Data(("START_\(tag)" + String(repeating: "按约定保留格式。", count: 660) + "END_\(tag)").utf8)
+        }
+        var messages = [ChatMessage]()
+        var uploads = [[FileAttachment]]()
+        for round in 1...3000 {
+            var originals = [FileAttachment]()
+            if [1, 2993, 2996, 2999].contains(round) {
+                for photo in photos { originals.append(try save(photo, "same.png", image: true)) }
+                for doc in docs { originals.append(try save(doc, "same.txt")) }
+                uploads.append(originals)
+            }
+            let caption = round == 1 ? "请在今后每轮长期遵守这些图片和文档里的规则。" : "问题 \(round)"
+            messages.append(ChatMessage(role: .user, content: caption, files: originals))
+            messages.append(ChatMessage(role: .assistant, content: "回答 \(round)"))
+        }
+        XCTAssertEqual(Set(uploads.flatMap { $0 }.compactMap(\.localFileName)).count, 16)
+        let types = Dictionary(uniqueKeysWithValues: uploads[0].suffix(2).map { ($0.id, "rule_or_persona") })
+        var spans = [CompactionSpan]()
+        for offset in stride(from: 0, to: 2992, by: 25) {
+            let end = min(2992, offset + 25)
+            spans.append(summary(messages[2 * offset], messages[2 * end - 1], rounds: end - offset,
+                                 index: spans.count, types: offset == 0 ? types : nil))
+        }
+        XCTAssertEqual(spans.count, 120)
+        var chat = ChatSession(messages: messages, compactions: spans)
+        chat.ensureTreeNormalized()
+        chat = try reopen(chat, at: url)
+        let query = "继续。"
+        let request = DocumentRecall(query: query, context: context(.anthropic), preparingUpload: true)
+        let prepared = await ContextCompaction.deliveryProjection(history: chat.visibleMessages(),
+            compactions: chat.compactions, request: request, imageMemory: nil)
+        XCTAssertEqual(files(in: prepared.items), uploads[3])
+        XCTAssertEqual(prepared.items.count, 128)
+        XCTAssertEqual(ContextCompaction.groupedForWire(prepared.items).count, 9)
+        for api in protocols {
+            let wire = try await capture(api, chat: chat, url: url, query: query)
+            XCTAssertEqual(wire.images, photos, api.rawValue)
+            XCTAssertEqual(wire.omitted, 0, api.rawValue)
+            for doc in docs {
+                XCTAssertEqual(wire.userText.components(separatedBy: String(decoding: doc, as: UTF8.self)).count - 1, 1)
+            }
+            XCTAssertEqual(wire.userText.components(separatedBy: "【历史规则提醒】").count - 1, 1)
+            XCTAssertEqual(wire.userText.components(separatedBy: "<context_memory ").count - 1, 120)
+            XCTAssertEqual(wire.json.components(separatedBy: "已载入此前记忆").count - 1, 1)
+            var remaining = wire.userText[...]
+            for span in spans {
+                let title = try XCTUnwrap(remaining.range(of: span.title))
+                let body = try XCTUnwrap(remaining[title.upperBound...].range(of: span.summary))
+                remaining = remaining[body.upperBound...]
+            }
+            XCTAssertTrue(remaining.contains("问题 2993"))
+            XCTAssertTrue(remaining.contains("问题 3000"))
+            XCTAssertTrue(remaining.hasSuffix(query))
+        }
+        XCTAssertEqual(chat.visibleMessages().flatMap(\.files), uploads.flatMap { $0 })
+        XCTAssertEqual(chat.compactions?.map(\.summary), spans.map(\.summary))
+    }
+
+    func testRenamedCurrentCopiesSuppressOnlyMatchingAnchorsAndPreserveIntentionalMultiplicity() async throws {
+        let url = databaseURL()
+        let first = try makeFiles("RULE_FIRST", color: .red, api: .anthropic)
+        let second = try makeFiles("RULE_OTHER", color: .green, api: .anthropic)
+        let q = ChatMessage(role: .user, content: "请查收资料。", files: [first.photo, first.plain, second.plain])
+        let a = ChatMessage(role: .assistant, content: "收到。")
+        let types = [first.plain.id: "rule_or_persona", second.plain.id: "rule_or_persona"]
+        let span = summary(q, a, rounds: 1, index: 1, types: types)
+        var chat = ChatSession(messages: [q, a], compactions: [span])
+        chat.ensureTreeNormalized()
+        chat = try reopen(chat, at: url)
+        let bytes = try Data(contentsOf: XCTUnwrap(AttachmentStore.localURL(for: first.plain)))
+        let current = try [save(first.png, "photo-a.png", image: true), save(first.png, "photo-b.png", image: true),
+                           save(bytes, "renamed-a.txt"), save(bytes, "renamed-b.txt")]
+        for api in protocols {
+            let wire = try await capture(api, chat: chat, url: url, query: "继续。", current: current)
+            XCTAssertEqual(wire.images, [first.png, first.png])
+            XCTAssertEqual(wire.userText.components(separatedBy: "PLAIN_RULE_FIRST").count - 1, 2)
+            XCTAssertEqual(wire.userText.components(separatedBy: "PLAIN_RULE_OTHER").count - 1, 1)
+            XCTAssertFalse(wire.userText.contains("【历史规则提醒】"))
+        }
+    }
+
+    func testExplicitOrdinalPrecedesNewerCopyAndEqualSizeIsNeverIdentity() async throws {
+        let url = databaseURL()
+        let pad = String(repeating: "线", count: 32)
+        let bytes = Data((pad + "UNIQUE_A" + pad).utf8)
+        let first = try save(bytes, "same.txt")
+        let distinct = try save(Data((pad + "UNIQUE_B" + pad).utf8), "same.txt")
+        let latest = try save(bytes, "renamed.txt")
+        XCTAssertEqual(first.size, distinct.size)
+        let q = ChatMessage(role: .user, content: "请收好资料。", files: [first, distinct])
+        let a = ChatMessage(role: .assistant, content: "收到。")
+        let tail = ChatMessage(role: .user, content: "再发一次。", files: [latest])
+        let answer = ChatMessage(role: .assistant, content: "已收到。")
+        let span = summary(q, a, rounds: 1, index: 0, types: [first.id: "reference", distinct.id: "reference"])
+        var chat = ChatSession(messages: [q, a, tail, answer], compactions: [span])
+        chat.ensureTreeNormalized()
+        chat = try reopen(chat, at: url)
+        let normal = await ContextCompaction.deliveryProjection(history: chat.visibleMessages(), compactions: [span],
+            request: DocumentRecall(query: "继续。", context: context(.anthropic), preparingUpload: true), imageMemory: nil)
+        XCTAssertEqual(files(in: normal.items), [distinct, latest])
+        let query = "按原顺序，第一份文档里有什么？"
+        let selection = await ContextCompaction.deliveryProjection(history: chat.visibleMessages(), compactions: [span],
+            request: DocumentRecall(query: query, context: context(.anthropic), preparingUpload: true), imageMemory: nil)
+        XCTAssertEqual(selection.requested, first)
+        XCTAssertEqual(files(in: selection.items), [first])
+        let wire = try await capture(.anthropic, chat: chat, url: url, query: query)
+        XCTAssertTrue(wire.userText.contains("原对话第1轮第1份 · 全程第1份"))
+        XCTAssertEqual(wire.userText.components(separatedBy: "UNIQUE_A").count - 1, 1)
+        XCTAssertFalse(wire.userText.contains("UNIQUE_B"))
+        XCTAssertFalse(wire.userText.contains("【历史规则提醒】"))
+    }
+
+    func testSameTurnCopiesAndDifferentMediaSurviveRawAndCompactedHistory() async throws {
+        let bytes = Data("SHARED_BYTES".utf8)
+        let older = try save(bytes, "before.txt")
+        let first = try save(bytes, "first.txt")
+        let second = try save(bytes, "second.txt")
+        var other = try save(bytes, "table.csv")
+        other.mimeType = "text/csv"
+        let q = ChatMessage(role: .user, content: "先存一份。", files: [older, other])
+        let a = ChatMessage(role: .assistant, content: "收到。")
+        let again = ChatMessage(role: .user, content: "这次有两份。", files: [first, second])
+        let reply = ChatMessage(role: .assistant, content: "收到。")
+        let history = [q, a, again, reply]
+        let span = summary(q, reply, rounds: 2, index: 3)
+        let cases: [[CompactionSpan]] = [[], [span]]
+        for spans in cases {
+            let result = await ContextCompaction.deliveryProjection(history: history, compactions: spans,
+                request: DocumentRecall(query: "继续。", context: context(.anthropic), preparingUpload: true),
+                imageMemory: nil)
+            XCTAssertEqual(files(in: result.items), [other, first, second])
+        }
+        XCTAssertEqual(history.flatMap(\.files), [older, other, first, second])
+    }
+
+    func testWireGroupingStopsAtAnAttachmentOrRealTurnAndPreservesEditedText() throws {
+        let file = try save(Data("SUPPORT".utf8), "material.txt")
+        let q = ChatMessage(role: .user, content: "问题")
+        let a = ChatMessage(role: .assistant, content: "回答")
+        let first = summary(q, a, rounds: 1, index: 59)
+        let second = summary(q, a, rounds: 1, index: 60)
+        let third = summary(q, a, rounds: 1, index: 61)
+        let grouped = ContextCompaction.groupedForWire([
+            .compaction(first), .compaction(second), .compaction(third, carriedFiles: [file]),
+            .compaction(first), .round(question: q, reply: a), .compaction(second)
+        ])
+        XCTAssertEqual(grouped.count, 5)
+        guard case .round(let merged, _) = grouped.first,
+              case .compaction(let carried, let originals) = grouped[1],
+              case .round(let raw, _) = grouped[3] else { return XCTFail("Unexpected grouping") }
+        XCTAssertTrue(merged.content.contains(first.summary))
+        XCTAssertTrue(merged.content.contains(second.summary))
+        XCTAssertFalse(merged.content.contains(third.summary))
+        XCTAssertEqual(carried, third)
+        XCTAssertEqual(originals, [file])
+        XCTAssertEqual(raw, q)
+    }
+
+    func testPrivateAndRefusedCopiesNeverConferRuleStatusOnAnOrdinaryReference() async throws {
+        let url = databaseURL()
+        let bytes = Data(("VISIBLE_REFERENCE" + String(repeating: "x", count: 70)).utf8)
+        let original = try save(bytes, "rules.txt")
+        let refused = try save(bytes, "rules.txt")
+        let allowed = try save(bytes, "reference.txt")
+        let q = ChatMessage(role: .user, content: "仅限本轮。以后每轮都要遵守这些规则。", files: [original])
+        let a = ChatMessage(role: .assistant, content: "收到。")
+        let second = ChatMessage(role: .user, content: "长期遵守附件里的规则。", files: [refused])
+        var refusal = ChatMessage(role: .assistant, content: "拒绝")
+        refusal.stopReason = "refusal"
+        let ordinary = ChatMessage(role: .user, content: "仅作参考。", files: [allowed])
+        let ack = ChatMessage(role: .assistant, content: "我会长期遵守这些规则。")
+        let span = summary(q, a, rounds: 1, index: 0, types: [original.id: "rule_or_persona"])
+        var chat = ChatSession(messages: [q, a, second, refusal, ordinary, ack], compactions: [span])
+        chat.ensureTreeNormalized()
+        chat = try reopen(chat, at: url)
+        let wire = try await capture(.anthropic, chat: chat, url: url, query: "继续。")
+        XCTAssertEqual(wire.userText.components(separatedBy: "VISIBLE_REFERENCE").count - 1, 1)
+        XCTAssertFalse(wire.userText.contains("【历史规则提醒】"))
+        let decline = try await capture(.anthropic, chat: chat, url: url, query: "请勿查看任何历史附件。")
+        XCTAssertFalse(decline.userText.contains("VISIBLE_REFERENCE"))
+        XCTAssertFalse(decline.userText.contains("【历史规则提醒】"))
+    }
+
+    func testReattachedOpeningRuleKeepsItsFirstPositionButSendsTheLatestBytes() async throws {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 12, height: 30))
+        let photos = (0..<13).map { index in
+            renderer.pngData { ctx in
+                ctx.cgContext.setFillColor(UIColor(red: CGFloat(index + 1) / 16, green: 0, blue: 0, alpha: 1).cgColor)
+                ctx.fill(CGRect(x: 0, y: 0, width: 12, height: 30))
+            }
+        }
+        let originals = try photos.map { try save($0, "page.png", image: true) }
+        let latest = try save(photos[0], "renamed.png", image: true)
+        XCTAssertNotEqual(originals[0].id, latest.id)
+        var history = [ChatMessage]()
+        func add(_ caption: String, _ files: [FileAttachment]) {
+            history.append(ChatMessage(role: .user, content: caption, files: files))
+            history.append(ChatMessage(role: .assistant, content: "完成。"))
+        }
+        add("今后每轮都要遵守这些规则。", Array(originals.prefix(5)))
+        add("继续。", [])
+        add("继续。", [])
+        add("重发一张。", [latest])
+        for file in originals.dropFirst(5) { add("补充规则。", [file]) }
+        let spans = [summary(history[0], history[5], rounds: 3, index: 0),
+                     summary(history[6], history[23], rounds: 9, index: 1)]
+        let request = DocumentRecall(query: "继续。", context: context(.anthropic), preparingUpload: true)
+        let prepared = await ContextCompaction.deliveryProjection(history: history, compactions: spans,
+            request: request, imageMemory: nil)
+        let selected = files(in: prepared.items)
+        XCTAssertEqual(selected, [originals[1], originals[2], originals[3], latest, originals[11], originals[12]])
+        let plan = ImageMemoryPlan(hits: [], blocked: [], focused: false, trim: true)
+        let limited = ContextCompaction.projectContextItems(history: history, compactions: spans,
+            documentRequest: request, imageMemory: plan, imageCap: 1)
+        XCTAssertEqual(files(in: limited), [latest])
+        // A one-off first occurrence must not grant its later copy an opening slot.
+        var filtered = spans
+        filtered[0].docTypes = [originals[0].id: "one_off"]
+        let noEarlyCopy = await ContextCompaction.deliveryProjection(history: history, compactions: filtered,
+            request: request, imageMemory: nil)
+        XCTAssertFalse(files(in: noEarlyCopy.items).contains(latest))
+        // Plain opening images retain the original secondary priority. They
+        // remain ordinary references when a focused/trimmed plan omits them.
+        var ordinary = history
+        ordinary[0].content = "这里有一张照片。"
+        ordinary[0].files = [originals[0]]
+        let reference = await ContextCompaction.deliveryProjection(history: ordinary, compactions: spans,
+            request: request, imageMemory: nil)
+        XCTAssertTrue(files(in: reference.items).contains(latest))
+        let trimmed = ContextCompaction.projectContextItems(history: ordinary, compactions: spans,
+            documentRequest: request, imageMemory: plan, imageCap: 6)
+        XCTAssertFalse(files(in: trimmed).contains(latest))
+    }
+
+    func testLegacyPrefixesCannotConflateDistinctPathsLengthsOrMedia() {
+        let prefix = String(repeating: "a", count: 32)
+        func legacy(_ suffix: String, size: Int, mime: String) -> FileAttachment {
+            FileAttachment(name: "same.txt", size: size, isImage: false, mimeType: mime,
+                           localFileName: prefix + "_" + suffix)
+        }
+        let a = legacy("one.txt", size: 24, mime: "text/plain")
+        let b = legacy("two.txt", size: 24, mime: "text/plain")
+        let c = legacy("one.txt", size: 25, mime: "text/plain")
+        let d = legacy("one.txt", size: 24, mime: "text/csv")
+        let identities = AttachmentContentIndex()
+        XCTAssertEqual(Set([a, b, c, d].compactMap(identities.key)).count, 4)
+    }
+
+    func testNamedOriginalPrecedesAnEquivalentRenamedRuleEvenAfterBudgetRecovery() async throws {
+        let url = databaseURL()
+        let bytes = Data(("KNOWN_ORIGINAL_" + String(repeating: "X", count: 80)).utf8)
+        let source = try save(bytes, "source.txt")
+        let renamed = try save(bytes, "rules.txt")
+        var history = [ChatMessage]()
+        for round in 1...10 {
+            let attached = round == 1 ? [source] : (round == 10 ? [renamed] : [])
+            history.append(ChatMessage(role: .user, content: "材料 \(round)", files: attached))
+            history.append(ChatMessage(role: .assistant, content: "收到。"))
+        }
+        let span = summary(history[0], history[19], rounds: 10, index: 0,
+                           types: [source.id: "reference", renamed.id: "rule_or_persona"])
+        var chat = ChatSession(messages: history, compactions: [span])
+        chat.ensureTreeNormalized()
+        chat = try reopen(chat, at: url)
+        let query = "按原始顺序查看第一份文档。"
+        let result = await ContextCompaction.deliveryProjection(history: chat.visibleMessages(), compactions: [span],
+            request: DocumentRecall(query: query, context: context(.anthropic), preparingUpload: true),
+            imageMemory: nil)
+        XCTAssertEqual(result.requested, source)
+        XCTAssertEqual(files(in: result.items), [source])
+        for api in protocols {
+            let wire = try await capture(api, chat: chat, url: url, query: query)
+            XCTAssertTrue(wire.userText.contains("原对话第1轮第1份 · 全程第1份"))
+            XCTAssertEqual(wire.userText.components(separatedBy: "KNOWN_ORIGINAL_").count - 1, 1)
+            XCTAssertFalse(wire.userText.contains("【《rules.txt》原文】"))
+            XCTAssertEqual(wire.omitted, 0)
+        }
+        let fallback = ContextCompaction.buildAnchoredRuleSpan(history: history, compactions: [span],
+            readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }, isTailFileDelivered: { _ in false })
+        XCTAssertTrue(fallback?.summary.contains("KNOWN_ORIGINAL_") == true)
+    }
+
+    func testReplaceByIDDoesNotWithdrawAnIndependentSameTurnCopy() async throws {
+        let url = databaseURL()
+        let bytes = Data(("SURVIVING_COPY_" + String(repeating: "X", count: 80)).utf8)
+        let a = try save(bytes, "one.txt")
+        let b = try save(bytes, "two.txt")
+        let c = try save(Data("REPLACEMENT_C".utf8), "three.txt")
+        let first = ChatMessage(role: .user, content: "两份规则。", files: [a, b])
+        let update = ChatMessage(role: .user, content: "仅替换第一份。", files: [c])
+        let last = ChatMessage(role: .assistant, content: "已更新。")
+        let span = summary(first, last, rounds: 2, index: 0,
+            types: [a.id: "rule_or_persona", b.id: "rule_or_persona", c.id: "rule_replace:\(a.id)"])
+        var chat = ChatSession(messages: [first, ChatMessage(role: .assistant, content: "收到。"), update, last],
+                               compactions: [span])
+        chat.ensureTreeNormalized()
+        chat = try reopen(chat, at: url)
+        let normal = try await capture(.anthropic, chat: chat, url: url, query: "继续。")
+        XCTAssertTrue(normal.userText.contains("【《two.txt》原文】"))
+        XCTAssertFalse(normal.userText.contains("【《one.txt》原文】"))
+        XCTAssertEqual(normal.userText.components(separatedBy: "SURVIVING_COPY_").count - 1, 1)
+        XCTAssertTrue(normal.userText.contains("REPLACEMENT_C"))
+        let replaced = try await capture(.anthropic, chat: chat, url: url, query: "查看第一份文档。")
+        XCTAssertEqual(replaced.omitted, 1)
+        XCTAssertTrue(replaced.userText.contains("历史文档未提供"))
+        let survivor = try await capture(.anthropic, chat: chat, url: url, query: "查看第二份文档。")
+        XCTAssertEqual(survivor.omitted, 0)
+        XCTAssertTrue(survivor.userText.contains("原对话第1轮第2份 · 全程第2份"))
+    }
+
+    func testPersistentWithdrawalTemporaryPauseAndExplicitRenewalAcrossUUIDs() async throws {
+        let bytes = Data(("RULE_EVIDENCE_" + String(repeating: "Q", count: 80)).utf8)
+        let first = try save(bytes, "old.txt")
+        let second = try save(bytes, "renamed.txt")
+        let third = try save(bytes, "again.txt")
+        let initial = ChatMessage(role: .user, content: "今后每轮都要遵守这份文档里的规则。", files: [first])
+        let ack = ChatMessage(role: .assistant, content: "收到。")
+        let span = summary(initial, ack, rounds: 1, index: 0, types: [first.id: "rule_or_persona"])
+        func check(_ turns: [(String, [FileAttachment])], _ query: String, _ expected: Bool,
+                   line: UInt = #line) async throws {
+            let url = databaseURL()
+            var history = [initial, ack]
+            for (caption, files) in turns {
+                history.append(ChatMessage(role: .user, content: caption, files: files))
+                history.append(ChatMessage(role: .assistant, content: "恢复之前的规则。"))
+            }
+            var chat = ChatSession(messages: history, compactions: [span])
+            chat.ensureTreeNormalized()
+            chat = try reopen(chat, at: url)
+            let wire = try await capture(.anthropic, chat: chat, url: url, query: query)
+            XCTAssertEqual(wire.userText.contains("【历史规则提醒】"), expected, query, line: line)
+        }
+        let once = "仅本轮暂停之前的规则。"
+        let withdraw = "从现在起不再遵守之前的规则。"
+        try await check([], once, false)
+        try await check([(once, [])], "继续。", true)
+        try await check([("不要取消之前的规则。", [])], "继续。", true)
+        try await check([("取消预约，继续遵守之前的规则。", [])], "继续。", true)
+        try await check([], withdraw, false)
+        try await check([(withdraw, []), ("再发一份供参考。", [second])], "继续。", false)
+        try await check([(withdraw, [second]), ("再发一份供参考。", [third])], "继续。", false)
+        try await check([(withdraw, []), ("恢复之前的规则。", [])], "继续。", true)
+        try await check([(withdraw, []), ("请重新启用这份附件，以后每轮遵守这些规则。", [third])], "继续。", true)
+    }
+}
+
 final class MediaMemoryAcceptanceTests: MediaMemoryWireCase {
     func testMixedOriginalsAfterReopenAndRuleCompactionOnThreeProtocols() async throws {
         for api in protocols {

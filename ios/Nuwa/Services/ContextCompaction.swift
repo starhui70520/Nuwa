@@ -246,8 +246,10 @@ enum ContextCompaction {
     5. 直接输出整理后的正文，不要输出任何开场白或元解释。
     """
 
-    static func systemPrompt(for scene: ConversationScene) -> String {
-        scene == .creative ? systemPromptCreative : systemPromptGeneral
+    static func systemPrompt(for scene: ConversationScene, hasRepeatedRules: Bool = false) -> String {
+        let prompt = scene == .creative ? systemPromptCreative : systemPromptGeneral
+        guard hasRepeatedRules else { return prompt }
+        return prompt + "\n标有「规则原文同文重传」的附件在更早记忆中独立保有完整原文。只记录重传事实，不从既有记忆补抄旧表。用户本段明确给出的要求、增删、撤销及适用范围仍须完整记录。"
     }
 
     // MARK: - Token Estimation & Formatting
@@ -528,6 +530,12 @@ enum ContextCompaction {
         return "path:\(path)"
     }
 
+    /// A replacement names an original, never every independent upload of its bytes.
+    private static func originalKey(_ file: FileAttachment) -> String? {
+        if let name = file.localFileName, !name.isEmpty { return "path:\(name)" }
+        return attachmentDedupKey(file)
+    }
+
     private static func isEligibleCarriedDoc(_ file: FileAttachment, priority: Int) -> Bool {
         let ext = (file.name as NSString).pathExtension.lowercased()
         let bytes: Int
@@ -553,20 +561,26 @@ enum ContextCompaction {
         active: [ResolvedCompaction],
         excludedFileIds: Set<String> = [],
         excludedDedupKeys: Set<String> = [],
-        document: DocumentRecall.Selection = .init()
+        supersededSources: Set<String> = [],
+        document: DocumentRecall.Selection = .init(),
+        identities: AttachmentContentIndex = .init(),
+        current: [FileAttachment] = []
     ) -> [Int: [FileAttachment]] {
         guard !active.isEmpty, !rounds.isEmpty else { return [:] }
         // An explicit original in the uncovered history wins over a carried copy.
         var covered = Set<Int>()
         for span in active { covered.formUnion(span.startRoundIndex...span.endRoundIndex) }
-        var uncoveredFiles = Set<String>()
+        var uncoveredFiles = Set(current.compactMap(identities.key))
         for index in rounds.indices where !covered.contains(index) {
             for file in rounds[index].question.files where !document.blocks(file, roundIndex: index) {
-                if let key = attachmentDedupKey(file) { uncoveredFiles.insert(key) }
+                if let key = identities.key(file) { uncoveredFiles.insert(key) }
             }
         }
-        var dedupedDocs: [String: CarriedAttachmentCandidate] = [:]
-        var dedupedImgs: [String: CarriedAttachmentCandidate] = [:]
+        var dedupedDocs: [String: [CarriedAttachmentCandidate]] = [:]
+        var dedupedImgs: [String: [CarriedAttachmentCandidate]] = [:]
+        // The latest usable bytes may belong to a later span. Only a qualifying
+        // appearance in the first three turns earns an opening slot.
+        var opening = [String: (priority: Int, round: Int, order: Int)]()
 
         for (spanIdx, resolved) in active.enumerated() {
             let upper = min(resolved.endRoundIndex, rounds.count - 1)
@@ -588,7 +602,8 @@ enum ContextCompaction {
                     roundPriority = 1
                 }
                 for (fIdx, f) in files.enumerated() {
-                    if f.excludeFromMemory == true || excludedFileIds.contains(f.id) { continue }
+                    if f.excludeFromMemory == true || excludedFileIds.contains(f.id)
+                        || originalKey(f).map(supersededSources.contains) == true { continue }
                     let requested = !f.isImage && document.hit?.matches(f, roundIndex: rIdx) == true
                     var filePriority = matchesRegex(ruleAttachmentSignalRegex, in: f.name) ? 3 : roundPriority
                     let docType = lookupDocType(resolved.span.docTypes, file: f)
@@ -605,23 +620,23 @@ enum ContextCompaction {
                         } else if document.blocks(f, roundIndex: rIdx) { continue }
                         if !requested && !isEligibleCarriedDoc(f, priority: filePriority) { continue }
                     }
-                    guard let key = attachmentDedupKey(f),
-                          !uncoveredFiles.contains(key),
+                    guard let key = identities.key(f),
+                          requested || !uncoveredFiles.contains(key),
                           !excludedDedupKeys.contains(key)
                     else { continue }
-                    if f.isImage {
-                        let merged = max(dedupedImgs[key]?.priority ?? 0, filePriority)
-                        dedupedImgs[key] = CarriedAttachmentCandidate(
-                            spanIndex: spanIdx, roundIndex: rIdx, fileOrder: fIdx, priority: merged, file: f
-                        )
-                    } else {
-                        if let existing = dedupedDocs[key],
-                           document.hit?.matches(existing.file, roundIndex: existing.roundIndex) == true { continue }
-                        let merged = max(dedupedDocs[key]?.priority ?? 0, filePriority)
-                        dedupedDocs[key] = CarriedAttachmentCandidate(
-                            spanIndex: spanIdx, roundIndex: rIdx, fileOrder: fIdx, priority: merged, file: f
-                        )
+                    if f.isImage, rIdx < 3, filePriority >= 2, opening[key] == nil {
+                        opening[key] = (filePriority, rIdx, fIdx)
                     }
+                    let previous = (f.isImage ? dedupedImgs[key] : dedupedDocs[key]) ?? []
+                    if !f.isImage && previous.contains(where: {
+                        document.hit?.matches($0.file, roundIndex: $0.roundIndex) == true
+                    }) { continue }
+                    let merged = max(previous.last?.priority ?? 0, filePriority)
+                    var group = previous.first?.roundIndex == rIdx && !requested ? previous : []
+                    group.append(CarriedAttachmentCandidate(
+                        spanIndex: spanIdx, roundIndex: rIdx, fileOrder: fIdx, priority: merged, file: f
+                    ))
+                    if f.isImage { dedupedImgs[key] = group } else { dedupedDocs[key] = group }
                 }
             }
         }
@@ -652,26 +667,24 @@ enum ContextCompaction {
             }
             return Array(ordered.prefix(cap))
         }
-        let chosenDocs = choose(Array(dedupedDocs.values), cap: maxCarriedCompactionDocs)
-        let images = Array(dedupedImgs.values)
-        let protectedOpening = images
-            .filter { $0.roundIndex < 3 && $0.priority >= 2 }
+        let chosenDocs = choose(Array(dedupedDocs.values.joined()), cap: maxCarriedCompactionDocs)
+        let images = Array(dedupedImgs.values.joined())
+        let protectedOpening = opening
             .sorted { lhs, rhs in
-                if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
-                if lhs.roundIndex != rhs.roundIndex { return lhs.roundIndex < rhs.roundIndex }
-                return lhs.fileOrder < rhs.fileOrder
+                if lhs.value.priority != rhs.value.priority { return lhs.value.priority > rhs.value.priority }
+                if lhs.value.round != rhs.value.round { return lhs.value.round < rhs.value.round }
+                return lhs.value.order < rhs.value.order
             }
             .prefix(min(maxProtectedOpeningRuleImages, maxCarriedCompactionImages))
-        let protectedKeys = Set(protectedOpening.compactMap { attachmentDedupKey($0.file) })
+            .compactMap { dedupedImgs[$0.key]?.first }
         let remainingImageCap = max(0, maxCarriedCompactionImages - protectedOpening.count)
         let laterImages = images
             .filter { candidate in
-                guard let key = attachmentDedupKey(candidate.file) else { return true }
-                return !protectedKeys.contains(key)
+                !protectedOpening.contains { $0.roundIndex == candidate.roundIndex && $0.fileOrder == candidate.fileOrder }
             }
             .sorted(by: rankSort)
             .prefix(remainingImageCap)
-        let chosenImgs = Array(protectedOpening) + Array(laterImages)
+        let chosenImgs = protectedOpening + Array(laterImages)
 
         var buckets: [Int: [CarriedAttachmentCandidate]] = [:]
         for c in chosenDocs { buckets[c.spanIndex, default: []].append(c) }
@@ -709,11 +722,26 @@ enum ContextCompaction {
         return true
     }
 
+    /// Run file comparison and rule extraction off ChatStore's main actor, retaining
+    /// cancellation of the sending task. Upload and recovery use the same projection.
+    static func deliveryProjection(history: [ChatMessage], compactions: [CompactionSpan]?,
+                                   request: DocumentRecall, imageMemory: ImageMemoryPlan?) async
+        -> (items: [ProjectedContextItem], requested: FileAttachment?) {
+        var requested: FileAttachment?
+        let items = projectContextItems(history: history, compactions: compactions, documentRequest: request,
+            imageMemory: imageMemory, onDocumentSelected: { requested = $0 },
+            readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) })
+        return (items, requested)
+    }
+
     /// 将完整可见历史与活跃压缩跨度投影为线性发送项序列。`readRuleText` 有值时，把未失效的规则原文挂到顶部静态锚定块。
     static func projectContextItems(
         history: [ChatMessage],
         compactions: [CompactionSpan]?,
         documentRequest: DocumentRecall? = nil,
+        imageMemory: ImageMemoryPlan? = nil,
+        imageCap: Int = AIClient.maxRequestImages,
+        onLongTermRules: (() -> Void)? = nil,
         onDocumentSelected: ((FileAttachment) -> Void)? = nil,
         onDocumentOmitted: (() -> Void)? = nil,
         readRuleText: ((FileAttachment) -> String?)? = nil
@@ -728,6 +756,13 @@ enum ContextCompaction {
         var document = documentRequest?.select(history: history, rounds: rounds, compacted: !rawActive.isEmpty) ?? .init()
         let currentOnly = documentRequest?.currentOnlyNames ?? []
         document.blockedNames.formUnion(currentOnly)
+        let current = documentRequest?.currentFiles ?? []
+        let identities = AttachmentContentIndex(files: rounds.flatMap { $0.question.files } + current)
+        func finish(_ items: [ProjectedContextItem]) -> [ProjectedContextItem] {
+            let visible = imageMemory?.project(items, history: history, current: current, imageCap: imageCap,
+                                               identities: identities) ?? items
+            return identities.uniqueHistory(visible, request: documentRequest, selected: document.hit, images: imageMemory)
+        }
 
         // In raw turns the order refers to the original upload list, even when only
         // one of those files is sent. Keep the original messages and image positions.
@@ -768,63 +803,80 @@ enum ContextCompaction {
                     rounds[i].question.files.removeAll { document.blocks($0, roundIndex: i) }
                 }
             }
-            return rounds.map { .round(question: $0.question, reply: $0.reply) }
+            return finish(rounds.map { .round(question: $0.question, reply: $0.reply) })
         }
         let active = deduplicateOralRuleSections(rawActive)
         let ruleResolution: RuleDocumentResolution
+        let anchored: [AnchoredRuleDoc]
         let carriedBySpanIdx: [Int: [FileAttachment]]
         if readRuleText != nil {
             ruleResolution = resolveRuleDocuments(
                 rounds: rounds,
                 active: active,
                 carriedBySpanIdx: [:],
+                identities: identities,
+                current: current,
                 readRuleText: readRuleText
             )
-            let excludedIds = Set(ruleResolution.anchored.map(\.fileId)).union(ruleResolution.supersededIds)
+            var selectedContent: String?
             if let hit = document.hit, let request = documentRequest {
                 let source = active.first { ($0.startRoundIndex...$0.endRoundIndex).contains(hit.contextIndex) }
                 let replaced = ruleResolution.supersededIds.contains(hit.file.id)
-                    || attachmentDedupKey(hit.file).map(ruleResolution.supersededDedupKeys.contains) == true
-                let anchored = ruleResolution.anchored.contains { $0.fileId == hit.file.id }
-                if replaced || (!anchored && !request.canAttempt(hit.file)) {
+                    || originalKey(hit.file).map(ruleResolution.supersededSources.contains) == true
+                let canSend = !replaced && request.canAttempt(hit.file)
+                let hasOwnAnchor = ruleResolution.anchored.contains { $0.fileId == hit.file.id }
+                if replaced || (!canSend && !hasOwnAnchor) {
                     document = .init(blockedNames: [DocumentRecall.normalized(hit.file.name)], missing: true)
-                } else if source == nil {
-                    onDocumentSelected?(hit.file)
+                } else if canSend {
+                    selectedContent = identities.key(hit.file)
+                    if source == nil { onDocumentSelected?(hit.file) }
                 }
             }
+            // Bind a requested original to its own slot before suppressing duplicates.
+            // A different upload's anchor must not steal that slot or its label.
+            anchored = ruleResolution.anchored.filter {
+                !currentOnly.contains(DocumentRecall.normalized($0.name)) &&
+                    (selectedContent == nil || $0.contentKey != selectedContent)
+            }
+            var excludedIds = Set(anchored.map(\.fileId)).union(ruleResolution.supersededIds)
+            for id in ruleResolution.representedInTail where id != document.hit?.file.id { excludedIds.insert(id) }
             focusUncoveredDocuments(ruleCopies: ruleResolution.tailRuleIds)
             carriedBySpanIdx = selectCarriedAttachmentsBySpan(
                 rounds: rounds,
                 active: active,
                 excludedFileIds: excludedIds,
-                excludedDedupKeys: ruleResolution.supersededDedupKeys,
-                document: document
+                excludedDedupKeys: Set(anchored.compactMap(\.contentKey)),
+                supersededSources: ruleResolution.supersededSources,
+                document: document, identities: identities, current: current
             )
         } else {
+            anchored = []
             if let hit = document.hit, documentRequest?.canAttempt(hit.file) != true {
                 document = .init(blockedNames: [DocumentRecall.normalized(hit.file.name)], missing: true)
             }
-            let initialCarried = selectCarriedAttachmentsBySpan(rounds: rounds, active: active, document: document)
+            let initialCarried = selectCarriedAttachmentsBySpan(rounds: rounds, active: active, document: document,
+                                                                identities: identities, current: current)
             ruleResolution = resolveRuleDocuments(
                 rounds: rounds,
                 active: active,
                 carriedBySpanIdx: initialCarried,
+                identities: identities,
+                current: current,
                 readRuleText: nil
             )
             focusUncoveredDocuments(ruleCopies: ruleResolution.tailRuleIds)
-            if !document.focusOnSource && ruleResolution.supersededIds.isEmpty && ruleResolution.supersededDedupKeys.isEmpty {
+            if !document.focusOnSource && ruleResolution.supersededIds.isEmpty && ruleResolution.supersededSources.isEmpty {
                 carriedBySpanIdx = initialCarried
             } else {
                 carriedBySpanIdx = selectCarriedAttachmentsBySpan(
                     rounds: rounds,
                     active: active,
                     excludedFileIds: ruleResolution.supersededIds,
-                    excludedDedupKeys: ruleResolution.supersededDedupKeys,
-                    document: document
+                    supersededSources: ruleResolution.supersededSources,
+                    document: document, identities: identities, current: current
                 )
             }
         }
-        let anchored = ruleResolution.anchored.filter { !currentOnly.contains(DocumentRecall.normalized($0.name)) }
         let excludedCarriedIds = Set(anchored.map(\.fileId)).union(ruleResolution.supersededIds)
         var byStart = [Int: (ResolvedCompaction, Int)](minimumCapacity: active.count)
         for (sIdx, item) in active.enumerated() {
@@ -860,7 +912,108 @@ enum ContextCompaction {
             }
         }
         if let selectedDocument { projected.append(selectedDocument) }
-        return projected
+        let result = finish(projected)
+        if let onLongTermRules,
+           hasLongTermRules(history: history, accepted: rounds, projected: result, anchored: anchored,
+                            resolution: ruleResolution, identities: identities, document: document,
+                            currentQuery: documentRequest?.query ?? "", currentFiles: current) {
+            onLongTermRules()
+        }
+        return result
+    }
+
+    // A classifier, filename, assistant reply, role opening or summary cannot by
+    // itself turn an attachment into a standing instruction.
+    private static let durable = ImageRecallRanker.Pattern(#"长期|全程|每轮|每一轮|今后|以后|后续|始终|一直|从现在起|\b(?:always|every (?:turn|reply)|from now on|going forward|future (?:turns|replies))\b"#)
+    private static let directive = ImageRecallRanker.Pattern(#"遵守|遵循|严格按|按.{0,25}(?:执行|回复|回答|写作)|作为.{0,12}(?:规则|设定|规范)|\b(?:follow|apply|adhere to|abide by)\b"#)
+    private static let disavowal = ImageRecallRanker.Pattern(#"不要|不必|不用|无需|不得|不再|请勿|禁止遵|作废|撤销|取消|忽略|只限|仅限|[?？]|\b(?:not|never|don't|ignore|stop|revoke)\b"#)
+    private static let ruleTarget = ImageRecallRanker.Pattern(#"规则|设定|规范|要求|指令|约定|附件|文档|图片|规则图|\b(?:rules?|instructions?|guidelines?|attachments?|documents?|images?)\b"#)
+    private static let stopsRules = ImageRecallRanker.Pattern(#"撤销|废除|作废|取消|失效|停用|暂停|停止遵|停止使用|忽略|不再(?:是|生效|有效|适用|作为)|(?:不要|不必|不用|无需|不得|不再|请勿|不)(?:再|继续|严格|按原样){0,3}(?:遵守|遵循|按|执行|使用|沿用|应用|用|套用|参考|采纳|当作|作为)|\b(?:ignore|discard|revoke|suspend|disable|stop (?:using|following|applying)|(?:do not|don't|never|no longer) (?:follow|apply|use|enforce)|no longer (?:apply|valid|in effect))\b"#)
+    private static let temporary = ImageRecallRanker.Pattern(#"本轮|这轮|这一轮|这次|这一次|本次|本回合|这一回合|仅此一次|只停一次|暂停一次|临时|暂时|\b(?:this (?:turn|time|reply|response)|just once|for now|temporarily)\b"#)
+    private static let persistentStop = ImageRecallRanker.Pattern(#"今后|以后|此后|往后|后续|从.{0,6}(?:起|开始)|永久|一直|\b(?:from now on|going forward|permanently|anymore)\b"#)
+    private static let resumesRules = ImageRecallRanker.Pattern(#"恢复|重新(?:启用|使用|遵守|遵循|执行|按|授权)|继续(?:使用|遵守|遵循|执行|按)|再次(?:启用|遵守|遵循)|\b(?:resume|restore|reinstate|re-enable|follow .{0,32}again)\b"#)
+    private static let negatedStop = ImageRecallRanker.Pattern(#"(?:不要|不必|不用|无需|不得|不能|请勿|别|禁止)(?:再)?(?:撤销|取消|停用|暂停|停止|忽略|废除|作废)|\b(?:do not|don't|never) (?:ignore|stop|disable|cancel|revoke|discard)\b"#)
+
+    private static func hasLongTermRules(
+        history: [ChatMessage], accepted: [(question: ChatMessage, reply: ChatMessage)],
+        projected: [ProjectedContextItem], anchored: [AnchoredRuleDoc],
+        resolution: RuleDocumentResolution, identities: AttachmentContentIndex,
+        document: DocumentRecall.Selection, currentQuery: String, currentFiles: [FileAttachment]
+    ) -> Bool {
+        guard !document.missing, !document.focusOnSource else { return false }
+        var present = Set(anchored.compactMap(\.contentKey))
+        for item in projected {
+            let files: [FileAttachment]
+            switch item {
+            case .compaction(_, let carried): files = carried
+            case .round(let question, _): files = question.files
+            }
+            present.formUnion(files.compactMap(identities.key))
+        }
+        guard !present.isEmpty else { return false }
+        return !activeRuleKeys(history: history, accepted: accepted, present: present,
+            resolution: resolution, identities: identities, currentQuery: currentQuery, currentFiles: currentFiles).isEmpty
+    }
+
+    /// If a boundary is supplied, require a standing rule to be active before
+    /// that user turn and continuously thereafter. A later grant is not evidence
+    /// that we could have omitted the original from an earlier segment.
+    private static func activeRuleKeys(
+        history: [ChatMessage], accepted: [(question: ChatMessage, reply: ChatMessage)], present: Set<String>,
+        resolution: RuleDocumentResolution, identities: AttachmentContentIndex,
+        currentQuery: String = "", currentFiles: [FileAttachment] = [], requiredBefore: UUID? = nil
+    ) -> Set<String> {
+        let acceptedFiles = Dictionary(accepted.map { ($0.question.id, $0.question.files) },
+                                       uniquingKeysWith: { first, _ in first })
+        var granted = Set<String>()
+        var active = Set<String>()
+        var atBoundary = Set<String>()
+        var aliases = [String: Set<String>]()
+        func apply(_ raw: String, files: [FileAttachment], current: Bool) {
+            guard !granted.isEmpty || !files.isEmpty else { return }
+            let caption = raw.utf8.count > 4096 ? String(raw.prefix(1024)) + "\n" + String(raw.suffix(1024)) : raw
+            let keys = Set(files.compactMap { file -> String? in
+                guard file.excludeFromMemory != true, !resolution.supersededIds.contains(file.id),
+                      originalKey(file).map(resolution.supersededSources.contains) != true,
+                      let key = identities.key(file), present.contains(key) else { return nil }
+                aliases[file.name.lowercased(), default: []].insert(key)
+                return key
+            })
+            guard !caption.contains("?"), !caption.contains("？") else { return }
+            if !granted.isEmpty && ruleTarget.has(caption) {
+                let clauses = caption.components(separatedBy: CharacterSet(charactersIn: "，,。;；!！\n"))
+                for clause in clauses where ruleTarget.has(clause) && !negatedStop.has(clause) {
+                    let stop = stopsRules.has(clause)
+                    let resume = !disavowal.has(clause) && resumesRules.has(clause)
+                    guard stop || resume else { continue }
+                    // A one-turn override expires with its own user turn. A bare
+                    // resend never grants standing status again after a revocation.
+                    if !current && temporary.has(caption) && !persistentStop.has(caption) { return }
+                    let lower = clause.lowercased()
+                    let named = aliases.filter { !$0.key.isEmpty && lower.contains($0.key) }
+                    let targets = !named.isEmpty ? Set(named.values.joined()) : (keys.isEmpty ? granted : keys)
+                    if stop {
+                        active.subtract(targets)
+                        atBoundary.subtract(targets)
+                    }
+                    else { active.formUnion(granted.intersection(targets)) }
+                }
+            }
+            if !current && !keys.isEmpty && durable.has(caption) && directive.has(caption) &&
+                !disavowal.has(caption) && !stopsRules.has(caption) && matchesRegex(ruleAttachmentSignalRegex, in: caption) {
+                granted.formUnion(keys)
+                active.formUnion(keys)
+            }
+        }
+        // Use only the original user captions from this branch. The accepted
+        // question can contain a synthetic role opening or document label.
+        for message in history where message.role == .user {
+            if message.id == requiredBefore { atBoundary = active }
+            guard let files = acceptedFiles[message.id], message.files.isEmpty || !files.isEmpty else { continue }
+            apply(message.content, files: files, current: false)
+        }
+        apply(currentQuery, files: currentFiles, current: true)
+        return requiredBefore == nil ? active : active.intersection(atBoundary)
     }
 
     private static func makeAnchoredRuleSpan(_ anchored: [AnchoredRuleDoc], first: CompactionSpan) -> CompactionSpan {
@@ -892,6 +1045,7 @@ enum ContextCompaction {
         history: [ChatMessage],
         compactions: [CompactionSpan]?,
         excludingNames: Set<String> = [],
+        current: [FileAttachment] = [],
         readRuleText: @escaping (FileAttachment) -> String?,
         isTailFileDelivered: @escaping (FileAttachment) -> Bool
     ) -> CompactionSpan? {
@@ -899,49 +1053,89 @@ enum ContextCompaction {
         let rawActive = resolveActiveCompactions(rounds: rounds, compactions: compactions)
         guard !rawActive.isEmpty, let first = rawActive.first?.span else { return nil }
         let active = deduplicateOralRuleSections(rawActive)
+        let historical = rounds.flatMap { $0.question.files.filter { !$0.isImage } }
+        let identities = AttachmentContentIndex(files: historical + current.filter { !$0.isImage })
         let resolution = resolveRuleDocuments(
             rounds: rounds,
             active: active,
             carriedBySpanIdx: [:],
+            identities: identities,
+            current: current,
             readRuleText: readRuleText,
             isTailFileDeliverable: isTailFileDelivered
         )
-        let anchored = resolution.anchored.filter { !excludingNames.contains(DocumentRecall.normalized($0.name)) }
+        // A named document can have been delivered from a compacted turn.
+        // Rebuild its textual fallback only if that delivery actually failed.
+        let delivered = Set(historical.filter(isTailFileDelivered).compactMap(identities.key))
+        let anchored = resolution.anchored.filter {
+            !excludingNames.contains(DocumentRecall.normalized($0.name)) &&
+                $0.contentKey.map(delivered.contains) != true
+        }
         guard !anchored.isEmpty else { return nil }
         return makeAnchoredRuleSpan(anchored, first: first)
     }
 
-    /// 将单个压缩跨度包装为注入模型上下文的合成用户 `<context_memory>` 消息与助手确认回复对。
-    static func toCompactionMessagePair(
-        _ span: CompactionSpan,
-        carriedFiles: [FileAttachment] = []
-    ) -> (userText: String, assistantText: String) {
+    private static func memorySection(_ span: CompactionSpan, isRuleAnchor: Bool = false) -> String {
         let safeTitle = xmlAttributeEscape(span.title)
-        let safeBody = span.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeBody = span.summary
             .replacingOccurrences(
                 of: #"(?i)</\s*context_memory\s*>"#,
                 with: "&lt;/context_memory&gt;",
                 options: .regularExpression
             )
+        let openTag = isRuleAnchor
+            ? "<context_memory title=\"\(safeTitle)\">"
+            : "<context_memory title=\"\(safeTitle)\" rounds=\"\(span.coveredRounds)\">"
+        return "\(openTag)\n\(safeBody)\n</context_memory>"
+    }
+
+    /// Keep the exact ordered sections. Only the repeated boilerplate and
+    /// acknowledgement are shared. An anchor, attachment or real turn ends a run.
+    static func groupedForWire(_ items: [ProjectedContextItem]) -> [ProjectedContextItem] {
+        guard items.count > 1 else { return items }
+        var output = [ProjectedContextItem]()
+        var pending = [CompactionSpan]()
+        func flush() {
+            guard let last = pending.last else { return }
+            if pending.count == 1 {
+                output.append(.compaction(last))
+            } else {
+                let pair = toCompactionMessagePair(last)
+                let sections = pending.dropLast().map { memorySection($0) } + [pair.userText]
+                output.append(.round(
+                    question: ChatMessage(role: .user, content: sections.joined(separator: "\n\n")),
+                    reply: ChatMessage(role: .assistant, content: pair.assistantText, status: .done)
+                ))
+            }
+            pending.removeAll(keepingCapacity: true)
+        }
+        for item in items {
+            if case .compaction(let span, let carried) = item, span.coveredRounds > 0, carried.isEmpty {
+                pending.append(span)
+            } else {
+                flush()
+                output.append(item)
+            }
+        }
+        flush()
+        return output
+    }
+
+    static func toCompactionMessagePair(
+        _ span: CompactionSpan,
+        carriedFiles: [FileAttachment] = []
+    ) -> (userText: String, assistantText: String) {
         let isRuleAnchor = span.title == "全局规则与设定原文锚定" && span.coveredRounds == 0
         let footer: String
         if isRuleAnchor {
-            footer = "以上是对话全程生效的全局规则与设定原文，请严格逐条遵循其中的人设、世界观、格式与禁忌要求。"
+            footer = "以上为历史规则与设定原文。仅沿用用户明确要求且仍适用的部分，以后续修改及本轮要求为准。"
         } else if carriedFiles.isEmpty {
             footer = "以上是此前已整理的对话记忆，请严格遵循其中的设定、事实、约束与上下文状态，自然承接后续对话。"
         } else {
             let names = carriedFiles.map(\.name).joined(separator: "、")
-            footer = "以上是此前已整理的对话记忆，并随本段原样保留了此前发送的规则/参考附件（\(names)）。请严格遵循记忆与附件中的格式规范、字数/篇幅要求、设定、禁忌与上下文状态，自然承接后续对话。"
+            footer = "以上是此前的记忆和附件（\(names)）。仅在用户明确要求且仍适用时，才严格遵循记忆与附件中的格式规范、篇幅要求和设定。其他附件仅作参考，以用户后续修改及本轮要求为准。"
         }
-        let openTag = isRuleAnchor
-            ? "<context_memory title=\"\(safeTitle)\">"
-            : "<context_memory title=\"\(safeTitle)\" rounds=\"\(span.coveredRounds)\">"
-        let userText = """
-        \(openTag)
-        \(safeBody)
-        </context_memory>
-        \(footer)
-        """
+        let userText = memorySection(span, isRuleAnchor: isRuleAnchor) + "\n" + footer
         let assistantText = "已载入此前记忆，我将保持上下文与设定连贯继续。"
         return (userText, assistantText)
     }
@@ -956,9 +1150,11 @@ enum ContextCompaction {
 
     private struct AnchoredRuleDoc {
         let fileId: String
+        let roundIndex: Int
         let name: String
         let text: String
         let keys: Set<String>
+        let contentKey: String?
     }
 
     private static func deterministicUUID(named name: String) -> UUID {
@@ -994,14 +1190,16 @@ enum ContextCompaction {
     private struct RuleDocumentResolution {
         let anchored: [AnchoredRuleDoc]
         let supersededIds: Set<String>
-        let supersededDedupKeys: Set<String>
+        let supersededSources: Set<String>
         var tailRuleIds: Set<String> = []
+        var representedInTail: Set<String> = []
     }
 
     private struct SeenRuleDoc {
         let fileId: String
         let name: String
-        let dedupKey: String?
+        let sourceKey: String?
+        let legacyKey: String?
         let keys: Set<String>
     }
 
@@ -1022,11 +1220,13 @@ enum ContextCompaction {
         rounds: [(question: ChatMessage, reply: ChatMessage)],
         active: [ResolvedCompaction],
         carriedBySpanIdx: [Int: [FileAttachment]],
+        identities: AttachmentContentIndex,
+        current: [FileAttachment],
         readRuleText: ((FileAttachment) -> String?)?,
         isTailFileDeliverable: ((FileAttachment) -> Bool) = { _ in true }
     ) -> RuleDocumentResolution {
         guard active.contains(where: { $0.span.docTypes?.isEmpty == false }) else {
-            return RuleDocumentResolution(anchored: [], supersededIds: [], supersededDedupKeys: [])
+            return RuleDocumentResolution(anchored: [], supersededIds: [], supersededSources: [])
         }
         var covered = Set<Int>()
         for item in active {
@@ -1036,31 +1236,34 @@ enum ContextCompaction {
         }
         var explicitByKey: [String: [FileAttachment]] = [:]
         var explicitByText = [String: [String]]()
-        for index in rounds.indices where !covered.contains(index) {
-            for file in rounds[index].question.files where !file.isImage && file.excludeFromMemory != true {
+        func recordExplicit(_ files: [FileAttachment]) {
+            for file in files where !file.isImage && file.excludeFromMemory != true {
                 guard isTailFileDeliverable(file) else { continue }
                 explicitByKey[file.id, default: []].append(file)
-                if let key = attachmentDedupKey(file) {
+                if let key = identities.key(file) {
                     explicitByKey[key, default: []].append(file)
                 }
-                if let readRuleText,
+                if file.localFileName == nil, let readRuleText,
                    let text = readRuleText(file)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    isEligibleRuleOriginal(file, text: text, allowShortReplacement: true) {
-                    explicitByText[text, default: []].append(file.id)
+                    explicitByText[AttachmentContentIndex.mediaType(file) + "\n" + text, default: []].append(file.id)
                 }
             }
         }
+        for index in rounds.indices where !covered.contains(index) { recordExplicit(rounds[index].question.files) }
+        recordExplicit(current)
         let carriedIds = Set(carriedBySpanIdx.values.flatMap { $0.map(\.id) })
 
         var anchored: [String: AnchoredRuleDoc] = [:]
         var order: [String] = []
         var seenDocs: [SeenRuleDoc] = []
         var supersededIds = Set<String>()
-        var supersededDedupKeys = Set<String>()
+        var supersededSources = Set<String>()
+        var representedInTail = Set<String>()
         // A reattached copy can be the only reason an active rule is not anchored.
         var tailCopiesByRule = [String: [String]]()
 
-        func removeReplaced(_ target: String, replacingFileId: String, replacingDedupKey: String?) {
+        func removeReplaced(_ target: String, replacingFileId: String, replacingSource: String?) {
             let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return }
             // A filename is only a legacy lookup hint. Never let a precise ID expand to a
@@ -1069,7 +1272,9 @@ enum ContextCompaction {
             let previous = seenDocs.filter { $0.fileId != replacingFileId }
             var aliasKeys: Set<String> = [clean]
             if !previous.contains(where: { $0.keys.contains(clean) }) {
-                let named = previous.filter { $0.name == clean }
+                // Legacy archives may explicitly target a filename hash. Resolve
+                // it only if it identifies one source, never as a general alias.
+                let named = previous.filter { $0.legacyKey == clean || $0.name == clean }
                 guard let first = named.first else { return }
                 aliasKeys = first.keys
                 guard named.allSatisfy({ !$0.keys.isDisjoint(with: aliasKeys) }) else { return }
@@ -1079,7 +1284,7 @@ enum ContextCompaction {
                 expanded = false
                 for doc in previous {
                     if !aliasKeys.isDisjoint(with: doc.keys) {
-                        for k in doc.keys where !k.isEmpty && k != replacingFileId && k != replacingDedupKey {
+                        for k in doc.keys where !k.isEmpty && k != replacingFileId && k != replacingSource {
                             if aliasKeys.insert(k).inserted { expanded = true }
                         }
                     }
@@ -1098,8 +1303,8 @@ enum ContextCompaction {
                 if !aliasKeys.isDisjoint(with: doc.keys) {
                     supersededIds.insert(doc.fileId)
                     tailCopiesByRule.removeValue(forKey: doc.fileId)
-                    if let dKey = doc.dedupKey, dKey != replacingDedupKey {
-                        supersededDedupKeys.insert(dKey)
+                    if let source = doc.sourceKey, source != replacingSource {
+                        supersededSources.insert(source)
                     }
                 }
             }
@@ -1122,12 +1327,13 @@ enum ContextCompaction {
             for roundIndex in resolved.startRoundIndex...end {
                 for file in rounds[roundIndex].question.files {
                     if file.isImage || file.excludeFromMemory == true { continue }
-                    let dedup = attachmentDedupKey(file)
+                    let dedup = identities.key(file)
+                    let source = originalKey(file)
                     var docKeys: Set<String> = [file.id]
-                    if let dedup { docKeys.insert(dedup) }
-                    if let local = file.localFileName, !local.isEmpty { docKeys.insert("path:\(local)") }
+                    if let source { docKeys.insert(source) }
                     defer {
-                        seenDocs.append(SeenRuleDoc(fileId: file.id, name: file.name, dedupKey: dedup, keys: docKeys))
+                        seenDocs.append(SeenRuleDoc(fileId: file.id, name: file.name, sourceKey: source,
+                            legacyKey: attachmentDedupKey(file), keys: docKeys))
                     }
 
                     guard let docTypes, let cls = lookupDocType(docTypes, file: file) else { continue }
@@ -1149,7 +1355,7 @@ enum ContextCompaction {
                             tailDeliverable = true
                         }
                         if tailDeliverable, let replaceTarget {
-                            removeReplaced(replaceTarget, replacingFileId: file.id, replacingDedupKey: dedup)
+                            removeReplaced(replaceTarget, replacingFileId: file.id, replacingSource: source)
                         }
                         continue
                     }
@@ -1160,32 +1366,40 @@ enum ContextCompaction {
                         // normal minimum for inferring a standalone rule still applies.
                         guard isEligibleRuleOriginal(file, text: text, allowShortReplacement: replaceTarget != nil) else { continue }
                         if let replaceTarget {
-                            removeReplaced(replaceTarget, replacingFileId: file.id, replacingDedupKey: dedup)
+                            removeReplaced(replaceTarget, replacingFileId: file.id, replacingSource: source)
                         }
-                        if let copies = explicitByText[text] {
+                        if file.localFileName == nil,
+                           let copies = explicitByText[AttachmentContentIndex.mediaType(file) + "\n" + text] {
                             tailCopiesByRule[file.id] = copies
-                            supersededIds.insert(file.id)
+                            representedInTail.insert(file.id)
                             continue
                         }
-                        if let existingKey = anchored.first(where: { _, doc in
-                            doc.fileId == file.id || (dedup.map { doc.keys.contains($0) } ?? false)
-                        })?.key {
-                            anchored.removeValue(forKey: existingKey)
-                            order.removeAll { $0 == existingKey }
-                        }
-                        anchored[file.id] = AnchoredRuleDoc(fileId: file.id, name: file.name, text: text, keys: docKeys)
+                        if anchored[file.id] != nil { order.removeAll { $0 == file.id } }
+                        anchored[file.id] = AnchoredRuleDoc(fileId: file.id, roundIndex: roundIndex,
+                            name: file.name, text: text, keys: docKeys, contentKey: dedup)
                         order.append(file.id)
                     } else if let replaceTarget, carriedIds.contains(file.id) {
-                        removeReplaced(replaceTarget, replacingFileId: file.id, replacingDedupKey: dedup)
+                        removeReplaced(replaceTarget, replacingFileId: file.id, replacingSource: source)
                     }
                 }
             }
         }
+        // Only coalesce after replacements have resolved by source. A newer,
+        // independently uploaded copy can itself have been withdrawn.
+        let surviving = order.compactMap { anchored[$0] }
+        var latest = [String: Int]()
+        for doc in surviving {
+            if let key = doc.contentKey { latest[key] = doc.roundIndex }
+        }
         return RuleDocumentResolution(
-            anchored: order.compactMap { anchored[$0] },
+            anchored: surviving.filter { doc in
+                guard let key = doc.contentKey else { return true }
+                return latest[key] == doc.roundIndex
+            },
             supersededIds: supersededIds,
-            supersededDedupKeys: supersededDedupKeys,
-            tailRuleIds: Set(tailCopiesByRule.values.joined())
+            supersededSources: supersededSources,
+            tailRuleIds: Set(tailCopiesByRule.values.joined()),
+            representedInTail: representedInTail
         )
     }
 
@@ -1231,7 +1445,7 @@ enum ContextCompaction {
         }
         return active.enumerated().map { idx, resolved in
             let summary = resolved.span.summary
-            guard summary.contains("###") else { return resolved }
+            guard resolved.span.editedByUser != true, summary.contains("###") else { return resolved }
             let lines = summary.components(separatedBy: "\n")
             guard lines.contains(where: { lineMatches(oralRuleHeading, $0) }) else { return resolved }
             var out: [String] = []
@@ -1832,10 +2046,92 @@ enum ContextCompaction {
 
     // MARK: - Prompt Formatting & Parsing
 
+    // Positions in this exact frozen target, so even reused upload IDs cannot
+    // suppress an adjacent attachment with different bytes or media type.
+    typealias RepeatedRuleOriginals = [UUID: Set<Int>]
+    private static let ruleEdit = ImageRecallRanker.Pattern(#"新增|增加|修改|更改|变更|改为|删去|删除|修订|更新|补充规则|新版|改版|恢复|重新(?:启用|授权)|再次启用|\b(?:add|edit|change|modify|remove|revise|update|new version|restore|reinstate|re-enable)\b"#)
+
+    /// This runs on the authorized worker, never on the UI actor. Only already
+    /// committed, active spans can establish independent evidence. Previous prompt
+    /// summaries are a small, optional sample and cannot establish ownership.
+    static func repeatedRuleOriginals(
+        for target: CompactionTarget, visible: [ChatMessage], compactions: [CompactionSpan]?
+    ) -> RepeatedRuleOriginals {
+        guard !Task.isCancelled, target.startRoundNumber > 1, !target.rounds.isEmpty,
+              let compactions, !compactions.isEmpty else { return [:] }
+        let incoming = target.rounds.flatMap { $0.question.files.filter { !$0.isImage && $0.excludeFromMemory != true } }
+        let names = Set(incoming.compactMap(\.localFileName))
+        guard !names.isEmpty else { return [:] }
+        let rounds = AIClient.contextRounds(visible)
+        let start = target.startRoundNumber - 1
+        guard start <= rounds.count - target.rounds.count,
+              zip(rounds[start...], target.rounds).allSatisfy({ live, frozen in
+                  live.question.id == frozen.question.id && live.reply.id == frozen.reply.id &&
+                      live.question.files == frozen.question.files && live.question.content == frozen.question.content
+              }) else { return [:] }
+        let active = resolveActiveCompactions(rounds: rounds, compactions: compactions)
+        guard active.contains(where: { $0.endRoundIndex < start && $0.span.docTypes?.isEmpty == false }),
+              !active.contains(where: { $0.startRoundIndex < start + target.rounds.count && $0.endRoundIndex >= start })
+        else { return [:] }
+        let documents = rounds.flatMap { $0.question.files.filter { !$0.isImage } }
+        let identities = AttachmentContentIndex(files: documents, comparingWith: names)
+        let compared = Set(incoming.compactMap(identities.verifiedKey))
+        guard !compared.isEmpty, !Task.isCancelled, active.contains(where: { entry in
+            guard entry.endRoundIndex < start, let types = entry.span.docTypes else { return false }
+            return rounds[entry.startRoundIndex...entry.endRoundIndex].contains { round in
+                round.question.files.contains { file in
+                    guard !file.isImage, let key = identities.verifiedKey(file), compared.contains(key),
+                          let kind = lookupDocType(types, file: file) else { return false }
+                    return kind == "rule_or_persona" || kind.hasPrefix("rule_replace:")
+                }
+            }
+        }) else { return [:] }
+        let resolution = resolveRuleDocuments(
+            rounds: rounds, active: active, carriedBySpanIdx: [:], identities: identities, current: [],
+            readRuleText: { Task.isCancelled ? nil : AttachmentStore.readCompleteRuleOriginal(for: $0) },
+            isTailFileDeliverable: { _ in false }
+        )
+        // Other ranges may still be in flight. Without a committed replacement
+        // mapping we cannot assume that an older document is still in force.
+        let unresolvedReplacement = rounds.indices.last { index in
+            let question = rounds[index].question
+            guard question.files.contains(where: { !$0.isImage }),
+                  matchesRegex(ruleReplacementSignal, in: question.content) else { return false }
+            guard let entry = active.first(where: { ($0.startRoundIndex...$0.endRoundIndex).contains(index) })
+                else { return true }
+            return !question.files.contains {
+                lookupDocType(entry.span.docTypes, file: $0)?.hasPrefix("rule_replace:") == true
+            }
+        }
+        let earlier = Set(resolution.anchored.compactMap { doc -> String? in
+            guard doc.roundIndex < start, doc.roundIndex >= (unresolvedReplacement ?? 0),
+                  let key = doc.contentKey, compared.contains(key) else { return nil }
+            return key
+        })
+        guard !earlier.isEmpty, !Task.isCancelled else { return [:] }
+        let eligible = activeRuleKeys(history: visible, accepted: rounds, present: earlier,
+            resolution: resolution, identities: identities, requiredBefore: target.startMessageId)
+        guard !eligible.isEmpty else { return [:] }
+        var result = RepeatedRuleOriginals()
+        for (question, _) in target.rounds {
+            let text = question.content
+            guard !matchesRegex(ruleReplacementSignal, in: text), !ruleEdit.has(text),
+                  !stopsRules.has(text) else { continue }
+            for (position, file) in question.files.enumerated() where !file.isImage {
+                guard let key = identities.verifiedKey(file), eligible.contains(key),
+                      !resolution.supersededIds.contains(file.id),
+                      originalKey(file).map(resolution.supersededSources.contains) != true else { continue }
+                result[question.id, default: []].insert(position)
+            }
+        }
+        return result
+    }
+
     /// 将 `CompactionTarget` 格式化为发给摘要模型的完整用户提示词（包含前序锚点记忆参考、有界提取的本地文档/授权 OCR 文本摘录以及分场景结构化大纲与 `KEYWORDS` 尾注指令）。
     static func formatTranscriptForCompaction(
         _ target: CompactionTarget,
         includeImageText: Bool = false,
+        repeatedRules: RepeatedRuleOriginals = [:],
         attachmentTextResolver: ((FileAttachment) -> String?)? = nil
     ) -> String {
         var sections: [String] = []
@@ -1844,7 +2140,10 @@ enum ContextCompaction {
             let prevText = target.previousSummaries
                 .map { "[\($0.title)]\n\($0.summary)" }
                 .joined(separator: "\n\n")
-            sections.append("【既有记忆（仅供参考，请勿重复抄写未变化剧情；若本段重申或补充了硬性格式/写作规则仍须完整记录）】\n\(prevText)")
+            let guidance = repeatedRules.isEmpty
+                ? "仅供参考，请勿重复抄写未变化剧情；若本段重申或补充了硬性格式/写作规则仍须完整记录"
+                : "仅供参考。同文重传的附件原文已独立保留，不要从旧记忆复述。完整记录本段用户明确提出的要求及变更"
+            sections.append("【既有记忆（\(guidance)）】\n\(prevText)")
         }
 
         let isOpeningBlock = target.startRoundNumber == 1
@@ -1855,7 +2154,11 @@ enum ContextCompaction {
             let roundNo = target.startRoundNumber + idx
             let rawUser = round.question.content.trimmingCharacters(in: .whitespacesAndNewlines)
             var attachmentNotes: [String] = []
-            for file in round.question.files where file.excludeFromMemory != true {
+            for (position, file) in round.question.files.enumerated() where file.excludeFromMemory != true {
+                if !file.isImage, repeatedRules[round.question.id]?.contains(position) == true {
+                    attachmentNotes.append("【规则原文同文重传《\(file.name)》，原文已在更早记忆中保留】")
+                    continue
+                }
                 if (!file.isImage || includeImageText), let resolver = attachmentTextResolver, remainingAttachmentBudget > 256,
                    let extracted = resolver(file)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !extracted.isEmpty {
