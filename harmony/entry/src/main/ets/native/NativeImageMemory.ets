@@ -46,6 +46,8 @@ export interface NativeImageRow extends NativePhotoIndex {
 export interface NativeImagePlan {
   hidden: Set<string>;
   trimmed?: Set<string>;
+  /** Selected, permitted carries omitted solely because the current question has no visual cue. */
+  unrelated?: Set<string>;
   hits: NativeImageRow[];
   ambiguous: boolean;
   missing: boolean;
@@ -235,15 +237,20 @@ export function nativeImagePlan(path: NativeConversationMessage[], question: Nat
     .sort((a: string, b: string): number => priority(b) - priority(a));
   let slots = Math.max(0, MAX_CARRIED_COMPACTION_IMAGES - hits.length);
   const trimmed = new Set<string>();
+  const unrelated = new Set<string>();
   for (const id of carried) {
     if (hidden.has(id)) continue;
     if (slots === 0 || (trim && !protectedIds.has(id))) {
       hidden.add(id);
       trimmed.add(id);
+      // Protected carries sort first. Never offer a blocked, focused or over-budget
+      // photo for a later whole-batch confirmation check.
+      if (trim && !match.focused && !match.declined && !match.ambiguous && !hits.length &&
+        !question.files?.length && unrelated.size < slots) unrelated.add(id);
     }
     else slots--;
   }
-  return { hidden, trimmed, hits, ambiguous: match.ambiguous, missing: false, revision };
+  return { hidden, trimmed, unrelated, hits, ambiguous: match.ambiguous, missing: false, revision };
 }
 
 export function nativePhotoPrompt(row: NativeImageRow): string {

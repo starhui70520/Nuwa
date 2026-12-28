@@ -3,7 +3,9 @@
  * are persisted. A later failed upload must leave earlier usable copies available.
  */
 import type { common } from '@kit.AbilityKit';
-import type { NativeAttachment } from './NativeChatAttachments';
+import { NativeAttachment, NativeChatAttachments } from './NativeChatAttachments';
+import { withBackupInput } from './NativeBackupFiles';
+import type { NativeBackupZipInput } from './NativeBackupZip';
 import { nativeRequestAttachmentDigest } from './NativeChatBackup';
 import type { NativeChatFileRef, NativeChatMessage } from './NativeChatClient';
 import { projectNativeContextItems, PROTECTED_TAIL_ROUNDS, usableNativeContextReply } from './NativeContextCompaction';
@@ -32,10 +34,6 @@ function revokesRules(text: string): boolean {
   return REVOKE.test(text) && REVOKE.test(text.replace(KEEP_RULES, ''));
 }
 
-function restoresRules(text: string): boolean {
-  return RESTORE.test(text) && RULE.test(text) && !revokesRules(text) && !NON_DIRECTIVE.test(text);
-}
-
 export function nativeRuleSuspended(text: string): boolean {
   return revokesRules(text) || nativeDocumentOptOut(text) || nativeDeclinedDocumentRound(text) !== undefined;
 }
@@ -48,11 +46,61 @@ function standingRuleInstruction(text: string): boolean {
   return !NON_DIRECTIVE.test(local) && DIRECTIVE.test(local) && RULE.test(local);
 }
 
+// A separate confirmation must name one entire adjacent batch. Match a short positive
+// instruction in full so another target, a qualification or a question cannot bind it.
+const COUNTED_MATERIAL = '([一二两三四1-4])(张(?:写作规则|规则)?(?:长图|图片|图)|[份个](?:写作规则|规则)?文档)';
+const RECENT_MATERIAL = new RegExp('我?(?:(?:刚才|上面|前面)(?:我?(?:发(?:送)?(?:给你)?|上传))?的?|' +
+  '刚刚?(?:发(?:送)?(?:给你)?|上传)的)(?:这|那)?' + COUNTED_MATERIAL);
+const RECENT_BATCH = new RegExp(RECENT_MATERIAL.source + '(?:[和与及、，,＋+]|以及|加上)' + COUNTED_MATERIAL);
+const CONFIRMATION_WORDS = /长期|始终|一直|每一?轮|每一?次|今后|以后|后续|接下来|往后|全程|整个对话|永久|遵守|遵循|执行|照做|为准|重新|继续|严格|逐条|逐项|完整|全部|所有|一并|必须|务必|一定|需要|作为|当作|按照|依照|写作|回复|回答|规则|要求|规范|约定|设定|格式|内容|里面|[请你均都要需须是把将为按的里中，。！,.;；!：:]/g;
+
+function restoresRules(text: string): boolean {
+  // A counted target must pass the full confirmation checks, never revive an unrelated old grant.
+  return RESTORE.test(text) && RULE.test(text) && !revokesRules(text) && !NON_DIRECTIVE.test(text) &&
+    !RECENT_MATERIAL.test(text.replace(/\s/g, ''));
+}
+
+function materialCount(value: string): number {
+  return value === '两' ? 2 : Number(value) || '零一二三四'.indexOf(value);
+}
+
+function confirmedMaterials(session: NativeConversation, history: NativeConversationMessage[], index: number,
+  eligible: Set<string>): NativeAttachment[] | undefined {
+  const text = history[index].content;
+  if (text.length > 160 || !DURATION.test(text) || !/遵守|遵循|执行|照做|为准/.test(text) ||
+    history[index + 1]?.status !== 'done' || !usableNativeContextReply(session, history[index + 1])) return undefined;
+  const plain = text.replace(/\s/g, '');
+  const match = RECENT_BATCH.exec(plain);
+  if (!match || plain.replace(match[0], '').replace(CONFIRMATION_WORDS, '')) return undefined;
+  const imageFirst = match[2].startsWith('张');
+  if (imageFirst === match[4].startsWith('张')) return undefined;
+  let images = materialCount(imageFirst ? match[1] : match[3]);
+  let docs = materialCount(imageFirst ? match[3] : match[1]);
+  const files: NativeAttachment[] = [];
+  for (let i = index - 2; i >= 0; i -= 2) {
+    const user = history[i];
+    if (user.role !== 'user' || !user.files?.length) break;
+    if (index - i > 8 || history[i + 1].status !== 'done' || !usableNativeContextReply(session, history[i + 1]) ||
+      nativeRuleSuspended(user.content)) return undefined;
+    for (const file of user.files) {
+      if (file.excludeFromMemory || !eligible.has(file.id)) return undefined;
+      if (file.isImage) images--;
+      else {
+        if (/^(?:audio|video|image)\//i.test(file.mimeType)) return undefined;
+        docs--;
+      }
+      if (images < 0 || docs < 0) return undefined;
+      files.push(file);
+    }
+  }
+  return images === 0 && docs === 0 ? files : undefined;
+}
+
 export class NativeRequestAttachments {
   private readonly keys = new Map<string, string>();
   private readonly members = new Map<string, string[]>();
   private readonly reserved = new Set<string>();
-  private readonly standing = new Set<string>();
+  private readonly standing: string[][] = [];
   readonly skipHits = new Set<string>();
   private readonly alternatives = new Set<string>();
   readonly images: NativeCarriedImageOptions = { alternatives: this.alternatives };
@@ -84,10 +132,16 @@ export class NativeRequestAttachments {
     const items = projectNativeContextItems(session, history, prompt.files, opening, request, prompt.content,
       true, { origins, candidates });
     const files = new Map<string, NativeAttachment>();
+    const deferred = new Map<string, NativeAttachment>();
     for (const item of items) {
       const originals = item.anchorFiles ?? item.carriedFiles ?? item.round?.question.files ?? [];
       for (const file of originals) {
-        if (!file.excludeFromMemory && !(file.isImage && photos?.hidden.has(file.id))) files.set(file.id, file);
+        if (file.excludeFromMemory) continue;
+        if (item.carriedFiles && file.isImage && photos?.unrelated?.has(file.id)) {
+          // Re-evaluate on retries against the live projection, including primed anchors.
+          photos.hidden.add(file.id);
+          deferred.set(file.id, file);
+        } else if (!file.isImage || !photos?.hidden.has(file.id)) files.set(file.id, file);
       }
     }
     const eligible = new Set<string>(Array.from(files.keys()));
@@ -95,6 +149,22 @@ export class NativeRequestAttachments {
     // image. All candidates already passed compaction exclusions and branch selection.
     const openingFiles = Array.from(files.values()).filter((file: NativeAttachment): boolean =>
       file.isImage && origins.has(file.id));
+    const allowRules = !request && !photos?.hits.length && history.length >= PROTECTED_TAIL_ROUNDS * 2;
+    if (allowRules && photos && deferred.size) {
+      const selected = new Set<string>(eligible);
+      for (const id of deferred.keys()) selected.add(id);
+      for (const group of this.findStandingRules(session, history, prompt.content, selected)) {
+        if (group.length < 2 || !group.some((f: NativeAttachment): boolean => deferred.has(f.id))) continue;
+        if (!await this.available(context, session, binding, group, stopped)) continue;
+        for (const file of group) {
+          if (!deferred.has(file.id)) continue;
+          photos.hidden.delete(file.id);
+          photos.trimmed?.delete(file.id);
+          eligible.add(file.id);
+          files.set(file.id, file);
+        }
+      }
+    }
     const sizesToCheck = new Set<number>(openingFiles.map((file: NativeAttachment): number => file.size));
     const possible = candidates.filter((file: NativeAttachment): boolean =>
       sizesToCheck.has(file.size) && (!photos?.hidden.has(file.id) || photos.trimmed?.has(file.id) === true) &&
@@ -141,14 +211,35 @@ export class NativeRequestAttachments {
     if (request?.file && items.some((item: NativeProjectedContextItem): boolean => !!item.requestedAnchor)) {
       this.reserved.add(this.key(request.file));
     }
-    if (!request && !photos?.hits.length && history.length >= PROTECTED_TAIL_ROUNDS * 2) {
-      this.findStandingRules(session, history, prompt.content, eligible);
+    if (allowRules) {
+      for (const group of this.findStandingRules(session, history, prompt.content, eligible)) {
+        this.standing.push(group.map((file: NativeAttachment): string => this.key(file)));
+      }
     }
   }
 
+  // Check only a confirmed group already selected for this request. Opening a local
+  // original verifies readability and size without decoding or hashing large pictures.
+  private async available(context: common.UIAbilityContext, session: NativeConversation, binding: string,
+    group: NativeAttachment[], stopped: () => boolean): Promise<boolean> {
+    const attachments = new NativeChatAttachments();
+    for (const file of group) {
+      if (stopped()) return false;
+      if (binding && file.serverId && file.serverBinding === binding) continue;
+      if (file.local) {
+        const readable = await withBackupInput<boolean>(attachments.originalPath(context, file),
+          async (input: NativeBackupZipInput): Promise<boolean> => input.size > 0 && input.size === file.size)
+          .catch((): boolean => false);
+        if (!readable) return false;
+      } else if (!await nativeRequestAttachmentDigest(context, session, file, stopped)) return false;
+    }
+    return !stopped();
+  }
+
   private findStandingRules(session: NativeConversation, history: NativeConversationMessage[],
-    query: string, eligible: Set<string>): void {
-    if (nativeRuleSuspended(query)) return;
+    query: string, eligible: Set<string>): NativeAttachment[][] {
+    const standing: NativeAttachment[][] = [];
+    if (nativeRuleSuspended(query)) return standing;
     let enabled = true;
     for (let i = 0; i + 1 < history.length; i++) {
       const user = history[i];
@@ -159,18 +250,23 @@ export class NativeRequestAttachments {
         continue;
       }
       if (!user.files?.length) {
-        if (!enabled && restoresRules(text) && (!TEMPORARY.test(text) || PERMANENT.test(text)) &&
+        const group = confirmedMaterials(session, history, i, eligible);
+        if (group) {
+          if (!enabled) standing.length = 0;
+          standing.push(group);
+          enabled = true;
+        } else if (!enabled && restoresRules(text) && (!TEMPORARY.test(text) || PERMANENT.test(text)) &&
           usableNativeContextReply(session, history[i + 1])) enabled = true;
         continue;
       }
       if (!usableNativeContextReply(session, history[i + 1]) || !standingRuleInstruction(text)) continue;
-      if (!enabled) this.standing.clear();
+      if (!enabled) standing.length = 0;
       for (const file of user.files) {
-        if (!file.excludeFromMemory && eligible.has(file.id)) this.standing.add(this.key(file));
+        if (!file.excludeFromMemory && eligible.has(file.id)) standing.push([file]);
       }
-      enabled = this.standing.size > 0;
+      enabled = standing.length > 0;
     }
-    if (!enabled && !restoresRules(query)) this.standing.clear();
+    return enabled || restoresRules(query) ? standing : [];
   }
 
   key(file: NativeAttachment): string {
@@ -230,18 +326,19 @@ export class NativeRequestAttachments {
 
   hasStandingRules(messages: NativeChatMessage[], prepared: Map<string, NativeChatFileRef>,
     projected: NativeProjectedContextItem[]): boolean {
-    if (!this.standing.size) return false;
+    if (!this.standing.length) return false;
+    const present = new Set<string>();
     for (const item of projected) {
-      for (const file of item.anchorFiles ?? []) if (this.standing.has(this.key(file))) return true;
+      for (const file of item.anchorFiles ?? []) present.add(this.key(file));
     }
     const sent = new Set<NativeChatFileRef>();
     for (const row of messages) for (const file of row.files ?? []) sent.add(file);
-    for (const key of this.standing) {
-      for (const id of this.members.get(key) ?? []) {
-        const ref = prepared.get(id);
-        if (ref && sent.has(ref)) return true;
-      }
-    }
-    return false;
+    prepared.forEach((ref: NativeChatFileRef, id: string): void => {
+      const key = this.keys.get(id);
+      if (key && sent.has(ref)) present.add(key);
+    });
+    // A direct instruction applies to each attached file. A later counted confirmation
+    // applies only to the whole group, including after quota or rejection filtering.
+    return this.standing.some((group: string[]): boolean => group.every((key: string): boolean => present.has(key)));
   }
 }

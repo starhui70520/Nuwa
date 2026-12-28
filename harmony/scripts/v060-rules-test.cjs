@@ -352,6 +352,220 @@ for (const mode of ['bound', 'bytes', 'missing', 'upload failure', 'excluded']) 
   })
 }
 
+const confirmation = '刚才的两张图和两份文档，以后每轮都要遵守。'
+const stationQuery = '我们走到第1站了，继续。'
+
+function neutralGroup(n, role = false, inline = false) {
+  const s = setup(n, { role, inline })
+  const images = ['A', 'B'].map((key, i) => addFixture(s.env, key, 'png', { name: 'IMG_00' + i + '.png' }))
+  const docs = [addFixture(s.env, 'A', 'txt', { name: 'road.txt' }),
+    addFixture(s.env, 'B', 'docx', { name: 'people.docx' })]
+  s.q(1).content = '我先发两张资料图片。'
+  s.q(1).files = images.map(item => item.file)
+  s.q(2).content = '这是另外两份文档。'
+  s.q(2).files = docs.map(item => item.file)
+  s.q(3).content = confirmation
+  const types = Object.fromEntries(docs.map(item => [item.file.id, 'rule_or_persona']))
+  return { s, images, docs, types }
+}
+
+for (const role of [false, true]) {
+  test('neutral split batch survives ordinary image trimming after 3000 rounds / ' +
+    (role ? 'character' : 'ordinary'), async t => {
+    const { s, images, docs, types } = neutralGroup(3000, role)
+    for (let i = 1; i <= 2992; i += 25) s.span(i, Math.min(i + 24, 2992), i === 1 ? types : undefined)
+    const { raw, refs } = await s.send(stationQuery)
+    const plan = s.reply.imagePlan
+    t.diagnostic(JSON.stringify({ trimmed: plan.trimmed.size, uploads: s.env.uploads.size, sent: refs.length,
+      documents: docs.map(d => count(raw, d.mark)), reminder: count(raw, hint) }))
+    assert.equal(count(raw, '<context_memory '), 121)
+    for (const doc of docs) assert.equal(count(raw, doc.mark), 1)
+    assert.equal(refs.length, 2)
+    assert.deepEqual([...s.env.uploads.values()].sort(), images.map(i => i.sha).sort())
+    assert.equal(count(raw, hint), 1)
+    assert.equal(plan.hits.length, 0)
+  })
+}
+
+test('neutral split batch after automatic compaction uses both selected images and both anchored documents', async () => {
+  const { s, images, docs, types } = neutralGroup(33, true, true)
+  for (let r = 1; r <= 33; r++) s.a(r).content = '沿海岸前往下一站。'.repeat(30)
+  const prompt = await foldRuleCopies(s, JSON.stringify({ doc_types: types }) + '\n记录了前面的旅程。', true)
+  assert.ok(prompt.includes(confirmation))
+  for (const doc of docs) assert.ok(prompt.includes(doc.mark))
+  assert.equal(s.page.session().compactions[0].coveredRounds, 25)
+  s.api.clearNativeCompactionDocTextCache()
+  const { raw, refs } = await s.send(stationQuery)
+  assert.equal(refs.length, 2)
+  assert.deepEqual(s.env.encoded.sort(), images.map(i => i.file.id).sort())
+  for (const doc of docs) assert.equal(count(raw, doc.mark), 1)
+  assert.equal(count(raw, hint), 1)
+})
+
+test('neutral split batch respects revocation, focus, access, exclusions and actual original availability', async () => {
+  const pause = '仅限本轮，停用此前规则。'
+  const revoke = '永久停用此前约定的规则。'
+  for (const [scenario, expected, query = stationQuery] of [
+    ['wrong count', 0], ['image off', 0], ['different owner', 0], ['excluded document', 0],
+    ['once', 0], ['one off', 0], ['missing image', 0], ['missing document', 0], ['refused confirmation', 0],
+    ['revoked', 0], ['restored', 2], ['pause', 0, pause], ['after pause', 2],
+    ['declined', 0, '本轮不要使用之前的图片，继续。'], ['focused', 1, '只看第1轮的第一张图片。'],
+    ['document', 0, '请只阅读第2轮的第一份文档。'], ['unconfirmed', 0], ['unrelated', 2],
+  ]) {
+    const { s, images, docs, types } = neutralGroup(33)
+    if (scenario === 'wrong count') s.q(3).content = confirmation.replace('两份', '一份')
+    if (scenario === 'unconfirmed') s.q(3).content = '都收到了。'
+    if (scenario === 'image off' || scenario === 'different owner') {
+      const rows = s.page.imageMemory.rows.bind(s.page.imageMemory)
+      s.page.imageMemory.rows = async (...args) => {
+        const result = await rows(...args)
+        if (scenario === 'different owner') return result.slice(1)
+        result[0].visibility = 'off'
+        return result
+      }
+    }
+    if (scenario === 'excluded document') docs[0].file.excludeFromMemory = true
+    if (scenario === 'once') s.q(1).content += '仅限本轮查看。'
+    if (scenario === 'one off') types[docs[0].file.id] = 'one_off'
+    if (scenario === 'missing image') s.env.fileIo.data.delete(images[0].path)
+    if (scenario === 'missing document') s.env.fileIo.data.delete(docs[1].path)
+    if (scenario === 'refused confirmation') s.a(3).stopReason = 'refusal'
+    if (scenario === 'revoked' || scenario === 'restored') s.q(28).content = revoke
+    if (scenario === 'restored') s.q(29).content = '今后重新遵守之前的规则。'
+    if (scenario === 'after pause') s.q(29).content = pause
+    if (scenario === 'unrelated') s.q(7).files = [addFixture(s.env, 'C', 'png').file]
+    s.span(1, 25, types)
+    const { raw, refs } = await s.send(query)
+    const uploads = [...s.env.uploads.values()].filter(sha => s.env.files.get(sha).file.isImage)
+    if (scenario === 'focused') {
+      assert.deepEqual(s.reply.imagePlan.hits.map(hit => hit.file.id), [images[0].file.id])
+      assert.deepEqual(s.env.encoded, [images[0].file.id])
+      assert.equal(refs.filter(ref => ref.startsWith('data:image/')).length, 1)
+      assert.equal(uploads.length, 0)
+    } else assert.deepEqual(uploads.sort(), images.slice(0, expected).map(item => item.sha).sort(), scenario)
+    assert.equal(count(raw, hint), expected === 2 ? 1 : 0, scenario)
+  }
+})
+
+test('neutral split batch cannot recover any picture outside the six selected carries', async () => {
+  const { s, images, types } = neutralGroup(33)
+  for (let i = 1; i <= 3; i++) {
+    s.q(i + 3).content = s.q(i).content
+    s.q(i + 3).files = s.q(i).files
+    s.q(i).content = '普通问答。'
+    s.q(i).files = []
+  }
+  const others = ['C', 'D', 'E', 'F', 'A', 'B'].map(key => addFixture(s.env, key, 'jpg'))
+  s.q(1).content = '这是规则图片。'
+  s.q(1).files = others.map(item => item.file)
+  s.span(1, 25, types)
+  const { raw, refs } = await s.send(stationQuery)
+  assert.equal(refs.length, 6)
+  assert.deepEqual([...s.env.uploads.values()].sort(), others.map(item => item.sha).sort())
+  for (const image of images) assert.ok(!s.reply.requestAttachments.alternative(image.file.id))
+  assert.equal(count(raw, hint), 0)
+})
+
+function splitRules(text, role = false, layout = ['ii', 'dd']) {
+  const s = setup(18, { role, inline: true })
+  const types = {}
+  let images = 0
+  let docs = 0
+  layout.forEach((slots, i) => {
+    const q = s.q(i + 1)
+    q.content = '发送规则材料 ' + (i + 1)
+    q.files = [...slots].map(slot => {
+      const image = slot === 'i'
+      const key = 'ABCDEF'[image ? images++ : docs++]
+      const file = addFixture(s.env, key, image ? 'jpg' : 'txt').file
+      if (!image) types[file.id] = 'rule_or_persona'
+      return file
+    })
+  })
+  s.q(layout.length + 1).content = text
+  s.span(1, 7, types)
+  return s
+}
+
+test('a separate completed confirmation binds exactly the adjacent original image and document group', async () => {
+  for (const [text, layout, role] of [
+    [confirmation, ['ii', 'dd'], false],
+    ['刚上传的两张规则长图和两份规则文档，今后每一轮请严格遵守。', ['ii', 'dd'], true],
+    ['上面的2份文档、2张图，长期遵循。', ['dd', 'ii'], false],
+    ['前面两张图、两个文档是长期写作规则，每次都要遵守。', ['i', 'd', 'i', 'd'], true],
+    ['今后每次请严格遵守刚发的一张图片和一份文档里的规则。', ['id'], false],
+    ['刚才发的三张长图与四份文档，后续每轮都必须执行。', ['iii', 'dd', 'dd'], true],
+    ['我刚才发给你的两张图+两份文档，今后请逐条遵守里面的所有规则。', ['ii', 'dd'], false],
+  ]) {
+    const s = splitRules(text, role, layout)
+    const { raw, rows } = await s.send()
+    assert.equal(count(raw, hint), 1, text)
+    assert.ok(JSON.stringify(rows.at(-1)).includes(hint) && rows.at(-1).role === 'user')
+    assert.equal(s.q(layout.length + 1).content, text)
+  }
+})
+
+test('ambiguous, negative, temporary or incomplete attachment-free confirmations are not instructions', async () => {
+  for (const text of [
+    '这两张图和两份文档以后每轮遵守。', '刚才的图和文档以后每轮都要遵守。',
+    '刚才的两张图，以后每轮都要遵守。', '刚才的两张图和一份文档，以后每轮遵守。',
+    '刚才的两张图和两份文档，要遵守。', '刚才两张图和两份文档是长期规则。',
+    '刚才的两张图和两份文档，以后都遵守吗？', '如果以后每轮都遵守刚才的两张图和两份文档。',
+    '刚才的两张图和两份文档，今后只遵守其中部分。', '上面两张图和两份文档，以后遵守第一份。',
+    '刚发的两张图和两份文档，以后遵守，有例外。', '刚才的两张图和两份文档，以后不要遵守。',
+    '刚才的两张图和两份文档，长期遵守，但仅限本轮。', '以后用其他文件替换刚才的两张图和两份文档的规则。',
+    '刚才的两张图和两份文档仅供参考，以后遵守另一个文件的要求。', '我以后遵守刚才的两张图和两份文档。',
+  ]) assert.equal(count((await splitRules(text).send()).raw, hint), 0, text)
+})
+
+test('split confirmations respect original counts, turn boundaries, refusals, exclusions and later user control', async () => {
+  for (const [scenario, expected] of [
+    ['gap', 0], ['extra', 0], ['five turns', 0], ['refusal', 0], ['pending', 0], ['stopped', 0],
+    ['confirmation refused', 0], ['confirmation pending', 0], ['excluded', 0], ['opt out', 0],
+    ['revoked upload', 0], ['audio', 0], ['revoked', 0], ['paused', 0], ['after pause', 1], ['restored', 1],
+    ['wrong restoration', 0],
+  ]) {
+    const layout = scenario === 'gap' ? ['ii', '', 'dd'] : scenario === 'extra' ? ['i', 'ii', 'dd'] :
+      scenario === 'five turns' ? ['i', 'i', 'i', 'd', 'd'] : ['ii', 'dd']
+    const s = splitRules(scenario === 'five turns' ? confirmation.replace('两张', '三张') : confirmation,
+      true, layout)
+    if (scenario === 'refusal') s.a(1).stopReason = 'refusal'
+    if (scenario === 'pending' || scenario === 'stopped') s.a(1).status = scenario
+    if (scenario === 'confirmation refused') s.a(3).stopReason = 'refusal'
+    if (scenario === 'confirmation pending') s.a(3).status = 'pending'
+    if (scenario === 'excluded') s.q(2).files[0].excludeFromMemory = true
+    if (scenario === 'audio') s.q(2).files[0].mimeType = 'audio/mp4'
+    if (scenario === 'opt out') s.q(2).content = '仅限本轮使用。'
+    if (scenario === 'revoked upload') s.q(2).content = '撤销前面的全部约定。'
+    if (scenario === 'revoked' || scenario === 'restored') s.q(5).content = '永久撤销上述规则。'
+    if (scenario === 'restored') s.q(6).content = '今后重新遵守上述规则。'
+    if (scenario === 'wrong restoration') {
+      s.q(5).content = '永久撤销上述规则。'
+      s.q(6).content = '今后重新遵守刚才的两张图和一份文档里的规则。'
+    }
+    const pause = '仅限本轮，停用此前规则。'
+    if (scenario === 'after pause') s.q(5).content = pause
+    const { raw } = await s.send(scenario === 'paused' ? pause : '继续。')
+    assert.equal(count(raw, hint), expected, scenario)
+  }
+})
+
+test('a split confirmation cannot widen retrieval or survive partial rejection of its group', async () => {
+  const s = splitRules(confirmation)
+  capture(s.env)
+  await s.page.planReplyImages(s.ctx, config, s.reply)
+  const prepared = await s.page.prepareReplyAttachmentMap(s.ctx, s.session, config, s.reply)
+  const build = (cap, rejected = new Set()) =>
+    s.page.prepareRequestMessages(s.session, config, s.reply, prepared, rejected, cap)
+  const full = build(2)
+  const origin = full.find(r => r.fileOrigins?.length).fileOrigins[0].occurrence
+  assert.equal(count(JSON.stringify(full), hint), 1)
+  for (const reduced of [build(1), build(2, new Set([origin]))]) {
+    assert.equal(count(JSON.stringify(reduced), hint), 0)
+    assert.equal(reduced.flatMap(r => r.files ?? []).filter(f => f.isImage).length, 1)
+  }
+})
+
 test('attachment-free user updates revoke, suspend for one turn, and explicitly restore a prior agreement', async () => {
   const revoke = '从现在起永久停用此前约定的全部规则。'
   const resume = '从今以后，重新遵守首轮附件里的规则。'
