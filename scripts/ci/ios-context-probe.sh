@@ -141,9 +141,12 @@ s=s.replace(needle,r'''
             capture("no_import")
             return XCTFail("No image attachment was imported")
         }
-        pause(1.2)
+        capture("after_picker")
+        let ready = ProcessInfo.processInfo.systemUptime + 30
+        while send.exists && !send.isEnabled && ProcessInfo.processInfo.systemUptime < ready { pause(0.2) }
+        capture("after_reads")
         XCTAssertTrue(waitForVisibleButton(send))
-        XCTAssertTrue(send.isEnabled)
+        XCTAssertTrue(send.isEnabled, "The photo draft must be enabled after all file reads finish")
         XCTAssertFalse(voice.exists)
         XCTAssertFalse(stop.exists)
         assertComposerSlots(action: send)
@@ -205,7 +208,7 @@ extract(meta)
 if len(seen)<6: raise SystemExit(f"Too few named screenshots: {len(seen)}")
 PY
 if ! grep -Eq 'Executed [1-9][0-9]* tests?' "$work/probe.log"; then exit 1; fi
-if [[ "$rc" == 0 ]]; then
+if [[ -d "$work/layout.xcresult" ]]; then
   data=$(xcrun simctl get_app_container "$sim" com.rankchord.nuwa data)
   python3 - "$work" "$data" <<'PY'
 import hashlib,sys
