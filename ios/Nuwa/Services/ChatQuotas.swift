@@ -85,7 +85,7 @@ struct ChatQuotaAttempt {
         guard case AIClientError.httpError(let status, let message) = error else { return false }
         guard (400...599).contains(status), status != 413 else { return false }
         if [401, 402, 404, 408, 429].contains(status) || status >= 500 { return true }
-        if AIClient.isModelUnavailableError(error) { return true }
+        if ChatTitleGenerator.isModelUnavailableError(error) { return true }
         guard [400, 403, 422].contains(status) else { return false }
         return message.range(of: #"insufficient[_ ](?:quota|balance|funds)|quota[_ ](?:exceeded|exhausted)|余额不足|配额不足|额度已用尽"#,
                              options: [.regularExpression, .caseInsensitive]) != nil

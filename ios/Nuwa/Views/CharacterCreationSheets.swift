@@ -103,12 +103,7 @@ struct CharacterTypingDotsBubbleView: View {
         .padding(.vertical, 11)
         .background(
             colorScheme == .dark ? Color(white: 1.0, opacity: 0.09) : Color(red: 0.95, green: 0.96, blue: 0.98),
-            in: NuwaUnevenRoundedRectangle(
-                topLeadingRadius: 6,
-                bottomLeadingRadius: 18,
-                bottomTrailingRadius: 18,
-                topTrailingRadius: 18
-            )
+            in: ChatBubbleStyle.received(first: true, last: true)
         )
         .onReceive(timer) { _ in
             phase = (phase + 1) % 3
@@ -205,16 +200,11 @@ struct CharacterIMMessageRowView: View {
                             onOpenSources(panelList, num)
                         }
                     )
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, ChatBubbleStyle.horizontalPadding)
+                    .padding(.vertical, ChatBubbleStyle.verticalPadding)
                     .background(
                         bubbleFill,
-                        in: NuwaUnevenRoundedRectangle(
-                            topLeadingRadius: idx == 0 ? 6 : 16,
-                            bottomLeadingRadius: 18,
-                            bottomTrailingRadius: 18,
-                            topTrailingRadius: 18
-                        )
+                        in: ChatBubbleStyle.received(first: idx == 0, last: idx == bubbles.count - 1 && !showTyping)
                     )
                     .contextMenu {
                         Button {
@@ -237,6 +227,7 @@ struct CharacterIMMessageRowView: View {
                     }
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("nuwa.character.imBubble")
+                    .frame(maxWidth: ChatBubbleStyle.maxWidth, alignment: .leading)
                 }
 
                 if showTyping {

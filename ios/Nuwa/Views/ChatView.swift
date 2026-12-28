@@ -1543,40 +1543,20 @@ struct ChatView: View {
                             Text(message.content)
                                 .font(.system(size: settings.effectiveChatFontSize))
                                 .foregroundStyle(Color.nuwaLabelPrimary)
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .background(
-                                    Color.nuwaBubbleFill,
-                                    in: NuwaUnevenRoundedRectangle(
-                                        topLeadingRadius: 22, bottomLeadingRadius: 22,
-                                        bottomTrailingRadius: 6, topTrailingRadius: 22
-                                    )
-                                )
+                                .lineSpacing(CGFloat(settings.effectiveChatFontSize) * 0.22)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, ChatBubbleStyle.horizontalPadding)
+                                .padding(.vertical, ChatBubbleStyle.verticalPadding)
+                                .background(Color.nuwaBubbleFill, in: ChatBubbleStyle.sent)
                                 .overlay {
                                     if searchBlinkMessageId == message.id && searchBlinkToken > 0 {
-                                        SearchParagraphBlinkOverlay(token: searchBlinkToken, cornerRadius: 20)
-                                            .clipShape(
-                                                NuwaUnevenRoundedRectangle(
-                                                    topLeadingRadius: 22, bottomLeadingRadius: 22,
-                                                    bottomTrailingRadius: 6, topTrailingRadius: 22
-                                                )
-                                            )
+                                        SearchParagraphBlinkOverlay(token: searchBlinkToken, cornerRadius: 18)
+                                            .clipShape(ChatBubbleStyle.sent)
                                     }
                                 }
-                                .contextMenu {
-                                    Button {
-                                        UIPasteboard.general.string = message.content
-                                        chatStore.showToast(L10n.t("copied", locale: settings.locale))
-                                    } label: {
-                                        Label(L10n.t("copy", locale: settings.locale), systemImage: "doc.on.doc")
-                                    }
-                                    Button {
-                                        textSelectionTarget = TextSelectionSheetItem(text: message.content)
-                                    } label: {
-                                        Label(L10n.t("selectText", locale: settings.locale), systemImage: "selection.pin.in.out")
-                                    }
-                                }
+                                .modifier(messageActions(for: message.content))
+                                .accessibilityIdentifier("nuwa.message.sentBubble")
+                                .frame(maxWidth: ChatBubbleStyle.maxWidth, alignment: .trailing)
                         }
                     }
 
@@ -1777,6 +1757,8 @@ struct ChatView: View {
                         }
                     )
                     .equatable()
+                    .modifier(messageActions(for: reply.copyAnswer.isEmpty ? displayText : reply.copyAnswer))
+                    .accessibilityIdentifier("nuwa.message.receivedText")
                 } else if compactingBeforeReply, let progress = compactingProgress {
                     HStack(spacing: 8) {
                         ProgressView()
@@ -1851,6 +1833,7 @@ struct ChatView: View {
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(NuwaTactileButtonStyle())
+                                .accessibilityIdentifier("nuwa.message.retry")
                             }
                         }
                     }
@@ -1955,7 +1938,7 @@ struct ChatView: View {
 
                         Spacer(minLength: 0)
 
-                        if !refused && !chatStore.isActiveSessionGenerating {
+                        if !refused && (message.errorMessage ?? "").isEmpty && !chatStore.isActiveSessionGenerating {
                             Button {
                                 requestRegenerate(messageId: message.id, isLast: isLast)
                             } label: {
@@ -1966,6 +1949,8 @@ struct ChatView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(NuwaTactileButtonStyle())
+                            .accessibilityIdentifier("nuwa.message.regenerate")
+                            .accessibilityLabel(settings.locale == .enUS ? "Regenerate" : "重新生成")
                         }
                     }
                 }
@@ -2201,6 +2186,15 @@ struct ChatView: View {
         }
         speech.stopSpeaking()
         chatStore.sendCurrentDraft(settings: settings)
+    }
+
+    private func messageActions(for text: String) -> NuwaMessageActions {
+        NuwaMessageActions(text: text, locale: settings.locale) { copied in
+            UIPasteboard.general.string = copied
+            chatStore.showToast(L10n.t("copied", locale: settings.locale))
+        } onSelect: { selected in
+            textSelectionTarget = TextSelectionSheetItem(text: selected)
+        }
     }
 
     private func requestRegenerate(messageId: UUID, isLast: Bool) {
