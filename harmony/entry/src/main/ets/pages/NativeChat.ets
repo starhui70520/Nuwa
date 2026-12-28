@@ -4074,6 +4074,8 @@ struct NativeChat {
   }
 
   private async clearAllDrafts(context: common.UIAbilityContext): Promise<void> {
+    // A new chat keeps the empty session ID across a reset. Reject photos from the old draft.
+    this.cameraEpoch++;
     this.rememberCurrentDraft();
     const originals = new Map<string, NativeAttachment>(this.removedDraftFiles);
     this.drafts.forEach((draft: NativeDraft): void => {

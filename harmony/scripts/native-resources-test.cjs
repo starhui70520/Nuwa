@@ -2,7 +2,7 @@
 
 /**
  * 模块职责：HarmonyOS 原生硬件与系统资源生命周期回归测试套件（HMY-05/06/07/08），覆盖跨设备流转（Continuity）状态净化、远端下载中断句柄单次关闭、动图 AVIF 像素帧释放以及系统相机拍照回填与临时文件清理。
- * 调用链与依赖：通过 `node:test` 执行，依赖 `./native-test-runtime.cjs` 提取并验证 `NativeContinuity`、`NativeShareImport`/`NativeRemoteDownload`、`NativeAvifImage`、`NativeCameraCapture` 与 `NativeInlineCamera` 的组件方法。
+ * 调用链与依赖：通过 `node:test` 执行，依赖 `./native-test-runtime.cjs` 提取并验证 `NativeContinuity`、`NativeShareImport`/`NativeRemoteDownload`、`NativeAvifImage`、`NativeSystemCamera` 与 `NativeChat` 的组件方法。
  * 核心约束：
  * 1. 跨设备接续发送与接收必须将 `pending`/`streaming` 助手消息收敛为 `stopped` 并剥离瞬态 `serverId`/`serverBinding`，且不得污染发送端内存中的在途会话对象。
  * 2. 系统相机拍照确认后才导入，取消或各阶段抛错后释放暂存文件；下载中断后迟到的 `dataReceive` 分片严禁写入已关闭文件。
@@ -11,7 +11,7 @@ const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const { join } = require('node:path')
 const { readFileSync } = require('node:fs')
-const { componentMethods, sandbox, context, conversation, native } = require('./native-test-runtime.cjs')
+const { componentMethods, pageMethods, gate, sandbox, context, conversation, native } = require('./native-test-runtime.cjs')
 
 test('HMY-05 sender and receiver settle pending and streaming without altering the live branch', async () => {
   const { api, load } = sandbox({ '@kit.AbilityKit': {
@@ -114,8 +114,8 @@ test('HMY-08 poster and animated frames retain one visibility observer and relea
   assert.equal(releases, 1)
 })
 
-/** 构造注入了模拟 `@kit.CameraKit` 与 `@kit.ImageKit` 常量的内联相机测试运行时。 */
-function cameraRuntime(stage) {
+/** 模拟系统相机的确认、取消、文件访问及异步返回。 */
+function cameraRuntime(stage, waitForPicker) {
   const events = []
   const context = { cacheDir: '/private' }
   const file = {}
@@ -146,6 +146,7 @@ function cameraRuntime(stage) {
       assert.deepEqual(types, [1])
       assert.deepEqual(profile, { cameraPosition: 2, saveUri: 'file://' + path })
       events.push('picker')
+      if (waitForPicker) await waitForPicker()
       if (stage === 'picker') throw new Error(stage)
       if (stage === 'unavailable') return { resultCode: 2097152, resultUri: '' }
       return { resultCode: stage === 'cancel' ? -1 : 0, resultUri: stage === 'fallback' ? '' : 'file://confirmed.jpg' }
@@ -156,7 +157,7 @@ function cameraRuntime(stage) {
   const env = sandbox({ '@kit.CameraKit': { camera, cameraPicker }, '@kit.CoreFileKit': { fileIo, fileUri } })
   const { importSystemCameraPhoto } = env.load('./NativeSystemCamera')
   return {
-    events,
+    events, api: env.api, context, pick: importSystemCameraPhoto,
     start: () => importSystemCameraPhoto(context, async uri => {
       assert.equal(uri, stage === 'fallback' ? 'file://' + path : 'file://confirmed.jpg')
       events.push('import')
@@ -188,5 +189,90 @@ test('HMY-06 file, picker and import errors release every staged photo exactly o
     await assert.rejects(test.start(), new RegExp(stage))
     assert.equal(test.events.filter(x => x === 'unlink').length, stage === 'open' ? 0 : 1)
     assert.equal(test.events.filter(x => x === 'import').length, stage === 'import' ? 1 : 0)
+  }
+})
+
+// Exercise the real page intake and sandbox copy lifetime with a controllable system picker.
+function cameraPage(stage = 'success', duringCopy = false) {
+  const entered = gate()
+  const resume = gate()
+  const photo = cameraRuntime(stage, duringCopy ? undefined : async () => {
+    entered.resolve()
+    await resume.promise
+  })
+  const page = pageMethods({ ...photo.api, importSystemCameraPhoto: photo.pick }, [
+    'acceptDraftFiles', 'draftItems', 'updateDraftItems', 'rememberCurrentDraft', 'restoreDraft', 'clearAllDrafts'
+  ])
+  const original = { item: { id: 'kept', local: true }, state: 'ready', error: '' }
+  const session = { id: 'session' }
+  const actions = []
+  Object.assign(page, {
+    cameraEpoch: 1, attachmentIntakeDraftId: null, history: { activeId: session.id },
+    settings: { attachmentBinding: 'original' }, host: () => photo.context,
+    authenticated: () => true, canModifyHistory: () => true, session: () => session,
+    requestConfig: () => ({ protocol: 'gemini', baseUrl: 'https://example.invalid' }),
+    draft: '保留这段草稿', draftFiles: [original], drafts: new Map(), newDraftFiles: new Set(),
+    draftSaveTimer: -1, draftHistoryWrites: new Map(), draftUploadAttempts: new Map(),
+    removedDraftFiles: new Map(), draftStorage: { async save() {} }, stopVoice() {},
+    async removeDraftOriginals() {}, scheduleDraftSave() { actions.push('save') },
+    async uploadDraftFile() { actions.push('upload') }, label: zh => zh,
+    toast(text) { actions.push('toast ' + text) },
+    attachments: {
+      async importUris(ctx, uris, count) {
+        assert.equal(ctx, photo.context)
+        assert.deepEqual(uris, ['file://confirmed.jpg'])
+        assert.equal(count, 1)
+        actions.push('copy')
+        if (duringCopy) {
+          entered.resolve()
+          await resume.promise
+        }
+        assert.equal(photo.events.includes('unlink'), false)
+        return [{ id: 'fresh', isImage: true, local: true }]
+      },
+      async remove(ctx, file) { actions.push('remove ' + file.id) }
+    },
+  })
+  const start = () => page.acceptDraftFiles(undefined, undefined, 'camera')
+  return { page, actions, original, start, entered, resume, events: photo.events }
+}
+
+test('HMY-06 only a confirmed photo appends to the original draft and a second tap cannot open a second picker', async () => {
+  for (const stage of ['success', 'cancel']) {
+    const { page, actions, original, start, entered, resume, events } = cameraPage(stage)
+    const first = start()
+    await entered.promise
+    await start()
+    assert.deepEqual(page.draftFiles, [original])
+    assert.deepEqual(actions, [])
+    resume.resolve()
+    await first
+    assert.deepEqual(events, ['open', 'close', 'picker', 'unlink'])
+    assert.equal(page.attachmentIntakeDraftId, null)
+    assert.equal(page.draft, '保留这段草稿')
+    assert.equal(page.draftFiles[0], original)
+    assert.deepEqual(page.draftFiles.map(file => file.item.id), stage === 'cancel' ? ['kept'] : ['kept', 'fresh'])
+    assert.deepEqual(actions, stage === 'cancel' ? [] : ['copy', 'save'])
+  }
+})
+
+test('HMY-06 switching chats, replacing credentials or clearing a new draft invalidates an outstanding camera result', async () => {
+  for (const change of ['chat', 'credentials', 'clear']) {
+    for (const duringCopy of [false, true]) {
+      const { page, actions, start, entered, resume, events } = cameraPage('success', duringCopy)
+      if (change === 'clear') page.history.activeId = undefined
+      const result = start()
+      await entered.promise
+      if (change === 'chat') page.history.activeId = 'other'
+      if (change === 'credentials') page.settings.attachmentBinding = 'replacement'
+      if (change === 'clear') await page.clearAllDrafts(page.host())
+      resume.resolve()
+      await result
+      assert.deepEqual(events, ['open', 'close', 'picker', 'unlink'])
+      assert.equal(page.attachmentIntakeDraftId, null)
+      assert.deepEqual(page.draftFiles.map(file => file.item.id), change === 'clear' ? [] : ['kept'], change)
+      assert.deepEqual(actions, duringCopy ? ['copy', 'remove fresh'] : [], change)
+      assert.equal(page.newDraftFiles.size, 0)
+    }
   }
 })
