@@ -88,10 +88,6 @@ struct ContextStatusTriggerButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
-        .frame(width: 36, height: 36)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("nuwa.header.contextButton")
         .accessibilityLabel(locale == .enUS ? "Chat settings and image memory" : "会话设置与图片记忆")
         .accessibilityValue(Text(verbatim: locale == .enUS
