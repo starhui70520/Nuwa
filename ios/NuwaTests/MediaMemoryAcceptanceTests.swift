@@ -267,6 +267,9 @@ final class LongRuleMemoryTests: MediaMemoryWireCase {
         try FileManager.default.removeItem(at: path)
         let missing = await Task.detached { AttachmentContentIndex(files: pair) }.value
         XCTAssertNil(missing.verifiedKey(legacy))
+        try FileManager.default.createSymbolicLink(at: path, withDestinationURL: try XCTUnwrap(AttachmentStore.localURL(for: a)))
+        let symbolic = await Task.detached { AttachmentContentIndex(files: pair) }.value
+        XCTAssertNil(symbolic.verifiedKey(legacy))
     }
 
     private func summary(_ first: ChatMessage, _ last: ChatMessage, rounds: Int, index: Int,

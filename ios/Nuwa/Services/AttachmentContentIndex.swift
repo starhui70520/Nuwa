@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Request-local identities for accepted originals only. Never use these to look up
@@ -11,20 +12,22 @@ struct AttachmentContentIndex {
     }
 
     private struct Source {
-        let url: URL
+        let path: String
         let size: Int
         let version: String
 
-        init?(_ url: URL) {
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  attrs[.type] as? FileAttributeType == .typeRegular,
-                  let length = attrs[.size] as? NSNumber,
-                  (1...AttachmentStore.maxFileBytes).contains(length.intValue),
-                  let inode = attrs[.systemFileNumber] as? NSNumber,
-                  let modified = attrs[.modificationDate] as? Date else { return nil }
-            self.url = url
-            size = length.intValue
-            version = "\(inode):\(size):\(modified.timeIntervalSinceReferenceDate.bitPattern):\(url.path)"
+        init?(_ path: String) {
+            // One non-following metadata read per distinct source. Avoid building a
+            // Foundation attribute dictionary for every archived image on every turn.
+            var info = stat()
+            guard !path.utf8.contains(0), Darwin.lstat(path, &info) == 0,
+                  info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+                  info.st_size > 0, info.st_size <= Int64(AttachmentStore.maxFileBytes) else { return nil }
+            self.path = path
+            size = Int(info.st_size)
+            let m = info.st_mtimespec
+            let c = info.st_ctimespec
+            version = "\(info.st_dev):\(info.st_ino):\(size):\(m.tv_sec):\(m.tv_nsec):\(c.tv_sec):\(c.tv_nsec):\(path)"
         }
 
         func digest() throws -> String? {
@@ -34,7 +37,7 @@ struct AttachmentContentIndex {
             if let cached { return cached }
             // UI-only estimates must never block on a full file read.
             guard !Thread.isMainThread else { return nil }
-            let reader = try FileHandle(forReadingFrom: url)
+            let reader = try FileHandle(forReadingFrom: URL(fileURLWithPath: path, isDirectory: false))
             defer { try? reader.close() }
             var hash = SHA256()
             var remaining = size
@@ -46,7 +49,7 @@ struct AttachmentContentIndex {
                 remaining -= chunk.count
             }
             guard try reader.read(upToCount: 1)?.isEmpty != false,
-                  Source(url)?.version == version else { return nil }
+                  Source(path)?.version == version else { return nil }
             let result = "sha256:" + Data(hash.finalize()).base64EncodedString()
             AttachmentContentIndex.cache.withLock { $0.setObject(result as NSString, forKey: version as NSString) }
             return result
@@ -60,7 +63,7 @@ struct AttachmentContentIndex {
         guard files.count > 1 else { return }
         // Resolve and prepare Application Support once per projection, even for a
         // large batch. File metadata and digests still belong to each actual file.
-        lazy var directory = AttachmentStore.filesDirectory
+        lazy var directory = AttachmentStore.filesDirectory.path + "/"
         var sources = [String: Source](minimumCapacity: files.count)
         var reused = Set<String>()
         for file in files where file.excludeFromMemory != true {
@@ -70,7 +73,7 @@ struct AttachmentContentIndex {
                 continue
             }
             guard let component = AttachmentStore.localFileComponent(for: file),
-                  let source = Source(directory.appendingPathComponent(component, isDirectory: false)) else { continue }
+                  let source = Source(directory + component) else { continue }
             sources[name] = source
             sizes[name] = source.size
         }

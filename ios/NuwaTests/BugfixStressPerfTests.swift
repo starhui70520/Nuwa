@@ -574,7 +574,11 @@ final class BugfixStressPerfTests: XCTestCase {
         projNanos.reserveCapacity(500)
         for _ in 0..<500 {
             let t0 = DispatchTime.now().uptimeNanoseconds
-            _ = ContextCompaction.projectContextItems(history: msgs, compactions: spans)
+            // Include the cost of releasing Foundation temporaries in every sample.
+            // A single test invocation otherwise holds 500 requests in one pool.
+            autoreleasepool {
+                _ = ContextCompaction.projectContextItems(history: msgs, compactions: spans)
+            }
             projNanos.append(DispatchTime.now().uptimeNanoseconds - t0)
         }
         projNanos.sort()
