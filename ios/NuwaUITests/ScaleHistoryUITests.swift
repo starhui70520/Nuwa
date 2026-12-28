@@ -139,15 +139,24 @@ final class ScaleHistoryUITests: XCTestCase {
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         var previous: (reply: CGRect, viewport: CGRect)?
         var diagnostic = "missing timeline or reply"
+        let searchField = app.textFields["nuwa.drawer.searchField"]
         repeat {
             if timeline.exists, reply.exists {
-                let viewport = timeline.frame.intersection(app.frame)
+                let window = app.frame
+                let timelineFrame = timeline.frame
+                let viewport = timelineFrame.intersection(window)
                 let frame = reply.frame
                 let keyboard = app.keyboards.firstMatch.exists
-                diagnostic = "timeline=\(viewport) reply=\(frame) keyboard=\(keyboard)"
-                if !keyboard, !frame.isEmpty, !viewport.isEmpty, frame.intersects(viewport),
+                let compact = window.width < 680
+                let drawer = compact && searchField.exists
+                let settled = !compact || abs(timelineFrame.minX - window.minX) <= 1
+                diagnostic = "timeline=\(timelineFrame) reply=\(frame) keyboard=\(keyboard) drawer=\(drawer)"
+                if !keyboard, !drawer, settled, !frame.isEmpty, !viewport.isEmpty, frame.intersects(viewport),
+                   frame.minX >= viewport.minX, frame.maxX <= viewport.maxX,
                    viewport.contains(CGPoint(x: frame.midX, y: frame.midY)) {
                     if previous?.reply == frame.integral, previous?.viewport == viewport.integral {
+                        XCTAssertGreaterThanOrEqual(frame.minX, viewport.minX)
+                        XCTAssertLessThanOrEqual(frame.maxX, viewport.maxX)
                         XCTAssertTrue(timeline.frame.intersects(reply.frame), "The jump target must be in the viewport. \(diagnostic)")
                         return
                     }
