@@ -135,6 +135,7 @@ import {
   updateConversationMessage, upsertConversation, visibleMessages,
 } from '../native/NativeConversation';
 import { mergeNativeRequestUsage, NativeMessageUsage } from '../native/NativeRequestUsage';
+import type { NativeDocumentRequest } from '../native/NativeDocumentRecall';
 import {
   buildFilteredConversationForRounds, buildNativeSessionHandoffText, clearNativeCompactionDocTextCache, clearNativeTokenEstimateCache,
   disableAllNativeCompactionSpans,
@@ -145,9 +146,9 @@ import {
   NativeCompactionProgress, NativeCompactionRunner, NativeCompactionTarget, nativeContextDiagnostics, nativeRequestDiagnostics,
   MAX_COMPACTION_DOC_SOURCE_CHARS, NativeContextStats, nativeContextStatusColor, primeNativeCompactionRuleDocCache,
   PROACTIVE_1M_TOKEN_THRESHOLD, projectNativeContextItems,
-  NativeMarkdownExportOptions,
+  NativeMarkdownExportOptions, NativeProjectedContextItem,
   NATIVE_OPENING_GREETING_PREFIX, NATIVE_OPENING_GREETING_SUFFIX,
-  recallNativeRelevantHistory, resolveActiveNativeCompactions, resolveNativeRecentPreviousSummaries,
+  recallNativeRelevantHistory, resolveActiveNativeCompactions, resolveNativeDocumentRequest, resolveNativeRecentPreviousSummaries,
   selectAutoNativeCompactionTargets, selectBatchNativeCompactionTargets, shouldReleaseNative1MMode,
   nativeUncoveredRoundRanges, toNativeCompactionMessagePair, usableNativeContextReply,
   updateNativeCompactionSummary,
@@ -266,6 +267,7 @@ interface NativeReply {
   quotaCommitted?: boolean;
   wireBinding?: string;
   imagePlan?: NativeImagePlan;
+  documentRequest?: NativeDocumentRequest;
   newPrompt?: boolean;
   imageNotified?: boolean;
   sessionId: string;
@@ -6026,7 +6028,7 @@ struct NativeChat {
       const first = history[0];
       const opening = first?.role === 'assistant' && first.parentId === null && source.characterId &&
         usableNativeContextReply(session, first) ? first : undefined;
-      for (const item of projectNativeContextItems(session, history, prompt.files, opening)) {
+      for (const item of projectNativeContextItems(session, history, prompt.files, opening, undefined, prompt.content)) {
         if (item.kind !== 'compaction') continue;
         for (const file of item.carriedFiles ?? []) if (file.isImage) carriedIds.push(file.id);
       }
@@ -6448,7 +6450,8 @@ struct NativeChat {
     const opening = rootCandidate?.role === 'assistant' && rootCandidate.parentId === null &&
       usableNativeContextReply(session, rootCandidate) && this.bindingForSession(session.id)?.mode === 'character_chat' ?
       rootCandidate : undefined;
-    const projected = projectNativeContextItems(session, historySlice, path[path.length - 2]?.files, opening);
+    const projected = projectNativeContextItems(session, historySlice, path[path.length - 2]?.files, opening,
+      reply?.documentRequest, path[path.length - 2]?.content);
     const out: NativeAttachment[] = [];
     const seen = new Set<string>();
     for (const file of path[path.length - 2]?.files ?? []) seen.add(file.id);
@@ -6461,6 +6464,12 @@ struct NativeChat {
           out.push(f);
         }
       }
+    }
+    // History is prepared backwards on every transport. Reserve inline budget for the requested original first.
+    const requested = reply?.documentRequest?.file;
+    if (requested) {
+      const index = out.findIndex((file: NativeAttachment): boolean => file.id === requested.id);
+      if (index >= 0) out.push(out.splice(index, 1)[0]);
     }
     return out;
   }
@@ -6613,7 +6622,8 @@ struct NativeChat {
       }
     };
 
-    const projected = projectNativeContextItems(current, historySlice, prompt?.files, characterOpening);
+    const requested = reply.documentRequest;
+    const projected = projectNativeContextItems(current, historySlice, prompt?.files, characterOpening, requested, prompt?.content);
     // Build attachment-specific descriptions only after all filters and the image cap.
     const descriptions = new Map<number, NativeCompactionSpan>();
     const carriedFiles = new Map<number, NativeAttachment[]>();
@@ -6668,6 +6678,20 @@ struct NativeChat {
       limited[index].content = pair.userText;
       limited[index + 1].content = pair.assistantText;
     });
+    if (requested?.file && !projected.some((item: NativeProjectedContextItem): boolean => !!item.requestedAnchor)) {
+      const ref = prepared.get(requested.file.id);
+      const row = ref ? limited.find((m: NativeChatMessage): boolean => !!m.files?.includes(ref)) : undefined;
+      if (!row || !ref || !canSendNativeFileRef(config, ref)) {
+        throw this.attachmentRequestError(reply, requested.file, this.label(
+          '指定的历史文档无法发送，请检查原件和当前接口，或重新添加。',
+          'The requested document could not be sent. Check the original and endpoint or attach it again.'));
+      }
+      // Inline text is folded into the text block. Binary/file references keep their relative order.
+      const inline = !!ref.inlineText;
+      const docs = (row.files ?? []).filter((f: NativeChatFileRef): boolean => !f.isImage && !!f.inlineText === inline);
+      row.content += '\n【本轮指定文档 · 原对话第' + requested.round + '轮 · 第' + requested.ordinal +
+        '份】对应本条消息第' + (docs.indexOf(ref) + 1) + '份' + (inline ? '内联文本' : '随附文档') + '。';
+    }
     // Use the actual visible greeting, never the current (possibly edited) card. 若首轮已被压缩且模型摘要未复述开场白，
     // 则兜底挂到首条“真实”用户消息（绝不挂到合成 `<context_memory>`/规则锚定块），保证开场白全链路仅出现一次。
     if (characterOpening) {
@@ -6806,7 +6830,11 @@ struct NativeChat {
     const next = replaceConversationAttachment(current, originalId, file);
     if (next === current) return false;
     invalidateNativeCompactionDocTextCache(sessionId, originalId);
-    if (file.id !== originalId) invalidateNativeCompactionDocTextCache(sessionId, file.id);
+    if (file.id !== originalId) {
+      invalidateNativeCompactionDocTextCache(sessionId, file.id);
+      const requested = this.reply(sessionId)?.documentRequest;
+      if (requested?.file?.id === originalId) requested.file = file;
+    }
     this.history = upsertConversation(this.history, next);
     return true;
   }
@@ -7008,6 +7036,24 @@ struct NativeChat {
         this.attachments.localAttachmentContentVersion(context, file) :
         importedAttachmentLiveVersion(context, primeSession, file));
     if (reply.stopped) return undefined;
+    const liveSession = this.session(session.id) ?? session;
+    reply.documentRequest = config.prefill ? undefined :
+      resolveNativeDocumentRequest(liveSession, visibleMessages(liveSession));
+    const requested = reply.documentRequest?.file;
+    if (requested) {
+      try {
+        validateNativeAttachmentBytes(requested.name, false, requested.size, config);
+      } catch (error) {
+        throw this.attachmentRequestError(reply, requested, this.attachmentValidationMessage(error as NativeAttachmentValidationError));
+      }
+    }
+    if (reply.documentRequest && !reply.documentRequest.file) {
+      const detail = reply.documentRequest.ambiguous
+        ? this.label('有多份文档符合，请指定轮次或第几份。', 'Several documents match. Specify the round or document number.')
+        : this.label('指定的历史文档不可用，请核对轮次或重新添加。', 'Requested document unavailable. Check the round or reattach it.');
+      reply.message.failure = { kind: 'upload', detail };
+      throw new Error(detail);
+    }
     if (!config.omitExtended && config.search !== true) {
       const latestForStats = this.session(session.id) ?? session;
       const fullPath = visibleMessages(latestForStats);
@@ -7022,7 +7068,8 @@ struct NativeChat {
       const stats = inspectNativeContextStats(latestForStats, histSlice, characterOpening);
       const promptTok = estimateNativeTextTokens(promptContent);
       if (this.sessionsRequiring1M.has(session.id)) {
-        const projectedFor1M = projectNativeContextItems(latestForStats, histSlice, promptMsg?.files, characterOpening);
+        const projectedFor1M = projectNativeContextItems(latestForStats, histSlice, promptMsg?.files, characterOpening,
+          reply.documentRequest, promptContent);
         if (!hasUrl && shouldReleaseNative1MMode(stats.effectiveTokens, promptTok, projectedFor1M, promptMsg?.files)) {
           this.sessionsRequiring1M.delete(session.id);
         } else {
@@ -7820,7 +7867,7 @@ struct NativeChat {
     const autoOpening = autoRoot?.role === 'assistant' && autoRoot.parentId === null &&
       usableNativeContextReply(initial, autoRoot) && this.bindingForSession?.(initial.id)?.mode === 'character_chat' ?
       autoRoot : undefined;
-    const targets = selectAutoNativeCompactionTargets(initial, autoOpening);
+    const targets = selectAutoNativeCompactionTargets(initial, autoOpening, autoPath[autoPath.length - 2]);
     if (targets.length === 0) return;
     await this.executeCompaction(context, initial, targets, false, reply);
   }

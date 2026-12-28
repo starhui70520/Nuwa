@@ -67,7 +67,10 @@ sealed class ProjectedContextItem {
         val span: CompactionSpan,
         val carriedFiles: List<FileAttachment> = emptyList(),
     ) : ProjectedContextItem()
-    data class Round(val round: ContextRound) : ProjectedContextItem()
+    data class Round(
+        val round: ContextRound,
+        val requestedDocument: Boolean = false,
+    ) : ProjectedContextItem()
 }
 
 /** 本地 IDF 历史细节召回命中的原始轮次编号（1-based）、所属摘要标题与注入提示词的 `<recalled_memory>` 文本块。 */

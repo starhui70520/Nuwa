@@ -45,6 +45,8 @@ data class StreamChatParams(
     val sponsoredByteLimitExclusive: Long? = null,
     val onAttachmentsBuilt: ((RequestAttachments) -> Unit)? = null,
     val imageMemory: ImageMemoryPlan? = null,
+    /** Raw user turn, before appending memories or role instructions. */
+    val documentQuery: String = question.content,
 ) {
     /** 创建当次请求附件位置与去重追踪构建器。 */
     internal fun attachmentTrace() = RequestAttachments.Builder(question.files, allowedHistoryImages, onAttachmentsBuilt)

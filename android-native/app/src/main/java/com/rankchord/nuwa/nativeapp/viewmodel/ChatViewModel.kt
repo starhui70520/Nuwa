@@ -2215,6 +2215,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                     compactions = requestSession?.compactions,
                     imageMemory = imagePlan,
                     question = qWithRecall,
+                    documentQuery = currentQuestion.content,
                     prefixReply = prefixReply,
                     thinkingEnabled = settings.thinkingEnabled,
                     searchEnabled = settings.searchEnabled,
@@ -2396,6 +2397,8 @@ class ChatViewModel @JvmOverloads internal constructor(
             val base = ContextCompaction.projectContextItems(
                 history,
                 compactions,
+                documentQuery = question.content,
+                currentFiles = question.files,
                 readRuleText = { file -> attachmentStore.readTextForCompaction(file, 16_000) },
             ) { file ->
                 attachmentStore.localFile(file)?.length()
@@ -2835,13 +2838,13 @@ class ChatViewModel @JvmOverloads internal constructor(
         history: List<ChatMessage>,
         question: ChatMessage,
         search: Boolean,
+        documentQuery: String = question.content,
     ): ContextRouting.Selection {
         val session = loadedSessionById(sessionId)
         val previouslyLong = sessionId in sessionsRequiring1M
         val selection = withContext(Dispatchers.IO) {
-            ContextRouting.selectWithRuleText(history, session, question, previouslyLong, search, ::attachmentBytes) { file ->
-                attachmentStore.readTextForCompaction(file, 16_000)
-            }
+            ContextRouting.selectWithRuleText(history, session, question, previouslyLong, search, ::attachmentBytes,
+                documentQuery = documentQuery, readRuleText = { file -> attachmentStore.readTextForCompaction(file, 16_000) })
         }
         if (selection.keepLongContext) sessionsRequiring1M.add(sessionId)
         else sessionsRequiring1M.remove(sessionId)
@@ -5607,7 +5610,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         } else qBase
 
         val refreshedFor1M = loadedSessionById(sessionId)
-        val route = contextRoute(sessionId, currentHistory, qPass1, settings.searchEnabled)
+        val route = contextRoute(sessionId, currentHistory, qPass1, settings.searchEnabled, currentQuestion.content)
         val statsDirector1M = route.stats
         val reply = DirectorReply(initialDraft, refreshedFor1M)
         val requestAiTitle = wantsTitle && !quota.backup && settings.effectiveAutoGenerateTitle
@@ -5622,6 +5625,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             compactions = refreshedFor1M?.compactions,
             imageMemory = imagePlan,
             question = qPass1,
+            documentQuery = currentQuestion.content,
             prefixReply = null,
             thinkingEnabled = settings.thinkingEnabled,
             searchEnabled = settings.searchEnabled,

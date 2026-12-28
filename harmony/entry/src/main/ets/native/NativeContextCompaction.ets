@@ -28,6 +28,8 @@ import {
 import { NativeLocale } from './NativeLocation';
 import { assistantContextText, recallCoveredNativeRounds } from './NativeContextRecall';
 import { boundedNativeExcerpt } from './NativeDocumentExcerpt';
+import { NativeDocumentRequest, nativeDeclinedDocumentRound, nativeDocumentComparison, nativeDocumentOptOut,
+  requestedNativeDocument } from './NativeDocumentRecall';
 import { NativeCompactionRejection, nativeCompactionRecovery, nativeUncoveredRoundRanges } from './NativeCompactionRecovery';
 import type { NativeCompactionBlockResult, NativeCompactionFailure } from './NativeCompactionRecovery';
 
@@ -58,6 +60,7 @@ export interface NativeProjectedContextItem {
   kind: 'compaction' | 'round';
   span?: NativeCompactionSpan;
   carriedFiles?: NativeAttachment[];
+  requestedAnchor?: boolean;
   round?: NativeContextRound;
 }
 
@@ -421,10 +424,28 @@ export const NATIVE_OPENING_GREETING_SUFFIX: string = '\n【开场白结束】\n
  * （返回浅拷贝的问题消息，不改写持久化原文），使压缩转录稿/摘要自然收束开场白，而不是在压缩后盲查首条 user 消息。
  */
 export function extractNativeContextRounds(session: NativeConversation | undefined,
-  pathOverride?: NativeConversationMessage[], openingGreeting?: NativeConversationMessage): NativeContextRound[] {
+  pathOverride?: NativeConversationMessage[], openingGreeting?: NativeConversationMessage,
+  currentFiles: NativeAttachment[] = [], query: string = ''): NativeContextRound[] {
   if (!session) return [];
   const path = pathOverride ?? visibleMessages(session);
   const rounds: NativeContextRound[] = [];
+  const declined = nativeDeclinedDocumentRound(query);
+  const fresh = new Set<string>();
+  if (currentFiles.length && !nativeDocumentComparison(query)) {
+    // Reusing a bound history reference is not a new file version. Keep the normal
+    // bound-ID deduplication path for it, even if its local occurrence has a new UUID.
+    const existing = new Set<string>();
+    for (const item of path) {
+      for (const prior of item.files ?? []) {
+        if (!prior.isImage && prior.serverId && prior.serverBinding) existing.add(attachmentDedupKey(prior));
+      }
+    }
+    for (const file of currentFiles) {
+      if (!file.isImage && file.name.trim() && !existing.has(attachmentDedupKey(file))) {
+        fresh.add(file.name.trim().toLowerCase());
+      }
+    }
+  }
   const opening = openingGreeting && openingGreeting.role === 'assistant' && openingGreeting.parentId === null &&
     usableNativeContextReply(session, openingGreeting) && path.length > 0 && path[0].id === openingGreeting.id ?
     openingGreeting : undefined;
@@ -434,8 +455,20 @@ export function extractNativeContextRounds(session: NativeConversation | undefin
     const r = path[i + 1];
     if (q.role === 'user' && usableNativeContextReply(session, r)) {
       let question: NativeConversationMessage = q;
+      if (q.files?.length) {
+        const once = nativeDocumentOptOut(q.content);
+        const denied = declined === 0 || declined === rounds.length + 1;
+        if (once || denied || fresh.size) {
+          // Keep occurrence IDs for numbering and rule replacement. Only this ephemeral view is masked.
+          question = copyMessage(q);
+          question.files = q.files.map((file: NativeAttachment): NativeAttachment => {
+            if (!once && (file.isImage || (!denied && !fresh.has(file.name.trim().toLowerCase())))) return file;
+            return maskedHistoryAttachment(file);
+          });
+        }
+      }
       if (rounds.length === 0 && opening) {
-        question = copyMessage(q);
+        if (question === q) question = copyMessage(q);
         question.content = NATIVE_OPENING_GREETING_PREFIX + opening.content + NATIVE_OPENING_GREETING_SUFFIX + q.content;
       }
       rounds.push({
@@ -611,7 +644,8 @@ export function selectCarriedNativeAttachmentsBySpan(
   rounds: NativeContextRound[],
   active: NativeResolvedCompaction[],
   currentFiles: NativeAttachment[] = [],
-  blockedIds: Set<string> = new Set<string>()
+  blockedIds: Set<string> = new Set<string>(),
+  requested?: NativeAttachment
 ): Map<number, NativeAttachment[]> {
   const result = new Map<number, NativeAttachment[]>();
   if (active.length === 0 || rounds.length === 0) return result;
@@ -654,11 +688,16 @@ export function selectCarriedNativeAttachmentsBySpan(
         const f = files[fIdx];
         if (f.excludeFromMemory) continue;
         const docClass = f.isImage ? undefined : lookupNativeSpanDocType(resolved.span.docTypes, f);
-        if (docClass === 'one_off') continue;
+        // one_off is a summary model's classification. Only a specific, permitted
+        // request can override it, and only for this projection.
+        if (docClass === 'one_off' && requested?.id !== f.id) continue;
         const filePriority = docClass === 'rule_or_persona' ||
           (docClass !== undefined && docClass.startsWith('rule_replace:')) ||
           RULE_ATTACHMENT_SIGNAL_REGEX.test(f.name) ? 3 : roundPriority;
-        if (!f.isImage && !isEligibleCarriedNativeDoc(f, filePriority)) continue;
+        // Only an explicitly requested local original may exceed the automatic carry limit.
+        // The page validates it against the current provider before preparing any upload.
+        const requestedLocal = requested?.id === f.id && f.local && Number.isSafeInteger(f.size) && f.size > 0;
+        if (!f.isImage && !requestedLocal && !isEligibleCarriedNativeDoc(f, filePriority)) continue;
         const boundKey = attachmentDedupKey(f);
         if (excluded.has(boundKey) || excluded.has(`attachment:${f.id}`)) continue;
         const key = selectedKeys.get(f.id) ?? boundKey;
@@ -691,6 +730,31 @@ export function selectCarriedNativeAttachmentsBySpan(
 
   const docList: CarriedAttachmentCandidate[] = Array.from(dedupedDocs.values()).sort(rankCompare);
   const chosenDocs = docList.slice(0, MAX_CARRIED_COMPACTION_DOCS);
+  // Substitute inside the existing budget, after all exclusions and size checks.
+  // Prefer to displace a competing copy with the same name. Keep rule originals.
+  if (requested && docList.length > chosenDocs.length) {
+    const hit = docList.find((c: CarriedAttachmentCandidate): boolean => c.file.id === requested.id);
+    if (hit && !chosenDocs.includes(hit)) {
+      let replace = -1;
+      for (let i = chosenDocs.length - 1; i >= 0; i--) {
+        if (chosenDocs[i].priority >= 3) continue;
+        if (replace < 0) replace = i;
+        if (chosenDocs[i].file.name.toLowerCase() === requested.name.toLowerCase()) {
+          replace = i;
+          break;
+        }
+      }
+      if (replace >= 0) chosenDocs[replace] = hit;
+    }
+    // In a partial set a namesake could be mistaken for a requested original,
+    // including when the original is already present in the verbatim rule block.
+    for (let i = chosenDocs.length - 1; i >= 0; i--) {
+      const other = chosenDocs[i];
+      if (other !== hit && other.priority < 3 && other.file.name.toLowerCase() === requested.name.toLowerCase()) {
+        chosenDocs.splice(i, 1);
+      }
+    }
+  }
   const imgAll: CarriedAttachmentCandidate[] = Array.from(dedupedImgs.values());
   const opening = imgAll.filter((item: CarriedAttachmentCandidate): boolean =>
     item.roundIndex < 3 && item.priority >= 2).sort((a: CarriedAttachmentCandidate, b: CarriedAttachmentCandidate): number => {
@@ -764,6 +828,8 @@ function lookupNativeSpanDocType(docTypes: Record<string, string> | undefined, f
   if (!docTypes) return undefined;
   const byId = docTypes[file.id];
   if (byId) return byId;
+  // Hydration assigns a new local UUID. Retain the archive's original classification.
+  if (file.archiveId && docTypes[file.archiveId]) return docTypes[file.archiveId];
   const byKey = docTypes[attachmentDedupKey(file)];
   if (byKey) return byKey;
   return docTypes[file.name];
@@ -965,7 +1031,7 @@ interface NativeRuleAnchorResolution {
 }
 
 function attachmentMatchesRuleTarget(file: NativeAttachment, target: string): boolean {
-  return file.id === target || attachmentDedupKey(file) === target || file.name === target;
+  return file.id === target || file.archiveId === target || attachmentDedupKey(file) === target || file.name === target;
 }
 
 /**
@@ -1205,11 +1271,69 @@ export async function primeNativeCompactionRuleDocCache(
   }
 }
 
-function anchorBody(session: NativeConversation | undefined, anchored: Map<string, NativeAttachment>): string {
+/** Only a pending request may ask for a specific original. Never scan a different session or hidden branch. */
+export function resolveNativeDocumentRequest(session: NativeConversation,
+  path: NativeConversationMessage[]): NativeDocumentRequest | undefined {
+  const prompt = path[path.length - 2];
+  if (prompt?.role !== 'user' || !prompt.content) return undefined;
+  const rounds = extractNativeContextRounds(session, path.slice(0, -2));
+  const request = requestedNativeDocument(prompt.content, rounds, prompt.files ?? []);
+  if (!request) return undefined;
+  const active = resolveActiveNativeCompactions(rounds, session.compactions);
+  const file = request.file;
+  if (!file) return request;
+  if (!nativeDocumentComparison(prompt.content) && prompt.files?.some((current: NativeAttachment): boolean =>
+    !current.isImage && current.name.trim().toLowerCase() === file.name.trim().toLowerCase())) return undefined;
+  if (file.excludeFromMemory || collectSupersededRuleFileIds(rounds, active).has(file.id) ||
+    nativeDocumentOptOut(rounds[request.round - 1].question.content)) {
+    return { round: request.round, ordinal: request.ordinal };
+  }
+  return active.length || request.singleDocument ? request : undefined;
+}
+
+function maskedHistoryAttachment(file: NativeAttachment): NativeAttachment {
+  return { id: file.id, name: file.name, size: file.size, isImage: file.isImage, mimeType: file.mimeType,
+    purpose: file.purpose, createdAt: file.createdAt, serverId: file.serverId, serverBinding: file.serverBinding,
+    archiveId: file.archiveId, local: file.local, nativeAvifPreview: file.nativeAvifPreview, excludeFromMemory: true };
+}
+
+// Number documents on the original branch first. Suppress unrelated originals only in the
+// request view, retaining attachment positions for retries, exclusions and rule replacement.
+function focusSingleNativeDocument(rounds: NativeContextRound[], active: NativeResolvedCompaction[],
+  requested: NativeAttachment): void {
+  const rules = new Set<string>();
+  for (const span of active) {
+    if (!span.span.docTypes) continue;
+    for (let i = span.startRoundIndex; i <= span.endRoundIndex; i++) {
+      for (const file of rounds[i].question.files ?? []) {
+        const kind = lookupNativeSpanDocType(span.span.docTypes, file);
+        if (kind === 'rule_or_persona' || kind?.startsWith('rule_replace:')) rules.add(file.id);
+      }
+    }
+  }
+  for (const round of rounds) {
+    const files = round.question.files;
+    if (!files?.length || RULE_ATTACHMENT_SIGNAL_REGEX.test(round.question.content)) continue;
+    const question = copyMessage(round.question);
+    question.files = files.map((file: NativeAttachment): NativeAttachment => {
+      if (file.isImage || file.excludeFromMemory || file.id === requested.id || rules.has(file.id) ||
+        RULE_ATTACHMENT_SIGNAL_REGEX.test(file.name) || /^(?:audio|video)\//i.test(file.mimeType)) return file;
+      return maskedHistoryAttachment(file);
+    });
+    round.question = question;
+  }
+}
+
+function anchorBody(session: NativeConversation | undefined, anchored: Map<string, NativeAttachment>,
+  request?: NativeDocumentRequest): string {
   const parts: string[] = [];
   anchored.forEach((file: NativeAttachment): void => {
     const text = verbatimRuleDocLookup(session, file) ?? '';
-    if (text.trim()) parts.push(`【《${file.name}》原文】\n${text.trim()}`);
+    if (text.trim()) {
+      const label = request && request.file?.id === file.id
+        ? '【本轮指定文档 · 原对话第' + request.round + '轮 · 第' + request.ordinal + '份】\n' : '';
+      parts.push(label + '【《' + file.name + '》原文】\n' + text.trim());
+    }
   });
   return parts.join('\n\n');
 }
@@ -1220,10 +1344,11 @@ function anchorBody(session: NativeConversation | undefined, anchored: Map<strin
  */
 export function projectNativeContextItems(session: NativeConversation | undefined,
   pathOverride?: NativeConversationMessage[], currentFiles: NativeAttachment[] = [],
-  openingGreeting?: NativeConversationMessage): NativeProjectedContextItem[] {
-  const rounds = extractNativeContextRounds(session, pathOverride, openingGreeting);
+  openingGreeting?: NativeConversationMessage, request?: NativeDocumentRequest, query: string = ''): NativeProjectedContextItem[] {
+  const rounds = extractNativeContextRounds(session, pathOverride, openingGreeting, currentFiles, query);
   const rawActive = resolveActiveNativeCompactions(rounds, session?.compactions);
   const active = deduplicateOralRuleSections(rawActive);
+  if (request?.singleDocument && request.file) focusSingleNativeDocument(rounds, active, request.file);
   if (active.length === 0) {
     return rounds.map((round: NativeContextRound): NativeProjectedContextItem => ({
       kind: 'round',
@@ -1242,18 +1367,19 @@ export function projectNativeContextItems(session: NativeConversation | undefine
     }
   }
   const carriedBySpanIdx = selectCarriedNativeAttachmentsBySpan(rounds, active, carriedFiles,
-    ruleResolution.supersededIds);
+    ruleResolution.supersededIds, request?.file);
   const byStart = new Map<number, ProjectedSpanHit>();
   for (let sIdx = 0; sIdx < active.length; sIdx++) {
     byStart.set(active[sIdx].startRoundIndex, { resolved: active[sIdx], spanIndex: sIdx });
   }
   const projected: NativeProjectedContextItem[] = [];
-  const anchor = anchorBody(session, anchored);
+  const anchor = anchorBody(session, anchored, request);
   if (anchor && active.length > 0) {
     const first = active[0].span;
     const tokens = estimateNativeTextTokens(anchor);
     projected.push({
       kind: 'compaction',
+      requestedAnchor: request?.file ? anchored.has(request.file.id) : undefined,
       span: {
         id: 'rule-anchor-' + first.id,
         startMessageId: first.startMessageId,
@@ -1543,11 +1669,23 @@ function buildTarget(rawSlice: NativeContextRound[], startOffset: number, previo
 
 /** 计算使会话回到自动压缩阈值以下所需的最小连续自动压缩分块目标列表。 */
 export function selectAutoNativeCompactionTargets(session: NativeConversation | undefined,
-  openingGreeting?: NativeConversationMessage): NativeCompactionTarget[] {
+  openingGreeting?: NativeConversationMessage, prompt?: NativeConversationMessage): NativeCompactionTarget[] {
   if (!session) return [];
   const stats = inspectNativeContextStats(session, undefined, openingGreeting);
   if (!stats.shouldAutoCompact) return [];
   const rounds = extractNativeContextRounds(session, undefined, openingGreeting);
+  // The summary is a separate outbound request. Do not send an old original there
+  // before applying this turn's privacy choices to the chat. Retry on the next turn.
+  if (prompt?.role === 'user') {
+    if (nativeDeclinedDocumentRound(prompt.content) !== undefined) return [];
+    if (prompt.files?.length && !nativeDocumentComparison(prompt.content)) {
+      const names = new Set<string>();
+      for (const item of prompt.files) if (!item.isImage && item.name.trim()) names.add(item.name.trim().toLowerCase());
+      if (names.size && rounds.some((round: NativeContextRound): boolean =>
+        round.question.files?.some((f: NativeAttachment): boolean =>
+          !f.isImage && !f.excludeFromMemory && names.has(f.name.trim().toLowerCase())) === true)) return [];
+    }
+  }
   const active = stats.activeCompactions;
   const protectedStart = Math.max(0, rounds.length - PROTECTED_TAIL_ROUNDS);
   const ranges = collectUncoveredRanges(rounds.length, active, protectedStart)

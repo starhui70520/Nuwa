@@ -35,6 +35,7 @@ internal object ContextRouting {
         search: Boolean,
         resolveSize: (FileAttachment) -> Long?,
         readRuleText: ((FileAttachment) -> String?)?,
+        documentQuery: String = question.content,
     ): Selection {
         val sizes = mutableMapOf<String, Long?>()
         fun size(file: FileAttachment): Long? {
@@ -49,7 +50,8 @@ internal object ContextRouting {
         val keep = previouslyLong && !ContextCompaction.shouldRelease1MMode(
             stats.effectiveTokens, cost,
             ContextCompaction.projectContextItems(
-                history, session?.compactions, readRuleText = readRuleText, resolveMissingSize = ::size,
+                history, session?.compactions, readRuleText = readRuleText, documentQuery = documentQuery,
+                currentFiles = question.files, resolveMissingSize = ::size,
             ),
         )
         val enter = !search && !url.containsMatchIn(question.content) &&

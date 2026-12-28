@@ -354,4 +354,41 @@ class RequestAttachmentsTest {
             assertEquals(2, counter.get())
         }
     }
+
+    @Test fun targetArchiveRestoresOnlyTheRequestedOriginalEvenWhenRolePrefixMentionsAnotherRound() {
+        for (proto in listOf(ApiProtocol.OPENAI, ApiProtocol.ANTHROPIC)) {
+            val history = (1..20).flatMap { i ->
+                val docs = if (i in 1..6) listOf(file("doc$i", false, proto)) else emptyList()
+                listOf(ChatMessage(id = "q$i", role = "user", content = "资料", files = docs),
+                    ChatMessage(id = "r$i", role = "assistant", content = "收到了"))
+            }
+            val span = CompactionSpan(startMessageId="q1", endMessageId="r12", title="memory", summary="synthetic",
+                coveredRounds=12, originalTokensEstimate=300, summaryTokensEstimate=3)
+            val prompt = "请只看第一轮的 same.pdf，禁止根据同名的第二轮资料猜测。"
+            val p = params(proto).copy(history=history,compactions=listOf(span),documentQuery=prompt,
+                question=ChatMessage(role="user",content="角色知识提到第五轮的文件\n\n$prompt"))
+            val result = capture(p)
+            val wire = result.body?.toString().orEmpty()
+            assertTrue("$proto " + result.error,wire.contains("file-doc1"))
+            assertTrue("原对话第1轮" in wire)
+            assertFalse((2..6).any { "file-doc$it" in wire })
+            assertEquals(1,result.trace?.referencedCount)
+            val stale = history.map { m ->
+                if (m.id!="q1") m else m.copy(files=m.files.map { it.copy(serverIdScope="different") })
+            }
+            val blocked = capture(p.copy(history=stale))
+            assertNull(blocked.body)
+            assertEquals(AiFailureKind.MissingCurrentAttachments, (blocked.error as? AiStreamException)?.kind)
+        }
+    }
+
+    @Test fun explicitHistoricalDocumentMustNotBeAdvertisedAsFullySentAfterClipping() {
+        val f = file("selected",false)
+        val trace = RequestAttachments.Builder(emptyList(), null, null)
+        val row = com.rankchord.nuwa.nativeapp.service.ContextRound(
+            ChatMessage(role="user",content="历史文档",files=listOf(f)), ChatMessage(role="assistant",content="收到"))
+        trace.historyFiles(ProjectedContextItem.Round(row,requestedDocument=true))
+        val error = runCatching { trace.inlineText(f,false,complete=false) }.exceptionOrNull()
+        assertEquals(AiFailureKind.MissingCurrentAttachments, (error as? AiStreamException)?.kind)
+    }
 }

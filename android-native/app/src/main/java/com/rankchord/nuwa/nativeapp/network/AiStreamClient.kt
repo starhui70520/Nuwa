@@ -14,6 +14,7 @@ import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.AttachmentPolicy
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.DocumentRecall
 import com.rankchord.nuwa.nativeapp.service.PlainTextUploadNormalizer
 import com.rankchord.nuwa.nativeapp.service.ProjectedContextItem
 import kotlinx.coroutines.Dispatchers
@@ -476,6 +477,8 @@ class AiStreamClient internal constructor(
         val baseProjection = ContextCompaction.projectContextItems(
             params.history,
             params.compactions,
+            documentQuery = params.documentQuery,
+            currentFiles = params.question.files,
             readRuleText = cachedAnthropicRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
@@ -595,7 +598,7 @@ class AiStreamClient internal constructor(
                         inlineTextBudgetChars = (inlineTextBudgetChars - clamped.length).coerceAtLeast(0)
                         if (extraText.isNotEmpty()) extraText.append("\n\n")
                         extraText.append(clamped)
-                        trace.inlineText(f, current)
+                        trace.inlineText(f, current, complete = !wasTruncated)
                     }
                     included.add(f)
                     if (f.isImage) totalImgBudget--
@@ -616,11 +619,13 @@ class AiStreamClient internal constructor(
                 }
             }
 
-            if (params.compactions?.any { it.disabled != true } == true) {
+            if (params.compactions?.any { it.disabled != true } == true && !DocumentRecall.declines(params.documentQuery)) {
                 val postBudgetAnchor = ContextCompaction.buildAnchoredRuleSpan(
                     visibleMessages = params.history,
                     compactions = params.compactions,
                     readRuleText = cachedAnthropicRuleText,
+                    documentQuery = params.documentQuery,
+                    currentFiles = params.question.files,
                     isTailFileDelivered = { it.id in fullyDeliveredFileIds },
                 )
                 if (postBudgetAnchor != null) {
@@ -676,11 +681,13 @@ class AiStreamClient internal constructor(
             val refDeliveredFileIds = HashSet<String>()
             currentFiles.forEach { refDeliveredFileIds.add(it.id) }
             selected.forEach { list -> list.forEach { refDeliveredFileIds.add(it.id) } }
-            val refPostAnchor = if (params.compactions?.any { it.disabled != true } == true) {
+            val refPostAnchor = if (params.compactions?.any { it.disabled != true } == true && !DocumentRecall.declines(params.documentQuery)) {
                 ContextCompaction.buildAnchoredRuleSpan(
                     visibleMessages = params.history,
                     compactions = params.compactions,
                     readRuleText = cachedAnthropicRuleText,
+                    documentQuery = params.documentQuery,
+                    currentFiles = params.question.files,
                     isTailFileDelivered = { it.id in refDeliveredFileIds },
                 )
             } else null
@@ -855,6 +862,8 @@ class AiStreamClient internal constructor(
         val baseProjection = ContextCompaction.projectContextItems(
             params.history,
             params.compactions,
+            documentQuery = params.documentQuery,
+            currentFiles = params.question.files,
             readRuleText = cachedOpenAIRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
@@ -965,7 +974,7 @@ class AiStreamClient internal constructor(
                     inlineTextBudgetChars = (inlineTextBudgetChars - clamped.length).coerceAtLeast(0)
                     if (extraText.isNotEmpty()) extraText.append("\n\n")
                     extraText.append(clamped)
-                    trace.inlineText(f, current)
+                    trace.inlineText(f, current, complete = !wasTruncated)
                 }
                 included.add(f)
                 if (f.isImage) totalImgBudget--
@@ -987,11 +996,13 @@ class AiStreamClient internal constructor(
         }
 
         var prependedAnchorPair: Pair<String, String>? = null
-        if (params.compactions?.any { it.disabled != true } == true) {
+        if (params.compactions?.any { it.disabled != true } == true && !DocumentRecall.declines(params.documentQuery)) {
             val postBudgetAnchor = ContextCompaction.buildAnchoredRuleSpan(
                 visibleMessages = params.history,
                 compactions = params.compactions,
                 readRuleText = cachedOpenAIRuleText,
+                documentQuery = params.documentQuery,
+                currentFiles = params.question.files,
                 isTailFileDelivered = { it.id in fullyDeliveredFileIds },
             )
             if (postBudgetAnchor != null) {
@@ -1170,6 +1181,8 @@ class AiStreamClient internal constructor(
         val baseProjection = ContextCompaction.projectContextItems(
             params.history,
             params.compactions,
+            documentQuery = params.documentQuery,
+            currentFiles = params.question.files,
             readRuleText = cachedGeminiRuleText,
         ) { file ->
             attachmentStore?.localFile(file)?.length()
@@ -1256,7 +1269,7 @@ class AiStreamClient internal constructor(
                     if (!inline.substringBefore('>').contains(" truncated=\"true\"")) {
                         fullyDeliveredFileIds.add(f.id)
                     }
-                    trace.inlineText(f, current)
+                    trace.inlineText(f, current, complete = f.id in fullyDeliveredFileIds)
                 }
                 included.add(f)
             }
@@ -1274,11 +1287,13 @@ class AiStreamClient internal constructor(
         }
 
         var prependedAnchorPair: Pair<String, String>? = null
-        if (params.compactions?.any { it.disabled != true } == true) {
+        if (params.compactions?.any { it.disabled != true } == true && !DocumentRecall.declines(params.documentQuery)) {
             val postBudgetAnchor = ContextCompaction.buildAnchoredRuleSpan(
                 visibleMessages = params.history,
                 compactions = params.compactions,
                 readRuleText = cachedGeminiRuleText,
+                documentQuery = params.documentQuery,
+                currentFiles = params.question.files,
                 isTailFileDelivered = { it.id in fullyDeliveredFileIds },
             )
             if (postBudgetAnchor != null) {

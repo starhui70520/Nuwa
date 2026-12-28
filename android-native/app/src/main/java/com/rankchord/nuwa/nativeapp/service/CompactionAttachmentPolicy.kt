@@ -107,6 +107,8 @@ internal object CompactionAttachmentPolicy {
         resolveMissingSize: ((FileAttachment) -> Long?)?,
         inventory: MemoryInventory?,
         isReplacerAvailable: ((FileAttachment) -> Boolean)? = null,
+        document: DocumentRecall.Selection = DocumentRecall.Selection(),
+        reserveDocumentSlot: Boolean = false,
     ): Map<Int, List<FileAttachment>> {
         if (active.isEmpty() || rounds.isEmpty()) return emptyMap()
         val dedupedDocs = LinkedHashMap<String, CarriedAttachmentCandidate>()
@@ -192,6 +194,11 @@ internal object CompactionAttachmentPolicy {
                                 }
                             }
                         }
+                        val standingRule = filePriority >= 3 || (document.focusOnOne && docTypes?.let {
+                            val type = ContextCompaction.lookupDocType(it, f)
+                            type == "rule_or_persona" || type?.startsWith("rule_replace:") == true
+                        } == true)
+                        if (document.omit(f, rule = standingRule)) continue
                         inventory?.docs?.add(key)
                         if (size == null) continue
                         if (filePriority >= 3 && isOversizedRuleText(f, size)) inventory?.largeRules?.add(key)
@@ -217,7 +224,8 @@ internal object CompactionAttachmentPolicy {
         val rankComparator = compareByDescending<CarriedAttachmentCandidate> { it.priority }
             .thenByDescending { it.roundIndex }
             .thenByDescending { it.fileOrder }
-        val chosenDocs = dedupedDocs.values.sortedWith(rankComparator).take(MAX_CARRIED_COMPACTION_DOCS)
+        val docSlots = if (reserveDocumentSlot) MAX_CARRIED_COMPACTION_DOCS - 1 else MAX_CARRIED_COMPACTION_DOCS
+        val chosenDocs = dedupedDocs.values.sortedWith(rankComparator).take(docSlots)
         val images = dedupedImgs.values.toList()
         // 前 3 轮的开场图按优先级、再按出现顺序保住最多 4 张，剩下的名额才按常规排序给后续图片。
         val openingOrder = compareByDescending<CarriedAttachmentCandidate> { it.priority }

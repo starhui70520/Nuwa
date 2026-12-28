@@ -1112,6 +1112,8 @@ enum AIClient {
         var maxOutputTokens: Int? = nil
         var imageMemory: ImageMemoryPlan? = nil
         var markUnsent = false
+        /// User-authored text before recall, role knowledge or director synthesis is prefixed.
+        var originalDocumentQuery: String? = nil
 
         /// Inspect the provider's reason before mapping it to the chat UI's stop reasons.
         func validateFinish(_ reason: String?) throws {
@@ -1212,7 +1214,8 @@ enum AIClient {
                       return false
                   })
             else { return nil }
-            question.files.removeAll { $0.excludeFromMemory == true }
+            let optOut = !question.files.isEmpty && AttachmentHistoryIntent.excludesOriginals(in: question.content)
+            question.files.removeAll { optOut || $0.excludeFromMemory == true }
             question = TurnContext.question(question, opening: opening)
             opening = nil
             return (question, reply)
@@ -1266,12 +1269,13 @@ enum AIClient {
             anthropicRuleTextCache[file.id] = loaded
             return loaded
         }
-        let projected = params.projectedItems(
-            readRuleText: cachedAnthropicRuleText
-        )
+        var omittedByProjection = 0
+        let projected = params.projectedItems(onDocumentOmitted: { omittedByProjection += 1 },
+                                              readRuleText: cachedAnthropicRuleText)
 
         let currentEffectiveQuestion = TurnContext.current(
-            params, hasRounds: !projected.isEmpty, includeReminder: !isDeepSeekTarget
+            params, hasRounds: !projected.isEmpty, includeReminder: !isDeepSeekTarget,
+            documentUnavailable: omittedByProjection > 0
         )
         _ = try buildCurrentAnthropicTurn(
             currentEffectiveQuestion,
@@ -1340,10 +1344,11 @@ enum AIClient {
             }
         }
 
-        let postBudgetAnthropicAnchor: CompactionSpan? = (params.compactions?.contains(where: { $0.disabled != true }) == true)
+        let postBudgetAnthropicAnchor: CompactionSpan? = (params.compactions?.contains(where: { $0.disabled != true }) == true && !params.documentRequest.declinesDocuments)
             ? ContextCompaction.buildAnchoredRuleSpan(
                 history: params.history,
                 compactions: params.compactions,
+                excludingNames: params.documentRequest.currentOnlyNames,
                 readRuleText: cachedAnthropicRuleText,
                 isTailFileDelivered: { fullyDeliveredFileIds.contains($0.id) }
             )
@@ -1476,7 +1481,7 @@ enum AIClient {
             case .compaction(_, let carried): return count + carried.count
             }
         }
-        let omittedHistory = max(0, totalRequestedAttachments - actuallyDeliveredTotal)
+        let omittedHistory = omittedByProjection + max(0, totalRequestedAttachments - actuallyDeliveredTotal)
 
         var body: [String: Any] = [
             "model": params.model,
@@ -1933,9 +1938,9 @@ enum AIClient {
             openAIRuleTextCache[file.id] = loaded
             return loaded
         }
-        let projected = params.projectedItems(
-            readRuleText: cachedOpenAIRuleText
-        )
+        var omittedHistory = 0
+        let projected = params.projectedItems(onDocumentOmitted: { omittedHistory += 1 },
+                                              readRuleText: cachedOpenAIRuleText)
         let images = scope.beginImages()
         let includeUsage = scope.allows(.usage)
         var totalImageBudget = max(0, params.imageCap)
@@ -1944,7 +1949,8 @@ enum AIClient {
         var fullyDeliveredFileIds = Set<String>()
 
         let currentTurn = try buildOpenAIUserTurn(
-            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true),
+            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true,
+                                documentUnavailable: omittedHistory > 0),
             isHistory: false,
             currentScope: currentScope,
             allowFileBlocks: allowFileBlocks,
@@ -1957,7 +1963,6 @@ enum AIClient {
         )
         usedFileBlocks = usedFileBlocks || currentTurn.usedFileBlock
 
-        var omittedHistory = 0
         var historyContentByItem: [Int: Any] = [:]
         var historyImageSlotsByItem: [Int: [Int: HistoryImageRejection.WireImageSlot]] = [:]
         for idx in stride(from: projected.count - 1, through: 0, by: -1) {
@@ -2018,10 +2023,11 @@ enum AIClient {
             }
         }
 
-        let postBudgetOpenAIAnchor: CompactionSpan? = (params.compactions?.contains(where: { $0.disabled != true }) == true)
+        let postBudgetOpenAIAnchor: CompactionSpan? = (params.compactions?.contains(where: { $0.disabled != true }) == true && !params.documentRequest.declinesDocuments)
             ? ContextCompaction.buildAnchoredRuleSpan(
                 history: params.history,
                 compactions: params.compactions,
+                excludingNames: params.documentRequest.currentOnlyNames,
                 readRuleText: cachedOpenAIRuleText,
                 isTailFileDelivered: { fullyDeliveredFileIds.contains($0.id) }
             )
@@ -2620,7 +2626,9 @@ enum AIClient {
             throw AIClientError.invalidURL
         }
 
+        var omittedHistory = 0
         let projected = params.projectedItems(
+            onDocumentOmitted: { omittedHistory += 1 },
             readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
         )
         let images = scope.beginImages()
@@ -2628,7 +2636,8 @@ enum AIClient {
         var remainingBytes = maxGeminiInlineFileBytes
 
         let currentGeminiTurn = try buildGeminiUserTurnDetails(
-            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true),
+            TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true,
+                                documentUnavailable: omittedHistory > 0),
             isHistory: false,
             remainingImages: &remainingImages,
             remainingBytes: &remainingBytes
@@ -2636,7 +2645,6 @@ enum AIClient {
         let currentParts = currentGeminiTurn.parts
         let currentImageSlots = currentGeminiTurn.imageSlots
 
-        var omittedHistory = 0
         var historyPartsByItem: [Int: [[String: Any]]] = [:]
         var historyImageSlotsByItem: [Int: [Int: HistoryImageRejection.WireImageSlot]] = [:]
         for idx in stride(from: projected.count - 1, through: 0, by: -1) {

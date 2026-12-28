@@ -81,10 +81,16 @@ internal class ImageMemory(
         if (hasImages) for ((i,user) in history.withIndex()) {
             if (user.role != "user") continue
             val answer = history.getOrNull(i+1)?.takeIf { it.role == "assistant" }
-            if (answer?.stopReason == "refusal" || answer?.hasTemplateBlock == true) continue
+            // A skipped response still has a visible number. Never move a later image up to
+            // replace it, or pair a document with an image from a different displayed turn.
+            if (answer != null) round++
+            if (answer?.stopReason == "refusal" || answer?.hasTemplateBlock == true ||
+                (user.files.isNotEmpty() && DocumentRecall.originalDeclined(user.content))) {
+                ordinal += user.files.count { it.isImage }
+                continue
+            }
             val complete = answer != null && (answer.status == ReplyStatus.DONE || answer.status == ReplyStatus.STOPPED) &&
                 answer.fullTextContent.isNotEmpty()
-            if (complete) round++
             if (user.files.isEmpty()) continue
             val labels = ImageRecallRanker.labelsForBatch(user.content, user.files.count { it.isImage })
             var slot = 0
@@ -112,7 +118,7 @@ internal class ImageMemory(
         } else if (note.visibility != ImageVisibility.USER) return null
         val visible = db.loadSession(key.session)?.visibleMessages() ?: return null
         val index = visible.indexOfFirst { it.role == "user" && it.id == key.message }
-        if (index < 0) return null
+        if (index < 0 || DocumentRecall.originalDeclined(visible[index].content)) return null
         val next = visible.getOrNull(index+1)
         if (next?.stopReason == "refusal" || next?.hasTemplateBlock == true) return null
         return visible[index].files.firstOrNull {

@@ -24,7 +24,7 @@ export interface NativePhotoMatch {
 const IMAGE = /图片|图像|照片|相片|截图|插图|原图|立绘|头像|画面|图[里上中]|(?:张|幅|的|哪些|几|所有|发过|看过|对比|比较)图|[这那上前两三四五六七八九\d]一?[张幅]|第\s*[零〇一二两三四五六七八九十百千\d]+\s*[张幅]|\b(?:image|photo|picture|pic|screenshot|photograph)s?\b|\.(?:jpe?g|webp|png|gif|heic|avif)\b/i;
 const VISUAL = /(?:耳饰|发色|发型|头发|瞳色|眼睛|眼镜|衣服|衣着|穿着|服装|裙子|外貌|长相|长什么样).{0,16}(?:什么|怎么|哪种|几[个种]|[?？吗])|(?:之前|上次|记得|那位).{0,24}(?:穿|[银白黑棕金红紫蓝粉长短]发)|what .{0,32}(?:wearing|look like)|what colou?r/i;
 const MEMORY = /记得|记不记得|回忆|记忆里|(?:之前|以前|上次|先前|刚才).{0,8}(?:发|传|给|看)|\b(?:remember|recall|sent|uploaded)\b/i;
-const DECLINE = /(?:不要|别|无需|不用)(?:再)?(?:看|调取|检索|引用|使用|读取|回忆|回顾|找).{0,10}(?:图|照片)|\b(?:do not|don't|never) (?:use|refer to|include|look at) .{0,24}(?:image|photo|picture|pic|screenshot)s?\b/i;
+const DECLINE = /(?:不要|别|无需|不用|请勿|禁止|不需要)(?:再|继续|重新)?(?:查看|看|回看|调取|检索|引用|使用|用|读取|回忆|回顾|找|附带|附上|加载|发送|上传|传送|带上|调用|访问|查阅)[^，。！？\n]{0,32}(?:图|照片|相片|附件)|(?:图片|照片|相片|附件)[^，。！？\n]{0,16}(?:不要|别|请勿|禁止)(?:再)?(?:用|使用|查看|发送|上传|附带)|\b(?:do not|don't|never) (?:use|refer to|include|look at|retrieve|send|upload|attach|load|view) .{0,32}(?:image|photo|picture|pic|screenshot|attachment)s?\b/i;
 const NEW_ONLY = /(?:生成|画|绘制|制作)(?:一张|一幅|一个)?新?(?:图|照片)|\b(?:generate|draw|create) (?:an? |new ){0,2}(?:image|photo|picture)\b|(?:请|只|仅)(?:只|仅|需|用|要|直接){0,3}(?:回复?|回答|说)\s*["“]?收到|\b(?:only|just) (?:say|reply) ["']?received\b/i;
 const ROUND = /第\s*([零〇一二两三四五六七八九十百千\d]{1,9})\s*(?:轮|回合)|\b(?:round|turn)\s*#?\s*(\d{1,9})\b|\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|\d{1,9}(?:st|nd|rd|th))\s+(?:round|turn)\b/i;
 const ORDER = /第\s*([零〇一二两三四五六七八九十百千\d]{1,9})\s*(?:张|幅|个图)|\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|\d{1,9}(?:st|nd|rd|th))\s+(?:image|photo|picture|pic|screenshot)|\b(?:image|photo|picture|pic|screenshot)\s*#?\s*(\d{1,9})\b/i;
@@ -35,7 +35,7 @@ const PREVIOUS = /之前|以前|先前|上次|刚才|老图|旧图|那张|和.{1
 const GENERIC = /收到|好的|明白|谢谢|回复|回答|告诉|之前|以前|前面|刚才|刚刚|先前|记得|记不记得|记住|回忆|记忆|曾经|发给|发过|发来|发送|上传|传过|图片|图像|照片|相片|截图|原图|画面|图|内容|文字|数字|号码|编号|写着|写|显示|描述|识别|读出|说说|叫做|叫|名字|对比|比较|分别|区别|不同|差别|一下|什么|怎么|哪些|多少|哪个|上面|里面|上边|留着|身穿|穿着|[请只仅你我要再帮给的是了啊呢吗呀吧都在有和那这张幅中里它个把下看哪还回]/g;
 const STOP = new Set<string>('the this that these those image images photo photos picture pictures screenshot screenshots please just only reply answer received remember recall before earlier previously sent uploaded again can could would will you your what where who which how tell read describe show from with for and are was were does did have has had there its about text number numbers code written compare difference differences between named called wearing his her their find'.split(' '));
 
-function photoNumber(raw: string): number {
+export function nativeRecallNumber(raw: string): number {
   if (!raw) return 0;
   const en = ['zero', 'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth'];
   if (en.includes(raw)) return en.indexOf(raw);
@@ -58,7 +58,7 @@ function photoNumber(raw: string): number {
 }
 
 function matchedNumber(match: RegExpExecArray): number {
-  return photoNumber(match[1] || match[2] || match[3]);
+  return nativeRecallNumber(match[1] || match[2] || match[3]);
 }
 
 function photoTerms(query: string): string[] {
@@ -105,7 +105,7 @@ export function nativeBatchImageLabels(text: string, count: number): string[] {
     const slots = /第\s*([零〇一二两三四五六七八九十百千\d]{1,9})\s*[张幅](?:图片|图|照片)?(?:叫做?|是|名为|命名为?)\s*["“「『《【]?([^"”」』》】,，、。\n；;]{1,64})/g;
     let pair = slots.exec(bounded);
     while (pair) {
-      const pos = photoNumber(pair[1]) - 1;
+      const pos = nativeRecallNumber(pair[1]) - 1;
       if (pos < 0 || pos >= count || names[pos]) return [];
       names[pos] = pair[2].trim();
       pair = slots.exec(bounded);
@@ -195,7 +195,8 @@ export function nativeHasImageCue(query: string): boolean {
 
 export function nativePhotoRecall(query: string, entries: NativePhotoIndex[], hasUpload: boolean): NativePhotoMatch {
   const q = query.trim().slice(0, 1536).toLowerCase();
-  const decline = DECLINE.test(q);
+  // A refusal anywhere in the original prompt outranks a cue in the bounded search window.
+  const decline = DECLINE.test(query);
   const comparing = COMPARE.test(q) || /第.{1,9}[张幅].{0,12}第.{1,9}[张幅]/.test(q);
   const history = MEMORY.test(q) || PREVIOUS.test(q) || comparing || RECENT.test(q) || EARLY.test(q) || ORDER.test(q) || ROUND.test(q);
   const namesOnly = !IMAGE.test(q) && !VISUAL.test(q);
@@ -221,7 +222,7 @@ export function nativePhotoRecall(query: string, entries: NativePhotoIndex[], ha
   }
   const group = /(最近|最后|最新|刚才|前|最早|这|那|上)\s*([两二三四五六七八九2-9])\s*[张幅]|\b(last|first|previous|latest|most recent)\s+(two|three|four|five|[2-9])\s+(?:images|photos|pictures)/i.exec(q);
   if (group) {
-    const n = photoNumber(group[2] || group[4]);
+    const n = nativeRecallNumber(group[2] || group[4]);
     const round = ROUND.exec(q);
     const local = entries.filter((entry: NativePhotoIndex): boolean => !entry.external && (!round || entry.round === matchedNumber(round)));
     const result = ['前', '最早', 'first'].includes(group[1] || group[3]) ? local.slice(0, n) : local.slice(-n);

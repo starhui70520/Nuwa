@@ -83,6 +83,7 @@ class RequestAttachments internal constructor(
     ) {
         private val blocks = IdentityHashMap<JSONObject, Part>()
         private val textFiles = mutableListOf<Part>()
+        private var requestedDocument: FileAttachment? = null
         private val sources = IdentityHashMap<FileAttachment, HistoryImage>()
 
         /** Keep original occurrences, not IDs shared by unrelated rows or the current turn. */
@@ -90,6 +91,9 @@ class RequestAttachments internal constructor(
             val (owner, files) = when (item) {
                 is ProjectedContextItem.Compaction -> item.span.id to item.carriedFiles
                 is ProjectedContextItem.Round -> item.round.question.let { it.id to it.files }
+            }
+            if (item is ProjectedContextItem.Round && item.requestedDocument) {
+                requestedDocument = files.single { !it.isImage }
             }
             if (files.none { it.isImage }) return files
             return files.mapIndexedNotNull { index, file ->
@@ -129,7 +133,13 @@ class RequestAttachments internal constructor(
             return block
         }
 
-        fun inlineText(file: FileAttachment, current: Boolean) {
+        private fun missingDocument(): Nothing = throw AiStreamException(
+            "所查历史文档的原件无法完整发送，请重新添加文件，或选择支持该文档的渠道",
+            kind = AiFailureKind.MissingCurrentAttachments,
+        )
+
+        fun inlineText(file: FileAttachment, current: Boolean, complete: Boolean = true) {
+            if (!complete && requestedDocument == file) missingDocument()
             retained.addAll(identities(file))
             textFiles.add(Part(file, current, false))
         }
@@ -153,6 +163,12 @@ class RequestAttachments internal constructor(
             if (requested != included) {
                 throw AiStreamException("本轮有附件无法完整发送，请检查文件、上传状态及当前渠道的附件限制",
                     kind = AiFailureKind.MissingCurrentAttachments)
+            }
+            requestedDocument?.let { target ->
+                val keys = identities(target)
+                if ((sent.values + textFiles).none { part ->
+                        !part.file.isImage && identities(part.file).any { it in keys }
+                    }) missingDocument()
             }
             val trace = RequestAttachments(sent, textFiles.size, omitted + blocks.size - sent.size, duplicates, options)
             onAttachmentsBuilt?.invoke(trace)

@@ -333,6 +333,10 @@ test('0.6.0 compaction hides irrelevant photos, respects opt-out and keeps at mo
   assert.deepEqual(ids.filter(id=>!plain.hidden.has(id)),[ids[0]])
   const declined=lookup('不要再看之前的图片')
   assert.ok(ids.every(id=>declined.hidden.has(id)))
+  for (const query of ['这次不要查看任何历史图片，请只回答 NA。', '请勿回看那张照片', '不要附带旧相片', 'Do not upload prior pictures.']) {
+    const declinedByUser = lookup(query)
+    assert.ok(ids.every(id=>declinedByUser.hidden.has(id)), query)
+  }
   const inventory=lookup('所有图片')
   assert.equal(ids.filter(id=>!inventory.hidden.has(id)).length,6)
   const requested=lookup('再看第七张图')

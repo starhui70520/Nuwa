@@ -15,6 +15,7 @@ import { NativeConversation, NativeConversationMessage, visibleMessages } from '
 import { nativeArchivedReplyTemplate } from './NativeChatBackup';
 import { MAX_CARRIED_COMPACTION_IMAGES, RULE_ATTACHMENT_SIGNAL_REGEX, usableNativeContextReply } from './NativeContextCompaction';
 import { nativeBatchImageLabels, nativeHasImageCue, nativePhotoRecall, NativePhotoIndex } from './NativeImageRecall';
+import { nativeDocumentOptOut } from './NativeDocumentRecall';
 
 export type NativeImageVisibility = 'session' | 'character' | 'user' | 'off';
 
@@ -118,6 +119,7 @@ export function nativeImageRows(session: NativeConversation, path: NativeConvers
     if (complete) round++;
     const photos = (question.files ?? []).filter((file: NativeAttachment): boolean => file.isImage);
     if (!photos.length) continue;
+    const turnOnly = nativeDocumentOptOut(question.content);
     const labels = nativeBatchImageLabels(question.content, photos.length);
     for (let slot = 0; slot < photos.length; slot++) {
       const file = photos[slot];
@@ -133,7 +135,7 @@ export function nativeImageRows(session: NativeConversation, path: NativeConvers
         alias: !off ? note?.alias ?? '' : '', caption: off ? '' : question.content.slice(0, 512),
         description: off ? '' : note?.description ?? '', inferredLabel: off ? '' : labels[slot] ?? '', visualHint: visual,
         round: complete ? round : 0, slot: slot + 1, ordinal, visibility, external: false,
-        excluded: file.excludeFromMemory === true, available: file.local, preview: '',
+        excluded: turnOnly || file.excludeFromMemory === true, available: file.local, preview: '',
       });
     }
   }
@@ -170,7 +172,13 @@ export function nativeImagePlan(path: NativeConversationMessage[], question: Nat
   const hidden = new Set<string>();
   const local = new Set<string>();
   const current = new Set<string>();
-  for (const file of question.files ?? []) if (file.isImage) current.add(file.id);
+  const currentNames = new Set<string>();
+  const compare = /对比|比较|区别|不同|差别|异同|\b(?:compare|contrast|differences?|versus|vs)\b/i.test(question.content);
+  for (const file of question.files ?? []) {
+    if (!file.isImage) continue;
+    current.add(file.id);
+    if (!compare && file.name.trim()) currentNames.add(file.name.trim().toLowerCase());
+  }
   for (const row of rows) {
     if (!row.external && !row.excluded && row.visibility !== 'off') local.add(row.key);
     if (row.excluded || row.visibility === 'off') hidden.add(row.file.id);
@@ -189,7 +197,8 @@ export function nativeImagePlan(path: NativeConversationMessage[], question: Nat
       if (!file.isImage) continue;
       if (rule || RULE_ATTACHMENT_SIGNAL_REGEX.test(file.name)) protectedIds.add(file.id);
       if (turn <= 3) opening.add(file.id);
-      if (!allowed.has(file.id) || file.excludeFromMemory || current.has(file.id)) hidden.add(file.id);
+      if (!allowed.has(file.id) || file.excludeFromMemory || current.has(file.id) ||
+        currentNames.has(file.name.trim().toLowerCase())) hidden.add(file.id);
     }
   }
   const candidates = rows.filter((row: NativeImageRow): boolean => !row.excluded && row.visibility !== 'off' &&

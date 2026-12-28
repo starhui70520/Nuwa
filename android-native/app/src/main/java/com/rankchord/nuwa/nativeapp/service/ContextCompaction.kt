@@ -99,7 +99,10 @@ object ContextCompaction {
                     val prefix = CharacterTurnPolicy.openingContextPrefix(opening)
                     q.copy(content = if (q.content.isBlank()) prefix else "$prefix\n\n${q.content}")
                 } else q
-                out.add(ContextRound(question, r))
+                val projected = if (q.files.isNotEmpty() && DocumentRecall.originalDeclined(q.content)) {
+                    question.copy(files = emptyList())
+                } else question
+                out.add(ContextRound(projected, r))
                 i += 2
             } else {
                 i += 1
@@ -675,20 +678,23 @@ object ContextCompaction {
         visibleMessages: List<ChatMessage>,
         compactions: List<CompactionSpan>?,
         readRuleText: ((FileAttachment) -> String?)? = null,
+        documentQuery: String = "",
+        currentFiles: List<FileAttachment> = emptyList(),
         resolveMissingSize: ((FileAttachment) -> Long?)? = null,
     ): List<ProjectedContextItem> {
         val rounds = contextRounds(visibleMessages)
         val rawActive = resolveActiveCompactions(rounds, compactions)
-        if (rawActive.isEmpty()) {
+        val request = DocumentRecall.resolve(documentQuery, rounds, visibleMessages, currentFiles)
+        if (rawActive.isEmpty() && request == DocumentRecall.Selection()) {
             return rounds.map { ProjectedContextItem.Round(it) }
         }
         val active = deduplicateOralRuleSections(rawActive)
-        val ruleProjection = if (readRuleText == null) {
+        val ruleProjection = if (readRuleText == null || active.isEmpty() || request.declined) {
             null
         } else {
             resolveRuleProjection(rounds, active, readRuleText, excludeExplicitTail = true)
         }
-        val anchored = ruleProjection?.anchored.orEmpty()
+        val anchored = ruleProjection?.anchored.orEmpty().filterNot { request.hidesAnchor(it.name) }
         val anchoredIds = anchored.mapTo(HashSet()) { it.fileId }
         val supersededFileIds = ruleProjection?.supersededFileIds.orEmpty()
         val explicitTailRuleFileIds = ruleProjection?.explicitTailRuleFileIds.orEmpty()
@@ -709,8 +715,23 @@ object ContextCompaction {
                 }
             }
         }
+        // A model's one_off classification is not an opt-out by the author. An explicit
+        // follow-up can select that original, still respecting exclusion and replacement.
+        val selected = request.hit
+        val document = when (selected?.file?.id) {
+            null -> request
+            in supersededFileIds -> request.copy(hit = null, unavailable = true)
+            in anchoredIds -> request.copy(hit = null)
+            in explicitTailRuleFileIds -> DocumentRecall.Selection()
+            else -> if (selected.replacedIn(rounds, active, isReplacerAvailable)) {
+                request.copy(hit = null, unavailable = true)
+            } else request
+        }
+        val reserveSlot = document.hit?.let { hit ->
+            active.any { hit.contextIndex in it.startRoundIndex..it.endRoundIndex }
+        } == true
         val carriedBySpanIdx = CompactionAttachmentPolicy.retainedFiles(
-            rounds, active, resolveMissingSize, null, isReplacerAvailable,
+            rounds, active, resolveMissingSize, null, isReplacerAvailable, document, reserveSlot,
         )
         val byStart = HashMap<Int, Pair<ResolvedCompactionSpan, Int>>(active.size * 2)
         active.forEachIndexed { sIdx, resolved ->
@@ -718,7 +739,7 @@ object ContextCompaction {
         }
         val items = mutableListOf<ProjectedContextItem>()
         if (anchored.isNotEmpty()) {
-            val summary = anchored.joinToString("\n\n") { "【《${it.name}》原文】\n${it.text.trim()}" }
+            val summary = ruleSummary(anchored, request.hit)
             val tokens = estimateTextTokens(summary)
             val first = active.first().span
             items.add(
@@ -747,14 +768,44 @@ object ContextCompaction {
                 }
                 i = resolved.endRoundIndex + 1
             } else {
-                items.add(ProjectedContextItem.Round(rounds[i]))
+                val original = rounds[i]
+                val files = original.question.files
+                val keepRules = document.focusOnOne && files.isNotEmpty() &&
+                    CompactionAttachmentPolicy.hasRuleSignal(original.question.content)
+                val kept = if (files.isEmpty()) files else files.filterNot { file ->
+                    val standingRule = document.focusOnOne && (keepRules || file.id in explicitTailRuleFileIds ||
+                        CompactionAttachmentPolicy.hasRuleSignal(file.name))
+                    document.omit(file, rule = standingRule)
+                }
+                val projected = if (kept.size == files.size) original else {
+                    val question = original.question
+                    val label = if (kept.isEmpty() && question.content.isBlank()) "（历史附件已省略）" else question.content
+                    original.copy(question = question.copy(content = label, files = kept))
+                }
+                items.add(ProjectedContextItem.Round(projected))
                 i += 1
             }
+        }
+        document.hit?.let { items.add(it.asItem()) }
+        if (document.unavailable) {
+            items.add(ProjectedContextItem.Round(ContextRound(
+                ChatMessage(role = "user", content = "【未能唯一定位可用的历史文档原件，请勿用同名文件代替】"),
+                ChatMessage(role = "assistant", content = "我会说明原件不可用或需要明确所指。"),
+            )))
         }
         return items
     }
 
     private data class AnchoredRuleDoc(val fileId: String, val name: String, val text: String, val keys: Set<String>)
+
+    private fun ruleSummary(anchored: List<AnchoredRuleDoc>, hit: DocumentRecall.Hit?) =
+        anchored.joinToString("\n\n") {
+            val position = if (hit?.file?.id == it.fileId) {
+                "【历史文档 · 原对话第${hit.round}轮第${hit.slot}份 · 全程第${hit.ordinal}份】\n"
+            } else ""
+            "${position}【《${it.name}》原文】\n${it.text.trim()}"
+        }
+
 
     private data class TailRuleFile(
         val file: FileAttachment,
@@ -872,6 +923,8 @@ object ContextCompaction {
         visibleMessages: List<ChatMessage>,
         compactions: List<CompactionSpan>?,
         readRuleText: (FileAttachment) -> String?,
+        documentQuery: String = "",
+        currentFiles: List<FileAttachment> = emptyList(),
         isTailFileDelivered: (FileAttachment) -> Boolean,
     ): CompactionSpan? {
         val rounds = contextRounds(visibleMessages)
@@ -886,7 +939,10 @@ object ContextCompaction {
             isTailFileDeliverable = isTailFileDelivered,
         )
         if (projection.anchored.isEmpty()) return null
-        val summary = projection.anchored.joinToString("\n\n") { "【《${it.name}》原文】\n${it.text.trim()}" }
+        val request = DocumentRecall.resolve(documentQuery, rounds, visibleMessages, currentFiles)
+        val anchored = projection.anchored.filterNot { request.hidesAnchor(it.name) }
+        if (anchored.isEmpty()) return null
+        val summary = ruleSummary(anchored, request.hit)
         val tokens = estimateTextTokens(summary)
         val first = active.first().span
         return first.copy(
@@ -1013,7 +1069,16 @@ object ContextCompaction {
                                 }
                             } else {
                                 if (rawText.isEmpty()) unreadableRuleFileIds.add(file.id)
-                                else readableNonAnchoredRuleFileIds.add(file.id)
+                                else {
+                                    readableNonAnchoredRuleFileIds.add(file.id)
+                                    // Short replacements travel as attachments. Their length alone
+                                    // must not keep the superseded full-text anchor alive.
+                                    if (cls.startsWith("rule_replace:") && rawText.count { !it.isWhitespace() } in 1..49 &&
+                                        file.size in 1L..CompactionAttachmentPolicy.MAX_CARRIED_PLAIN_TEXT_DOC_BYTES &&
+                                        !rawText.contains("...[已截断") && !rawText.contains("[...中间内容已省略...]")) {
+                                        removeReplaced(cls.removePrefix("rule_replace:"), file.id)
+                                    }
+                                }
                                 matchedTail = null
                                 effectiveText = null
                             }
