@@ -509,6 +509,19 @@ enum NuwaUITestMode {
         return chunks
     }
 
+    static let simulatedCharacterChunks = [
+        "先别急，我刚把咖啡端过来。\n\n", "你刚才说的那件事我记下了，今晚一起核对。"
+    ]
+
+    /// The offline simulator must finish like a successful provider response. In
+    /// particular, character retries require an explicit terminal reason.
+    static func finishedReply(_ draft: ChatMessage) -> ChatMessage {
+        var reply = draft
+        reply.status = .done
+        reply.stopReason = "end_turn"
+        return reply
+    }
+
     /// Deterministic offline heavy rich-Markdown answer chunks for concurrent streaming + scrolling tests.
     static func simulatedAnswerChunks(for prompt: String) -> [String] {
         let topic = prompt.trimmingCharacters(in: .whitespacesAndNewlines)

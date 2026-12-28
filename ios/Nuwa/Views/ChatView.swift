@@ -1058,9 +1058,6 @@ struct ChatView: View {
                 .background(Color.nuwaBrand)
             }
 
-            let contextStats: ContextStats? = chatStore.activeTimeline?.contextStats
-            let compactProgress = chatStore.activeSessionId.flatMap { chatStore.compactingProgress[$0] }
-            let autoCompactEnabled = chatStore.activeSession?.autoCompact == true
             let activeBinding = studioStore.activeBinding(for: chatStore.activeSessionId)
             let isCharacterSession = activeBinding?.mode == .characterChat
             let isCreationSession = activeBinding?.mode == .creationSession
@@ -1084,15 +1081,12 @@ struct ChatView: View {
             }()
 
             ChatHeaderView(
+                chatStore: chatStore,
                 speech: speech,
                 settings: settings,
                 hasMessages: hasMessages || !roleTitle.isEmpty,
                 sessionTitle: resolvedTitle,
                 isCharacterSession: isCharacterSession,
-                isCharacterTyping: isCharacterSession && chatStore.isActiveSessionGenerating,
-                contextStats: contextStats,
-                compactProgress: compactProgress,
-                autoCompactEnabled: autoCompactEnabled,
                 sidebarShown: sidebarShown,
                 drawerModal: drawerModal,
                 onOpenDrawer: onToggleSidebar,
@@ -2842,15 +2836,12 @@ private struct LiveReplyRow<Content: View>: View {
 
 /// 悬浮液态玻璃顶栏：承载侧边栏开关、会话标题（双击回顶/角色对方正在输入提示）、四色上下文压力圆环、朗读静音开关及新建会话快捷键（`Cmd+N`）。
 private struct ChatHeaderView: View {
+    @ObservedObject var chatStore: ChatStore
     @ObservedObject var speech: SpeechService
     @ObservedObject var settings: SettingsStore
     let hasMessages: Bool
     let sessionTitle: String
     var isCharacterSession: Bool = false
-    var isCharacterTyping: Bool = false
-    let contextStats: ContextStats?
-    let compactProgress: CompactionProgress?
-    let autoCompactEnabled: Bool
     let sidebarShown: Bool
     let drawerModal: Bool
     let onOpenDrawer: () -> Void
@@ -2862,6 +2853,11 @@ private struct ChatHeaderView: View {
     @Environment(\.nuwaFontScale) private var fontScale
 
     var body: some View {
+        // A first reply commits without adding a row or changing a character's title.
+        // Observe the live session here so the controls follow that same revision.
+        let contextStats = chatStore.activeTimeline?.contextStats
+        let compactProgress = chatStore.activeSessionId.flatMap { chatStore.compactingProgress[$0] }
+        let autoCompactEnabled = chatStore.activeSession?.autoCompact == true
         HStack(spacing: 10) {
             Button(action: onOpenDrawer) {
                 VStack(alignment: .leading, spacing: 5.5) {
@@ -2887,7 +2883,7 @@ private struct ChatHeaderView: View {
                         .foregroundStyle(Color.nuwaLabelPrimary)
                         .lineLimit(1)
                         .accessibilityIdentifier("nuwa.header.title")
-                    if isCharacterSession && isCharacterTyping {
+                    if isCharacterSession && chatStore.isActiveSessionGenerating {
                         Text(settings.locale == .enUS ? "Typing..." : "对方正在输入...")
                             .font(NuwaFont.badge(fontScale))
                             .foregroundStyle(Color.nuwaLabelTertiary)
@@ -2906,7 +2902,8 @@ private struct ChatHeaderView: View {
 
             HStack(spacing: 2) {
                 if let stats = contextStats,
-                   stats.totalRounds >= 1 || !stats.activeCompactions.isEmpty || compactProgress != nil || (!isCharacterSession && autoCompactEnabled) {
+                   stats.showsSessionSettings(character: isCharacterSession, automatic: autoCompactEnabled,
+                                              compacting: compactProgress != nil) {
                     ContextStatusTriggerButton(
                         stats: stats,
                         compactProgress: compactProgress,
