@@ -97,6 +97,12 @@ s=s.replace(needle,r'''
             XCTAssertTrue(waitForVisibleButton(route))
             route.tap()
             pause(2)
+            let loading = app.staticTexts.matching(NSPredicate(format: "label MATCHES[c] %@", "正在载入.*|Loading.*|正在加载.*")).firstMatch
+            let deadline = ProcessInfo.processInfo.systemUptime + 50
+            while (loading.exists || app.activityIndicators.firstMatch.exists) && ProcessInfo.processInfo.systemUptime < deadline {
+                pause(0.5)
+            }
+            pause(1.4)
         }
         func cancel() {
             let button = match("Cancel|Close|Dismiss|取消|关闭")
@@ -112,6 +118,7 @@ s=s.replace(needle,r'''
         open(gallery)
         capture("gallery")
         describe("picker")
+        capture("ready")
         var tiles: [XCUIElement] = []
         for kind in [XCUIElement.ElementType.cell, .image, .button, .other] {
             let elements = app.descendants(matching: kind).allElementsBoundByIndex.prefix(50)
@@ -120,13 +127,17 @@ s=s.replace(needle,r'''
                 return r.width > 66 && r.width < 185 && abs(r.width - r.height) <= 8 &&
                     r.midY > 100 && r.midY < app.frame.height - 55 && item.isHittable
             }
+            print("NUWA_PICKER kind=\(kind.rawValue) square=\(squares.count) frames=\(elements.prefix(5).map { $0.frame })")
             if squares.count >= 2 {
                 tiles = Array(squares)
                 print("NUWA_PICKER photo grid kind=\(kind.rawValue) count=\(tiles.count) first=\(tiles[0].frame) next=\(tiles[1].frame)")
                 break
             }
         }
-        guard tiles.count >= 2 else { return XCTFail("Expected the Photos image grid") }
+        guard tiles.count >= 2 else {
+            capture("missing")
+            return XCTFail("Expected the Photos image grid")
+        }
         tiles[0].tap()
         tiles[1].tap()
         pause(0.6)
