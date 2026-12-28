@@ -1,6 +1,6 @@
 # Nuwa 全功能测试手册
 
-版本基线为 0.5.1，文档编写日期为 2026-12-21，对应 tag `v0.5.1` 和 Android versionCode `50001`。本手册按照当前代码地图、端到端流程文档、Android 真机回归结果和仓库内自动化测试整理，适用于发版前验收、回归测试、缺陷复现和长期稳定性测试。
+当前验收目标为 0.6.0，标签 `v0.6.0`，Android 和 HarmonyOS 构建版本码 `60000`。iOS 构建号由发布流水线生成。请先按第 1–22 节完成通用回归，再执行第 25 节新增用例。第 23–24 节保留历史结果，不能作为本版放行依据。
 
 本手册只描述测试要求。附件、截图、模型输出和个人信息不应写入公开工单。测试账号使用专用账号，测试密钥使用临时密钥，测试数据使用本手册指定的合成数据。
 
@@ -221,7 +221,7 @@
 
 ### TC-BOOT-005 系统权限
 
-依次测试相机、麦克风、语音识别、相册、通知、存储、安装未知应用和网络权限。
+依次测试平台实际声明的相机、麦克风、语音识别、相册、通知、存储、安装未知应用和网络权限。鸿蒙 0.6.0 的拍照由系统相机处理，按 TC-060-U06 与 U07 检查。Nuwa 不应请求相机权限。
 
 1. 首次拒绝权限。
 2. 再次请求并允许。
@@ -1481,7 +1481,7 @@
 
 ### 21.2 Android 真机与模拟器
 
-运行 `./gradlew :app:connectedDebugAndroidTest`。如果 OEM 安装白名单阻止 Gradle 自动安装，先恢复安装权限，再使用已安装测试包执行 `am instrument`。重点覆盖以下类别。
+在空的测试设备上使用专用离线实验包。真机按第 25.5 节逐组执行，禁止对包含用户数据的安装直接运行全量仪器测试。如果 OEM 安装白名单阻止 Gradle 自动安装，先恢复安装权限，再使用已安装测试包执行 `am instrument`。重点覆盖以下类别。
 
 - 数据恢复：`NativePersistenceTest`、`ProcessRecoveryDeviceTest`、`DurabilityEmulatorTest`
 - 归档互操作：`ArchiveInteropDeviceTest`、`HistoryImportWriterDeviceTest`、`HistoryExportDeviceTest`
@@ -1497,7 +1497,7 @@
 
 ### 21.4 iOS 和 HarmonyOS
 
-iOS 使用 `scripts/ci/ios-simulator-tests.sh`，并补充 XcodeGen、XCTest、XCUITest、Share Extension、冷启动和恢复测试。HarmonyOS 运行功能、历史搜索、压缩恢复、治理、性能和 HAP 构建脚本，并在真实设备上补充权限、后台、语音、导出和低内存回归。
+iOS 使用 `scripts/ci/ios-simulator-tests.sh`，并补充 XcodeGen、XCTest、XCUITest、Share Extension、冷启动和恢复测试。HarmonyOS 运行功能、历史搜索、压缩恢复、治理、性能和 HAP 构建脚本。0.6.0 按约定使用鸿蒙模拟器验收，记录镜像缺失的系统能力。真机可用时补测拍照确认、语音、后台、导出和低内存回归。
 
 ---
 
@@ -1534,9 +1534,9 @@ iOS 使用 `scripts/ci/ios-simulator-tests.sh`，并补充 XcodeGen、XCTest、X
 
 ---
 
-## 23. 当前基线说明
+## 23. 0.5.1 历史基线
 
-当前 0.5.1 基线已完成 Web 212 项测试、Android JVM 515 项测试（其中 `SessionPersistenceCoordinatorTest` 16 项）和 1000 轮压缩接口长链路验证。Android 真机历史规模回归仍保留 30 万会话基线，低端真机重测和 Android AVD 重测需要在设备解锁或模拟器恢复后执行。iOS、HarmonyOS、Desktop Qt 的最终设备或系统级门禁仍需在各自可用环境完成。测试手册中的“通过”必须以当次运行的日志、数据集、设备和版本记录为证据，不能用历史结果替代。
+0.5.1 基线曾完成 Web 212 项测试、Android JVM 515 项测试（其中 `SessionPersistenceCoordinatorTest` 16 项）和 1000 轮压缩接口长链路验证。Android 真机历史规模回归仍保留 30 万会话基线，低端真机重测和 Android AVD 重测需要在设备解锁或模拟器恢复后执行。iOS、HarmonyOS、Desktop Qt 的最终设备或系统级门禁仍需在各自可用环境完成。测试手册中的“通过”必须以当次运行的日志、数据集、设备和版本记录为证据，不能用历史结果替代。
 
 ---
 
@@ -1674,3 +1674,180 @@ iOS 使用 `scripts/ci/ios-simulator-tests.sh`，并补充 XcodeGen、XCTest、X
 | 压缩长链路 | `nuwa-compaction-stress-native-v2/report.json`，1000/1000 | 通过 |
 | 低端 Android 真机 | 需要解锁后安装测试 APK | 环境阻断 |
 | Android AVD | Emulator 进程退出 `-1073741515` | 环境阻断 |
+
+---
+
+## 25. 0.6.0 三端回归及放行
+
+本节适用于 Android、iOS 和 HarmonyOS NEXT。第 1–22 节的通用用例仍需执行。旧版执行记录只作对照，本次结果写入[0.6.0 验收记录](./test-execution-0.6.0.md)。每次构建记录提交号、包哈希、签名类型、SDK、机型和实际执行时间。
+
+### 25.1 候选版本、账号与设备
+
+| 对象 | 验证方法 | 不能混用的结果 |
+| --- | --- | --- |
+| Android 离线实验包 | 只在空的 `com.rankchord.nuwa.scalelab` 中写入合成数据，校验安装包及测试包 SHA-256，禁用网络 | 不代表真实 API 已通过 |
+| Android 联网验证 | 使用独立 QA 包、专用凭据及合成媒体，保留应用自身的 TLS 校验和协议解析 | 模拟响应和外部 API 分列 |
+| 旧版升级 | 以同一应用 ID、同一签名从 0.5.2 覆盖到 0.6.0，验证数据、登录状态和回退设置 | 预览 B、QA 和正式签名不能互相替代 |
+| iOS | 先运行 `ios-regression`，再以 `staged-downgrade` 或指定真机模式执行 Firebase Test Lab，并核对实际测试与设备结果 | 模拟器通过不能记为 Firebase 通过 |
+| HarmonyOS NEXT | 确认 HDC 目标为本次创建的模拟器，安装当前 HAP，核对应用 ID、版本、页面和日志 | Node 脚本、ArkTS 编译和 HAP 实机运行分别记录 |
+
+使用三套独立凭据及可控的故障服务。准备两名角色、同角色的两次会话、一组同名图片以及若干内容明显不同的图片。为每张图片记录内部编号、原图哈希和不可从文件名推断的视觉答案。所有媒体和对话均由测试生成。报告仅写汇总、脱敏错误类型、请求数和证据路径。不得保存访问令牌、设备序列号、真实用户的消息、照片、邮箱或带鉴权的请求体。
+
+### 25.2 账户与配额
+
+| 用例 | 操作 | 通过条件 |
+| --- | --- | --- |
+| TC-060-A01 | 首次登录依次打开 RankChord、DeepSeek 账号、DeepSeek API、自定义 API。取消后重进，切换横竖屏和深浅色 | 主入口清楚，黑鲸标识 DeepSeek 账号，蓝鲸标识 DeepSeek API。输入焦点、光标、密码遮罩及错误提示正确。取消时不保存未提交的凭据 |
+| TC-060-A02 | 以不同顺序登录 RankChord 和 DeepSeek，添加自定义 API，杀进程后重开，分别登出其中一项 | 已保存渠道独立保留。两处个人信息显示头像、上方昵称、下方登录邮箱。未登录或缺少资料时无上一个账号残留。余额左右滑动时数据属于对应渠道 |
+| TC-060-A03 | 关闭「允许自动使用其他配额」，手选一个渠道并模拟 HTTP 429。再开启，分别使用三项、两项、仅一项凭据发送 | 关闭时不跨渠道。开启后每轮从可用的 RankChord、DeepSeek、API 依次选择。跳过缺失项，不永久改写主渠道 |
+| TC-060-A04 | 首次发起请求前断连，或首段明确返回 401、402、429、503。再模拟备用渠道也失败，最后恢复主服务 | 记录尝试顺序与界面提示，同一渠道不出现循环。无可用渠道时保留草稿或可重试消息，下一轮重新检查优先级 |
+| TC-060-A05 | 发送普通消息、角色回复、工作室导演阶段，分别在收到思考、正文、工具、用量后断流。再模拟证书错误、参数错误、超长输入、用户停止和不确定是否已扣费的超时 | 不把已接收事件的回复转发给其他渠道，已完成导演步骤不重跑。不因证书异常泄露输入。人工停止后无新请求和幽灵回复 |
+| TC-060-A06 | 开始备用回复时让后台刷新过期，再做主动退出、替换凭据和重登。将主渠道的半条回复用备用来源续写 | 区分后台过期与主动退出。旧回调不能覆盖新账号。首次消息按兑换后的实际计费模式标注，混合来源保留累计用量，不能按单一价格误估 |
+
+### 25.3 图片记忆与多模态
+
+| 用例 | 操作 | 通过条件 |
+| --- | --- | --- |
+| TC-060-I01 | 在普通聊天与角色聊天分别批量发送三张图和名称，再补发一张同名图，连续问“第 2 张”“上一张”“对比首尾两张” | 按消息内和跨轮顺序配对。确认请求中的实际图像数量、哈希和位置，不靠模型猜中名称判定 |
+| TC-060-I02 | 强制压缩、换分支、重启、恢复长历史后询问早期图片。分别在 OpenAI、Gemini、Anthropic 格式检查发送内容 | 相关原图在预算内只附加一次，文本与图片对应。未选分支、已排除和已删除图片不出现，模糊命中要求澄清 |
+| TC-060-I03 | 从会话设置进入图片记忆，编辑名称、描述，筛选、翻页、停用后恢复。描述生成中删除对应图，再等待迟到回调 | 管理页、消息和持久化状态一致。自动描述受开关约束，不能覆盖人工编辑、复活已删除图片，原图丢失时不伪装为已读取 |
+| TC-060-I04 | 同账号不同会话、同角色和不同角色、多账号分别检索。只在用户明确共享后重试，再撤销授权并切换账号 | 默认隔离。共享只暴露授权图片与必要信息，不能附带来源对话。撤销后，在实际发送前重新检查资格 |
+| TC-060-I05 | 对照两种压力口径。分别载入千轮合成历史后检索，并另记连续服务调用轮数、真实接口和失败次数 | 两种口径单列，历史回放不得计入连续实跑。记录模型、成功轮数、图片来源与服务拒绝，不以历史版本结果替代本次运行 |
+
+### 25.4 三端界面与交互
+
+| 用例 | 操作 | 通过条件 |
+| --- | --- | --- |
+| TC-060-U01 | 从桌面冷启动，登录成功后进主界面。再从横屏启动，旋转并切换深色，检查登录页、欢迎页、设置、关于 | 新版颈部剪影完整，流光字标无变形，B 版开屏不会先竖后横、重复闪屏或遮挡点击。检查小屏、分屏、大字及系统安全区 |
+| TC-060-U02 | 输入空白、文字、仅附件、语音，发送后继续输入下一轮草稿，停止生成，清空草稿。iOS 小屏在 12、16、22 三档字号下实测。点语音再切回键盘，输入草稿，点附件再收起面板 | 右侧固定两格，附件始终保留，另一个按状态变成语音、键盘、发送或停止。回复中始终可停，停后草稿完整。思考与搜索可见、可点。iOS 另核对两枚右侧控件各自的可访问性边界至少为 44 × 44 pt，四个操作的相邻边界互不相交。打开和收起面板均保留草稿，未触发发送 |
+| TC-060-U03 | 点相册、文件、相机，分别测试首次拒绝、取消、多选、单图、超限和撤销权限。安卓同时验证现代选图器和旧版系统图库 | 「相册」直接打开系统选图入口，只有「文件」打开文件管理器。取消不清空已有附件，读取中不误发。没有相册时给出可理解提示，不暗中改走文件入口 |
+| TC-060-U04 | 长按普通和角色消息内文字，拖动选区，跨段复制。尝试重试、版本切换、删除当前分支及取消 | 原文内选择，无常驻选文按钮或底部提示。删除控件与其他消息控件有一致点击范围，操作仅影响目标分支 |
+| TC-060-U05 | 进入新建项目、导入项目、新建角色、世界书、会话设置、字号选择、关于等子页。空值返回、保存、取消各一次 | 样式一致，错误提示靠近输入，合法修改重开后生效。横屏输入法不挡确认。支持新旧界面的客户端仅确认一次，取消不切换，确认后重载且保留草稿 |
+| TC-060-U06 | 在鸿蒙上检查成品 HAP 与已安装包的权限。拍照后分别确认、取消、重拍。在相机前台切换会话、清空草稿、退出账号，再返回应用 | HarmonyOS 使用系统相机，不声明或申请 `ohos.permission.CAMERA`。用户确认后只把照片附到原会话尚有效的草稿，保留原文字和已有附件，由用户发送。取消、失效或导入失败时释放临时照片，不能转入另一个会话或账号 |
+| TC-060-U07 | 在没有系统相机的鸿蒙镜像里先写草稿，再点「拍照」，之后用系统相册和文件选择器分别取消一次 | 提示用户检查系统相机或改从相册选择，原会话与草稿仍在。记录镜像版本和相机能力，缺失相机不能计为真实快门通过 |
+| TC-060-U08 | 从横屏登录页进入聊天，在已显示回复时唤起软键盘，连续输入、发送、停止、收起键盘和旋转，进入设置与关于页并滚动最后一项 | 登录按钮可见。键盘出现时标题、回复、输入框互不遮挡。草稿不丢失，停止可触达。关于页剪影与流光字标正确，菜单、备案和帮助链接可达 |
+| TC-060-U09 | 在 iPhone 上分别用有、无开场白的角色新建单聊，在空会话、回复中和双气泡首轮完成后检查右上角。分别点圆环、朗读和标题 | 新角色空会话无圆环，首轮有效回复完成后显示 1 轮。圆环在屏幕内且能点开图片记忆。关闭后可点头像编辑角色。标题双击只回顶，不拦截相邻按钮 |
+| TC-060-U10 | 将 iPhone 语言切到中英文，在未登录状态下打开登录、邮箱验证码、其他登录方式和自定义 API。进入设置里的 API 编辑页，旋转账号页和关于页 | 两处 API 协议、地址、模型和预设均随语言切换。空密钥不能提交。应用和账号的隐私政策入口可区分。小屏横竖切换后能返回、关闭并继续操作 |
+| TC-060-U11 | Android 新建普通会话，先选相册里的合成图，再用文件管理器选含校验文字的 TXT。横竖切换两次后发送。分别让标题先到、正文先到、两者同时和相隔数十毫秒返回 | 两个附件和草稿在旋转后保留。校验实际收到的原图哈希和文本标记。标题和正文都显示，停止按钮恢复语音时不残留“正在思考”。无需重进会话即可看见完整回复，重启后记录一致 |
+| TC-060-U12 | iPhone SE 3 冷启动后从抽屉搜索跳到普通及密集历史的目标回复。分别在键盘展开、收起、打开抽屉后立即重新选会话时观察 | 抽屉关闭后显示目标会话。目标回复的左右边缘在消息区内，纵向满足可见阈值，键盘不遮挡。反向选择和中途取消不被上一次跳转覆盖 |
+| TC-060-U13 | Android 16 使用模拟镜头拍摄。依次重拍、关闭和确认，确认后单独点发送。另行测试相机权限拒绝 | 重拍不保留上一张，关闭后没有新附件。使用照片后草稿只增加一张，确认本身不触发发送，手动发送后服务端可解码 JPEG。预授予权限时单独标记，不计为授权弹窗通过 |
+| TC-060-U14 | 在隔离的 Android 模拟器里用测试语音服务。长按后上滑取消，再长按松手发送。令首选转写端点返回 404，备用端点返回固定文本。令下一次转写延迟，期间切到新会话。点击朗读 | 上滑取消不上传。松手后，备用端点收到同一段 16 kHz 单声道 WAV 和转写模型参数，文本只发送一次。切换会话时取消在途转写，取消后的服务端结果不写入任何草稿。若已交付的本地回调与会话切换交错，只允许追加到来源草稿，不能自动发送。朗读请求参数正确，结束后可继续操作。将静音链路与真实识别、听感分开记录 |
+
+### 25.5 真机运行与复验
+
+在工程根目录先运行以下 PowerShell 命令。JVM 性能用例和 Release 的 R8 压缩分开执行，记录每次耗时和失败项。若性能断言超标，先在无并行打包的条件下复跑，保留原阈值和首次结果。指定唯一测试设备，先确认实验包名未被日常数据占用。首次安装后，在应用前台处理系统权限弹窗、收起通知栏，确认屏幕解锁。不要把正式包、预览包或用户的旧安装当作实验包清空。
+
+```powershell
+Remove-Item Env:NUWA_SCALE_PROFILE -ErrorAction SilentlyContinue
+$env:NUWA_APPLICATION_ID = 'com.rankchord.nuwa.scalelab'
+$env:NUWA_VERSION_NAME = '0.6.0'
+$env:NUWA_VERSION_CODE = '60000'
+Push-Location android-native
+try {
+    .\gradlew.bat :app:testDebugUnitTest --rerun
+    if ($LASTEXITCODE) { throw 'Unit tests failed' }
+    .\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest
+    if ($LASTEXITCODE) { throw 'Build failed' }
+} finally { Pop-Location }
+$root = 'android-native/app/build/outputs/apk'
+$app = "$root/debug/app-debug.apk"
+$tests = "$root/androidTest/debug/app-debug-androidTest.apk"
+python scripts/qa/android-device-regression.py --plan
+adb devices -l
+# 在当前终端将 $serial 设为已核实的设备序列号
+adb -s $serial shell pm list packages -u com.rankchord.nuwa.scalelab
+# 仅首次安装到空实验槽，不覆盖未知安装
+adb -s $serial install -t $app
+adb -s $serial install -t $tests
+# 首次启动，处理该实验包自身的厂商弹窗后再执行下一步
+adb -s $serial shell am start -W -n com.rankchord.nuwa.scalelab/com.rankchord.nuwa.nativeapp.MainActivity
+python scripts/qa/android-device-regression.py --serial $serial --app $app --tests $tests --report "$env:TEMP/nuwa-060-first.json"
+python scripts/qa/android-device-regression.py --serial $serial --app $app --tests $tests --only DurabilityEmulatorTest TimelinePagingDeviceTest SearchJumpUiEmulatorTest --report "$env:TEMP/nuwa-060-repeat.json"
+```
+
+- 每个组按测试方法精确比较预期集与执行集，少跑、重复、崩溃、跳过均不能放行。用 `--only` 复验的结果不得替代全量报告。
+- 在同一安装上复测损坏 GZIP、错误 JSON、健康会话抢救和附件回填。仅新建合成旧库时重置该测试的重试记录，生产恢复流程必须保留失败项，不能重复恢复已删除会话。
+- 用 `LargeHistoryDeviceTest` 分别执行 `pairs` 和 `archive` 的 30 万会话档，单列写入、检索、打开、滚动、长时间线、导出回读和内存指标。规模脚本会重建实验数据库，禁止指向真实用户安装。
+- 记录首次失败、触发条件、修复和复测。记录遗漏与外部阻塞并单独评估。分支测试通过后再核对待发布提交、正式包签名、权限、版本代码与更新路径。
+- 仅在放行后推送 `v0.6.0`。分别核对 GitHub Release 和 Android 下载门户的产物、TestFlight 外测状态、鸿蒙邀测审核回执。上传成功、绑定测试组、提交审核、审核通过是不同状态。
+
+### 25.6 用同一台 ADB 手机复测 30 万会话
+
+以下命令接在第 25.5 节之后执行。请先确认输出目录有空间、手机解锁并保持亮屏，且当前 `scalelab` 只包含合成数据。完整场次会一并重建实验会话库、索引库和工坊库，避免重用同一批编号时串入上一次的项目或角色。仅检查现有库的阶段不重建。首次构建前清除当前终端中残留的 `NUWA_SCALE_PROFILE`，避免将 Debug 和 Benchmark 混装。
+
+| 命令参数 | APK 类型 | 检查范围 |
+| --- | --- | --- |
+| `--history roundtrip` | 离线 Debug | 30 万会话、30 万消息，检查归档生成、完整性、恢复提交和回读 |
+| `--history scroll` | 离线 Benchmark | 30 万会话、30 万消息，三轮预取与回顶、双向拖拽、帧样本和并发读写 |
+| `--history studio` | 离线 Benchmark | 30 万会话、60 万消息，三次启动及搜索跳转，2,000 轮长会话和 27 万条工坊关联 |
+
+```powershell
+$qa = 'scripts/qa/android-device-regression.py'
+$evidence = Join-Path $env:TEMP ("nuwa-060-" + [guid]::NewGuid().ToString('N'))
+python $qa --serial $serial --app $app --tests $tests --history roundtrip --report "$evidence/roundtrip.json"
+if ($LASTEXITCODE) { throw 'Round-trip check failed' }
+
+$env:NUWA_SCALE_PROFILE = 'true'
+Push-Location android-native
+try {
+    .\gradlew.bat :app:assembleBenchmark :app:assembleBenchmarkAndroidTest
+    if ($LASTEXITCODE) { throw 'Benchmark build failed' }
+} finally {
+    Pop-Location
+    Remove-Item Env:NUWA_SCALE_PROFILE -ErrorAction SilentlyContinue
+}
+$profileApp = "$root/benchmark/app-benchmark.apk"
+$profileTests = "$root/androidTest/benchmark/app-benchmark-androidTest.apk"
+# 该安装槽已通过上面的 Debug 双包校验。不要在两次安装之间切换到其他设备。
+adb -s $serial install -r -t $profileApp
+if ($LASTEXITCODE) { throw 'Lab installation failed' }
+adb -s $serial install -r -t $profileTests
+if ($LASTEXITCODE) { throw 'Test installation failed' }
+foreach ($suite in 'scroll','studio') {
+    python $qa --serial $serial --app $profileApp --tests $profileTests --history $suite --report "$evidence/$suite.json"
+    if ($LASTEXITCODE) { throw "Failed to verify $suite" }
+}
+# 在同一安装上重跑，确认上次的 27 万条工坊关联不影响本轮结果
+python $qa --serial $serial --app $profileApp --tests $profileTests --history studio --report "$evidence/studio-repeat.json"
+if ($LASTEXITCODE) { throw 'Studio repeat failed' }
+```
+
+- 脚本比对手机上两个 APK 的 SHA-256、测试目标及离线权限。仅收集本轮起止标记之间的 `NuwaScale` 指标，不清空系统日志。使用新的报告路径复测，保留首次失败的结果。
+- 用 `all_selected_passed` 判断场次是否完整。插桩报告成功但缺少行数、顺序、首屏、回顶或帧指标时仍判失败。单项规模报告不替代 158 项功能回归。
+- 连续滚动时检查原有行顺序及唯一性，预取窗口从 256 条增长到 512–1,024 条，回到首行后仍保留已加载的前缀。每轮都要有向前、向后拖拽次数和用时。新测试不接受旧的按钮翻页记录。
+- 云测分别运行 `android-regression`、`android-simulator`、`android-profile` 和 `android-scroll`。对照云端报告中的设备、构建类型、数据形态、XML 通过状态和 `page_evidence`。不要把模拟器的帧耗时当作真机数据。
+
+### 25.7 iOS 模拟器和 Firebase 真机
+
+1. 在已推送的候选分支运行 `firebase-test-lab.yml`，先选 `ios-regression`。检查 XCTest 真实执行数、四类导入中断后两次重启验证及 Release 模拟器构建。用空白模拟器复查 TC-060-U02、U09 和 U10，截图不得包含账号或密钥。另做 TC-060-U03，把两张尺寸和颜色不同的合成 PNG 用 `xcrun simctl addmedia` 加到独立模拟器。选择支持本地准备图片的测试渠道，在系统照片选择器勾选两张，确认回到草稿。校验附件数量、保存的字节和发送按钮状态。分别打开并取消系统文件和照片面板，关闭后草稿仍可发送。此步不点击发送。
+2. 运行 `staged-downgrade`，每台设备预留 45 分钟。核对 iPhone 16 Pro 和两档 iPhone SE 3 在不同系统上的独立结果。按序检查 9 个 StressTests 和 2 个磁盘大库用例，每档应为 11/11。包括第 8 项首轮角色交互和第 9 项附件、语音与其他配额设置。
+3. 比对构建提交与报告的 `commit`、`status`、`validation_status`、`expected_case_count` 和 `case_issues`。遇到重复、漏项、跳过或只完成部分设备时保留失败记录。两类 30 万会话数据库各做首次进入及冷重开，逐次检查搜索命中和目标回复可见。检查三个性能基准均有正数的耗时、CPU 与内存指标。
+4. 单独运行 `ios-studio`，核验 30 万会话、27 万工坊关联、角色、项目与普通会话分页及搜索跳转。该任务只执行一个工坊用例，不能替代三档回归。
+5. 同分支历史任务可用 `ios-diagnostics` 和原设备作业 ID 查看脱敏事件。仅原作业已经成功时可用 `ios-recollect` 重采，旧版 10 项只作历史参考。不要将旧提交通过的用例拼进新提交。
+
+### 25.8 鸿蒙模拟器与整包校验
+
+- 使用 Node.js 24。在安装依赖并准备好离线语音、Markdown 和迁移资源后，从 `harmony` 目录执行 `node --test --test-concurrency=4 scripts/*-test.cjs`。核对失败、跳过和取消数。另运行 `harmony-perf-test.yml` 校验性能用例和严格 ArkTS 构建。
+- 通过 `hdc list targets` 识别本次新建的模拟器。针对 API 13、20、26 分别记录安装和启动、登录与聊天横竖屏、深浅色、字号、键盘及系统选择器的可测范围。只向已核实的测试目标安装，缺少相机应用时执行 TC-060-U07，并将拍照成功路径标为待实机补验。
+- TC-060-U06 的受控测试分别覆盖确认、取消、导入失败、等待系统相机期间清空和复制期间清空。核对临时文件删除、已有附件和文字保留、原会话失效时不回填。
+- 从工程根目录运行下列命令。将 `$hap` 与 `$appPack` 设置为本次构建的独立 HAP 和邀测 APP 文件路径。校验压缩包完整性、内嵌版本、Release 模式和相机权限。HAP 签名后重复校验，并另用 SDK 签名工具验签。
+
+```powershell
+$env:VER = '0.6.0'
+$env:VER_CODE = '60000'
+python .github/scripts/verify-harmony-hap.py $hap
+if ($LASTEXITCODE) { throw 'Release HAP validation failed' }
+python .github/scripts/verify-harmony-hap.py --app $appPack
+if ($LASTEXITCODE) { throw 'Invite APP validation failed' }
+```
+
+- 检查邀测包内的 entry 模块和已安装应用均未声明 `ohos.permission.CAMERA`。如实际权限与后台声明不一致，先定位到对应构建和模块。单独保存提交回执、外测组关联状态和审核状态。
+
+### 25.9 正式包核对与清理
+
+1. 从通过验收的提交生成带注释的 `v0.6.0` 标签。核对远端标签指向的提交、Release 上的文件名和下载页版本，确认没有混入实验包。若只重跑文档或签名步骤，仍要比对三端源码目录的版本。
+2. Android 从 GitHub Release 和下载门户分别下载一次，比较实际字节数和 SHA-256。用 `apksigner verify --verbose --print-certs` 校验签名，并与上一正式版证书指纹比对。通过 `aapt dump badging` 核对包名 `com.rankchord.nuwa`、`0.6.0`、`60000`，确认没有调试或测试标志。
+3. 在空的隔离设备上安装正式签名的 0.5.2，接入本地测试服务，写入一个问题及两条不同的回复，选第二个版本并冷重开。在不清除数据的情况下覆盖安装 0.6.0。检查凭据、会话标题和两条分支，再继续对话。检查服务端实际收到的问题和选中的第二条回复，未选中的回复不应进入请求。
+4. iOS 检查 TestFlight 的营销版本、构建号、处理状态、外测组数量和 Beta App Review 状态。发现外测组为零时，即使任务显示成功也不记为已分发。GitHub 上的未签名 IPA 仅供核对打包内容，不能作为 TestFlight 分发凭据。
+5. 鸿蒙分别核对 HAP 验签、邀测包分析结果、测试组绑定和提交审核回执。若提交失败，记录返回码和原因。不得通过修改与实际权限不符的隐私说明来跳过校验。
+6. 保存脱敏记录后，按安装前清单、包名和哈希逐一确认实验包来源。只清理本轮创建的实验数据、安装包、临时转发和测试服务。不要卸载原有的正式包或用户预览包。
