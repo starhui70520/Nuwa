@@ -70,7 +70,7 @@ for needle, snapshot in [
  ('XCTAssertFalse(attach.frame.intersects(send.frame))','snapshot("draft", attach, send)'),
 ]:
     assert s.count(needle)==1
-    s=s.replace(needle,needle+"\n        "+snapshot)
+    s=s.replace(needle,snapshot+"\n        "+needle)
 s=s.replace('        attach.tap()\n        let photos = ', '        snapshot("empty", attach, voice)\n        attach.tap()\n        let photos = ')
 p.write_text(s)
 PY
