@@ -394,6 +394,7 @@ async function main() {
   await attachBuildToGroups(client, build.id, groups)
   const reviewState = await submitBetaAppReview(client, build.id)
 
+  console.log(`[TestFlight] ${version} (${buildNumber}) · ${groups.length} external group(s) · Beta App Review ${reviewState}`)
   writeSummary({ version, buildNumber, groups, reviewState })
 }
 

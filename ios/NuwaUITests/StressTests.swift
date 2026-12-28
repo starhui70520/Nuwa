@@ -604,12 +604,25 @@ final class StressTests: XCTestCase {
         let input = composerInputElement()
         XCTAssertTrue(input.waitForExistence(timeout: 6))
         input.tap()
+        assertComposerSlots(action: voice)
         input.typeText("Draft")
         XCTAssertTrue(waitForVisibleButton(attach))
         XCTAssertTrue(waitForVisibleButton(send))
         XCTAssertFalse(voice.exists)
         XCTAssertFalse(stop.exists)
         XCTAssertFalse(attach.frame.intersects(send.frame))
+        assertComposerSlots(action: send)
+
+        // The attachment button must still open its own tray while the keyboard is up.
+        attach.tap()
+        XCTAssertTrue(waitForVisibleButton(photos))
+        XCTAssertTrue(waitForVisibleButton(documents))
+        XCTAssertEqual(input.value as? String, "Draft")
+        XCTAssertTrue(waitForVisibleButton(send))
+        XCTAssertFalse(stop.exists)
+        attach.tap()
+        assertDismissed(photos, "The draft attachment tray should close without sending")
+        XCTAssertEqual(input.value as? String, "Draft")
         assertComposerSlots(action: send)
     }
 
