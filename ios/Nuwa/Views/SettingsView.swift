@@ -503,7 +503,6 @@ struct SettingsView: View {
         ) {
             Button(L10n.t("cancel", locale: settings.locale), role: .cancel) {}
             Button(L10n.t("autoCompactCautionConfirmBtn", locale: settings.locale)) {
-                if !settings.isUsingRankAIFree { settings.allowExternalCompaction = true }
                 settings.autoCompactEnabled = true
                 chatStore.showToast(
                     settings.locale == .zhCN
@@ -746,6 +745,101 @@ struct SettingsView: View {
         ImageMemorySection(store: chatStore, settings: settings, controller: chatStore.imageMemory,
                            session: chatStore.activeSessionId)
             .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        memoryPermissions
+    }
+
+    @ViewBuilder
+    private var memoryPermissions: some View {
+        let loc = settings.locale
+        groupCard {
+            if !settings.isUsingRankAIFree {
+                Toggle(isOn: $settings.allowExternalCompaction) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(loc == .zhCN ? "允许 RankAI 整理记忆" : "Allow RankAI compaction")
+                            .font(NuwaFont.rowTitleMedium(fontScale))
+                        Text(L10n.t("contextStatusAutoCompactDesc", locale: loc))
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(16)
+                .tint(Color.nuwaBrand)
+                rowDivider
+                Toggle(isOn: $settings.allowAutomaticCharacterMemory) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(loc == .zhCN ? "自动提炼角色记忆" : "Automatic character memory")
+                            .font(NuwaFont.rowTitleMedium(fontScale))
+                        Text(loc == .zhCN
+                             ? "将近期对话和角色资料交给当前模型提炼，可能产生额外费用。切换渠道后需重新授权。"
+                             : "Send recent dialogue and character details to your selected model. Extra charges may apply. Switching providers resets permission.")
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(16)
+                .tint(Color.nuwaBrand)
+                rowDivider
+            }
+            Toggle(isOn: $settings.allowCompactionImageText) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(loc == .zhCN ? "允许压缩使用图片文字" : "Include image text in compaction")
+                        .font(NuwaFont.rowTitleMedium(fontScale))
+                    Text(loc == .zhCN
+                         ? "在本机识别历史图片文字，并将摘录发送给 RankAI 压缩，费用由平台承担。压缩不上传原图，已排除的图片不会识别。手动和自动压缩均适用，切换渠道需重新授权。"
+                         : "Recognize text on this device and send excerpts to RankAI for platform-paid compaction. Original images stay local during compaction. Excluded images are skipped. Applies to manual and automatic compaction until you change providers.")
+                        .font(NuwaFont.caption(fontScale))
+                        .foregroundStyle(Color.nuwaLabelSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(16)
+            .tint(Color.nuwaBrand)
+            rowDivider
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(loc == .zhCN ? "自动上下文压缩" : "Auto Context Compaction")
+                        .font(NuwaFont.rowTitleMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                    Text(
+                        settings.autoCompactEnabled && !settings.mayUseSponsoredCompaction
+                            ? (loc == .zhCN ? "需先允许 RankAI 整理记忆才会生效。" : "Allow RankAI summaries to activate this.")
+                            : (loc == .zhCN ? "仅在单独开启此功能的会话中整理记忆。" : "Summarize only in chats where this is enabled.")
+                    )
+                        .font(NuwaFont.caption(fontScale))
+                        .foregroundStyle(Color.nuwaLabelTertiary)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { settings.autoCompactEnabled },
+                    set: { next in
+                        if next {
+                            showEnableAutoCompactConfirm = true
+                        } else {
+                            chatStore.disableAllAutoCompact(settings: settings)
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .tint(Color.nuwaBrand)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            rowDivider
+            actionCell(
+                title: loc == .zhCN ? "停用全部压缩记忆（还原原文）" : "Disable All Compacted Memories",
+                subtitle: loc == .zhCN
+                    ? "无损停用全部会话的记忆压缩块并关闭自动压缩（不删除旧记忆，随时可在各对话内重新启用）"
+                    : "Losslessly disables all memory blocks and turns off auto compaction (memories can be re-enabled anytime)",
+                buttonTitle: loc == .zhCN ? "一键还原" : "Restore All",
+                destructive: false,
+                disabled: chatStore.importingHistory
+            ) {
+                showClearCompactionsConfirm = true
+            }
+        }
+        .padding(.top, 12)
     }
 
     @ViewBuilder
@@ -1263,96 +1357,6 @@ struct SettingsView: View {
             .padding(.vertical, 12)
         }
         .padding(.top, 8)
-
-        groupCard {
-            if !settings.isUsingRankAIFree {
-                Toggle(isOn: $settings.allowExternalCompaction) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(loc == .zhCN ? "允许 RankAI 整理记忆" : "Allow RankAI compaction")
-                            .font(NuwaFont.rowTitleMedium(fontScale))
-                        Text(L10n.t("contextStatusAutoCompactDesc", locale: loc))
-                            .font(NuwaFont.caption(fontScale))
-                            .foregroundStyle(Color.nuwaLabelSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(16)
-                .tint(Color.nuwaBrand)
-                rowDivider
-                Toggle(isOn: $settings.allowAutomaticCharacterMemory) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(loc == .zhCN ? "自动提炼角色记忆" : "Automatic character memory")
-                            .font(NuwaFont.rowTitleMedium(fontScale))
-                        Text(loc == .zhCN
-                             ? "将近期对话和角色资料交给当前模型提炼，可能产生额外费用。切换渠道后需重新授权。"
-                             : "Send recent dialogue and character details to your selected model. Extra charges may apply. Switching providers resets permission.")
-                            .font(NuwaFont.caption(fontScale))
-                            .foregroundStyle(Color.nuwaLabelSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(16)
-                .tint(Color.nuwaBrand)
-                rowDivider
-            }
-            Toggle(isOn: $settings.allowCompactionImageText) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(loc == .zhCN ? "允许压缩使用图片文字" : "Include image text in compaction")
-                        .font(NuwaFont.rowTitleMedium(fontScale))
-                    Text(loc == .zhCN
-                         ? "在本机识别历史图片文字，并将摘录发送给 RankAI 压缩，费用由平台承担。压缩不上传原图，已排除的图片不会识别。手动和自动压缩均适用，切换渠道需重新授权。"
-                         : "Recognize text on this device and send excerpts to RankAI for platform-paid compaction. Original images stay local during compaction. Excluded images are skipped. Applies to manual and automatic compaction until you change providers.")
-                        .font(NuwaFont.caption(fontScale))
-                        .foregroundStyle(Color.nuwaLabelSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(16)
-            .tint(Color.nuwaBrand)
-            rowDivider
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(loc == .zhCN ? "自动上下文压缩" : "Auto Context Compaction")
-                        .font(NuwaFont.rowTitleMedium(fontScale))
-                        .foregroundStyle(Color.nuwaLabelPrimary)
-                    Text(
-                        settings.autoCompactEnabled && settings.mayUseSponsoredCompaction
-                            ? (loc == .zhCN ? "已允许按会话自动压缩（仅开启开关的对话会触发）" : "Allowed per session when toggled on")
-                            : (loc == .zhCN ? "已全局关闭，所有对话均不会自动压缩记忆" : "Disabled globally across all chats")
-                    )
-                        .font(NuwaFont.caption(fontScale))
-                        .foregroundStyle(Color.nuwaLabelTertiary)
-                }
-                Spacer(minLength: 8)
-                Toggle("", isOn: Binding(
-                    get: { settings.autoCompactEnabled && settings.mayUseSponsoredCompaction },
-                    set: { next in
-                        if next {
-                            showEnableAutoCompactConfirm = true
-                        } else {
-                            chatStore.disableAllAutoCompact(settings: settings)
-                        }
-                    }
-                ))
-                .labelsHidden()
-                .tint(Color.nuwaBrand)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            rowDivider
-            actionCell(
-                title: loc == .zhCN ? "停用全部压缩记忆（还原原文）" : "Disable All Compacted Memories",
-                subtitle: loc == .zhCN
-                    ? "无损停用全部会话的记忆压缩块并关闭自动压缩（不删除旧记忆，随时可在各对话内重新启用）"
-                    : "Losslessly disables all memory blocks and turns off auto compaction (memories can be re-enabled anytime)",
-                buttonTitle: loc == .zhCN ? "一键还原" : "Restore All",
-                destructive: false,
-                disabled: historyBusy
-            ) {
-                showClearCompactionsConfirm = true
-            }
-        }
-        .padding(.top, 12)
 
         groupCard {
             actionCell(

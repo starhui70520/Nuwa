@@ -1106,10 +1106,13 @@ final class KnowledgeDatabase: @unchecked Sendable {
         var loreHits = Set<String>()
         var memHits = Set<String>()
         let tx = KnowledgeWriteTransaction(db: db)
+        // Keep MATCH as the outer loop. A regular JOIN can pick idx_kfts_entity
+        // first, rerunning the FTS query once per active document of this kind.
+        // The inner lookup is by INTEGER PRIMARY KEY. Scope still precedes LIMIT.
         let sql = """
             SELECT d.entity_id
             FROM knowledge_fts f
-            JOIN knowledge_fts_docs d ON d.doc_id = f.docid
+            CROSS JOIN knowledge_fts_docs d ON d.doc_id = f.docid
             WHERE f.tokens MATCH ? AND d.active = 1 AND d.doc_kind = ? AND d.owner_id = ?
             LIMIT 96
             """

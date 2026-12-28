@@ -56,8 +56,8 @@ extension SettingsStore {
         hasActiveCredential && (isUsingRankAIFree || allowAutomaticCharacterMemory)
     }
 
-    /// 判断指定会话在发送消息前是否应自动触发上下文压缩（需全局开关、会话级开关及代付路由许可同时满足）。
-    func shouldAutoCompact(_ session: ChatSession?) -> Bool {
-        autoCompactEnabled && session?.autoCompact == true && mayUseSponsoredCompaction
+    /// 判断指定会话在发送消息前是否应自动触发上下文压缩（单角色会话固定开启，所有会话均需代付路由许可）。
+    func shouldAutoCompact(_ session: ChatSession?, character: Bool = false) -> Bool {
+        mayUseSponsoredCompaction && (character || (autoCompactEnabled && session?.autoCompact == true))
     }
 }

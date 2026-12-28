@@ -217,7 +217,7 @@ struct CharacterIMMessageRowView: View {
                         } label: {
                             Label(L10n.t("selectText", locale: locale), systemImage: "selection.pin.in.out")
                         }
-                        if !isGenerating && message.parentId != nil {
+                        if isLast && !isGenerating && message.parentId != nil {
                             Button {
                                 onRetry()
                             } label: {
@@ -246,7 +246,7 @@ struct CharacterIMMessageRowView: View {
                         Label(err, systemImage: "exclamationmark.triangle.fill")
                             .font(NuwaFont.caption(fontScale))
                             .foregroundStyle(.red)
-                        if !isGenerating && message.parentId != nil {
+                        if isLast && !isGenerating && message.parentId != nil {
                             Button(locale == .enUS ? "Retry" : "重试", action: onRetry)
                                 .font(NuwaFont.captionMedium(fontScale))
                                 .foregroundStyle(Color.nuwaBrandText)

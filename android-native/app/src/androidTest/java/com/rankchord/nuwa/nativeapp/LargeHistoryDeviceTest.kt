@@ -418,12 +418,23 @@ class LargeHistoryDeviceTest {
                 report("stage=page direction=$older visible=$visible ms=" + (clock - begin))
                 return ids
             }
-            val next = turn(true)
-            assertTrue("Older prefetch must retain the current resident rows", next.containsAll(first))
-            assertTrue("Older prefetch must extend the resident window", next.size > first.size)
+            val seen = first.toMutableList()
+            val capacity = 4 * visible
+            // Reach the real window boundary. Before eviction the newest page is
+            // still resident and the UI must not issue a redundant reverse query.
+            repeat(4) {
+                assertTrue(!model.drawerState.value.paging.newer)
+                val next = turn(true)
+                val added = next.takeLast(visible)
+                assertTrue(added.none { it in seen })
+                seen.addAll(added)
+                assertEquals(seen.takeLast(capacity), next)
+            }
+            assertTrue(model.drawerState.value.paging.newer)
             val newer = turn(false)
-            assertTrue("Returning newer must retain the resident rows", newer.containsAll(first))
-            assertTrue("Returning newer must keep the prefetched window", newer.size >= next.size)
+            assertEquals(seen.take(capacity), newer)
+            assertTrue(!model.drawerState.value.paging.newer)
+            assertTrue(model.drawerState.value.paging.older)
             assertEquals(first, turn(null))
             assertEquals(size, model.drawerState.value.totalSessionCount)
             report("stage=integrity sessions=$size titleMs=$titleMs missMs=$missMs checked=$samples latestQuery=true")

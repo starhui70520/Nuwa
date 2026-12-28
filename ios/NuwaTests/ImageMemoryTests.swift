@@ -134,6 +134,50 @@ final class ImageMemoryTests: XCTestCase {
         XCTAssertThrowsError(try reopened.saveImageNote(disabled, owner: "A", character: nil, alias: "", visibility: .session, legacyURL: url))
     }
 
+    func testCloningPreservesOwnershipAndDoesNotDuplicateACharacterGrant() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("sessions.json")
+        let db = ChatHistoryPersistence()
+        _ = try db.load(legacyURL: url)
+        let first = fixture("one")
+        let second = fixture("two")
+        let question = ChatMessage(role: .user, content: "两张图分别叫蓝莓和草莓", files: [first, second])
+        var source = ChatSession(messages: [question, ChatMessage(role: .assistant, content: "OK")])
+        source.ensureTreeNormalized()
+        try db.save([source], revisions: [source.id: 1], legacyURL: url)
+        try db.claimImages(question, session: source.id, owner: "owner", legacyURL: url)
+        let initial = try db.imageNotes(session: source.id, owner: "", character: nil, legacyURL: url)
+        let rows = ImageMemory.catalog(session: source.id, history: source.visibleMessages(), owner: "owner",
+            character: "alice", notes: initial, isReadable: { _ in true }).rows
+        let shared = try XCTUnwrap(rows.first(where: { $0.file.id == first.id }))
+        let disabled = try XCTUnwrap(rows.first(where: { $0.file.id == second.id }))
+        try db.saveImageNote(shared, owner: "owner", character: "alice", alias: "蓝莓", visibility: .character, legacyURL: url)
+        try db.saveImageNote(disabled, owner: "owner", character: "alice", alias: "", visibility: .off, legacyURL: url)
+        let updated = try db.imageNotes(session: source.id, owner: "", character: nil, legacyURL: url)
+        let branch = source.clonedAsBranch(existingTitles: [], untitledFallback: "Test", branchSuffix: " copy")
+        let copies = ImageMemoryNote.inherited(from: source, by: branch, notes: updated)
+        XCTAssertEqual(copies.count, 2)
+        XCTAssertTrue(copies.allSatisfy { $0.owner == "owner" && !$0.visibility.shared })
+        try db.save([branch, source], revisions: [source.id: 1, branch.id: 1],
+                    inheritedImages: [branch.id: copies], legacyURL: url)
+        let reopened = ChatHistoryPersistence()
+        _ = try reopened.load(legacyURL: url)
+        let local = try reopened.imageNotes(session: branch.id, owner: "", character: nil, legacyURL: url)
+        XCTAssertEqual(local.first(where: { $0.key.attachment == first.id })?.visibility, .session)
+        XCTAssertEqual(local.first(where: { $0.key.attachment == second.id })?.visibility, .off)
+        let foreign = ImageMemory.catalog(session: branch.id, history: branch.visibleMessages(), owner: "other",
+                                          character: "alice", notes: local, isReadable: { _ in true })
+        XCTAssertTrue(foreign.rows.isEmpty)
+        XCTAssertEqual(foreign.blocked.count, 2)
+        let impossible = try XCTUnwrap(branch.visibleMessages().first)
+        XCTAssertThrowsError(try reopened.claimImages(impossible, session: branch.id, owner: "other", legacyURL: url))
+        XCTAssertTrue(try reopened.imageNotes(session: UUID(), owner: "owner", character: "bob", legacyURL: url).isEmpty)
+        XCTAssertEqual(try reopened.imageNotes(session: UUID(), owner: "owner", character: "alice", legacyURL: url).count, 1)
+        try reopened.save([branch], revisions: [branch.id: 1], legacyURL: url)
+        XCTAssertTrue(try reopened.imageNotes(session: UUID(), owner: "owner", character: "alice", legacyURL: url).isEmpty)
+    }
+
     func testCompactedOriginalIsSentExactlyOnceOnAllThreeProtocols() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ScriptedStream.self]

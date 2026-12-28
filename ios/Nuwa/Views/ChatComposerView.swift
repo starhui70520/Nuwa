@@ -1,3 +1,4 @@
+import Photos
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -285,7 +286,10 @@ struct ChatComposerView: View {
                 if isInlineCameraOpen {
                     isInlineCameraOpen = false
                 }
-                recentPhotos.loadRecentPhotos(limit: 16)
+                let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                if status == .authorized || status == .limited {
+                    recentPhotos.loadRecentPhotos(limit: 16)
+                }
             } else {
                 pickingPhotoIds.removeAll()
                 recentPhotos.cancelAllFullImages()
@@ -522,6 +526,15 @@ struct ChatComposerView: View {
 
     private var attachmentDrawerPanel: some View {
         VStack(spacing: 10) {
+            if !recentPhotos.isLoading && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
+                Button {
+                    recentPhotos.loadRecentPhotos(limit: 16)
+                } label: {
+                    Label(locale == .enUS ? "Show recent photos" : "显示最近照片", systemImage: "photo.stack")
+                        .font(.subheadline).frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .accessibilityIdentifier("nuwa.composer.recentPhotos")
+            }
             if recentPhotos.isLoading || !recentPhotos.items.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -571,6 +584,7 @@ struct ChatComposerView: View {
                     }
                     showPhotoPicker = true
                 }
+                .accessibilityIdentifier("nuwa.composer.gallery")
 
                 attachmentActionCard(
                     title: L10n.t("uploadDocument", locale: locale),
@@ -583,6 +597,7 @@ struct ChatComposerView: View {
                     }
                     onPickFiles()
                 }
+                .accessibilityIdentifier("nuwa.composer.documents")
             }
         }
         .padding(12)
@@ -804,6 +819,7 @@ struct ChatComposerView: View {
             }
             .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.90))
             .accessibilityLabel(locale == .enUS ? "Switch to keyboard" : "切换键盘输入")
+            .accessibilityIdentifier("nuwa.composer.keyboardButton")
         } else {
             NuwaCircledComposerGlyph(
                 kind: .voice,
@@ -872,7 +888,8 @@ struct ChatComposerView: View {
             )
             .accessibilityElement()
             .accessibilityAddTraits(.isButton)
-            .accessibilityLabel("语音输入，单击切换按住说话，长按直接说话发送")
+            .accessibilityLabel(locale == .enUS ? "Voice input. Tap to switch modes or hold to speak." : "语音输入，单击切换按住说话，长按直接说话发送")
+            .accessibilityIdentifier("nuwa.composer.voiceButton")
         }
     }
 

@@ -12,6 +12,8 @@ struct ImageMemorySection: View {
     @State private var confirmAuto = false
     @State private var filter = ImageFilter.all
     @State private var search = ""
+    @State private var page = 0
+    private let pageSize = 12
     private var en: Bool { settings.locale == .enUS }
 
     private enum ImageFilter: String, CaseIterable {
@@ -28,8 +30,9 @@ struct ImageMemorySection: View {
 
     private var filtered: [ImageMemoryRow] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let owner = settings.imageMemoryOwner
         return (rows ?? []).filter { row in
-            guard row.owner == settings.imageMemoryOwner else { return false }
+            guard row.owner == owner, row.external || row.id.session == session else { return false }
             switch filter {
             case .local: if row.external { return false }
             case .shared: if !row.visibility.shared { return false }
@@ -76,6 +79,7 @@ struct ImageMemorySection: View {
                 }
                 .tint(Color.nuwaBrand)
                 .accessibilityIdentifier("nuwa.imageMemory.autoDescribe")
+                .disabled(!settings.hasActiveCredential || settings.imageMemoryOwner.isEmpty)
                 if loadFailed {
                     Text(en ? "Unable to read images. Reopen to retry." : "读取图片失败，请重新展开后重试。")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -98,7 +102,10 @@ struct ImageMemorySection: View {
                 if !Task.isCancelled { rows = nil; loadFailed = true }
             }
         }
-        .onChange(of: settings.providerGeneration) { _ in selected = nil; confirmAuto = false; rows = nil }
+        .onChange(of: settings.providerGeneration) { _ in reset() }
+        .onChange(of: session) { _ in reset() }
+        .onChange(of: filter) { _ in page = 0 }
+        .onChange(of: search) { _ in page = 0 }
         .sheet(item: $selected) { row in
             ImageMemoryEditor(row: row, store: store, settings: settings, controller: controller)
         }
@@ -111,6 +118,15 @@ struct ImageMemorySection: View {
         }
     }
 
+    private func reset() {
+        selected = nil
+        confirmAuto = false
+        rows = nil
+        search = ""
+        filter = .all
+        page = 0
+    }
+
     private var imageList: some View {
         VStack(alignment: .leading, spacing: 12) {
             TextField(en ? "Search names or descriptions" : "搜索别名、文件名或描述", text: $search)
@@ -119,12 +135,15 @@ struct ImageMemorySection: View {
                 ForEach(ImageFilter.allCases, id: \.self) { choice in Text(choice.title(en)).tag(choice) }
             }
             .pickerStyle(.segmented)
+            .accessibilityIdentifier("nuwa.imageMemory.filter")
             let visible = filtered
+            let last = max(0, visible.count - 1) / pageSize
+            let current = min(page, last)
             Text(en ? "\(visible.count) images · Tap to edit. Private to each chat by default."
                     : "\(visible.count) 张 · 点击编辑，默认仅原会话可用。")
                 .font(.caption).foregroundStyle(.secondary)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 90, maximum: 145), spacing: 10)], spacing: 12) {
-                ForEach(visible) { row in
+                ForEach(Array(visible.dropFirst(current * pageSize).prefix(pageSize))) { row in
                     Button { selected = row } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             MemoryPhoto(row: row, size: 220)
@@ -138,6 +157,16 @@ struct ImageMemorySection: View {
                     .accessibilityIdentifier("nuwa.imageMemory.row.\(row.file.id)")
                 }
             }
+            if last > 0 {
+                HStack {
+                    Button(en ? "Previous" : "上一页") { page = current - 1 }.disabled(current == 0)
+                    Spacer()
+                    Text("\(current + 1) / \(last + 1)").monospacedDigit()
+                    Spacer()
+                    Button(en ? "Next" : "下一页") { page = current + 1 }.disabled(current == last)
+                }
+                .font(.subheadline)
+            }
         }
     }
 
@@ -147,7 +176,9 @@ struct ImageMemorySection: View {
         if controller.jobs.contains(row.id) { return en ? "Describing…" : "描述中…" }
         if row.external { return en ? "Shared image" : "共享图片" }
         if row.visibility.shared { return row.visibility.label(english: en) }
-        return en ? "Turn \(row.round)" : "第 \(row.round) 轮"
+        let caption = row.description.isEmpty ? (en ? "No description" : "暂无描述") : (en ? "Described" : "已有描述")
+        guard row.round > 0 else { return caption }
+        return en ? "Turn \(row.round) · \(caption)" : "第 \(row.round) 轮 · \(caption)"
     }
 }
 
@@ -173,7 +204,7 @@ private struct MemoryPhoto: View {
 }
 
 private struct ImageMemoryEditor: View {
-    let row: ImageMemoryRow
+    @State private var row: ImageMemoryRow
     @ObservedObject var store: ChatStore
     @ObservedObject var settings: SettingsStore
     @ObservedObject var controller: ImageMemoryController
@@ -190,7 +221,7 @@ private struct ImageMemoryEditor: View {
     }
 
     init(row: ImageMemoryRow, store: ChatStore, settings: SettingsStore, controller: ImageMemoryController) {
-        self.row = row
+        _row = State(initialValue: row)
         self.store = store
         self.settings = settings
         self.controller = controller
@@ -286,6 +317,19 @@ private struct ImageMemoryEditor: View {
         }
         .navigationViewStyle(.stack)
         .onChange(of: settings.providerGeneration) { _ in dismiss() }
+        .onChange(of: controller.revision) { _ in
+            guard !saving, let session = store.activeSessionId else { return }
+            Task {
+                guard let updated = try? await store.imageRows(session: session, settings: settings),
+                      let fresh = updated.first(where: { $0.id == row.id && $0.owner == row.owner }),
+                      fresh.file.localFileName == row.file.localFileName, fresh.excluded == row.excluded,
+                      fresh.visibility == row.visibility, fresh.alias == row.alias else {
+                    dismiss()
+                    return
+                }
+                row = fresh
+            }
+        }
     }
 
     private var scopeHint: String {

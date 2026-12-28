@@ -83,7 +83,7 @@ struct ContextStatusTriggerButton: View {
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
         .accessibilityIdentifier("nuwa.header.contextButton")
-        .accessibilityLabel(L10n.t("contextStatusModalTitle", locale: locale))
+        .accessibilityLabel(locale == .enUS ? "Chat settings and image memory" : "会话设置与图片记忆")
         .onAppear {
             spinning = isCompacting && !reduceMotion
         }
@@ -99,7 +99,7 @@ struct ContextMemorySheetView: View {
     @ObservedObject var settings: SettingsStore
     @ObservedObject var speech: SpeechService
     let sessionId: UUID?
-    let onRequireCredential: () -> Void
+    let onOpenMemorySettings: () -> Void
 
     private enum SheetConfirmAlert {
         case restoreAll
@@ -115,6 +115,7 @@ struct ContextMemorySheetView: View {
     @State private var showSelectiveExportSheet = false
     @State private var pendingManual: (session: UUID, provider: UUID, purge: Bool, retry: Bool)?
     @State private var autoProvider: UUID?
+    @State private var showDetails = false
 
     private var loc: AppLocale { settings.locale }
 
@@ -143,7 +144,8 @@ struct ContextMemorySheetView: View {
                 compactionsUpdatedAt: session?.compactionsUpdatedAt,
                 retryState: session?.compactionRetry
             )
-        let autoCompactEnabled = settings.shouldAutoCompact(session)
+        let autoCompactEnabled = chatStore.studioStore.isCharacterSession(resolvedSessionId) ||
+            (settings.autoCompactEnabled && session?.autoCompact == true)
         let compactProgress = resolvedSessionId.flatMap { chatStore.compactingProgress[$0] }
         let compacting = compactProgress != nil
 
@@ -176,352 +178,46 @@ struct ContextMemorySheetView: View {
                 .padding(.top, 16)
                 .padding(.bottom, 10)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        // Voice Readout Card (1:1 Android ContextMemorySheet parity)
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 12) {
-                                Image(systemName: (speech.isSpeaking || !settings.ttsMuted) ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(!settings.ttsMuted ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
-                                    .frame(width: 24)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(loc == .enUS ? "Auto Voice Readout" : "回复自动语音朗读")
-                                        .font(NuwaFont.controlMedium(fontScale))
-                                        .foregroundStyle(Color.nuwaLabelPrimary)
-                                    Text(loc == .enUS
-                                        ? "Automatically read assistant replies aloud upon completion"
-                                        : "开启后，助手生成完回复会自动为您朗读")
-                                        .font(NuwaFont.caption(fontScale))
-                                        .foregroundStyle(Color.nuwaLabelTertiary)
-                                }
-
-                                Spacer(minLength: 8)
-
-                                Toggle("", isOn: Binding(
-                                    get: { !settings.ttsMuted },
-                                    set: { enabled in
-                                        settings.ttsMuted = !enabled
-                                        if !enabled && speech.isSpeaking {
-                                            speech.stopSpeaking()
-                                        }
-                                        chatStore.showToast(enabled
-                                            ? (loc == .enUS ? "Voice readout enabled" : "已开启自动语音朗读")
-                                            : (loc == .enUS ? "Voice readout muted" : "已静音语音朗读"))
-                                    }
-                                ))
-                                .labelsHidden()
-                                .tint(Color.nuwaBrand)
-                            }
-
-                            if speech.isSpeaking {
-                                Button {
-                                    speech.stopSpeaking()
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "stop.fill")
-                                            .font(.system(size: 11, weight: .semibold))
-                                        Text(loc == .enUS ? "Stop current readout" : "停止当前朗读")
-                                            .font(NuwaFont.captionMedium(fontScale))
-                                    }
-                                    .foregroundStyle(.red)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .nuwaPillSurface(destructive: true)
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle())
-                            }
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                        contextOverview(stats, session: session, compacting: compacting)
-
-                        ImageMemorySection(store: chatStore, settings: settings, controller: chatStore.imageMemory,
-                                           session: resolvedSessionId)
-                            .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                        // Per-session auto-compact toggle card (default OFF)
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(L10n.t("contextStatusAutoCompactLabel", locale: loc))
-                                    .font(NuwaFont.controlMedium(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelPrimary)
-                                Text(L10n.t("contextStatusAutoCompactDesc", locale: loc))
-                                    .font(NuwaFont.caption(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelTertiary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 8)
-                            Toggle("", isOn: Binding(
-                                get: { autoCompactEnabled },
-                                set: { next in
-                                    if next {
-                                        autoProvider = settings.providerGeneration
-                                        activeConfirmAlert = .enableAutoCompact
-                                    } else {
-                                        let sid = resolvedSessionId ?? chatStore.ensureActiveSessionForSettings()
-                                        chatStore.setSessionAutoCompact(sid, enabled: false, settings: settings)
-                                        chatStore.showToast(L10n.t("contextStatusAutoCompactOffToast", locale: loc))
-                                    }
-                                }
-                            ))
-                            .labelsHidden()
-                            .tint(Color.nuwaBrand)
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                        // Handoff to New Chat card (0 cost, works offline & >1M tokens)
-                        VStack(alignment: .leading, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(L10n.t("handoffLabel", locale: loc))
-                                    .font(NuwaFont.controlMedium(fontScale))
-                                    .foregroundStyle(Color.nuwaLabelPrimary)
-                                Text(
-                                    stats.activeCompactions.isEmpty
-                                        ? L10n.t("handoffDescNoMemory", locale: loc)
-                                        : L10n.t("handoffDescWithMemory", locale: loc)
-                                            .replacingOccurrences(of: "{count}", with: String(stats.activeCompactions.count))
-                                )
-                                .font(NuwaFont.caption(fontScale))
-                                .foregroundStyle(Color.nuwaLabelTertiary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            }
-                            HStack(spacing: 8) {
-                                let handoffDisabled = chatStore.isGenerating || chatStore.importingHistory || stats.totalRounds == 0
-                                Button {
-                                    let text = ContextCompaction.buildSessionHandoffText(
-                                        visibleMessages: visible,
-                                        compactions: session?.compactions
-                                    )
-                                    guard !text.isEmpty else { return }
-                                    UIPasteboard.general.string = text
-                                    chatStore.showToast(L10n.t("handoffCopiedToast", locale: loc))
-                                } label: {
-                                    Text(L10n.t("handoffCopyBtn", locale: loc))
-                                        .font(NuwaFont.captionMedium(fontScale))
-                                        .foregroundStyle(Color.nuwaLabelPrimary)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 7)
-                                        .nuwaPillSurface()
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle())
-                                .disabled(handoffDisabled)
-
-                                Button {
-                                    guard let sid = resolvedSessionId else { return }
-                                    Task { @MainActor in
-                                        guard await chatStore.startHandoffSession(sid) else { return }
-                                        dismiss()
-                                        chatStore.showToast(L10n.t("handoffNewChatToast", locale: loc))
-                                    }
-                                } label: {
-                                    Text(L10n.t("handoffNewChatBtn", locale: loc))
-                                        .font(NuwaFont.captionMedium(fontScale))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 7)
-                                        .background(
-                                            handoffDisabled ? Color.nuwaBrand.opacity(0.38) : Color.nuwaBrand,
-                                            in: Capsule()
-                                        )
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle())
-                                .disabled(handoffDisabled)
-
-                                if stats.totalRounds > 0, resolvedSessionId != nil {
-                                    Button {
-                                        showSelectiveExportSheet = true
-                                    } label: {
-                                        Text(loc == .enUS ? "Export Turns" : "自选轮次导出")
-                                            .font(NuwaFont.captionMedium(fontScale))
-                                            .foregroundStyle(Color.nuwaBrandText)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 7)
-                                            .nuwaPillSurface(selected: true)
-                                    }
-                                    .buttonStyle(NuwaTactileButtonStyle())
-                                    .disabled(chatStore.isGenerating || chatStore.importingHistory)
-                                }
-
-                                Spacer(minLength: 0)
-                            }
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                        // Section Header + One-Click Restore All (with confirmation)
-                        HStack {
-                            Text(
-                                L10n.t("contextStatusMemoryListTitle", locale: loc)
-                                    .replacingOccurrences(of: "{count}", with: String(stats.activeCompactions.count))
-                            )
-                            .font(NuwaFont.sectionHeader(fontScale))
-                            .foregroundStyle(Color.nuwaLabelTertiary)
-                            Spacer()
-                            if !stats.activeCompactions.isEmpty {
-                                Button(L10n.t("compactMemoryRestoreAll", locale: loc)) {
-                                    activeConfirmAlert = .restoreAll
-                                }
-                                .font(NuwaFont.caption(fontScale))
-                                .foregroundStyle(Color.red)
-                                .disabled(chatStore.isGenerating || chatStore.importingHistory)
-                            }
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.top, 2)
-
-                        if !stats.disabledCompactions.isEmpty {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text(
-                                    L10n.t("compactMemoryUndoRestoreHint", locale: loc)
-                                        .replacingOccurrences(of: "{count}", with: String(stats.disabledCompactions.count))
-                                )
-                                .font(NuwaFont.caption(fontScale))
-                                .foregroundStyle(Color.nuwaLabelPrimary)
-
-                                Button {
-                                    guard let sid = resolvedSessionId else { return }
-                                    let restored = chatStore.restoreDisabledCompactions(sid)
-                                    if restored > 0 {
-                                        chatStore.showToast(
-                                            L10n.t("compactMemoryUndoRestoreToast", locale: loc)
-                                                .replacingOccurrences(of: "{count}", with: String(restored))
-                                        )
-                                    }
-                                } label: {
-                                    Text(
-                                        L10n.t("compactMemoryUndoRestoreBtn", locale: loc)
-                                            .replacingOccurrences(of: "{count}", with: String(stats.disabledCompactions.count))
-                                    )
-                                    .font(NuwaFont.captionMedium(fontScale))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .background(Color.nuwaBrand, in: Capsule())
-                                }
-                                .buttonStyle(NuwaTactileButtonStyle())
-                                .disabled(chatStore.isGenerating || chatStore.importingHistory || compacting)
-                            }
-                            .padding(14)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                Color.nuwaBrand.opacity(colorScheme == .dark ? 0.16 : 0.08),
-                                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(Color.nuwaBrand.opacity(0.28), lineWidth: 0.75)
-                            )
-                        }
-
-                        if stats.activeCompactions.isEmpty {
-                            Text(
-                                L10n.t(
-                                    autoCompactEnabled ? "contextStatusMemoryEmpty" : "contextStatusMemoryEmptyManual",
-                                    locale: loc
-                                )
-                            )
-                                .font(NuwaFont.sublabel(fontScale))
-                                .foregroundStyle(Color.nuwaLabelSecondary)
-                                .multilineTextAlignment(.center)
-                                .padding(.vertical, 28)
-                                .padding(.horizontal, 16)
-                                .frame(maxWidth: .infinity)
+                GeometryReader { proxy in
+                    let wide = proxy.size.width >= 672 && proxy.size.width > proxy.size.height && fontScale <= 1.2
+                    ScrollView {
+                        if session == nil {
+                            readoutControls
                                 .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .padding(.horizontal, 16)
+                            Text(loc == .enUS ? "Start a chat to manage images, summaries and exports."
+                                              : "开始对话后，可在这里管理图片、整理记忆和导出对话。")
+                                .font(NuwaFont.caption(fontScale)).foregroundStyle(.secondary)
+                                .padding(.horizontal, 24)
                         } else {
-                            LazyVStack(spacing: 10) {
-                                ForEach(stats.activeCompactions, id: \.span.id) { item in
-                                    MemoryListItemCard(
-                                        span: item.span,
-                                        locale: loc,
-                                        cardBg: cardBg,
-                                        editorBg: sheetBg,
-                                        onSave: { updatedSummary in
-                                            guard let sid = resolvedSessionId else { return }
-                                            chatStore.updateCompactionSummary(
-                                                sessionId: sid,
-                                                spanId: item.span.id,
-                                                summary: updatedSummary
-                                            )
-                                            chatStore.showToast(L10n.t("compactMemorySavedToast", locale: loc))
-                                        },
-                                        onRestore: {
-                                            guard let sid = resolvedSessionId else { return }
-                                            chatStore.deleteCompactionSpan(sessionId: sid, spanId: item.span.id)
-                                            chatStore.showToast(L10n.t("compactMemoryRestoredToast", locale: loc))
-                                        }
-                                    )
+                            sessionPanes(wide: wide) {
+                                VStack(alignment: .leading, spacing: 14) {
+                                    if !wide { contextOverview(stats, session: session, compacting: compacting) }
+                                    sessionControls(id: resolvedSessionId, autoCompactEnabled: autoCompactEnabled)
                                 }
+                                .frame(maxWidth: .infinity)
+                                VStack(alignment: .leading, spacing: 14) {
+                                    if wide { contextOverview(stats, session: session, compacting: compacting) }
+                                    contextTools(stats: stats, session: session, visible: visible,
+                                                 resolvedSessionId: resolvedSessionId,
+                                                 autoCompactEnabled: autoCompactEnabled, compacting: compacting)
+                                }
+                                .frame(maxWidth: .infinity)
                             }
+                            .frame(maxWidth: wide ? 1040 : 620)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
+                            .padding(.bottom, 20)
+                            .frame(maxWidth: .infinity)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
-                    .padding(.bottom, 20)
+                    .nuwaNoScrollEdgeEffect()
                 }
-                .nuwaNoScrollEdgeEffect()
 
-                // Sticky Footer
-                VStack(spacing: 0) {
-                    Rectangle()
-                        .fill(Color.nuwaControlBorder)
-                        .frame(height: 0.75)
-
-                    HStack(spacing: 12) {
-                        Text(footerHint(progress: compactProgress, canManualCompact: stats.canManualCompact))
-                            .font(NuwaFont.caption(fontScale))
-                            .foregroundStyle(Color.nuwaLabelSecondary)
-                            .lineLimit(2)
-
-                        Spacer(minLength: 8)
-
-                        if compacting {
-                            Button {
-                                if let sid = resolvedSessionId {
-                                    chatStore.stopCompaction(sid)
-                                }
-                            } label: {
-                                Text(L10n.t("compactMemoryStopButton", locale: loc))
-                                    .font(NuwaFont.pill(fontScale))
-                                    .foregroundStyle(.red)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .nuwaPillSurface(destructive: true)
-                            }
-                            .buttonStyle(NuwaTactileButtonStyle())
-                        } else {
-                            let disabled = chatStore.isGenerating || chatStore.importingHistory || !stats.canManualCompact
-                            Button {
-                                if !stats.disabledCompactions.isEmpty {
-                                    activeConfirmAlert = .overwriteDisabled
-                                } else {
-                                    runManualCompact(purgeDisabled: false)
-                                }
-                            } label: {
-                                Text(L10n.t("compactMemoryNowButton", locale: loc))
-                                    .font(NuwaFont.pill(fontScale))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        disabled ? Color.nuwaBrand.opacity(0.38) : Color.nuwaBrand,
-                                        in: Capsule()
-                                    )
-                            }
-                            .buttonStyle(NuwaTactileButtonStyle())
-                            .disabled(disabled)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                if session != nil {
+                    compactFooter(stats: stats, compactProgress: compactProgress, resolvedSessionId: resolvedSessionId)
                 }
-                .background(cardBg.ignoresSafeArea(edges: .bottom))
+
             }
         }
         .environment(\.nuwaFontScale, fontScale)
@@ -546,7 +242,6 @@ struct ContextMemorySheetView: View {
                     activeConfirmAlert = nil
                     let sid = resolvedSessionId ?? chatStore.ensureActiveSessionForSettings()
                     guard autoProvider == settings.providerGeneration else { return }
-                    if !settings.isUsingRankAIFree { settings.allowExternalCompaction = true }
                     chatStore.setSessionAutoCompact(sid, enabled: true, settings: settings)
                     chatStore.showToast(L10n.t("contextStatusAutoCompactOnToast", locale: loc))
                 }
@@ -576,7 +271,8 @@ struct ContextMemorySheetView: View {
                         .replacingOccurrences(of: "{count}", with: String(stats.disabledCompactions.count))
                 )
             } else if activeConfirmAlert == .enableAutoCompact {
-                Text(L10n.t("autoCompactCautionDesc", locale: loc))
+                Text(L10n.t("autoCompactCautionDesc", locale: loc) + (settings.mayUseSponsoredCompaction ? "" :
+                    (loc == .enUS ? " Allow RankAI summaries in Settings to activate this." : "还需在设置中允许 RankAI 整理记忆后才会生效。")))
             } else if activeConfirmAlert == .manualDisclosure {
                 Text(L10n.t("sponsoredCompactionNotice", locale: loc))
             } else {
@@ -603,6 +299,388 @@ struct ContextMemorySheetView: View {
         }
     }
 
+    @ViewBuilder
+    private func sessionPanes<Content: View>(wide: Bool, @ViewBuilder content: () -> Content) -> some View {
+        if #available(iOS 16.0, *) {
+            let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 14)) :
+                                AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
+            layout { content() }
+        } else if wide {
+            HStack(alignment: .top, spacing: 14, content: content)
+        } else {
+            VStack(alignment: .leading, spacing: 14, content: content)
+        }
+    }
+
+    private var readoutControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: (speech.isSpeaking || !settings.ttsMuted) ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(!settings.ttsMuted ? Color.nuwaBrandText : Color.nuwaLabelSecondary)
+                    .frame(width: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(loc == .enUS ? "Auto Voice Readout" : "回复自动语音朗读")
+                        .font(NuwaFont.controlMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                    Text(loc == .enUS
+                        ? "Automatically read assistant replies aloud upon completion"
+                        : "开启后，助手生成完回复会自动为您朗读")
+                        .font(NuwaFont.caption(fontScale))
+                        .foregroundStyle(Color.nuwaLabelTertiary)
+                }
+
+                Spacer(minLength: 8)
+
+                Toggle("", isOn: Binding(
+                    get: { !settings.ttsMuted },
+                    set: { enabled in
+                        settings.ttsMuted = !enabled
+                        if !enabled && speech.isSpeaking {
+                            speech.stopSpeaking()
+                        }
+                        chatStore.showToast(enabled
+                            ? (loc == .enUS ? "Voice readout enabled" : "已开启自动语音朗读")
+                            : (loc == .enUS ? "Voice readout muted" : "已静音语音朗读"))
+                    }
+                ))
+                .labelsHidden()
+                .tint(Color.nuwaBrand)
+            }
+
+            if speech.isSpeaking {
+                Button {
+                    speech.stopSpeaking()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(loc == .enUS ? "Stop current readout" : "停止当前朗读")
+                            .font(NuwaFont.captionMedium(fontScale))
+                    }
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .nuwaPillSurface(destructive: true)
+                }
+                .buttonStyle(NuwaTactileButtonStyle())
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func sessionControls(id resolvedSessionId: UUID?, autoCompactEnabled: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            readoutControls
+            Divider().padding(.horizontal, 16)
+            if chatStore.studioStore.isCharacterSession(resolvedSessionId) {
+                HStack {
+                    Label(loc == .enUS ? "Auto-summarize" : "自动整理记忆", systemImage: "sparkles")
+                        .font(NuwaFont.controlMedium(fontScale))
+                    Spacer()
+                    Text(settings.mayUseSponsoredCompaction ? (loc == .enUS ? "On" : "已开启")
+                                                          : (loc == .enUS ? "Needs permission" : "待授权"))
+                        .font(NuwaFont.captionMedium(fontScale)).foregroundStyle(Color.nuwaLabelSecondary)
+                }
+                .padding(16)
+            } else {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L10n.t("contextStatusAutoCompactLabel", locale: loc))
+                            .font(NuwaFont.controlMedium(fontScale))
+                            .foregroundStyle(Color.nuwaLabelPrimary)
+                        Text(L10n.t("contextStatusAutoCompactDesc", locale: loc))
+                            .font(NuwaFont.caption(fontScale))
+                            .foregroundStyle(Color.nuwaLabelTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: Binding(
+                        get: { autoCompactEnabled },
+                        set: { next in
+                            if next {
+                                autoProvider = settings.providerGeneration
+                                activeConfirmAlert = .enableAutoCompact
+                            } else {
+                                let sid = resolvedSessionId ?? chatStore.ensureActiveSessionForSettings()
+                                chatStore.setSessionAutoCompact(sid, enabled: false, settings: settings)
+                                chatStore.showToast(L10n.t("contextStatusAutoCompactOffToast", locale: loc))
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(Color.nuwaBrand)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if autoCompactEnabled && !settings.mayUseSponsoredCompaction {
+                Button(action: onOpenMemorySettings) {
+                    Label(loc == .enUS ? "Allow RankAI summaries in Settings" : "前往设置允许 RankAI 整理记忆", systemImage: "lock.shield")
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(Color.nuwaBrandText)
+                }
+                .padding(.horizontal, 16).padding(.bottom, 14)
+                .accessibilityIdentifier("nuwa.contextSheet.permissions")
+            }
+            Divider().padding(.horizontal, 16)
+            ImageMemorySection(store: chatStore, settings: settings, controller: chatStore.imageMemory, session: resolvedSessionId)
+        }
+        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func contextTools(stats: ContextStats, session: ChatSession?, visible: [ChatMessage],
+                              resolvedSessionId: UUID?, autoCompactEnabled: Bool, compacting: Bool) -> some View {
+        let character = chatStore.studioStore.isCharacterSession(resolvedSessionId)
+        // Handoff to New Chat card (0 cost, works offline & >1M tokens)
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(L10n.t("handoffLabel", locale: loc))
+                    .font(NuwaFont.controlMedium(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                Text(
+                    stats.activeCompactions.isEmpty
+                        ? L10n.t("handoffDescNoMemory", locale: loc)
+                        : L10n.t("handoffDescWithMemory", locale: loc)
+                            .replacingOccurrences(of: "{count}", with: String(stats.activeCompactions.count))
+                )
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.nuwaLabelTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                let handoffDisabled = chatStore.isGenerating || chatStore.importingHistory || stats.totalRounds == 0
+                Button {
+                    let text = ContextCompaction.buildSessionHandoffText(
+                        visibleMessages: visible,
+                        compactions: session?.compactions
+                    )
+                    guard !text.isEmpty else { return }
+                    UIPasteboard.general.string = text
+                    chatStore.showToast(L10n.t("handoffCopiedToast", locale: loc))
+                } label: {
+                    Text(L10n.t("handoffCopyBtn", locale: loc))
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(Color.nuwaLabelPrimary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .nuwaPillSurface()
+                }
+                .buttonStyle(NuwaTactileButtonStyle())
+                .disabled(handoffDisabled)
+
+                Button {
+                    guard let sid = resolvedSessionId else { return }
+                    Task { @MainActor in
+                        guard await chatStore.startHandoffSession(sid) else { return }
+                        dismiss()
+                        chatStore.showToast(L10n.t("handoffNewChatToast", locale: loc))
+                    }
+                } label: {
+                    Text(L10n.t("handoffNewChatBtn", locale: loc))
+                        .font(NuwaFont.captionMedium(fontScale))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(
+                            handoffDisabled ? Color.nuwaBrand.opacity(0.38) : Color.nuwaBrand,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(NuwaTactileButtonStyle())
+                .disabled(handoffDisabled)
+
+                if stats.totalRounds > 0, resolvedSessionId != nil {
+                    Button {
+                        showSelectiveExportSheet = true
+                    } label: {
+                        Text(loc == .enUS ? "Export Turns" : "自选轮次导出")
+                            .font(NuwaFont.captionMedium(fontScale))
+                            .foregroundStyle(Color.nuwaBrandText)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .nuwaPillSurface(selected: true)
+                    }
+                    .buttonStyle(NuwaTactileButtonStyle())
+                    .disabled(chatStore.isGenerating || chatStore.importingHistory)
+                }
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+        // Section Header + One-Click Restore All (with confirmation)
+        HStack {
+            Text(
+                L10n.t("contextStatusMemoryListTitle", locale: loc)
+                    .replacingOccurrences(of: "{count}", with: String(stats.activeCompactions.count))
+            )
+            .font(NuwaFont.sectionHeader(fontScale))
+            .foregroundStyle(Color.nuwaLabelTertiary)
+            Spacer()
+            if !character && !stats.activeCompactions.isEmpty {
+                Button(L10n.t("compactMemoryRestoreAll", locale: loc)) {
+                    activeConfirmAlert = .restoreAll
+                }
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.red)
+                .disabled(chatStore.isGenerating || chatStore.importingHistory)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.top, 2)
+
+        if !stats.disabledCompactions.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(
+                    L10n.t("compactMemoryUndoRestoreHint", locale: loc)
+                        .replacingOccurrences(of: "{count}", with: String(stats.disabledCompactions.count))
+                )
+                .font(NuwaFont.caption(fontScale))
+                .foregroundStyle(Color.nuwaLabelPrimary)
+
+                Button {
+                    guard let sid = resolvedSessionId else { return }
+                    let restored = chatStore.restoreDisabledCompactions(sid)
+                    if restored > 0 {
+                        chatStore.showToast(
+                            L10n.t("compactMemoryUndoRestoreToast", locale: loc)
+                                .replacingOccurrences(of: "{count}", with: String(restored))
+                        )
+                    }
+                } label: {
+                    Text(
+                        L10n.t("compactMemoryUndoRestoreBtn", locale: loc)
+                            .replacingOccurrences(of: "{count}", with: String(stats.disabledCompactions.count))
+                    )
+                    .font(NuwaFont.captionMedium(fontScale))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.nuwaBrand, in: Capsule())
+                }
+                .buttonStyle(NuwaTactileButtonStyle())
+                .disabled(chatStore.isGenerating || chatStore.importingHistory || compacting)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Color.nuwaBrand.opacity(colorScheme == .dark ? 0.16 : 0.08),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.nuwaBrand.opacity(0.28), lineWidth: 0.75)
+            )
+        }
+
+        if stats.activeCompactions.isEmpty {
+            Text(
+                L10n.t(
+                    autoCompactEnabled ? "contextStatusMemoryEmpty" : "contextStatusMemoryEmptyManual",
+                    locale: loc
+                )
+            )
+                .font(NuwaFont.sublabel(fontScale))
+                .foregroundStyle(Color.nuwaLabelSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.vertical, 28)
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity)
+                .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        } else {
+            LazyVStack(spacing: 10) {
+                ForEach(stats.activeCompactions, id: \.span.id) { item in
+                    MemoryListItemCard(
+                        span: item.span,
+                        locale: loc,
+                        cardBg: cardBg,
+                        editorBg: sheetBg,
+                        allowRestore: !character,
+                        onSave: { updatedSummary in
+                            guard let sid = resolvedSessionId else { return }
+                            chatStore.updateCompactionSummary(
+                                sessionId: sid,
+                                spanId: item.span.id,
+                                summary: updatedSummary
+                            )
+                            chatStore.showToast(L10n.t("compactMemorySavedToast", locale: loc))
+                        },
+                        onRestore: {
+                            guard let sid = resolvedSessionId else { return }
+                            chatStore.deleteCompactionSpan(sessionId: sid, spanId: item.span.id)
+                            chatStore.showToast(L10n.t("compactMemoryRestoredToast", locale: loc))
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private func compactFooter(stats: ContextStats, compactProgress: CompactionProgress?, resolvedSessionId: UUID?) -> some View {
+        // Sticky Footer
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(Color.nuwaControlBorder)
+                .frame(height: 0.75)
+
+            HStack(spacing: 12) {
+                Text(footerHint(progress: compactProgress, canManualCompact: stats.canManualCompact))
+                    .font(NuwaFont.caption(fontScale))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                    .lineLimit(2)
+
+                Spacer(minLength: 8)
+
+                if compactProgress != nil {
+                    Button {
+                        if let sid = resolvedSessionId {
+                            chatStore.stopCompaction(sid)
+                        }
+                    } label: {
+                        Text(L10n.t("compactMemoryStopButton", locale: loc))
+                            .font(NuwaFont.pill(fontScale))
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .nuwaPillSurface(destructive: true)
+                    }
+                    .buttonStyle(NuwaTactileButtonStyle())
+                } else {
+                    let disabled = chatStore.isGenerating || chatStore.importingHistory || !stats.canManualCompact
+                    Button {
+                        if !stats.disabledCompactions.isEmpty {
+                            activeConfirmAlert = .overwriteDisabled
+                        } else {
+                            runManualCompact(purgeDisabled: false)
+                        }
+                    } label: {
+                        Text(L10n.t("compactMemoryNowButton", locale: loc))
+                            .font(NuwaFont.pill(fontScale))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(
+                                disabled ? Color.nuwaBrand.opacity(0.38) : Color.nuwaBrand,
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(NuwaTactileButtonStyle())
+                    .disabled(disabled)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .background(cardBg.ignoresSafeArea(edges: .bottom))
+    }
+
     private func contextOverview(_ stats: ContextStats, session: ChatSession?, compacting: Bool) -> some View {
         let level = ContextPressureLevel(pressure: stats.pressure)
         let creation = chatStore.studioStore.activeBinding(for: session?.id)?.mode == .creationSession
@@ -627,22 +705,38 @@ struct ContextMemorySheetView: View {
             }
             .frame(height: 7)
 
-            Text(L10n.t("contextStatusMeasuredInput", locale: loc)
-                .replacingOccurrences(of: "{measured}", with: measuredText))
-                .font(NuwaFont.controlMedium(fontScale))
-                .foregroundStyle(Color.nuwaLabelPrimary)
-            Text(L10n.t("contextStatusEstimateScope", locale: loc))
-                .font(NuwaFont.caption(fontScale))
-                .foregroundStyle(Color.nuwaLabelTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(L10n.t("contextStatusBreakdown", locale: loc)
-                .replacingOccurrences(of: "{total}", with: String(stats.totalRounds))
-                .replacingOccurrences(of: "{compacted}", with: String(stats.compactedRounds))
-                .replacingOccurrences(of: "{tail}", with: String(stats.recentUncompactedCount))
-                .replacingOccurrences(of: "{earlier}", with: String(stats.uncompactedCount - stats.recentUncompactedCount)))
-                .font(NuwaFont.caption(fontScale))
+            Button { showDetails.toggle() } label: {
+                HStack {
+                    Text(loc == .enUS ? "\(stats.totalRounds) turns · \(stats.compactedRounds) summarized"
+                                      : "共 \(stats.totalRounds) 轮 · 已整理 \(stats.compactedRounds) 轮")
+                    Spacer()
+                    Text(loc == .enUS ? "Details" : "详情")
+                    Image(systemName: showDetails ? "chevron.up" : "chevron.down")
+                }
+                .font(NuwaFont.captionMedium(fontScale))
                 .foregroundStyle(Color.nuwaLabelSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("nuwa.contextSheet.details")
+            if showDetails {
+                Text(L10n.t("contextStatusMeasuredInput", locale: loc)
+                    .replacingOccurrences(of: "{measured}", with: measuredText))
+                    .font(NuwaFont.controlMedium(fontScale))
+                    .foregroundStyle(Color.nuwaLabelPrimary)
+                Text(L10n.t("contextStatusEstimateScope", locale: loc))
+                    .font(NuwaFont.caption(fontScale))
+                    .foregroundStyle(Color.nuwaLabelTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(L10n.t("contextStatusBreakdown", locale: loc)
+                    .replacingOccurrences(of: "{total}", with: String(stats.totalRounds))
+                    .replacingOccurrences(of: "{compacted}", with: String(stats.compactedRounds))
+                    .replacingOccurrences(of: "{tail}", with: String(stats.recentUncompactedCount))
+                    .replacingOccurrences(of: "{earlier}", with: String(stats.uncompactedCount - stats.recentUncompactedCount)))
+                    .font(NuwaFont.caption(fontScale))
+                    .foregroundStyle(Color.nuwaLabelSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if !compacting, stats.retryableBlockCount > 0, let retry = session?.compactionRetry {
                 retryControls(retry, count: stats.retryableBlockCount)
             }
@@ -763,6 +857,7 @@ private struct MemoryListItemCard: View {
     let locale: AppLocale
     let cardBg: Color
     let editorBg: Color
+    let allowRestore: Bool
     let onSave: (String) -> Void
     let onRestore: () -> Void
 
@@ -870,15 +965,17 @@ private struct MemoryListItemCard: View {
                             .buttonStyle(NuwaTactileButtonStyle())
                             .disabled(!canSave)
                         } else {
-                            Button(action: onRestore) {
-                                Text(L10n.t("compactMemoryRestore", locale: locale))
-                                    .font(NuwaFont.captionMedium(fontScale))
-                                    .foregroundStyle(.red)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .nuwaPillSurface(destructive: true)
+                            if allowRestore {
+                                Button(action: onRestore) {
+                                    Text(L10n.t("compactMemoryRestore", locale: locale))
+                                        .font(NuwaFont.captionMedium(fontScale))
+                                        .foregroundStyle(.red)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .nuwaPillSurface(destructive: true)
+                                }
+                                .buttonStyle(NuwaTactileButtonStyle())
                             }
-                            .buttonStyle(NuwaTactileButtonStyle())
 
                             Button {
                                 draft = span.summary

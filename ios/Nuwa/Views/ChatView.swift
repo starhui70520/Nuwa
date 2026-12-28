@@ -35,6 +35,7 @@ struct ChatView: View {
     @State private var isAttachmentPanelOpen = false
     @State private var isInlineCameraOpen = false
     @State private var showContextMemory = false
+    @State private var openMemoryPermissions = false
     @State private var compactionExpandedIDs: Set<UUID> = []
     @State private var exportingSessionTarget: SessionSummaryItem?
     @State private var exportingBatchIds: Set<UUID>?
@@ -454,13 +455,21 @@ struct ChatView: View {
                         : "该条回复下方还有 \(prompt.followingRounds) 轮后续对话。重新生成将创建新分支并暂时折叠后续内容（原剧情不会丢失，随时可点击消息下方的「< 1/2 >」切回原分支）。"
                 )
             }
-            .sheet(isPresented: $showContextMemory) {
+            .sheet(isPresented: $showContextMemory, onDismiss: {
+                guard openMemoryPermissions else { return }
+                openMemoryPermissions = false
+                settingsInitialPage = .chat
+                showSettings = true
+            }) {
                 ContextMemorySheetView(
                     chatStore: chatStore,
                     settings: settings,
                     speech: speech,
                     sessionId: chatStore.activeSessionId,
-                    onRequireCredential: { showSettings = true }
+                    onOpenMemorySettings: {
+                        openMemoryPermissions = true
+                        showContextMemory = false
+                    }
                 )
                 .environment(\.nuwaFontScale, fontScale)
                 .environment(\.nuwaVisualTier, visualTierValue)
@@ -2884,7 +2893,7 @@ private struct ChatHeaderView: View {
 
             HStack(spacing: 2) {
                 if let stats = contextStats,
-                   stats.totalRounds >= 1 || !stats.activeCompactions.isEmpty || compactProgress != nil || autoCompactEnabled {
+                   stats.totalRounds >= 1 || !stats.activeCompactions.isEmpty || compactProgress != nil || (!isCharacterSession && autoCompactEnabled) {
                     ContextStatusTriggerButton(
                         stats: stats,
                         compactProgress: compactProgress,

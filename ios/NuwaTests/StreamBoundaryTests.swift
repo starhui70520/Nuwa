@@ -58,6 +58,23 @@ final class StreamBoundaryTests: XCTestCase {
         }
     }
 
+    func testQuotaOnlyAdvancesOnRejectionBeforeAnAcceptedStream() async {
+        for api in protocols {
+            let errorFrame = "data: {\"error\":{\"message\":\"insufficient_quota\"}}\n\n"
+            let cases = [(402, "{\"error\":{\"message\":\"insufficient_quota\"}}", true),
+                         (200, errorFrame, false), (200, ScriptedStream.complete(api) + errorFrame, false)]
+            for (status, body, eligible) in cases {
+                var attempt = ChatQuotaAttempt()
+                do {
+                    try await stream(api, body, status: status) { attempt.observe($0) }
+                    XCTFail("Expected a rejected or failed stream")
+                } catch {
+                    XCTAssertEqual(attempt.canAdvance(error, hasNext: true), eligible, "\(api) \(status)")
+                }
+            }
+        }
+    }
+
     /// 验证三大协议正常结束帧之后附带 `: ping` 注释行与 `{"error":null}` 空错误字段时保持兼容且正文完整。
     func testValidTerminalsAndBenignTrailingFramesRemainCompatible() async throws {
         for api in protocols {

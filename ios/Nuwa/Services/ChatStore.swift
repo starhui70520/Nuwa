@@ -1466,8 +1466,8 @@ final class ChatStore: ObservableObject {
         )
 
         let characterSession = studioStore.isCharacterSession(sessionId)
-        if characterSession && path[targetIdx].parentId == nil { return }
-        if characterSession && targetIdx == path.count - 1 {
+        if characterSession {
+            guard path[targetIdx].parentId != nil, targetIdx == path.count - 1 else { return }
             let original = path[targetIdx]
             guard !original.isStreaming, characterRetryOriginals[original.id] == nil else { return }
             characterRetryOriginals[original.id] = original
@@ -1955,7 +1955,7 @@ final class ChatStore: ObservableObject {
                             let currentSession = sessions.first(where: { $0.id == sessionId })
                             let initialCompactions = currentSession?.compactions
                             let isCharBound = studioStore.bindingsBySessionId[sessionId.uuidString]?.mode == .characterChat
-                            let autoCompactEnabled = settings.shouldAutoCompact(currentSession)
+                            let autoCompactEnabled = settings.shouldAutoCompact(currentSession, character: isCharBound)
                             if autoCompactEnabled,
                                ContextCompaction.selectCompactionTarget(
                                    visibleMessages: prepared.history,
@@ -2990,7 +2990,9 @@ final class ChatStore: ObservableObject {
             }
             visible = ImageMemoryPlan.excluding(catalog.blocked, from: visible)
         }
-        if source == .auto, !settings.shouldAutoCompact(session) { return CompactionOutcome(status: .empty) }
+        if source == .auto, !settings.shouldAutoCompact(session, character: studioStore.isCharacterSession(sessionId)) {
+            return CompactionOutcome(status: .empty)
+        }
         guard let authorization = SponsoredCompaction(settings: settings, source: source, manualApproval: manualApproval) else {
             return CompactionOutcome(status: .failed, errorMessage: L10n.t("sponsoredCompactionNotice", locale: settings.locale))
         }
