@@ -546,12 +546,12 @@ jobs:
           xcodegen generate
 
       - name: Check the first character reply in an isolated simulator
-        if: inputs.run_mode == 'ios-regression' && github.ref == 'refs/heads/qa/v0.6.0-ios-context'
+        if: inputs.run_mode == 'ios-regression' && github.ref == 'refs/heads/qa/v0.6.0-ios-context-first'
         shell: bash
         run: bash scripts/ci/ios-context-probe.sh
 
       - name: Keep only the synthetic test screenshots
-        if: always() && inputs.run_mode == 'ios-regression' && github.ref == 'refs/heads/qa/v0.6.0-ios-context'
+        if: always() && inputs.run_mode == 'ios-regression' && github.ref == 'refs/heads/qa/v0.6.0-ios-context-first'
         uses: actions/upload-artifact@v4
         with:
           name: nuwa-ios-visuals
@@ -560,7 +560,7 @@ jobs:
           retention-days: 3
 
       - name: Run XCTest on a fresh simulator
-        if: github.ref != 'refs/heads/qa/v0.6.0-ios-context'
+        if: github.ref != 'refs/heads/qa/v0.6.0-ios-context-first'
         shell: bash
         env:
           RUN_MODE: ${{ inputs.run_mode }}
