@@ -132,6 +132,7 @@ enum ImageMemory {
 
     static func source(_ key: ImageMemoryKey, in history: [ChatMessage]) -> FileAttachment? {
         guard let i = history.firstIndex(where: { $0.role == .user && $0.id == key.message }),
+              !AttachmentHistoryIntent.excludesOriginals(in: history[i].content),
               safeAnswer(i + 1 < history.count ? history[i + 1] : nil) else { return nil }
         let matching = history[i].files.filter { $0.isImage && $0.id == key.attachment }
         return matching.count == 1 ? matching[0] : nil
@@ -168,6 +169,11 @@ enum ImageMemory {
             if complete { round += 1 }
             let images = question.files.filter(\.isImage)
             guard !images.isEmpty else { continue }
+            if AttachmentHistoryIntent.excludesOriginals(in: question.content) {
+                ordinal += images.count
+                for file in images { result.blocked.insert(ImageMemoryPlan.key(file)) }
+                continue
+            }
             let names = ImageRecallRanker.labelsForBatch(question.content, count: images.count)
             for (slot, file) in images.enumerated() {
                 ordinal += 1

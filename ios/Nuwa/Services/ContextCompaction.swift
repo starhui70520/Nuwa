@@ -150,6 +150,9 @@ enum ContextCompaction {
         pattern: #"明白|收到|好的|严格遵守|严格按照|遵循|按照.{0,8}格式|记住|规则|要求|设定|环境描写|已了解"#,
         options: []
     )
+    private static let ruleReplacementSignal = try? NSRegularExpression(
+        pattern: #"替换|取代|覆盖|改用|更新规则|作废|replace|supersede"#, options: [.caseInsensitive]
+    )
 
     private static let hashPrefixRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"^([0-9a-fA-F]{24,64})(?:_|\.)"#,
@@ -712,11 +715,14 @@ enum ContextCompaction {
     ) -> [ProjectedContextItem] {
         var rounds = AIClient.contextRounds(history)
         let decline = documentRequest?.declinesDocuments == true
-        if decline {
-            for i in rounds.indices { rounds[i].question.files.removeAll { !$0.isImage } }
+        let declineImages = documentRequest.map { ImageRecallRanker.declinesHistoryImages($0.query) } == true
+        if decline || declineImages {
+            for i in rounds.indices { rounds[i].question.files.removeAll { $0.isImage ? declineImages : decline } }
         }
         let rawActive = resolveActiveCompactions(rounds: rounds, compactions: compactions)
         var document = documentRequest?.select(history: history, rounds: rounds, compacted: !rawActive.isEmpty) ?? .init()
+        let currentOnly = documentRequest?.currentOnlyNames ?? []
+        document.blockedNames.formUnion(currentOnly)
         if rawActive.isEmpty {
             if let hit = document.hit {
                 if documentRequest?.canAttempt(hit.file) == true {
@@ -785,7 +791,7 @@ enum ContextCompaction {
                 )
             }
         }
-        let anchored = ruleResolution.anchored
+        let anchored = ruleResolution.anchored.filter { !currentOnly.contains(DocumentRecall.normalized($0.name)) }
         let excludedCarriedIds = Set(anchored.map(\.fileId)).union(ruleResolution.supersededIds)
         var byStart = [Int: (ResolvedCompaction, Int)](minimumCapacity: active.count)
         for (sIdx, item) in active.enumerated() {
@@ -852,6 +858,7 @@ enum ContextCompaction {
     static func buildAnchoredRuleSpan(
         history: [ChatMessage],
         compactions: [CompactionSpan]?,
+        excludingNames: Set<String> = [],
         readRuleText: @escaping (FileAttachment) -> String?,
         isTailFileDelivered: @escaping (FileAttachment) -> Bool
     ) -> CompactionSpan? {
@@ -866,8 +873,9 @@ enum ContextCompaction {
             readRuleText: readRuleText,
             isTailFileDeliverable: isTailFileDelivered
         )
-        guard !resolution.anchored.isEmpty else { return nil }
-        return makeAnchoredRuleSpan(resolution.anchored, first: first)
+        let anchored = resolution.anchored.filter { !excludingNames.contains(DocumentRecall.normalized($0.name)) }
+        guard !anchored.isEmpty else { return nil }
+        return makeAnchoredRuleSpan(anchored, first: first)
     }
 
     /// 将单个压缩跨度包装为注入模型上下文的合成用户 `<context_memory>` 消息与助手确认回复对。
@@ -963,7 +971,7 @@ enum ContextCompaction {
         let keys: Set<String>
     }
 
-    static func isEligibleRuleOriginal(_ file: FileAttachment, text: String) -> Bool {
+    static func isEligibleRuleOriginal(_ file: FileAttachment, text: String, allowShortReplacement: Bool = false) -> Bool {
         if file.isImage || file.excludeFromMemory == true { return false }
         let ext = (file.name as NSString).pathExtension.lowercased()
         if docClassifyExcludedExts.contains(ext) { return false }
@@ -973,7 +981,7 @@ enum ContextCompaction {
             return false
         }
         let nonWs = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
-        return (50...15_000).contains(nonWs)
+        return ((allowShortReplacement ? 1 : 50)...15_000).contains(nonWs)
     }
 
     private static func resolveRuleDocuments(
@@ -1003,7 +1011,7 @@ enum ContextCompaction {
                 }
                 if let readRuleText,
                    let text = readRuleText(file)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   isEligibleRuleOriginal(file, text: text) {
+                   isEligibleRuleOriginal(file, text: text, allowShortReplacement: true) {
                     explicitEligibleTexts.insert(text)
                 }
             }
@@ -1097,7 +1105,7 @@ enum ContextCompaction {
                         if let readRuleText {
                             tailDeliverable = explicitMatches.contains { candidate in
                                 let text = (readRuleText(candidate) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                                return isEligibleRuleOriginal(candidate, text: text)
+                                return isEligibleRuleOriginal(candidate, text: text, allowShortReplacement: replaceTarget != nil)
                             }
                         } else {
                             tailDeliverable = true
@@ -1110,7 +1118,9 @@ enum ContextCompaction {
 
                     if let readRuleText {
                         let text = (readRuleText(file) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard isEligibleRuleOriginal(file, text: text) else { continue }
+                        // A readable, complete replacement can be a single sentence. The
+                        // normal minimum for inferring a standalone rule still applies.
+                        guard isEligibleRuleOriginal(file, text: text, allowShortReplacement: replaceTarget != nil) else { continue }
                         if let replaceTarget {
                             removeReplaced(replaceTarget, replacingFileId: file.id, replacingDedupKey: dedup)
                         }
@@ -1810,7 +1820,9 @@ enum ContextCompaction {
                    let extracted = resolver(file)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !extracted.isEmpty {
                     let ext = (file.name as NSString).pathExtension.lowercased()
-                    if !file.isImage && isEligibleRuleOriginal(file, text: extracted) && seenClassifiable.insert(file.id).inserted {
+                    let replacement = matchesRegex(ruleReplacementSignal, in: rawUser)
+                    if !file.isImage && isEligibleRuleOriginal(file, text: extracted, allowShortReplacement: replacement)
+                        && seenClassifiable.insert(file.id).inserted {
                         classifiable.append((file.id, file.name))
                     } else if !file.isImage && docClassifyExcludedExts.contains(ext) {
                         // 表格和日志不要求模型输出 doc_types。

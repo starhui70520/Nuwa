@@ -1214,8 +1214,8 @@ enum AIClient {
                       return false
                   })
             else { return nil }
-            let optOut = question.files.contains { !$0.isImage } && DocumentRecall.excludesOriginals(in: question.content)
-            question.files.removeAll { $0.excludeFromMemory == true || (optOut && !$0.isImage) }
+            let optOut = !question.files.isEmpty && AttachmentHistoryIntent.excludesOriginals(in: question.content)
+            question.files.removeAll { optOut || $0.excludeFromMemory == true }
             question = TurnContext.question(question, opening: opening)
             opening = nil
             return (question, reply)
@@ -1348,6 +1348,7 @@ enum AIClient {
             ? ContextCompaction.buildAnchoredRuleSpan(
                 history: params.history,
                 compactions: params.compactions,
+                excludingNames: params.documentRequest.currentOnlyNames,
                 readRuleText: cachedAnthropicRuleText,
                 isTailFileDelivered: { fullyDeliveredFileIds.contains($0.id) }
             )
@@ -2026,6 +2027,7 @@ enum AIClient {
             ? ContextCompaction.buildAnchoredRuleSpan(
                 history: params.history,
                 compactions: params.compactions,
+                excludingNames: params.documentRequest.currentOnlyNames,
                 readRuleText: cachedOpenAIRuleText,
                 isTailFileDelivered: { fullyDeliveredFileIds.contains($0.id) }
             )

@@ -964,6 +964,134 @@ final class DocumentRecallRegressionTests: MediaMemoryWireCase {
         }
     }
 
+    func testMixedRefusalsRespectTheRequestedKindAndLongMessageSuffix() async throws {
+        let files = try makeFiles("PRIOR", color: .magenta, api: .anthropic, stem: "card")
+        let q = ChatMessage(role: .user, content: "请收存。", files: [files.photo, files.plain])
+        let a = ChatMessage(role: .assistant, content: "已收到。")
+        let long = "请查第一轮的 card.txt。" + String(repeating: "说明。", count: 900) + "别用历史图片或文档。"
+        let queries = [
+            ("别用旧图片，请看第一份文档。", false, true),
+            ("不要用以前的文档，回看第一张图。", true, false),
+            ("不要发送旧附件。", false, false), (long, false, false)
+        ]
+        for archived in [false, true] {
+            let url = databaseURL()
+            var chat = try compact([q, a], types: [files.plain.id: "rule_or_persona"])
+            if !archived { chat.compactions = nil }
+            chat = try reopen(chat, at: url)
+            for (query, image, text) in queries {
+                let wire = try await capture(.anthropic, chat: chat, url: url, query: query)
+                let detail = String(query.suffix(24))
+                XCTAssertEqual(wire.images, image ? [files.png] : [], detail)
+                XCTAssertEqual(wire.userText.contains("PLAIN_PRIOR"), text, detail)
+                XCTAssertEqual(wire.omitted, 0, detail)
+            }
+        }
+    }
+
+    func testOriginalTurnOnlyAtEndOfCaptionBlocksImageAndDocumentRecall() async throws {
+        let url = databaseURL()
+        let files = try makeFiles("TEMPORARY", color: .blue, api: .anthropic)
+        let caption = String(repeating: "说明。", count: 900) + "两份原件仅限本轮。"
+        let q = ChatMessage(role: .user, content: caption, files: [files.photo, files.plain])
+        let a = ChatMessage(role: .assistant, content: "收到。")
+        let chat = try reopen(compact([q, a], types: [files.plain.id: "rule_or_persona"]), at: url)
+        let key = ImageMemoryKey(session: chat.id, message: q.id, attachment: files.photo.id)
+        XCTAssertNil(ImageMemory.source(key, in: chat.visibleMessages()))
+        XCTAssertTrue(try XCTUnwrap(AIClient.contextRounds(chat.visibleMessages()).first).question.files.isEmpty)
+        let wire = try await capture(.anthropic, chat: chat, url: url,
+                                     query: "请回看第一轮的图片和 TXT 文档。", role: "Archivist")
+        XCTAssertTrue(wire.images.isEmpty)
+        XCTAssertTrue(wire.recalled.isEmpty)
+        XCTAssertFalse(wire.json.contains("PLAIN_TEMPORARY"))
+        XCTAssertEqual(wire.omitted, 1)
+        XCTAssertTrue(wire.userText.contains("历史文档未提供"))
+    }
+
+    func testNewNamesakeWinsUnlessComparingWithAnExplicitHistoricalSource() async throws {
+        let old = try save(Data(("OLD_CARD_BODY" + String(repeating: "x", count: 70)).utf8), "card.txt")
+        let fresh = try save(Data("FRESH_CARD_BODY".utf8), "card.txt")
+        let q = ChatMessage(role: .user, content: "收好。", files: [old])
+        let a = ChatMessage(role: .assistant, content: "收到。")
+        for mode in ["raw", "reference", "rule_or_persona"] {
+            let url = databaseURL()
+            var chat = try compact([q, a], types: [old.id: mode])
+            if mode == "raw" { chat.compactions = nil }
+            chat = try reopen(chat, at: url)
+            for api in protocols {
+                for query in ["继续。", "看刚上传的文档。", "比较第一轮的 card.txt 和这次上传的新版。"] {
+                    let wire = try await capture(api, chat: chat, url: url, query: query, current: [fresh])
+                    XCTAssertEqual(wire.userText.components(separatedBy: "FRESH_CARD_BODY").count - 1, 1)
+                    XCTAssertEqual(wire.userText.components(separatedBy: "OLD_CARD_BODY").count - 1,
+                                   query.contains("第一轮") ? 1 : 0, "\(mode) \(api.rawValue) \(query)")
+                    XCTAssertEqual(wire.omitted, 0)
+                }
+            }
+        }
+    }
+
+    func testReverseOrderQuotedFieldAndTwoHistoricTargetsNeverSelectTheWrongCopy() async throws {
+        let url = databaseURL()
+        var messages = [ChatMessage]()
+        var types = [String: String]()
+        for index in 1...5 {
+            let file = try save(Data("BODY_NUM_\(index)".utf8), "card.txt")
+            types[file.id] = "reference"
+            messages.append(ChatMessage(role: .user, content: "存档。", files: [file]))
+            messages.append(ChatMessage(role: .assistant, content: "收到。"))
+        }
+        let chat = try reopen(compact(messages, types: types), at: url)
+        let queries = [("倒数第2份文档", 4), ("第一份文档里的「验证码」是什么？", 1),
+                       ("对比第一份和第三份文档", 0), ("比较第1轮和第5轮的 card.txt", 0), ("倒数第六份", 0)]
+        for (query, expected) in queries {
+            let wire = try await capture(.anthropic, chat: chat, url: url, query: query)
+            for i in 1...5 { XCTAssertEqual(wire.userText.contains("BODY_NUM_\(i)"), expected == i, query) }
+            XCTAssertEqual(wire.omitted, expected == 0 ? 1 : 0, query)
+            XCTAssertEqual(wire.userText.contains("历史文档未提供"), expected == 0, query)
+        }
+    }
+
+    func testMissingChineseFilenameCannotFallBackToAnotherPDFInSameTurn() async throws {
+        let url = databaseURL()
+        let files = try makeFiles("CONTRACT", color: .brown, api: .anthropic, stem: "合同")
+        let q = ChatMessage(role: .user, content: "请收存。", files: [files.paper])
+        let a = ChatMessage(role: .assistant, content: "收到。")
+        let chat = try reopen(compact([q, a], types: [files.paper.id: "reference"]), at: url)
+        let missing = try await capture(.anthropic, chat: chat, url: url, query: "第一轮的预算.pdf")
+        XCTAssertTrue(missing.papers.isEmpty)
+        XCTAssertEqual(missing.omitted, 1)
+        XCTAssertTrue(missing.userText.contains("历史文档未提供"))
+        let actual = try await capture(.anthropic, chat: chat, url: url, query: "第一轮的合同.pdf")
+        XCTAssertEqual(actual.papers, [files.pdf])
+        XCTAssertEqual(actual.omitted, 0)
+    }
+
+    func testShortCompleteReplacementSupersedesLongRuleBeforeAndAfterDelivery() async throws {
+        let url = databaseURL()
+        let old = try save(Data(("OLD_LONG_RULE" + String(repeating: "x", count: 80)).utf8), "rules.txt")
+        let update = try save(Data("NEW_SHORT_RULE".utf8), "rules.txt")
+        let messages = [ChatMessage(role: .user, content: "旧规则", files: [old]),
+                        ChatMessage(role: .assistant, content: "收到。"),
+                        ChatMessage(role: .user, content: "新版替换原规则。", files: [update]),
+                        ChatMessage(role: .assistant, content: "已更新。")]
+        let types = [old.id: "rule_or_persona", update.id: "rule_replace:\(old.id)"]
+        let chat = try reopen(compact(messages, types: types), at: url)
+        let rounds = AIClient.contextRounds(chat.visibleMessages())
+        let target = ContextCompaction.buildTarget(rawSlice: rounds, startOffset: 0, previousSummaries: [])
+        let transcript = ContextCompaction.formatTranscriptForCompaction(target,
+            attachmentTextResolver: { AttachmentStore.readTextForCompaction(for: $0) })
+        XCTAssertTrue(transcript.contains(update.id))
+        XCTAssertFalse(ContextCompaction.isEligibleRuleOriginal(update, text: "NEW_SHORT_RULE"))
+        for api in protocols {
+            for query in ["继续。", "第一轮的 rules.txt"] {
+                let wire = try await capture(api, chat: chat, url: url, query: query)
+                XCTAssertFalse(wire.userText.contains("OLD_LONG_RULE"))
+                XCTAssertEqual(wire.userText.components(separatedBy: "NEW_SHORT_RULE").count - 1, 1)
+                XCTAssertEqual(wire.omitted, query.contains("第一轮") ? 1 : 0)
+            }
+        }
+    }
+
     func testRequestedOriginalUsesOneOfFourSlotsWithoutOverwritingRulesOrReadingRolePrefixes() async throws {
         let url = databaseURL()
         let rule = try save(Data(("STATIC_RULE" + String(repeating: "z", count: 90)).utf8), "rule.txt")
