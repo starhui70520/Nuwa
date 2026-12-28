@@ -49,82 +49,61 @@ xcrun simctl spawn "$sim" defaults write NSGlobalDomain AppleLanguages -array zh
 xcrun simctl spawn "$sim" defaults write NSGlobalDomain AppleLocale -string zh_CN
 python3 - <<'PY'
 from pathlib import Path
-p=Path("NuwaUITests/StressTests.swift")
-s=p.read_text()
-key='func test09_ComposerAttachmentSeparationAndQuotaSettings() {'
-assert s.count(key)==1
-s=s.replace(key,key+r'''
-        func snapshot(_ label: String, _ a: XCUIElement, _ b: XCUIElement) {
-            let left = a.frame
-            let right = b.frame
-            print("NUWA_CONTEXT \(label) left=\(left) right=\(right) intersection=\(left.intersection(right)) screen=\(app.frame) keyboard=\(app.keyboards.firstMatch.exists)")
-            print("NUWA_CONTEXT \(label) hitA=\(a.isHittable) hitB=\(b.isHittable) enabledA=\(a.isEnabled) enabledB=\(b.isEnabled)")
+f=Path('NuwaUITests/StressTests.swift')
+s=f.read_text()
+old='app.launchArguments = ["-NUWA_UI_TEST_STRESS"]'
+assert s.count(old)==1
+s=s.replace(old,'app.launchArguments = ["-NUWA_UI_TEST_STRESS", "-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-nuwa.locale", "en-US"]')
+needle='    /// Check the two trailing actions'
+assert s.count(needle)==1
+f.write_text(s.replace(needle,r'''
+    func test11_AttachmentOnFirstTap() {
+        let tray = app.buttons["nuwa.composer.attachmentButton"]
+        let gallery = app.buttons["nuwa.composer.gallery"]
+        let files = app.buttons["nuwa.composer.documents"]
+        let send = app.buttons["nuwa.composer.sendButton"]
+        let voice = app.buttons["nuwa.composer.voiceButton"]
+        let timeline = app.collectionViews["nuwa.timeline.collectionView"]
+        let title = app.staticTexts["nuwa.header.title"]
+        func proof(_ label: String) {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            shot.name = "nuwa060-09_\(label)"
+            shot.name = "nuwa060-11_" + label
             shot.lifetime = .keepAlways
             add(shot)
         }
-''')
-for needle, snapshot in [
- ('XCTAssertFalse(photos.frame.intersects(documents.frame))','snapshot("tray", photos, documents)'),
- ('XCTAssertFalse(attach.frame.intersects(send.frame))','snapshot("draft", attach, send)'),
-]:
-    assert s.count(needle)==1
-    s=s.replace(needle,snapshot+"\n        "+needle)
-for label in ("voice", "keyboard"):
-    needle = '        assertComposerSlots(action: '+label+')'
-    assert s.count(needle)>=1
-    s=s.replace(needle,'        snapshot("'+label+'", attach, '+label+')\n'+needle,1)
-needle='        assertComposerSlots(action: send)'
-assert s.count(needle)>=1
-last=s.rindex(needle)
-assert s[last+len(needle):].startswith('\n    }')
-s=s[:last]+needle+r'''
-        let think = app.buttons["nuwa.composer.thinkingToggle"]
-        if (think.value as? String) != "on" { think.tap() }
-        send.tap()
-        XCTAssertTrue(stop.exists || stop.waitForExistence(timeout: 5))
-        let rects = (attach.frame, stop.frame)
-        XCTAssertFalse(rects.0.intersects(rects.1), "Overlap in stop state")
-        print("NUWA_CONTEXT stop attachment=\(rects.0) stop=\(rects.1)")
-        let proof = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        proof.name = "nuwa060-09_stream"
-        proof.lifetime = .keepAlways
-        add(proof)
-        XCTAssertTrue(waitForVisibleButton(voice))
-        XCTAssertFalse(stop.exists)
-        // Use a new reply so that the simulator's short offline response cannot
-        // finish while XCTest encodes the previous screenshot and reads frames.
-        input.tap()
-        input.typeText("Stop this reply")
-        XCTAssertTrue(waitForVisibleButton(send))
-        send.tap()
-        XCTAssertTrue(stop.exists || stop.waitForExistence(timeout: 5))
-        stop.tap()
-        XCTAssertTrue(waitForVisibleButton(voice))
-        XCTAssertFalse(stop.exists)
-        print("NUWA_CONTEXT second stream stopped by button and returned to voice")
-'''+s[last+len(needle):]
-s=s.replace('        for control in controls {', r'''        print("NUWA_CONTEXT all=\(controls.map { $0.frame })")
-        for control in controls {''')
-opened='XCTAssertTrue(memory.waitForExistence(timeout: 5), "Missing image memory control in character session")'
-assert s.count(opened)==1
-s=s.replace(opened,opened+'''
-        let qaOpened = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        qaOpened.name = "nuwa060-08_opened_character_memory"
-        qaOpened.lifetime = .keepAlways
-        add(qaOpened)
-''')
-s=s.replace('name = "08_', 'name = "nuwa060-08_')
-p.write_text(s)
+        for trial in 1...5 {
+            if trial > 1 {
+                app.terminate()
+                XCTAssertTrue(app.wait(for: .notRunning, timeout: 20))
+                app.launch()
+                XCTAssertTrue(timeline.waitForExistence(timeout: 25))
+            }
+            XCTAssertTrue(waitForVisibleButton(voice))
+            XCTAssertFalse(send.exists)
+            XCTAssertTrue(waitForVisibleButton(tray))
+            tray.tap()
+            let opened = waitForVisibleButton(gallery)
+            let titleConfirmed = title.exists && title.label.contains("潮汐钟楼")
+            print("NUWA_FIRST run=\(trial) opened=\(opened) titleConfirmed=\(titleConfirmed) keyboard=\(app.keyboards.firstMatch.exists) frame=\(tray.frame)")
+            proof("after_first_tap_\(trial)")
+            XCTAssertTrue(opened)
+            XCTAssertTrue(titleConfirmed)
+            XCTAssertTrue(waitForVisibleButton(files))
+            XCTAssertFalse(gallery.frame.intersects(files.frame))
+            XCTAssertFalse(send.exists)
+            tray.tap()
+            assertDismissed(gallery, "First panel failed to close")
+            XCTAssertTrue(waitForVisibleButton(voice))
+        }
+    }
+'''+needle))
 PY
 rc=0
 xcodebuild test -project Nuwa.xcodeproj -scheme Nuwa -configuration Debug \
   -derivedDataPath "$work/DerivedData" -resultBundlePath "$work/layout.xcresult" \
   -destination "platform=iOS Simulator,id=$sim" -parallel-testing-enabled NO \
   CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-  -only-testing:NuwaUITests/StressTests/test08_CharacterStudioProjectAndSidebarBleedVerification \
-  -only-testing:NuwaUITests/StressTests/test09_ComposerAttachmentSeparationAndQuotaSettings 2>&1 | tee "$work/probe.log" || rc=$?
+  -only-testing:NuwaUITests/StressTests/test11_AttachmentOnFirstTap 2>&1 | tee "$work/probe.log" || rc=$?
 if [[ -d "$work/layout.xcresult" ]]; then
   xcrun xcresulttool export attachments --path "$work/layout.xcresult" --output-path "$work/exported"
 fi
@@ -156,7 +135,7 @@ def extract(obj):
         else:
             for child in obj.values(): extract(child)
 extract(meta)
-if len(seen)<8: raise SystemExit(f"Too few named screenshots: {len(seen)}")
+if len(seen)!=5: raise SystemExit(f"Too few named screenshots: {len(seen)}")
 PY
 if ! grep -Eq 'Executed [1-9][0-9]* tests?' "$work/probe.log"; then exit 1; fi
 exit "$rc"

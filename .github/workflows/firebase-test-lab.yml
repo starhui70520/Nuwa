@@ -545,7 +545,7 @@ jobs:
           fi
           xcodegen generate
 
-      - name: Check small-screen composer controls in an isolated simulator
+      - name: Verify first-tap attachment access across five iPhone launches
         if: inputs.run_mode == 'ios-regression' && github.ref == 'refs/heads/qa/v0.6.0-ios-context'
         shell: bash
         run: bash scripts/ci/ios-context-probe.sh
