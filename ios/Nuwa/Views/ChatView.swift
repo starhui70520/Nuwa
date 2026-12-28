@@ -2852,6 +2852,13 @@ private struct ChatHeaderView: View {
 
     @Environment(\.nuwaFontScale) private var fontScale
 
+    private func actionWidth(includingContext: Bool) -> CGFloat {
+        let baseCount: Int = isCharacterSession ? 1 : 2
+        let slots: Int = includingContext ? baseCount + 1 : baseCount
+        let gaps: Int = (slots - 1) * 2
+        return CGFloat(8 + slots * 36 + gaps)
+    }
+
     var body: some View {
         // A first reply commits without adding a row or changing a character's title.
         // Observe the live session here so the controls follow that same revision.
@@ -2861,8 +2868,6 @@ private struct ChatHeaderView: View {
         let showContext = contextStats?.showsSessionSettings(
             character: isCharacterSession, automatic: autoCompactEnabled, compacting: compactProgress != nil
         ) == true
-        let count = 1 + (showContext ? 1 : 0) + (isCharacterSession ? 0 : 1)
-        let controlsWidth = CGFloat(8 + 36 * count + 2 * (count - 1))
         HStack(spacing: 10) {
             Button(action: onOpenDrawer) {
                 VStack(alignment: .leading, spacing: 5.5) {
@@ -2950,7 +2955,7 @@ private struct ChatHeaderView: View {
                 }
             }
             .padding(.horizontal, 4)
-            .frame(width: controlsWidth, height: 42)
+            .frame(width: actionWidth(includingContext: showContext), height: 42)
             .background {
                 Color.clear
                     .nuwaGlass(in: Capsule(), interactive: false)
