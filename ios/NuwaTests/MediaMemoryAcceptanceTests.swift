@@ -637,6 +637,43 @@ final class MediaDocumentRecallTests: MediaMemoryWireCase {
         try await checkReferences(role: "Archivist", includePDF: true)
     }
 
+    func testSecondDocumentByUploadOrderSendsOnlyTheFirstWordInBothModes() async throws {
+        for role in modes {
+            let url = databaseURL()
+            let a = try makeFiles("ORDER_A", color: .blue, api: .anthropic, stem: "sample")
+            let b = try makeFiles("ORDER_B", color: .red, api: .anthropic, stem: "sample")
+            let first = [a.plain, a.word, a.paper], second = [b.plain, b.word, b.paper]
+            let original = try reopen(twentyRounds(first: first, second: second, role: role), at: url)
+            let query = "按我发送文档的顺序，第二份文档里的项目核验码是什么"
+            let raw = try await capture(.anthropic, chat: original, url: url, query: query, role: role)
+            XCTAssertEqual(raw.ids, ["file-word-ORDER_A"])
+            XCTAssertTrue(raw.papers.isEmpty)
+            XCTAssertFalse(raw.userText.contains("PLAIN_ORDER_"))
+            XCTAssertTrue(raw.userText.contains("原对话第1轮第2份 · 全程第2份"))
+            XCTAssertEqual(raw.omitted, 0)
+            for general in ["继续。", "请介绍这些文档。", "把第二份文档与其他文档比较。"] {
+                let control = try await capture(.anthropic, chat: original, url: url, query: general, role: role)
+                XCTAssertEqual(control.ids, ["file-word-ORDER_A", "file-word-ORDER_B"], general)
+                XCTAssertEqual(control.papers, [a.pdf, b.pdf], general)
+                XCTAssertTrue(control.userText.contains("PLAIN_ORDER_A"), general)
+                XCTAssertTrue(control.userText.contains("PLAIN_ORDER_B"), general)
+                XCTAssertEqual(control.omitted, 0, general)
+            }
+            let types = Dictionary(uniqueKeysWithValues: (first + second).map { ($0.id, "reference") })
+            let chat = try compactFirstTwo(original, types: types, url: url)
+            let wire = try await capture(.anthropic, chat: chat, url: url, query: query, role: role)
+            XCTAssertEqual(wire.ids, ["file-word-ORDER_A"])
+            XCTAssertTrue(wire.papers.isEmpty)
+            XCTAssertFalse(wire.userText.contains("PLAIN_ORDER_"))
+            XCTAssertTrue(wire.userText.contains("原对话第1轮第2份 · 全程第2份"))
+            XCTAssertTrue(wire.userText.contains("前两轮收到了两批材料"))
+            XCTAssertEqual(wire.omitted, 0)
+            let ordinary = try await capture(.anthropic, chat: chat, url: url, query: "继续。", role: role)
+            let textCount = ordinary.userText.components(separatedBy: "PLAIN_ORDER_").count - 1
+            XCTAssertEqual(ordinary.ids.count + ordinary.papers.count + textCount, 4)
+        }
+    }
+
     func testIDSpecificReplacementsKeepOtherSameNamedRulesAfterTwentyRounds() async throws {
         for role in modes {
             let url = databaseURL()
@@ -659,6 +696,33 @@ final class MediaDocumentRecallTests: MediaMemoryWireCase {
                 XCTAssertTrue(wire.userText.contains(prefix + b.tag),
                     "\(role ?? "ordinary") lost \(prefix + b.tag) while replacing two different attachment IDs")
             }
+        }
+    }
+
+    func testOnlyLookRestrictsTheSourceWhileOnlyReplyKeepsOrdinaryRoundBehavior() async throws {
+        let url = databaseURL()
+        let a = try makeFiles("SOURCE_A", color: .blue, api: .anthropic, stem: "card")
+        let b = try makeFiles("SOURCE_B", color: .red, api: .anthropic, stem: "card")
+        let first = [a.plain, a.word, a.paper], second = [b.plain, b.word, b.paper]
+        let original = try reopen(twentyRounds(first: first, second: second, role: nil), at: url)
+        let types = Dictionary(uniqueKeysWithValues: (first + second).map { ($0.id, "reference") })
+        let compacted = try compactFirstTwo(original, types: types, url: url)
+        for chat in [original, compacted] {
+            let only = try await capture(.anthropic, chat: chat, url: url,
+                query: "请只看第一轮的 card.docx，禁止根据同名的第二轮资料猜测")
+            XCTAssertEqual(only.ids, ["file-word-SOURCE_A"])
+            XCTAssertTrue(only.papers.isEmpty)
+            XCTAssertFalse(only.userText.contains("PLAIN_SOURCE_"))
+            XCTAssertEqual(only.omitted, 0)
+            let normal = try await capture(.anthropic, chat: chat, url: url, query: "请查第一轮的 card.docx 里的项目核验码")
+            let brief = try await capture(.anthropic, chat: chat, url: url, query: "请只回复第一轮的 card.docx 里的项目核验码")
+            XCTAssertTrue(normal.ids.contains("file-word-SOURCE_A"))
+            XCTAssertFalse(normal.papers.isEmpty)
+            XCTAssertTrue(normal.userText.contains("PLAIN_SOURCE_"))
+            XCTAssertEqual(brief.ids, normal.ids)
+            XCTAssertEqual(brief.papers, normal.papers)
+            XCTAssertTrue(brief.userText.contains("PLAIN_SOURCE_"))
+            XCTAssertEqual(brief.omitted, 0)
         }
     }
 }
@@ -1089,6 +1153,92 @@ final class DocumentRecallRegressionTests: MediaMemoryWireCase {
                 XCTAssertEqual(wire.userText.components(separatedBy: "NEW_SHORT_RULE").count - 1, 1)
                 XCTAssertEqual(wire.omitted, query.contains("第一轮") ? 1 : 0)
             }
+        }
+    }
+
+    func testSingleOrdinalRetainsActiveRulesImageAndCurrentFileDuringPreparationAndDelivery() async throws {
+        let url = databaseURL()
+        let files = try makeFiles("ORDER", color: .purple, api: .anthropic)
+        let prior = try save(Data(("OLD_RULE" + String(repeating: "x", count: 60)).utf8), "rules.txt")
+        let update = try save(Data("ACTIVE_RULE".utf8), "rules.txt")
+        let short = try save(Data("SHORT_RULE".utf8), "style.txt")
+        let current = try save(Data("CURRENT_UPLOAD".utf8), "fresh.txt")
+        let messages = [
+            ChatMessage(role: .user, content: "图片和资料请收好。", files: files.all),
+            ChatMessage(role: .assistant, content: "收到。"),
+            ChatMessage(role: .user, content: "这些是规则。", files: [prior, short]),
+            ChatMessage(role: .assistant, content: "明白。"),
+            ChatMessage(role: .user, content: "替换原规则。", files: [update]),
+            ChatMessage(role: .assistant, content: "已更新。")
+        ]
+        let types = [files.plain.id: "reference", files.word.id: "reference",
+                     prior.id: "rule_or_persona", short.id: "rule_or_persona", update.id: "rule_replace:\(prior.id)"]
+        let chat = try reopen(compact(messages, types: types), at: url)
+        let query = "请回看第一张图，按我发送文档的顺序，第二份文档里的项目核验码是什么？"
+        let plan = DocumentRecall(query: query, context: context(.anthropic), preparingUpload: true, currentFiles: [current])
+        var selected = [FileAttachment]()
+        let projection = ContextCompaction.projectContextItems(history: chat.visibleMessages(), compactions: chat.compactions,
+            documentRequest: plan, onDocumentSelected: { selected.append($0) },
+            readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) })
+        XCTAssertEqual(selected, [files.word])
+        let projected = projection.flatMap { item -> [FileAttachment] in
+            switch item {
+            case .compaction(_, let carried): return carried
+            case .round(let q, _): return q.files
+            }
+        }
+        XCTAssertEqual(Set(projected.map(\.id)), Set([files.photo.id, files.word.id, short.id]))
+        let wire = try await capture(.anthropic, chat: chat, url: url, query: query, current: [current])
+        XCTAssertEqual(wire.ids, ["file-word-ORDER"])
+        XCTAssertEqual(wire.images, [files.png])
+        XCTAssertTrue(wire.papers.isEmpty)
+        XCTAssertFalse(wire.userText.contains("PLAIN_ORDER"))
+        XCTAssertFalse(wire.userText.contains("OLD_RULE"))
+        for marker in ["ACTIVE_RULE", "SHORT_RULE", "CURRENT_UPLOAD", "SAVED_SUMMARY"] {
+            XCTAssertEqual(wire.userText.components(separatedBy: marker).count - 1, 1, marker)
+        }
+        XCTAssertEqual(wire.omitted, 0)
+    }
+
+    func testSingleOrdinalPreservesUncompressedRuleSignalsAndRenamedRuleCopies() async throws {
+        let files = try makeFiles("ORDINAL_RAW", color: .green, api: .anthropic)
+        let content = Data(("ACTIVE_COPY" + String(repeating: "x", count: 60)).utf8)
+        let rule = try save(content, "policy.txt")
+        let renamed = try save(content, "renamed.txt")
+        let captioned = try save(Data("BY_CAPTION".utf8), "notes.txt")
+        let named = try save(Data("BY_FILENAME".utf8), "rules.txt")
+        let ordinary = try save(Data("UNRELATED_BODY".utf8), "archive.txt")
+        let current = try save(Data("CURRENT_RAW_UPLOAD".utf8), "current.txt")
+        let messages = [
+            ChatMessage(role: .user, content: "先存一份资料。", files: [rule]),
+            ChatMessage(role: .assistant, content: "收到。"),
+            ChatMessage(role: .user, content: "这里有图片和文档。", files: [files.photo, files.word, files.paper]),
+            ChatMessage(role: .assistant, content: "收到。"),
+            ChatMessage(role: .user, content: "这份作为全局规则。", files: [captioned]),
+            ChatMessage(role: .assistant, content: "明白。"),
+            ChatMessage(role: .user, content: "补充资料。", files: [named, renamed, ordinary]),
+            ChatMessage(role: .assistant, content: "收到。")
+        ]
+        for archived in [false, true] {
+            let url = databaseURL()
+            var chat = try compact(messages, types: [rule.id: "rule_or_persona"], through: 1)
+            if !archived { chat.compactions = nil }
+            chat = try reopen(chat, at: url)
+            let wire = try await capture(.anthropic, chat: chat, url: url,
+                query: "第一张图和第二份文档里的核验码是什么？", current: [current])
+            XCTAssertEqual(wire.ids, ["file-word-ORDINAL_RAW"])
+            XCTAssertEqual(wire.images, [files.png])
+            XCTAssertTrue(wire.papers.isEmpty)
+            XCTAssertTrue(wire.userText.contains("原对话第2轮第1份 · 全程第2份"))
+            XCTAssertFalse(wire.userText.contains("UNRELATED_BODY"))
+            for marker in ["BY_CAPTION", "BY_FILENAME", "CURRENT_RAW_UPLOAD"] {
+                XCTAssertEqual(wire.userText.components(separatedBy: marker).count - 1, 1, marker)
+            }
+            if archived {
+                XCTAssertTrue(wire.userText.contains("renamed.txt"))
+                XCTAssertEqual(wire.userText.components(separatedBy: "ACTIVE_COPY").count - 1, 1)
+            }
+            XCTAssertEqual(wire.omitted, 0)
         }
     }
 

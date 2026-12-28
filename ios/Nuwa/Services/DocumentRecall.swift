@@ -37,9 +37,12 @@ struct DocumentRecall {
             roundIndex == contextIndex && file.id == candidate.id && file.localFileName == candidate.localFileName
         }
 
+        var label: String {
+            let name = String(file.name.prefix(180)).components(separatedBy: .newlines).joined(separator: " ")
+            return "【历史文档 · 原对话第\(round)轮第\(slot)份 · 全程第\(ordinal)份】\(name)"
+        }
+
         func turn(_ original: FileAttachment) -> ProjectedContextItem {
-            let name = String(original.name.prefix(180)).components(separatedBy: .newlines).joined(separator: " ")
-            let label = "【历史文档 · 原对话第\(round)轮第\(slot)份 · 全程第\(ordinal)份】\(name)"
             return .round(question: ChatMessage(role: .user, content: label, files: [original]),
                           reply: ChatMessage(role: .assistant, content: "已标注所查文档的原始位置。"))
         }
@@ -49,6 +52,7 @@ struct DocumentRecall {
         var hit: Hit?
         var blockedNames: Set<String> = []
         var missing = false
+        var focusOnSource = false
 
         func blocks(_ file: FileAttachment, roundIndex: Int) -> Bool {
             guard !file.isImage, !blockedNames.isEmpty,
@@ -64,6 +68,7 @@ struct DocumentRecall {
     private static let reverse = Pattern(##"倒数\s*第\s*(\##(n))\s*(?:份|个(?=文档|附件|文件))"##)
     private static let history = Pattern(#"之前|以前|先前|此前|上次|上一份|上一版|历史|原先|旧版|旧的|新旧|旧(?:附件|文档|文件)|\b(?:prior|old|previous|earlier)\b"#)
     private static let compare = Pattern(#"对比|比较|区别|异同|差异|\b(?:compare|contrast|versus|differences?)\b"#)
+    private static let onlySource = Pattern(#"(?:只|仅)(?:看|查看|查阅|查询|查|阅读|读|参考|依据|根据|核对|调取|检索|打开|使用)|\bonly\s+(?:read|use|check|consult|review|open|look at)\b"#)
     private static let first = Pattern(#"最早|最初|最开始|\bearliest\b"#)
     private static let last = Pattern(#"上一份|最后一份|最近一份|最新|\b(?:last|latest|previous)\b"#)
     private static let cue = Pattern(#"文档|文件|附件|资料|原文|表格|\b(?:files?|documents?|attachments?)\b"#)
@@ -235,6 +240,12 @@ struct DocumentRecall {
             return Selection(blockedNames: [name], missing: true)
         }
         let crowded = compacted && entries.count > ContextCompaction.maxCarriedCompactionDocs
-        return Selection(hit: target, blockedNames: (crowded || exclusive || reverse != nil) ? [name] : [])
+        // "只回复" constrains the answer. Only a single ordinal or an explicit restriction
+        // on which source to consult changes the set of ordinary history attachments.
+        let singleOrdinal = ordinal != nil && !earliest && !latest
+        let focus = (singleOrdinal || Self.onlySource.has(q)) && !Self.compare.has(q)
+            && filenames.count <= 1 && kinds.count <= 1 && quotes.count <= 1
+        let blockNamesakes = !focus && (crowded || exclusive || reverse != nil)
+        return Selection(hit: target, blockedNames: blockNamesakes ? [name] : [], focusOnSource: focus)
     }
 }
