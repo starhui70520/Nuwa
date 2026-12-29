@@ -136,7 +136,7 @@ internal object ContextTransmission {
         "(?:不要|不得|不许|请勿|别|禁止|不能)(?:再)?(?:忘记|忘了|忘|忽略|遗漏|丢失|违反|取消|撤销|停用|停止遵守)|" +
             "\\b(?:do not|don't|never) (?:ignore|forget|cancel|stop following|revoke)\\b", RegexOption.IGNORE_CASE,
     )
-    private fun suspended(text: String): Boolean = DocumentRecall.declines(text) ||
+    internal fun suspended(text: String): Boolean = DocumentRecall.declines(text) ||
         ImageRecallRanker.declinesHistoryImages(text) ||
         (revoked.containsMatchIn(text) && revoked.containsMatchIn(keepInstruction.replace(text, "")))
 
@@ -190,7 +190,7 @@ internal object ContextTransmission {
 
     // A later, explicit grant can describe a mixed upload sent through separate pickers. Match
     // whole adjacent completed turns only. Never fetch more files or widen the summary shortcut.
-    private fun referencedUploads(history: List<ChatMessage>, index: Int, raw: String): List<FileAttachment> {
+    internal fun referencedUploads(history: List<ChatMessage>, index: Int, raw: String): List<FileAttachment> {
         if (index < 2 || index >= history.lastIndex || raw.length !in 10..180 || '图' !in raw ||
             ('档' !in raw && '件' !in raw)) return emptyList()
         val text = raw.filterNot { it.isWhitespace() }
@@ -230,6 +230,13 @@ internal object ContextTransmission {
 
     private fun key(file: FileAttachment) = identity(file) ?: "id:${file.id}"
     internal data class Standing(val keys: Set<String>, val fileIds: Set<String>)
+
+    /** Same pause, withdrawal and resume semantics for excerpts and their original files. */
+    internal fun ruleChange(text: String): Boolean? = when {
+        suspended(text) && (!temporary.containsMatchIn(text) || permanent.containsMatchIn(text)) -> false
+        resume.containsMatchIn(text) && !discussing.containsMatchIn(text) -> true
+        else -> null
+    }
 
     internal fun standingRules(history: Sequence<ChatMessage>): Standing =
         standingRules(history) { _, _ -> emptyList() }

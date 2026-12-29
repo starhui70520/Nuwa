@@ -23,6 +23,7 @@ import { ensureNativeDirectory, NativeHistoryPublishedError, syncNativeDirectory
 import { historyFileExists, NativeRestoreJournal } from './NativeRestoreJournal';
 import { NATIVE_FAILURE_DETAIL_MAX_CHARS, NativeFailedUpload, NativeReplyFailure } from './NativeReplyNotice';
 import { validNativeReadLinks } from './NativeReadLinks';
+import { validNativeFixedMemories } from './NativeFixedMemory';
 import { validNativePrefillBlocks } from './NativeReplyPrefill';
 import { isValidNativeToolTimeline, settleInterruptedNativeToolTimeline } from './NativeToolTimeline';
 import { backupImageIds, checkedBackupImageIds, pruneBackupImages, removeBackupImage } from './NativeBackupFiles';
@@ -360,6 +361,8 @@ function validateConversation(session: NativeConversation): boolean {
     (session.archiveJson !== undefined && typeof session.archiveJson !== 'string') ||
     (session.pinnedAt !== undefined && !isTimestamp(session.pinnedAt)) ||
     (session.compactionsUpdatedAt !== undefined && !isTimestamp(session.compactionsUpdatedAt)) ||
+    (session.fixedMemoriesUpdatedAt !== undefined && !isTimestamp(session.fixedMemoriesUpdatedAt)) ||
+    (session.fixedMemories !== undefined && !validNativeFixedMemories(session.fixedMemories)) ||
     (session.autoCompact !== undefined && typeof session.autoCompact !== 'boolean') ||
     (session.compactions !== undefined && (!Array.isArray(session.compactions) ||
       !session.compactions.every(validCompactionSpan))) ||
@@ -509,7 +512,7 @@ function captureSelection(state: NativeConversationState, previous?: SessionInde
     if (session.id === state.activeId) validActive = true;
     if (session.unloaded || session.unreadable) {
       if (session.rootMessageId !== null || session.messages.length !== 0 ||
-        session.archiveJson !== undefined || session.compactions !== undefined) return undefined;
+        session.archiveJson !== undefined || session.compactions !== undefined || session.fixedMemories !== undefined) return undefined;
     } else if (metadata.rootMessageId !== session.rootMessageId || metadata.messageCount !== session.messages.length) {
       return undefined;
     } else if (searchSnapshotDigests.get(session) !== entries[i].digest) {
@@ -537,7 +540,7 @@ function captureHistory(state: NativeConversationState, dirtySessionIds?: string
     const metadata = sessionMetadata(session);
     if (session.unloaded || session.unreadable) {
       if (metadata.rootMessageId !== null || metadata.messageCount !== 0 || session.archiveJson !== undefined ||
-        session.compactions !== undefined) {
+        session.compactions !== undefined || session.fixedMemories !== undefined) {
         throw new Error('Native conversation reference cannot be modified without loading its messages');
       }
       return { metadata, retainsSnapshot: true };

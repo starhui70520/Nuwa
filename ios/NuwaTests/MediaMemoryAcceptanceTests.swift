@@ -170,7 +170,7 @@ class MediaMemoryWireCase: XCTestCase {
             model: sessionContext.model, customSystemPrompt: role.map { "ROLE_\($0)" } ?? "",
             thinkingEnabled: false, searchEnabled: false, wantsTitle: false, latestReminder: nil,
             omitExtendedFor1M: true, rejectedFileIds: [], imageCap: 5, openAIForceInlineFallback: inlineOnly,
-            imageMemory: lookup.plan, originalDocumentQuery: query
+            imageMemory: lookup.plan, originalDocumentQuery: query, fixedMemories: chat.fixedMemories ?? []
         )
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [FixtureSSE.self]
@@ -243,6 +243,71 @@ class MediaMemoryWireCase: XCTestCase {
 }
 
 final class LongRuleMemoryTests: MediaMemoryWireCase {
+    func testFixedRuleReadingKeepsMiddleClausesAndNeverClassifiesPartialText() throws {
+        let part = String(repeating: "沿途景色", count: 3_400)
+        let long = try save(Data((part + "MID_RULE_唯一通行条件" + part).utf8), "long.txt")
+        let over = try save(Data(String(repeating: "超额正文", count: 25_000).utf8), "extra.txt")
+        let q = ChatMessage(role: .user, content: "以后严格遵守。", files: [long, over])
+        let source = try XCTUnwrap(FixedRuleSource.candidates(in: [q, ChatMessage(role: .assistant, content: "好")],
+                                                             existing: [], automatic: q.id).first)
+        let input = try FixedRuleExtraction.input(source)
+        XCTAssertTrue(input.prompt.contains("MID_RULE_唯一通行条件"))
+        XCTAssertFalse(input.prompt.contains("超额正文"))
+        XCTAssertEqual(input.originals.map(\.id), [over.id])
+    }
+
+    func testFixedRuleResendsUseVerifiedBytesAndNeverOnlyTheFileName() async throws {
+        let old = try save(Data("avoid chapter titles".utf8), "original.txt")
+        let renamed = try save(Data("avoid chapter titles".utf8), "copy.txt")
+        let other = try save(Data("allow chapter titles".utf8), "original.txt")
+        let q = ChatMessage(role: .user, content: "请收下。", files: [renamed])
+        let source = try XCTUnwrap(FixedRuleSource.candidates(in: [q, ChatMessage(role: .assistant, content: "好")],
+                                                             existing: [], automatic: q.id).first)
+        let result = await Task.detached {
+            [FixedRuleExtraction.alreadyCovered(source, previous: [old]),
+             FixedRuleExtraction.alreadyCovered(source, previous: [other])]
+        }.value
+        XCTAssertEqual(result, [true, false])
+    }
+
+    func testFixedRulesUseActualDocumentAndImageButOnlyCurrentUserPrivilegeAfterCompaction() async throws {
+        for api in protocols {
+            let files = try makeFiles("FIXED", color: .orange, api: api)
+            let q = ChatMessage(role: .user, content: "请收下。", files: [files.photo, files.plain, files.word])
+            let a = ChatMessage(role: .assistant, content: "收到了。", reasoning: "THOUGHT_NOT_FOR_EXTRACTION")
+            let path = [q, a]
+            let source = try XCTUnwrap(FixedRuleSource.candidates(in: path, existing: [], automatic: q.id).first)
+            let input = try FixedRuleExtraction.input(source)
+            XCTAssertEqual(input.originals, [files.photo])
+            XCTAssertTrue(input.prompt.contains("PLAIN_FIXED"))
+            XCTAssertTrue(input.prompt.contains("WORD_FIXED"))
+            let boundary = try XCTUnwrap(input.prompt.range(of: "以上是待判定的附件。"))
+            XCTAssertTrue(input.prompt[..<boundary.lowerBound].contains("WORD_FIXED"))
+            XCTAssertTrue(input.prompt.contains("本次共有 3 个附件。"))
+            XCTAssertTrue(input.prompt.hasSuffix("逐列核对原字与对应顺序，再输出 JSON。"))
+            XCTAssertFalse(input.prompt.contains("THOUGHT_NOT_FOR_EXTRACTION"))
+            XCTAssertFalse(input.prompt.contains(a.content))
+            var chat = ChatSession(messages: path, compactions: [summary(q, a, rounds: 1, index: 1)])
+            chat.ensureTreeNormalized()
+            try chat.saveFixedMemory(source.entry("FIXED_INITIAL"))
+            let original = try XCTUnwrap(chat.fixedMemories?.first)
+            var changed = original
+            changed.text = "FIXED_EDITED_RULE_303"
+            try chat.saveFixedMemory(changed, replacing: original)
+            let url = databaseURL()
+            chat = try reopen(chat, at: url)
+            for role: String? in [nil, "reader"] {
+                let wire = try await capture(api, chat: chat, url: url, query: "LATEST_REQUEST", role: role)
+                XCTAssertEqual(wire.json.components(separatedBy: changed.text).count - 1, 1, api.rawValue)
+                XCTAssertTrue(wire.userText.contains(changed.text), api.rawValue)
+                XCTAssertFalse(wire.json.contains(original.text), api.rawValue)
+                XCTAssertTrue(wire.userText.hasSuffix("LATEST_REQUEST"))
+                let foreign = try await capture(api, chat: chat, url: url, query: "LATEST_REQUEST", role: role, viewer: "other")
+                XCTAssertFalse(foreign.json.contains(changed.text), api.rawValue)
+            }
+        }
+    }
+
     func testBatchIndexResolvesLegacyBasenamesAndRechecksReplacedFiles() async throws {
         let data = Data("same-size-A".utf8)
         let a = try save(data, "first.txt")
@@ -291,6 +356,101 @@ final class LongRuleMemoryTests: MediaMemoryWireCase {
         }
     }
 
+    func testLookupRowsOmitOnlyMatchedCompactedOriginalsAcrossUploadsAndEveryWire() async throws {
+        let url = databaseURL()
+        let material = try makeFiles("KEYED", color: .orange, api: .anthropic)
+        let unrelated = try makeFiles("OTHER", color: .blue, api: .anthropic)
+        let originals = [material.photo, material.plain, material.word]
+        let q = ChatMessage(role: .user, content: "请每轮长期遵守这组图片和文档规则。", files: originals + [unrelated.plain])
+        let a = ChatMessage(role: .assistant, content: "了解。")
+        let types = [material.plain.id: "rule_or_persona", material.word.id: "rule_or_persona",
+                     unrelated.plain.id: "rule_or_persona"]
+        let span = summary(q, a, rounds: 1, index: 0, types: types)
+        var chat = ChatSession(messages: [q, a], compactions: [span])
+        chat.ensureTreeNormalized()
+        let table = "按代号使用颜色和图案。\n[B2] 青｜月\n[B20] 朱｜日"
+        try chat.saveFixedMemory(FixedMemory(kind: .rule, text: table, sourceMessageIds: [q.id],
+                                              sourceFileIds: originals.map(\.id)))
+        chat = try reopen(chat, at: url)
+        let path = chat.visibleMessages()
+        let query = "执行 B20。"
+        let request = DocumentRecall(query: query, context: context(.anthropic), preparingUpload: true)
+        let prepared = await ContextCompaction.deliveryProjection(history: path, compactions: [span],
+            request: request, imageMemory: nil, fixedMemories: chat.fixedMemories ?? [])
+        XCTAssertTrue(files(in: prepared.items).isEmpty)
+        let recent = await ContextCompaction.deliveryProjection(history: path, compactions: nil,
+            request: request, imageMemory: nil, fixedMemories: chat.fixedMemories ?? [])
+        XCTAssertEqual(files(in: recent.items).map(\.id), q.files.map(\.id))
+        for api in protocols {
+            let wire = try await capture(api, chat: chat, url: url, query: query, role: "reader")
+            XCTAssertTrue(wire.userText.hasSuffix(query))
+            XCTAssertTrue(wire.userText.contains("按代号使用颜色和图案。"))
+            XCTAssertTrue(wire.userText.contains("朱｜日"))
+            XCTAssertFalse(wire.userText.contains("青｜月"))
+            XCTAssertTrue(wire.userText.contains("PLAIN_OTHER"))
+            XCTAssertFalse(wire.userText.contains("PLAIN_KEYED"))
+            XCTAssertFalse(wire.userText.contains("WORD_KEYED"))
+            XCTAssertTrue(wire.images.isEmpty)
+            XCTAssertTrue(wire.ids.isEmpty)
+            let requested = try await capture(api, chat: chat, url: url, query: "B20，请核对原件。")
+            XCTAssertTrue(requested.userText.contains("PLAIN_KEYED"))
+            XCTAssertTrue(requested.userText.contains("WORD_KEYED"))
+            XCTAssertTrue(requested.userText.contains("青｜月"))
+            let uploaded = try await capture(api, chat: chat, url: url, query: query, current: [unrelated.photo])
+            XCTAssertTrue(uploaded.userText.contains("青｜月"))
+            XCTAssertTrue(uploaded.userText.contains("PLAIN_KEYED"))
+            XCTAssertTrue(uploaded.userText.contains("WORD_KEYED"))
+            XCTAssertTrue(uploaded.images.contains(unrelated.png))
+        }
+        XCTAssertEqual(chat.visibleMessages(), path)
+        XCTAssertEqual(chat.fixedMemories?.first?.text, table)
+    }
+
+    func testRevisionReplacesTheCompactedFourFileRuleOnEveryWireInBothModes() async throws {
+        let url = databaseURL()
+        let first = try makeFiles("REVISED", color: .orange, api: .anthropic)
+        let second = try makeFiles("KEEP", color: .blue, api: .anthropic)
+        let originals = [first.photo, second.photo, first.plain, first.word]
+        let q = ChatMessage(role: .user, content: "请每轮长期遵守这组图片和文档规则。", files: originals + [second.plain])
+        let a = ChatMessage(role: .assistant, content: "了解。")
+        let types = [first.plain.id: "rule_or_persona", first.word.id: "rule_or_persona", second.plain.id: "rule_or_persona"]
+        let span = summary(q, a, rounds: 1, index: 0, types: types)
+        var chat = ChatSession(messages: [q, a], compactions: [span])
+        chat.ensureTreeNormalized()
+        try chat.saveFixedMemory(FixedMemory(kind: .rule, text: "[A1] 旧结尾\n[A2] 旧落款", sourceMessageIds: [q.id],
+                                              sourceFileIds: originals.map(\.id)))
+        let original = try XCTUnwrap(chat.fixedMemories?.first)
+        var edit = original
+        edit.text = "每次都以「月白」收尾。"
+        try chat.saveFixedMemory(edit, replacing: original)
+        try chat.saveFixedMemory(FixedMemory(kind: .manual, text: "保留称呼。"))
+        chat = try reopen(chat, at: url)
+        let query = "讲讲下一段旅程。"
+        let request = DocumentRecall(query: query, context: context(.anthropic), preparingUpload: true)
+        let history = chat.visibleMessages()
+        let compacted = await ContextCompaction.deliveryProjection(history: history, compactions: [span],
+            request: request, imageMemory: nil, fixedMemories: chat.fixedMemories ?? [])
+        XCTAssertTrue(files(in: compacted.items).isEmpty)
+        let recent = await ContextCompaction.deliveryProjection(history: history, compactions: nil,
+            request: request, imageMemory: nil, fixedMemories: chat.fixedMemories ?? [])
+        XCTAssertEqual(files(in: recent.items).map(\.id), q.files.map(\.id))
+        for api in protocols {
+            for role: String? in [nil, "reader"] {
+                let wire = try await capture(api, chat: chat, url: url, query: query, role: role)
+                XCTAssertTrue(wire.userText.hasSuffix(query))
+                XCTAssertTrue(wire.userText.contains("用户修订") && wire.userText.contains(edit.text))
+                XCTAssertTrue(wire.userText.contains("【必须记住】保留称呼。"))
+                XCTAssertTrue(wire.userText.contains("PLAIN_KEEP"))
+                XCTAssertFalse(wire.userText.contains("PLAIN_REVISED") || wire.userText.contains("WORD_REVISED"))
+                XCTAssertTrue(wire.images.isEmpty && wire.ids.isEmpty)
+            }
+            let explicit = try await capture(api, chat: chat, url: url, query: "请核对原件。")
+            XCTAssertTrue(explicit.userText.contains("PLAIN_REVISED"))
+            XCTAssertTrue(explicit.userText.contains("WORD_REVISED"))
+        }
+        XCTAssertEqual(chat.visibleMessages(), history)
+    }
+
     func testThreeThousandRoundsResentRuleOriginalsAndAll120SummariesOnEachWire() async throws {
         let url = databaseURL()
         let bounds = CGRect(x: 0, y: 0, width: 120, height: 940)
@@ -330,11 +490,16 @@ final class LongRuleMemoryTests: MediaMemoryWireCase {
         XCTAssertEqual(spans.count, 120)
         var chat = ChatSession(messages: messages, compactions: spans)
         chat.ensureTreeNormalized()
+        let pinned = FixedMemory(kind: .rule, text: "FIXED_RULE_AFTER_3000", sourceMessageIds: [messages[0].id],
+                                 sourceFileIds: uploads[0].map(\.id))
+        try chat.saveFixedMemory(pinned)
         chat = try reopen(chat, at: url)
-        let query = "继续。"
+        // Exercise resend deduplication, independent of the plain-note shortcut
+        // for a bare continuation such as “继续。”.
+        let query = "请接着讲述。"
         let request = DocumentRecall(query: query, context: context(.anthropic), preparingUpload: true)
         let prepared = await ContextCompaction.deliveryProjection(history: chat.visibleMessages(),
-            compactions: chat.compactions, request: request, imageMemory: nil)
+            compactions: chat.compactions, request: request, imageMemory: nil, fixedMemories: chat.fixedMemories ?? [])
         XCTAssertEqual(files(in: prepared.items), uploads[3])
         XCTAssertEqual(prepared.items.count, 128)
         XCTAssertEqual(ContextCompaction.groupedForWire(prepared.items).count, 9)
@@ -346,6 +511,7 @@ final class LongRuleMemoryTests: MediaMemoryWireCase {
                 XCTAssertEqual(wire.userText.components(separatedBy: String(decoding: doc, as: UTF8.self)).count - 1, 1)
             }
             XCTAssertEqual(wire.userText.components(separatedBy: "【历史规则提醒】").count - 1, 1)
+            XCTAssertEqual(wire.userText.components(separatedBy: pinned.text).count - 1, 1)
             XCTAssertEqual(wire.userText.components(separatedBy: "<context_memory ").count - 1, 120)
             XCTAssertEqual(wire.json.components(separatedBy: "已载入此前记忆").count - 1, 1)
             var remaining = wire.userText[...]

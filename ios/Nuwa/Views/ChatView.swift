@@ -74,6 +74,7 @@ struct ChatView: View {
     @State private var pendingHistoricalRegenerate: HistoricalRegeneratePrompt?
     @State private var billingSheetTarget: ReplyBillingEstimate?
     @State private var textSelectionTarget: TextSelectionSheetItem?
+    @State private var fixedMemoryTarget: FixedMemoryDraft?
     @State private var searchPanelResults: [WebSearchResultItem]?
     @State private var searchPanelHighlightIndex: Int?
     @State private var previewImage: UIImage?
@@ -424,7 +425,7 @@ struct ChatView: View {
 
     private func attachSheetsAndImporters<V: View>(to content: V) -> some View {
         let incomingBinding = Binding<IncomingFileRequest?>(
-            get: { (showSettings || showMigrationWeb || showContextMemory || showCharacterStudio || showProjectWorldbookSheet || exportingSessionTarget != nil || exportingProjectGroupId != nil || billingSheetTarget != nil || textSelectionTarget != nil || searchPanelResults != nil) ? nil : chatStore.pendingIncomingFile },
+            get: { (showSettings || showMigrationWeb || showContextMemory || showCharacterStudio || showProjectWorldbookSheet || exportingSessionTarget != nil || exportingProjectGroupId != nil || billingSheetTarget != nil || fixedMemoryTarget != nil || textSelectionTarget != nil || searchPanelResults != nil) ? nil : chatStore.pendingIncomingFile },
             set: { if $0 == nil { chatStore.dismissPendingIncomingFile() } }
         )
         let searchResultsBinding = Binding<Bool>(
@@ -605,6 +606,9 @@ struct ChatView: View {
                 ReplyBillingSheetView(estimate: estimate, locale: settings.locale)
                     .environment(\.nuwaFontScale, fontScale)
                     .environment(\.nuwaVisualTier, visualTierValue)
+            }
+            .sheet(item: $fixedMemoryTarget) { target in
+                FixedMemoryEditor(target: target, store: chatStore, settings: settings)
             }
             .sheet(item: $textSelectionTarget) { item in
                 MessageTextSelectionSheetView(
@@ -1444,7 +1448,10 @@ struct ChatView: View {
                 searchBlinkToken: searchBlinkToken,
                 characterModeKey: charModeKey,
                 extractingMemoryCharacterId: studioStore.extractingMemoryCharacterId,
-                invocations: studioStore.invocationsByMessageId
+                invocations: studioStore.invocationsByMessageId,
+                pinnedMemoryAnchors: Set((chatStore.activeSession?.fixedMemories ?? []).compactMap {
+                    $0.kind == .summary || $0.kind == .message ? $0.sourceMessageIds.last : nil
+                })
             ),
             topInset: headerHeight,
             bottomInset: composerHeight,
@@ -1583,7 +1590,7 @@ struct ChatView: View {
                                             .clipShape(ChatBubbleStyle.sent)
                                     }
                                 }
-                                .modifier(messageActions(for: message.content))
+                                .modifier(messageActions(for: message.content, message: message))
                                 .accessibilityIdentifier("nuwa.message.sentBubble")
                                 .frame(maxWidth: ChatBubbleStyle.maxWidth, alignment: .trailing)
                         }
@@ -1677,6 +1684,8 @@ struct ChatView: View {
                         textSelectionTarget = TextSelectionSheetItem(text: selected)
                     }
                 },
+                pinned: isFixed(message.id),
+                onPinText: pinAction(for: message),
                 onRetry: {
                     requestRegenerate(messageId: message.id, isLast: isLast)
                 },
@@ -1786,7 +1795,7 @@ struct ChatView: View {
                         }
                     )
                     .equatable()
-                    .modifier(messageActions(for: reply.copyAnswer.isEmpty ? displayText : reply.copyAnswer))
+                    .modifier(messageActions(for: reply.copyAnswer.isEmpty ? displayText : reply.copyAnswer, message: message))
                     if chatStore.scaleStartupReport != nil, message.role == .assistant,
                        message.id == searchBlinkMessageId, let query = searchBlinkQuery,
                        !query.isEmpty, displayText.contains(query) {
@@ -2028,6 +2037,14 @@ struct ChatView: View {
                             chatStore.showToast(L10n.t("compactMemoryRestoredToast", locale: settings.locale))
                         }
                     )
+                    .contextMenu {
+                        let draft = FixedMemoryDraft(session: sessionId, entry: .summary(span),
+                            existing: chatStore.activeSession?.fixedMemories ?? [])
+                        FixedMemoryAction(locale: settings.locale, saved: draft.original != nil) {
+                            fixedMemoryTarget = FixedMemoryDraft(session: sessionId, entry: .summary(span),
+                                existing: chatStore.activeSession?.fixedMemories ?? [])
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2286,13 +2303,30 @@ struct ChatView: View {
         chatStore.sendCurrentDraft(settings: settings)
     }
 
-    private func messageActions(for text: String) -> NuwaMessageActions {
-        NuwaMessageActions(text: text, locale: settings.locale) { copied in
+    private func isFixed(_ id: UUID) -> Bool {
+        chatStore.activeSession?.fixedMemories?.contains { $0.kind == .message && $0.sourceMessageIds == [id] } == true
+    }
+
+    private func pinAction(for message: ChatMessage) -> ((String) -> Void)? {
+        guard !message.isStreaming, message.status != .error, message.stopReason != "refusal",
+              let session = chatStore.activeSessionId else { return nil }
+        return { text in
+            guard chatStore.activeSessionId == session,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let entry = FixedMemory(kind: .message, text: text, sourceMessageIds: [message.id])
+            fixedMemoryTarget = FixedMemoryDraft(session: session, entry: entry,
+                existing: chatStore.activeSession?.fixedMemories ?? [])
+        }
+    }
+
+    private func messageActions(for text: String, message: ChatMessage) -> NuwaMessageActions {
+        let pin = pinAction(for: message)
+        return NuwaMessageActions(text: text, locale: settings.locale, onCopy: { copied in
             UIPasteboard.general.string = copied
             chatStore.showToast(L10n.t("copied", locale: settings.locale))
-        } onSelect: { selected in
+        }, onSelect: { selected in
             textSelectionTarget = TextSelectionSheetItem(text: selected)
-        }
+        }, pinned: isFixed(message.id), onPin: pin.map { action in { action(text) } })
     }
 
     private func requestRegenerate(messageId: UUID, isLast: Bool) {

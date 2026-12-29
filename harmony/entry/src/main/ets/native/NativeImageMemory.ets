@@ -81,6 +81,10 @@ export function nativeImageOwner(mode: NativeAuthMode, config: NativeChatConfig,
     config.baseUrl.trim().replace(/\/+$/, ''), id]);
 }
 
+export function nativeFixedRuleScope(owner: string, model: string, binding: string): string {
+  return owner && model.trim() && binding ? fingerprint(['fixed-rules-1', owner, model.trim(), binding]) : '';
+}
+
 export function nativeImageDescriptionScope(owner: string, model: string): string {
   return owner && model.trim() ? fingerprint(['photo-description-1', owner, model.trim()]) : '';
 }
@@ -347,6 +351,17 @@ export class NativeImageMemory {
       }
       if (next.size !== this.notes.size) await this.commit(context, next, current, false);
     });
+  }
+
+  async loadPermissions(context: common.UIAbilityContext): Promise<void> {
+    await this.enqueue((): Promise<void> => this.read(context));
+  }
+
+  // Unlike the temporary quota mask, ownership and the image's Off switch also apply to derived rules.
+  permitsFixedImage(sessionId: string, messageId: string, file: NativeAttachment, owner: string): boolean {
+    if (!this.loaded || file.excludeFromMemory) return false;
+    const note = this.notes.get(nativeImageKey(sessionId, messageId, file));
+    return !note || (note.owner === owner && note.visibility !== 'off');
   }
 
   /** Record first ownership at dispatch. A retry cannot take over another account's occurrence. */

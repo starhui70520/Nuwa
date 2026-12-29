@@ -14,6 +14,7 @@ import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.service.AttachmentStore
 import com.rankchord.nuwa.nativeapp.service.AttachmentPolicy
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.FixedRuleFocus
 import com.rankchord.nuwa.nativeapp.service.ContextTransmission
 import com.rankchord.nuwa.nativeapp.service.DocumentRecall
 import com.rankchord.nuwa.nativeapp.service.PlainTextUploadNormalizer
@@ -439,7 +440,9 @@ class AiStreamClient internal constructor(
                         if (value is String || value is Number) id = value.toString()
                     }
                     id
-                } ?: params
+                } ?: if (params.focusedRuleSources.isEmpty()) params else params.copy(
+                    history = FixedRuleFocus.history(params.history, params.compactions, params.focusedRuleSources),
+                )
                 val inline = vision?.takeIf { request.question.files.single().serverId == null }
                 when (request.protocol) {
                     ApiProtocol.GEMINI -> executeGeminiStream(request, owner, emitEvent, inline)
@@ -468,10 +471,13 @@ class AiStreamClient internal constructor(
         val selected = params.imageMemory?.project(base, params.history, params.question.files,
             params.documentQuery, available) ?: base
         val files = ContextTransmission.distinctUploads(selected, params.question.files, available)
-        return ContextTransmission.layout(files, params.history, params.documentQuery,
+        val layout = ContextTransmission.layout(files, params.history, params.documentQuery,
             allowReminder = params.prefixReply == null && params.question.files.isEmpty() &&
                 params.imageMemory?.hits.isNullOrEmpty() && params.allowedHistoryImages == null,
             available = available)
+        if (params.fixedMemoryText.isBlank()) return layout
+        return layout.copy(reminder = listOf(layout.reminder, params.fixedMemoryText)
+            .filter { it.isNotBlank() }.joinToString("\n\n"))
     }
 
     /** 组装 Anthropic / DeepSeek Anthropic 扩展协议请求报文（含压缩区间投影、`latest_reminder`、前缀续写、`read_link` 历史签名回传与内置搜索工具）并解码 SSE 流。 */

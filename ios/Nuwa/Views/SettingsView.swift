@@ -742,6 +742,9 @@ struct SettingsView: View {
             }
         }
         groupTitle(loc == .enUS ? "Memory" : "记忆")
+        FixedMemorySection(store: chatStore, settings: settings, controller: chatStore.fixedRules,
+                           session: chatStore.activeSessionId)
+            .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         ImageMemorySection(store: chatStore, settings: settings, controller: chatStore.imageMemory,
                            session: chatStore.activeSessionId)
             .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))

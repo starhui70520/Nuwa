@@ -7,8 +7,10 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -95,7 +97,7 @@ internal fun SessionDivider(inset: Boolean = true) {
 }
 
 @Composable
-private fun SessionLine(
+internal fun SessionLine(
     icon: ImageVector,
     title: String,
     modifier: Modifier,
@@ -134,14 +136,19 @@ internal fun SessionSwitch(checked: Boolean) {
     ))
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Modifier.disclosure(
     expanded: Boolean, english: Boolean, onClick: () -> Unit, label: String? = null,
+    longClickLabel: String? = null, onLongClick: (() -> Unit)? = null,
 ): Modifier {
     val status = if (english) {
         if (expanded) "Expanded" else "Collapsed"
     } else if (expanded) "已展开" else "已收起"
-    return semantics { stateDescription = status }.clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+    val line = semantics { stateDescription = status }
+    return if (onLongClick == null) line.clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+    else line.combinedClickable(role = Role.Button, onClickLabel = label, onClick = onClick,
+        onLongClickLabel = longClickLabel, onLongClick = onLongClick)
 }
 
 @Composable
@@ -157,9 +164,12 @@ internal fun SessionDisclosure(
     expanded: Boolean,
     english: Boolean,
     note: String? = null,
+    longClickLabel: String? = null,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
-    SessionLine(icon, title, Modifier.disclosure(expanded, english, onClick), note) {
+    SessionLine(icon, title, Modifier.disclosure(expanded, english, onClick,
+        longClickLabel = longClickLabel, onLongClick = onLongClick), note) {
         SessionChevron(expanded)
     }
 }

@@ -15,6 +15,9 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { remapArchiveMemory, validArchiveMemory, validArchiveMillis } from './NativeArchiveMemory';
+import {
+  copyNativeFixedMemories, NativeFixedMemory, readNativeFixedMemories, remapNativeFixedMemories,
+} from './NativeFixedMemory';
 import { existingNativeAvifPreview, writeNativeAvifPreview } from './NativeAvifPreview';
 import {
   attachmentMime, attachmentPurpose, attachmentRasterMime, attachmentUploadImageMime, fileAttachmentRasterMime,
@@ -159,6 +162,8 @@ interface ArchiveSession extends ArchiveSummary {
   messages: ArchiveMessage[];
   nuwa_compactions?: NativeCompactionSpan[];
   nuwa_compactions_updated_at?: number;
+  nuwa_fixed_memories?: NativeFixedMemory[];
+  nuwa_fixed_memories_updated_at?: number;
   nuwa_auto_compact?: boolean;
 }
 
@@ -1222,6 +1227,7 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
   }
   const importedCompactions = source.nuwa_compactions?.length ?
     validArchiveMemory(source.nuwa_compactions, messages, archiveTemplateIds(ordered)) : undefined;
+  const fixed = readNativeFixedMemories(source.nuwa_fixed_memories, messages, importedCompactions);
   const createdAt = timestamp(source.inserted_at);
   const updatedAt = timestamp(source.updated_at);
   const parsedPinnedAt = typeof source.pinned_at === 'string' ? parseArchiveTime(source.pinned_at) : undefined;
@@ -1235,6 +1241,9 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
     rootMessageId: root,
     messages: messages,
     compactions: importedCompactions,
+    fixedMemories: fixed,
+    fixedMemoriesUpdatedAt: fixed && validArchiveMillis(source.nuwa_fixed_memories_updated_at) ?
+      source.nuwa_fixed_memories_updated_at : undefined,
     compactionsUpdatedAt: importedCompactions && validArchiveMillis(source.nuwa_compactions_updated_at) ?
       source.nuwa_compactions_updated_at : undefined,
     autoCompact: typeof source.nuwa_auto_compact === 'boolean' ? source.nuwa_auto_compact : undefined,
@@ -1842,7 +1851,7 @@ function outgoingFile(item: NativeAttachment, sessionId: string, originalFiles: 
 /** 将运行时 `NativeConversation` 逆向合成为 v3 `ArchiveSession`（无损合并 `previous` 原始片段、引用角标、工具时间轴、拒答/错误模板及重映射后的压缩记忆）。 */
 function archiveSession(session: NativeConversation, images: Map<string, BackupOriginalSource>,
   locale: NativeLocale = 'zh-CN', previous: ArchiveOrigin | undefined = original(session),
-  includeDocuments: boolean = false): ArchiveSession {
+  includeDocuments: boolean = false, privateBackup: boolean = false): ArchiveSession {
   if (session.unreadable || session.unloaded) {
     throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
   }
@@ -1978,6 +1987,22 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupO
   }
   backup.nuwa_compactions_updated_at = backup.nuwa_compactions && validArchiveMillis(session.compactionsUpdatedAt) ?
     session.compactionsUpdatedAt : undefined;
+  // A retained origin can itself be a private Nuwa backup. Strip both keys on every share.
+  backup.nuwa_fixed_memories = undefined;
+  backup.nuwa_fixed_memories_updated_at = undefined;
+  if (privateBackup && session.fixedMemories !== undefined) {
+    const mapping = new Map<string, string>();
+    ids.forEach((id: number, key: string): void => { mapping.set(key, id.toString()); });
+    const files = new Map<string, string>();
+    for (const message of session.messages) {
+      for (const file of message.files ?? []) files.set(file.id, file.archiveId ?? file.id);
+    }
+    const fixed = readNativeFixedMemories(session.fixedMemories, session.messages, session.compactions);
+    backup.nuwa_fixed_memories = remapNativeFixedMemories(fixed, mapping, undefined, files);
+    if (fixed && validArchiveMillis(session.fixedMemoriesUpdatedAt)) {
+      backup.nuwa_fixed_memories_updated_at = session.fixedMemoriesUpdatedAt;
+    }
+  }
   backup.nuwa_auto_compact = session.autoCompact;
   return backup;
 }
@@ -2019,7 +2044,7 @@ export function encodeChatBackup(sessions: NativeConversation[],
   const index: ArchiveIndexEntry[] = [];
   for (const session of sessions) {
     const candidates = new Map<string, BackupOriginalSource>();
-    const file = archiveSession(session, candidates, 'zh-CN', original(session), true);
+    const file = archiveSession(session, candidates, 'zh-CN', original(session), true, true);
     collectExportOriginals(file, candidates).forEach((entry: BackupOriginalSource, name: string): void => {
       if (images.has(name)) return invalidOriginals();
       images.set(name, entry);
@@ -2270,6 +2295,26 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     }
   }
 
+  // The collection revision also represents an explicit clear. A tie keeps the device copy.
+  let fixed = copyNativeFixedMemories(incoming.fixedMemories);
+  let fixedAt = incoming.fixedMemoriesUpdatedAt;
+  if (existing.fixedMemories !== undefined && (fixed === undefined ||
+    (existing.fixedMemoriesUpdatedAt ?? 0) > (fixedAt ?? 0) ||
+    (!fillOnly && (existing.fixedMemoriesUpdatedAt ?? 0) === (fixedAt ?? 0)))) {
+    const mapping = new Map<string, string>();
+    existingDigests.forEach((digest: string, id: string): void => {
+      const next = incomingIdByDigest.get(digest);
+      if (next) mapping.set(id, next);
+    });
+    const remapped = remapNativeFixedMemories(existing.fixedMemories, mapping);
+    const validated = readNativeFixedMemories(remapped, mergedMessages, mergedCompactions);
+    if (validated && validated.length === existing.fixedMemories.length) {
+      fixed = validated;
+      fixedAt = existing.fixedMemoriesUpdatedAt;
+      changed = true;
+    }
+  }
+
   if (fillOnly) {
     const optOut = incoming.autoCompact === undefined && existing.autoCompact === false;
     if (!changed && !optOut) return incoming;
@@ -2277,6 +2322,9 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     enriched.messages = mergedMessages;
     enriched.compactions = mergedCompactions;
     enriched.compactionsUpdatedAt = mergedCompactionsUpdatedAt;
+    enriched.fixedMemories = fixed;
+    enriched.fixedMemoriesUpdatedAt = fixedAt;
+    if (fixedAt !== incoming.fixedMemoriesUpdatedAt) enriched.updatedAt = Math.max(enriched.updatedAt, existing.updatedAt);
     if (optOut) enriched.autoCompact = false;
     return enriched;
   }
@@ -2290,6 +2338,8 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     messages: mergedMessages,
     compactions: mergedCompactions,
     compactionsUpdatedAt: mergedCompactionsUpdatedAt,
+    fixedMemories: fixed,
+    fixedMemoriesUpdatedAt: fixedAt,
     autoCompact: existing.autoCompact ?? incoming.autoCompact,
     archiveJson: incoming.archiveJson,
     archiveSessionId: incoming.archiveSessionId ?? existing.archiveSessionId,
@@ -2299,6 +2349,8 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
 
 function fillMissingArchiveMemory(local: NativeConversation, incoming: NativeConversation): NativeConversation {
   if ((!incoming.compactions?.length || local.compactions?.length || local.compactionsUpdatedAt !== undefined) &&
+    (incoming.fixedMemories === undefined || (local.fixedMemories !== undefined &&
+      (local.fixedMemoriesUpdatedAt ?? 0) >= (incoming.fixedMemoriesUpdatedAt ?? 0))) &&
     (local.autoCompact !== undefined || incoming.autoCompact !== false) &&
     !incoming.messages.some((message: NativeConversationMessage): boolean =>
       message.files?.some((file: NativeAttachment): boolean => file.excludeFromMemory === true) === true)) return local;
@@ -2324,6 +2376,8 @@ function copyMerged(session: NativeConversation, id: string, title: string, pinn
     messages: session.messages,
     compactions: copyCompactionSpans(session.compactions),
     compactionsUpdatedAt: session.compactionsUpdatedAt,
+    fixedMemories: copyNativeFixedMemories(session.fixedMemories),
+    fixedMemoriesUpdatedAt: session.fixedMemoriesUpdatedAt,
     autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
     archiveSessionId: id !== session.id ? session.id : session.archiveSessionId,
@@ -2446,7 +2500,9 @@ export function mergeChatBackup(history: NativeConversationState, imported: Nati
       let incomingParsed: ArchiveOrigin | undefined = undefined;
       for (let k = 0; k < existingCandidates.length; k++) {
         const stored = existingCandidates[k];
-        if (stored.archiveJson === incoming.archiveJson) {
+        if (stored.archiveJson === incoming.archiveJson &&
+          (incoming.fixedMemories === undefined || (stored.fixedMemories !== undefined &&
+            (stored.fixedMemoriesUpdatedAt ?? 0) >= (incoming.fixedMemoriesUpdatedAt ?? 0)))) {
           matched = true;
           break;
         }
@@ -2703,7 +2759,7 @@ export class NativeChatBackup {
 
   private async writeArchive(context: common.UIAbilityContext, path: string,
     sessions: NativeConversation[], locale: NativeLocale, loadBody?: LoadBackupSession,
-    checkCurrent?: () => boolean, includeDocuments: boolean = false): Promise<void> {
+    checkCurrent?: () => boolean, includeDocuments: boolean = false, privateBackup: boolean = false): Promise<void> {
     if (!sessions.length) throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
     const assertCurrent = (): void => {
       if (checkCurrent && !checkCurrent()) throw new Error(NATIVE_BACKUP_EXPORT_CHANGED);
@@ -2725,7 +2781,7 @@ export class NativeChatBackup {
         }
         const previous = await loadArchiveOrigin(context, session);
         const candidates = new Map<string, BackupOriginalSource>();
-        const file = archiveSession(session, candidates, locale, previous, includeDocuments);
+        const file = archiveSession(session, candidates, locale, previous, includeDocuments, privateBackup);
         const images = collectExportOriginals(file, candidates);
         await writer.addJson(sessionPath(file.id), file);
         for (const name of images.keys()) {
@@ -2759,7 +2815,8 @@ export class NativeChatBackup {
 
   /** 先在缓存目录流式打包完整备份 ZIP（含非图片文档原件），再拉起系统保存选择器导出至用户指定位置并清理临时文件。 */
   async exportToPicker(context: common.UIAbilityContext, sessions: NativeConversation[],
-    locale: NativeLocale = 'zh-CN', loadBody?: LoadBackupSession, checkCurrent?: () => boolean): Promise<boolean> {
+    locale: NativeLocale = 'zh-CN', loadBody?: LoadBackupSession, checkCurrent?: () => boolean,
+    privateBackup: boolean = false): Promise<boolean> {
     const options = new picker.DocumentSaveOptions();
     const date = new Date();
     const day = date.getFullYear().toString() + '-' + (date.getMonth() + 1).toString().padStart(2, '0') + '-' +
@@ -2767,7 +2824,7 @@ export class NativeChatBackup {
     options.newFileNames = ['deepseek_data-' + day + '.zip'];
     const temporary = (context.cacheDir || context.filesDir) + '/nuwa-backup-' + util.generateRandomUUID(true) + '.zip';
     try {
-      await this.writeArchive(context, temporary, sessions, locale, loadBody, checkCurrent, true);
+      await this.writeArchive(context, temporary, sessions, locale, loadBody, checkCurrent, true, privateBackup);
       const selected = await new picker.DocumentViewPicker(context).save(options);
       if (!selected[0]) {
         return false;

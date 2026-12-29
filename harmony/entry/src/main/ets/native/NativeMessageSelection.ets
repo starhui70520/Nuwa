@@ -7,12 +7,36 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import lazy { SelectionContainer, SelectionContainerTextJoinStyle } from '@kit.ArkUI';
 import type { SelectionContainerAttribute } from '@kit.ArkUI';
 
+// Native selection wins over a long-press context menu on copyable Text. Keep Copy, Select All
+// and the system extensions, and pin the entire visible message rather than a single selected word.
+function pinItems(items: TextMenuItem[], label: string, pin?: () => void): TextMenuItem[] {
+  if (!pin) return items;
+  const id = TextMenuItemId.of('nuwa_pin_fixed_memory');
+  if (!items.some((entry: TextMenuItem): boolean => entry.id.equals(id))) items.unshift({ content: label, id });
+  return items;
+}
+
+function pinItemClick(item: TextMenuItem, pin?: () => void): boolean {
+  if (!pin || !item.id.equals(TextMenuItemId.of('nuwa_pin_fixed_memory'))) return false;
+  pin();
+  return true;
+}
+
+export function nativePinSelectionMenu(label: string, pin?: () => void): EditMenuOptions {
+  return {
+    onCreateMenu: (items: TextMenuItem[]): TextMenuItem[] => pinItems(items, label, pin),
+    onMenuItemClick: (item: TextMenuItem): boolean => pinItemClick(item, pin),
+  };
+}
+
 /**
  * 感知流式状态与系统 API 版本的跨段落文本划词选择包装组件。
  */
 @Component
 export struct NativeMessageSelection {
   @Prop streaming: boolean = false;
+  @Prop pinLabel: string = '';
+  onPinMemory?: () => void;
   @BuilderParam content: () => void;
 
   build() {
@@ -27,6 +51,10 @@ export struct NativeMessageSelection {
         .width('100%')
         .align(Alignment.TopStart)
         .copyOption(CopyOptions.LocalDevice)
+        .editMenuOptions({
+          onCreateMenu: (items: TextMenuItem[]): TextMenuItem[] => pinItems(items, this.pinLabel, this.onPinMemory),
+          onMenuItemClick: (item: TextMenuItem): boolean => pinItemClick(item, this.onPinMemory),
+        })
         .textJoinStyle(SelectionContainerTextJoinStyle.NEWLINE)
       } else {
         this.content()

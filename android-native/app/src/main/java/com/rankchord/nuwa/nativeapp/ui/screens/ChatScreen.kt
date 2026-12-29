@@ -164,6 +164,7 @@ import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.model.FixedMemory
 import com.rankchord.nuwa.nativeapp.model.ImportProgress
 import com.rankchord.nuwa.nativeapp.model.MessageVersionInfo
 import com.rankchord.nuwa.nativeapp.model.NuwaDefaults
@@ -1428,6 +1429,7 @@ private fun ChatMainSurface(
                     windowState = windowState,
                     timeline = displayTimeline,
                     activeSessionId = displaySessionId,
+                    fixedMemories = state.activeSession?.takeIf { it.id == displaySessionId }?.fixedMemories.orEmpty(),
                     settings = state.settings,
                     locale = locale,
                     isGenerating = isActiveSessionGenerating && !isPushingUpNewChat,
@@ -2207,6 +2209,7 @@ internal fun ChatTimelinePane(
     windowState: ChatHistoryWindowState,
     timeline: ActiveTimeline?,
     activeSessionId: String?,
+    fixedMemories: List<FixedMemory> = emptyList(),
     settings: AppSettings,
     locale: AppLocale,
     isGenerating: Boolean,
@@ -2250,6 +2253,7 @@ internal fun ChatTimelinePane(
     val disclosureOverrides = remember { mutableStateMapOf<String, ThinkingDisplayMode>() }
     var disclosureVersion by remember(activeSessionId) { mutableIntStateOf(0) }
     val expandedCompactions = remember { mutableStateMapOf<String, Boolean>() }
+    var editingMemory by remember(activeSessionId) { mutableStateOf<FixedMemoryDraft?>(null) }
     var pendingHistoricalRegenerate by remember(activeSessionId) { mutableStateOf<Pair<String, Int>?>(null) }
 
     val baseMessages = timeline?.messages.orEmpty()
@@ -3150,6 +3154,7 @@ internal fun ChatTimelinePane(
                 }
 
                 is ChatListRow.Compaction -> {
+                    val saved = fixedMemories.forSummary(row.span.id)
                     CompactionDividerCard(
                         span = row.span,
                         locale = locale,
@@ -3163,6 +3168,11 @@ internal fun ChatTimelinePane(
                         },
                         onRestore = {
                             viewModel.disableCompactionSpan(row.sessionId, row.span.id)
+                        },
+                        memoryLabel = fixedMemoryLabel(locale == AppLocale.EN_US, saved != null),
+                        onRemember = {
+                            selection?.dismiss()
+                            editingMemory = FixedMemoryDraft(saved, spanId = row.span.id, source = row.span.summary)
                         },
                     )
                 }
@@ -3645,11 +3655,16 @@ internal fun ChatTimelinePane(
             MessageSelectionOverlay(
                 selection, locale, listState, topContentPadding, bottomContentPadding,
                 extraActions = { key ->
+                    val rows = liveRows.value
+                    val selectedRow = remember(rows, key) {
+                        val rowKey = if (key.startsWith("a_")) "af_" + key.removePrefix("a_") else key
+                        rows.firstOrNull { it.key == rowKey }
+                    }
+                    if (activeSessionId != null && !isPushingUpOut) {
+                        FixedMemorySelectionAction(selectedRow, selection, fixedMemories, locale) { editingMemory = it }
+                    }
                     if (isCharacterSession && key.startsWith("cb_")) {
-                        val rows = liveRows.value
-                        val bubble = remember(rows, key) {
-                            rows.firstOrNull { it.key == key } as? ChatListRow.CharacterBubble
-                        }
+                        val bubble = selectedRow as? ChatListRow.CharacterBubble
                         if (bubble != null && !bubble.message.isStreaming) {
                             CharacterSelectionActions(
                                 row = bubble,
@@ -3698,6 +3713,10 @@ internal fun ChatTimelinePane(
                     .padding(bottom = (bottomContentPadding - 6.dp).coerceAtLeast(16.dp)),
             )
         }
+    }
+
+    if (activeSessionId != null && !isPushingUpOut) editingMemory?.let { draft ->
+        FixedMemoryEditor(draft, activeSessionId, fixedMemories, viewModel, locale) { editingMemory = null }
     }
 
     pendingHistoricalRegenerate?.let { (targetMessageId, followingRounds) ->
@@ -3892,7 +3911,7 @@ private fun NuwaFloatingHeader(
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
     val stats = timeline?.contextStats
-    // The sheet also manages photos. Character chats still keep automatic compaction fixed on.
+    // Both chat modes manage pinned memories and photos here.
     val showContextRing = (stats != null && (stats.totalRounds >= 1 || stats.activeCompactions.isNotEmpty())) ||
         compactProgress != null || (!classicUi && !isCharacterSession && autoCompactEnabled)
 
@@ -3999,7 +4018,7 @@ private fun NuwaFloatingHeader(
                         .size(width = capsuleBtnWidth, height = 34.dp)
                         .clip(CircleShape)
                         .semantics {
-                            contentDescription = if (locale == AppLocale.EN_US) "Chat settings and image memory" else "会话设置与图片记忆"
+                            contentDescription = if (locale == AppLocale.EN_US) "Chat settings and memory" else "会话设置与记忆"
                         }
                         .nuwaTactileClickable(pressedScale = 0.88f, onClick = onOpenContextSheet),
                     contentAlignment = Alignment.Center,

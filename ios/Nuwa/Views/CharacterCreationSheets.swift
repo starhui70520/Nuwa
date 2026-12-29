@@ -126,6 +126,8 @@ struct CharacterIMMessageRowView: View {
     let onTapAvatar: () -> Void
     let onCopyText: (String) -> Void
     var onSelectText: (String) -> Void = { _ in }
+    var pinned = false
+    var onPinText: ((String) -> Void)? = nil
     let onRetry: () -> Void
     let onOpenSources: ([WebSearchResultItem], Int?) -> Void
 
@@ -216,6 +218,9 @@ struct CharacterIMMessageRowView: View {
                             onSelectText(segment)
                         } label: {
                             Label(L10n.t("selectText", locale: locale), systemImage: "selection.pin.in.out")
+                        }
+                        if let onPinText {
+                            FixedMemoryAction(locale: locale, saved: pinned) { onPinText(segment) }
                         }
                         if isLast && !isGenerating && message.parentId != nil {
                             Button {

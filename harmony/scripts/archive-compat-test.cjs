@@ -364,3 +364,91 @@ test('verified document bytes repair a legacy zero size and retain the original 
   assert.equal(copy.docs[0].file_size, original.length)
   assert.deepEqual(Buffer.from(copy.entries.find(e => e.name === copy.docs[0].export_path).data), original)
 })
+
+test('private full backups remap fixed snapshots, tolerate corrupt rows, honor newer clears and scrub ordinary shares', async () => {
+  const { api, fileIo, load } = archiveEnv()
+  const ctx = context()
+  const row = conversation(api, 3)
+  const source = doc()
+  source.excludeFromMemory = false
+  source.archiveId = 'wire-file-id'
+  row.messages[0].files = [source]
+  row.compactions = [span(row, 2)]
+  const base = { enabled: true, edited: false, sourceMessageIds: [], sourceFileIds: [], updatedAt: row.updatedAt }
+  row.fixedMemories = [
+    { ...base, id: 'a', kind: 'message', text: 'only body', sourceMessageIds: [row.messages[1].id] },
+    { ...base, id: 'b', kind: 'summary', text: 'summary snapshot', sourceMessageIds: [row.messages[0].id, row.messages[3].id],
+      sourceSpanId: row.compactions[0].id },
+    { ...base, id: 'c', kind: 'rule', text: 'PRIVATE_RULE', sourceMessageIds: [row.messages[0].id], sourceFileIds: [source.archiveId] },
+    { ...base, id: 'd', kind: 'manual', text: 'PRIVATE_EDIT', edited: true },
+  ]
+  row.fixedMemoriesUpdatedAt = row.updatedAt + 2
+  const target = ctx.filesDir + '/private.zip'
+  fileIo.dirs.add(ctx.filesDir)
+  fileIo.data.set(target, Buffer.alloc(0))
+  load('@kit.CoreFileKit').picker = { DocumentSaveOptions: class {}, DocumentViewPicker: class {
+    async save() { return [target] }
+  }}
+  fileIo.data.set(new api.NativeChatAttachments().originalPath(ctx, source), original)
+  const backup = new api.NativeChatBackup()
+  await backup.exportToPicker(ctx, [row], 'en-US', undefined, undefined, true)
+  const bytes = fileIo.data.get(target)
+  const { raw, repack } = await contents(api, bytes, row)
+  if (process.env.NUWA_FIXED_OUTPUT) writeFileSync(process.env.NUWA_FIXED_OUTPUT, bytes)
+  assert.deepEqual(raw.nuwa_fixed_memories.map(item => item.sourceMessageIds), [['2'], ['1','4'], ['1'], []])
+  assert.deepEqual(raw.nuwa_fixed_memories[2].sourceFileIds, ['wire-file-id'])
+  assert.equal(raw.nuwa_fixed_memories_updated_at, row.fixedMemoriesUpdatedAt)
+  const [restored] = await api.decodeChatBackup(bytes)
+  assert.deepEqual(JSON.parse(JSON.stringify(restored.fixedMemories)), raw.nuwa_fixed_memories)
+  for (const variant of [row, restored]) {
+    const share = ctx.filesDir + '/share-private-test.zip'
+    await backup.exportSessionsToPath(ctx, [variant], share)
+    const outgoing = await contents(api, fileIo.data.get(share), variant)
+    assert.doesNotMatch(JSON.stringify(outgoing.raw), /nuwa_fixed_memories|PRIVATE_EDIT|PRIVATE_RULE/)
+    fileIo.data.set(target, Buffer.alloc(0)) // Mock picker supplies a newly created empty file.
+    await backup.exportToPicker(ctx, [variant])
+    const subset = await contents(api, fileIo.data.get(target), variant)
+    assert.doesNotMatch(JSON.stringify(subset.raw), /nuwa_fixed_memories|PRIVATE_EDIT|PRIVATE_RULE/)
+  }
+  raw.nuwa_fixed_memories.push({ ...raw.nuwa_fixed_memories[0], id: 'bad', sourceMessageIds: ['999999'] })
+  raw.nuwa_fixed_memories[0].unexpected = 'discard me'
+  const [checked] = await api.decodeChatBackup(repack())
+  assert.equal(checked.fixedMemories.length, 4)
+  assert.equal(checked.fixedMemories[0].unexpected, undefined)
+  const cleared = api.setConversationFixedMemories(row, [], row.fixedMemoriesUpdatedAt + 10)
+  const retained = api.mergeChatBackup(history(cleared), [restored]).history.sessions[0]
+  assert.deepEqual(retained.fixedMemories, [])
+  const exportedClear = api.encodeChatBackup([cleared], new Map([[source.id, original]]))
+  const [clearImported] = await api.decodeChatBackup(exportedClear)
+  assert.deepEqual(clearImported.fixedMemories, [])
+  const overwritten = api.mergeChatBackup(history(restored), [clearImported]).history.sessions[0]
+  assert.deepEqual(overwritten.fixedMemories, [])
+  assert.equal(overwritten.fixedMemoriesUpdatedAt, cleared.fixedMemoriesUpdatedAt)
+})
+
+if (process.env.NUWA_FIXED_FIXTURE) {
+  test('portable fixed memories retain all four kinds and original media through a foreign backup round trip', async () => {
+    const { api } = archiveEnv()
+    const bytes = Uint8Array.from(readFileSync(process.env.NUWA_FIXED_FIXTURE))
+    const [source] = await api.decodeChatBackup(bytes)
+    const before = await contents(api, bytes, source)
+    assert.deepEqual(source.fixedMemories.map(item => item.kind).sort(), ['manual', 'message', 'rule', 'summary'])
+    assert.deepEqual(JSON.parse(JSON.stringify(source.fixedMemories)), before.raw.nuwa_fixed_memories)
+    assert.equal(source.fixedMemoriesUpdatedAt, before.raw.nuwa_fixed_memories_updated_at)
+    const imported = api.mergeChatBackup({ sessions: [], activeId: null }, [source]).history.sessions[0]
+    const output = api.encodeChatBackup([imported])
+    const [restored] = await api.decodeChatBackup(output)
+    const after = await contents(api, output, restored)
+    assert.deepEqual(after.raw.nuwa_fixed_memories, before.raw.nuwa_fixed_memories)
+    assert.equal(after.raw.nuwa_fixed_memories_updated_at, before.raw.nuwa_fixed_memories_updated_at)
+    assert.deepEqual(restored.fixedMemories, source.fixedMemories)
+    assert.equal(after.docs.length, before.docs.length)
+    for (const file of before.docs) {
+      const copy = after.docs.find(item => item.id === file.id)
+      const originalBytes = before.entries.find(entry => entry.name === file.export_path).data
+      const copiedBytes = after.entries.find(entry => entry.name === copy.export_path).data
+      assert.deepEqual(Buffer.from(copiedBytes), Buffer.from(originalBytes))
+    }
+    if (process.env.NUWA_FIXED_ROUNDTRIP) writeFileSync(process.env.NUWA_FIXED_ROUNDTRIP, output)
+  })
+}

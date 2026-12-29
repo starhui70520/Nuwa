@@ -96,8 +96,8 @@ struct ExportActionSheetView: View {
                         mode: .save,
                         title: locale == .enUS ? "Save complete backup to Files" : "保存完整备份到文件",
                         subtitle: locale == .enUS
-                            ? "Includes available original documents and memory summaries. Choose a private location."
-                            : "包含可用文档原件和历史摘要，请选择私密位置保存。",
+                            ? "Includes available originals, summaries and pinned memories. Choose a private location."
+                            : "包含可用的原件、摘要和固定记忆，请选择私密位置保存。",
                         icon: "lock.doc",
                         action: onSavePrivateBackup,
                         isPrivateBackup: true

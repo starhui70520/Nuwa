@@ -9,6 +9,7 @@ import com.rankchord.nuwa.nativeapp.model.ReplyPresentation
 import com.rankchord.nuwa.nativeapp.model.ReplyStep
 import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.RequestUsage
 import com.rankchord.nuwa.nativeapp.service.ContextStats
 import java.util.concurrent.atomic.AtomicLong
 
@@ -54,7 +55,9 @@ internal class TimelineProjection(
     fun build(session: ChatSession, prewarmInitialWindow: Boolean = false): ActiveTimeline {
         val version = revision.incrementAndGet()
         val (messages, versions) = session.timelineBranch()
-        val stats = ContextCompaction.inspectContextStats(messages, session.compactions, session.compactionsUpdatedAt)
+        val stats = ContextCompaction.inspectContextStats(
+            messages, session.compactions, RequestUsage.contextVersion(session), fixedMemories = session.fixedMemories,
+        )
         val afterMap = LinkedHashMap<String, CompactionSpan>()
         for (a in stats.activeCompactions) {
             afterMap.putIfAbsent(a.span.endMessageId, a.span)

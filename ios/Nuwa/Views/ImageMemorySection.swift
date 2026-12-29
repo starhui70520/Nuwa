@@ -306,8 +306,8 @@ private struct ImageMemoryEditor: View {
                         }, secondaryButton: cancel)
                 case .remove:
                     return Alert(title: Text(en ? "Delete the original?" : "删除原图？"),
-                        message: Text(en ? "This removes this attachment and its sharing permissions. Other copies and existing summaries will remain."
-                                        : "这会移除本条消息的图片和共享权限。其他副本、已发送的内容和现有摘要将保留。"),
+                        message: Text(en ? "This removes the image, its sharing permissions and fixed rules extracted from it. Other copies and existing summaries will remain."
+                                        : "这会移除本条消息的图片、共享权限和由此图提炼的固定规则。其他副本和现有摘要将保留。"),
                         primaryButton: .destructive(Text(en ? "Delete" : "删除")) {
                             if store.removeImage(row, settings: settings) { dismiss() }
                             else { errorText = ImageMemoryError.changed.localizedDescription }
@@ -334,8 +334,8 @@ private struct ImageMemoryEditor: View {
 
     private var scopeHint: String {
         if scope == .off {
-            return en ? "Clears the name and description and stops recall everywhere. The original stays in this chat."
-                      : "清除别名和描述，所有会话不再召回这张图。原图仍保留在原消息中。"
+            return en ? "Clears the name, description and fixed rules from this image. The original stays in this chat."
+                      : "清除别名、描述和由此图提炼的固定规则，所有会话将停止召回。原图仍保留在原消息中。"
         }
         if row.external {
             return en ? "Save to stop sharing. Rename the image in its original chat." : "保存即可停止共享。修改别名请前往原会话。"

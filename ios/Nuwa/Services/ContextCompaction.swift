@@ -722,13 +722,26 @@ enum ContextCompaction {
     /// Run file comparison and rule extraction off ChatStore's main actor, retaining
     /// cancellation of the sending task. Upload and recovery use the same projection.
     static func deliveryProjection(history: [ChatMessage], compactions: [CompactionSpan]?,
-                                   request: DocumentRecall, imageMemory: ImageMemoryPlan?) async
+                                   request: DocumentRecall, imageMemory: ImageMemoryPlan?,
+                                   fixedMemories: [FixedMemory] = []) async
         -> (items: [ProjectedContextItem], requested: FileAttachment?) {
         var requested: FileAttachment?
         let items = projectContextItems(history: history, compactions: compactions, documentRequest: request,
-            imageMemory: imageMemory, onDocumentSelected: { requested = $0 },
+            imageMemory: imageMemory, fixedMemories: fixedMemories, onDocumentSelected: { requested = $0 },
             readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) })
         return (items, requested)
+    }
+
+    private static func omitRepresentedSources(_ sources: [UUID: Set<String>],
+                                                from rounds: inout [(question: ChatMessage, reply: ChatMessage)],
+                                                active: [ResolvedCompaction]) {
+        guard !sources.isEmpty else { return }
+        for span in active {
+            for index in span.startRoundIndex...span.endRoundIndex {
+                guard let ids = sources[rounds[index].question.id] else { continue }
+                rounds[index].question.files.removeAll { ids.contains($0.id) }
+            }
+        }
     }
 
     /// 将完整可见历史与活跃压缩跨度投影为线性发送项序列。`readRuleText` 有值时，把未失效的规则原文挂到顶部静态锚定块。
@@ -738,6 +751,8 @@ enum ContextCompaction {
         documentRequest: DocumentRecall? = nil,
         imageMemory: ImageMemoryPlan? = nil,
         imageCap: Int = AIClient.maxRequestImages,
+        fixedMemories: [FixedMemory] = [],
+        onFixedMemory: ((FixedMemory.Projection) -> Void)? = nil,
         onLongTermRules: (() -> Void)? = nil,
         onDocumentSelected: ((FileAttachment) -> Void)? = nil,
         onDocumentOmitted: (() -> Void)? = nil,
@@ -751,6 +766,15 @@ enum ContextCompaction {
         }
         let rawActive = resolveActiveCompactions(rounds: rounds, compactions: compactions)
         var document = documentRequest?.select(history: history, rounds: rounds, compacted: !rawActive.isEmpty) ?? .init()
+        // A new upload or explicit lookup (including a named alias) may require
+        // cross-checking the entire table. Only compacted rounds can lose files.
+        if !fixedMemories.isEmpty, let request = documentRequest {
+            let ordinary = request.currentFiles.isEmpty && document.hit == nil && !document.missing
+                && !document.focusOnSource && imageMemory?.hits.isEmpty != false && imageMemory?.focused != true
+            let pins = FixedMemory.projection(fixedMemories, history: history, query: request.query, allowFocus: ordinary)
+            omitRepresentedSources(pins.representedSources, from: &rounds, active: rawActive)
+            onFixedMemory?(pins)
+        }
         let currentOnly = documentRequest?.currentOnlyNames ?? []
         document.blockedNames.formUnion(currentOnly)
         let current = documentRequest?.currentFiles ?? []
@@ -946,7 +970,7 @@ enum ContextCompaction {
     private static let recentMaterials = ImageRecallRanker.Pattern(##"\A(?:请)?(?:把|将)?我?(?:(?:刚才|刚刚|上面|前面)(?:我?(?:发(?:送|来|过)?|上传))?的?|刚(?:发(?:送|来|过)?|上传)的)(?:这|那)?\##(countedMaterial)(?:和|与|及|以及|、|，|,)\##(countedMaterial)(.+)\z"##)
     private static let affirmativeOrder = ImageRecallRanker.Pattern(#"\A[，,。；;]?(?:(?:都|均)?(?:是|作为)(?:长期|全程)?的?(?:写作|格式|回复)?(?:规则|规范|要求)[，,。；;]?)?(?:请你?|你)?在?(?:以后|今后|后续|从现在起)?的?(?:每一?轮|每次|长期|全程|始终|一直)?(?:回复|回答|写作|对话)?[时中]?(?:都|均)?(?:请|要|务必|必须|需要|应当)?(?:严格|认真|始终)?(?:遵守|遵循|执行)(?:这些规则|这些要求|里面的规则)?[。！!]?\z"#)
 
-    private static func confirmedMaterials(
+    static func confirmedMaterials(
         at index: Int, history: [ChatMessage], acceptedFiles: [UUID: [FileAttachment]], blockedImages: Set<String>
     ) -> [FileAttachment]? {
         let declaration = history[index]
@@ -981,6 +1005,37 @@ enum ContextCompaction {
         let images = parts[2].hasPrefix("张") ? first : second
         guard batch.count == first + second, batch.filter(\.isImage).count == images else { return nil }
         return batch
+    }
+
+    /// A fixed snapshot survives compaction, but a later user opt-out on this path
+    /// still wins. Scan the unprojected questions once, independently of pin count.
+    static func fixedRuleOverrides(history: [ChatMessage], query: String) -> [(index: Int, enabled: Bool)] {
+        var result = [(index: Int, enabled: Bool)]()
+        func read(_ raw: String, at index: Int) {
+            let text = raw.utf8.count > 4096 ? String(raw.prefix(1024)) + "\n" + String(raw.suffix(1024)) : raw
+            guard ruleTarget.has(text), !text.contains("?"), !text.contains("？"),
+                  index == history.count || !temporary.has(text) || persistentStop.has(text) else { return }
+            for clause in text.components(separatedBy: CharacterSet(charactersIn: "，,。;；!！\n"))
+                where ruleTarget.has(clause) && !negatedStop.has(clause) {
+                if stopsRules.has(clause) { result.append((index, false)) }
+                else if !disavowal.has(clause) && resumesRules.has(clause) { result.append((index, true)) }
+            }
+        }
+        for (index, message) in history.enumerated() where message.role == .user { read(message.content, at: index) }
+        read(query, at: history.count)
+        return result
+    }
+
+    static func isRuleSourceHint(_ text: String) -> Bool {
+        matchesRegex(ruleAttachmentSignalRegex, in: text) && !stopsRules.has(text)
+    }
+
+    private static let declinesRuleMemory = ImageRecallRanker.Pattern(
+        #"(?:不要|不用|不许|无需|不需要|请勿|禁止|别|勿|不再|停止).{0,18}(?:提炼|提取规则|记忆|记住|保存|长期保留|固定到|存入|加入记忆)|(?:仅限|仅供|只在|只限|仅用于|只用于)(?:于)?(?:本次|这次|本轮|这一轮)|\b(?:do not|don't|never|no need to) (?:extract|distill|pin|memorize|save|remember|retain|store|keep)\b|\b(?:for this (?:turn|reply) only|one[- ]off only)\b"#)
+
+    static func declinesFixedRuleExtraction(_ text: String) -> Bool {
+        AttachmentHistoryIntent.excludesOriginals(in: text) || declinesRuleMemory.has(text) ||
+            (ruleTarget.has(text) && stopsRules.has(text) && !negatedStop.has(text))
     }
 
     /// A neutral upload can have acquired standing status in the next user turn.
@@ -1166,12 +1221,14 @@ enum ContextCompaction {
         compactions: [CompactionSpan]?,
         excludingNames: Set<String> = [],
         current: [FileAttachment] = [],
+        representedSources: [UUID: Set<String>] = [:],
         readRuleText: @escaping (FileAttachment) -> String?,
         isTailFileDelivered: @escaping (FileAttachment) -> Bool
     ) -> CompactionSpan? {
-        let rounds = AIClient.contextRounds(history)
+        var rounds = AIClient.contextRounds(history)
         let rawActive = resolveActiveCompactions(rounds: rounds, compactions: compactions)
         guard !rawActive.isEmpty, let first = rawActive.first?.span else { return nil }
+        omitRepresentedSources(representedSources, from: &rounds, active: rawActive)
         let active = deduplicateOralRuleSections(rawActive)
         let historical = rounds.flatMap { $0.question.files.filter { !$0.isImage } }
         let identities = AttachmentContentIndex(files: historical + current.filter { !$0.isImage })

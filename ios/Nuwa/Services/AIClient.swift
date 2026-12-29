@@ -1114,6 +1114,7 @@ enum AIClient {
         var markUnsent = false
         /// User-authored text before recall, role knowledge or director synthesis is prefixed.
         var originalDocumentQuery: String? = nil
+        var fixedMemories: [FixedMemory] = []
 
         /// Inspect the provider's reason before mapping it to the chat UI's stop reasons.
         func validateFinish(_ reason: String?) throws {
@@ -1272,13 +1273,15 @@ enum AIClient {
         }
         var omittedByProjection = 0
         var hasLongTermRules = false
+        var pins = FixedMemory.Projection()
         let projected = ContextCompaction.groupedForWire(params.projectedItems(
             onDocumentOmitted: { omittedByProjection += 1 }, onLongTermRules: { hasLongTermRules = true },
+            onFixedMemory: { pins = $0 },
             readRuleText: cachedAnthropicRuleText))
 
         let currentEffectiveQuestion = TurnContext.current(
             params, hasRounds: !projected.isEmpty, includeReminder: !isDeepSeekTarget,
-            documentUnavailable: omittedByProjection > 0, hasLongTermRules: hasLongTermRules
+            documentUnavailable: omittedByProjection > 0, hasLongTermRules: hasLongTermRules, fixedMemory: pins
         )
         _ = try buildCurrentAnthropicTurn(
             currentEffectiveQuestion,
@@ -1353,6 +1356,7 @@ enum AIClient {
                 compactions: params.compactions,
                 excludingNames: params.documentRequest.currentOnlyNames,
                 current: params.question.files,
+                representedSources: pins.representedSources,
                 readRuleText: cachedAnthropicRuleText,
                 isTailFileDelivered: { fullyDeliveredFileIds.contains($0.id) }
             )
@@ -1945,8 +1949,10 @@ enum AIClient {
         }
         var omittedHistory = 0
         var hasLongTermRules = false
+        var pins = FixedMemory.Projection()
         let projected = ContextCompaction.groupedForWire(params.projectedItems(
             onDocumentOmitted: { omittedHistory += 1 }, onLongTermRules: { hasLongTermRules = true },
+            onFixedMemory: { pins = $0 },
             readRuleText: cachedOpenAIRuleText))
         let images = scope.beginImages()
         let includeUsage = scope.allows(.usage)
@@ -1957,7 +1963,7 @@ enum AIClient {
 
         let currentTurn = try buildOpenAIUserTurn(
             TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true,
-                                documentUnavailable: omittedHistory > 0, hasLongTermRules: hasLongTermRules),
+                                documentUnavailable: omittedHistory > 0, hasLongTermRules: hasLongTermRules, fixedMemory: pins),
             isHistory: false,
             currentScope: currentScope,
             allowFileBlocks: allowFileBlocks,
@@ -2036,6 +2042,7 @@ enum AIClient {
                 compactions: params.compactions,
                 excludingNames: params.documentRequest.currentOnlyNames,
                 current: params.question.files,
+                representedSources: pins.representedSources,
                 readRuleText: cachedOpenAIRuleText,
                 isTailFileDelivered: { fullyDeliveredFileIds.contains($0.id) }
             )
@@ -2636,9 +2643,11 @@ enum AIClient {
 
         var omittedHistory = 0
         var hasLongTermRules = false
+        var pins = FixedMemory.Projection()
         let projected = ContextCompaction.groupedForWire(params.projectedItems(
             onDocumentOmitted: { omittedHistory += 1 },
             onLongTermRules: { hasLongTermRules = true },
+            onFixedMemory: { pins = $0 },
             readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
         ))
         let images = scope.beginImages()
@@ -2647,7 +2656,7 @@ enum AIClient {
 
         let currentGeminiTurn = try buildGeminiUserTurnDetails(
             TurnContext.current(params, hasRounds: !projected.isEmpty, includeReminder: true,
-                                documentUnavailable: omittedHistory > 0, hasLongTermRules: hasLongTermRules),
+                                documentUnavailable: omittedHistory > 0, hasLongTermRules: hasLongTermRules, fixedMemory: pins),
             isHistory: false,
             remainingImages: &remainingImages,
             remainingBytes: &remainingBytes

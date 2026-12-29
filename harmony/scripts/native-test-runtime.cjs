@@ -135,7 +135,7 @@ function sandbox(overrides = {}) {
   const api = {}
   for (const name of ['NativeRequestUsage', 'NativeReplyNotice', 'NativeConversation', 'NativeHistoryExport', 'NativeBackupFiles', 'NativeChatStorage', 'NativeChatBackup', 'NativeDraftStorage',
     'NativeChatClient', 'NativeModelRoute', 'NativeChatQuotas', 'NativeImageMemory', 'NativeImageRecall', 'NativeWireImages', 'NativeDirectorTurn', 'NativeRequestCompatibility', 'NativeChatAttachments', 'NativeCharacterStudio', 'NativeCharacterStudioStorage',
-    'NativeContextCompaction', 'NativeRequestAttachments', 'NativeFeedbackService']) Object.assign(api, load('./' + name))
+    'NativeContextCompaction', 'NativeRequestAttachments', 'NativeFixedMemory', 'NativeFixedRules', 'NativeFeedbackService']) Object.assign(api, load('./' + name))
   return { api, fileIo, http, logs, load }
 }
 

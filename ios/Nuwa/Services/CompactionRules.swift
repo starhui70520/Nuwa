@@ -13,7 +13,8 @@ enum CompactionRules {
     /// than the first budget (per document). All cuts are at Character edges.
     static func excerpt(_ text: String, limit: Int) -> String {
         guard limit > 0 else { return "" }
-        guard text.count > limit else { return text }
+        guard let boundary = text.index(text.startIndex, offsetBy: limit, limitedBy: text.endIndex),
+              boundary != text.endIndex else { return text }
         let marker = "\n…[中间已省略]…\n"
         let separator = limit > marker.count + 2 ? marker : ""
         let available = limit - separator.count

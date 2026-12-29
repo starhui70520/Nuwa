@@ -505,6 +505,23 @@ extension ProviderSelectionTests {
     }
 
     @MainActor
+    func testRuleExtractionConsentIsIndependentAndBoundToTheSelectedRoute() throws {
+        let fixture = Fixture()
+        let settings = try fixture.configureAll()
+        XCTAssertFalse(settings.automaticRuleExtraction)
+        settings.setAutomaticImageDescriptions(true)
+        XCTAssertFalse(settings.automaticRuleExtraction)
+        settings.setAutomaticRuleExtraction(true)
+        XCTAssertTrue(fixture.open().automaticRuleExtraction)
+        settings.setAutomaticImageDescriptions(false)
+        XCTAssertTrue(settings.automaticRuleExtraction)
+        XCTAssertTrue(settings.selectSavedChannel(.apiKey))
+        XCTAssertFalse(settings.automaticRuleExtraction)
+        XCTAssertTrue(settings.selectSavedChannel(.rankaiFree))
+        XCTAssertFalse(fixture.open().automaticRuleExtraction)
+    }
+
+    @MainActor
     func testImageDescriptionPermissionIsScopedAndRevokedOnProviderChange() throws {
         let fixture = Fixture()
         let settings = try fixture.configureAll()

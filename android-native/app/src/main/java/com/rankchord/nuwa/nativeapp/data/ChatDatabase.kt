@@ -9,6 +9,7 @@ import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.CompactionSource
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.model.FixedMemoryJson
 import com.rankchord.nuwa.nativeapp.model.MessageTokenUsage
 import com.rankchord.nuwa.nativeapp.model.RecalledMemory
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
@@ -790,6 +791,31 @@ class ChatDatabase(
             session.pinnedAt?.let { w.prop("pinnedAt", it) }
             session.autoCompact?.let { w.prop("autoCompact", it) }
             session.compactionsUpdatedAt?.let { w.prop("compactionsUpdatedAt", it) }
+            session.fixedMemoriesUpdatedAt?.let { w.prop("fixedMemoriesUpdatedAt", it) }
+            if (session.fixedMemories.isNotEmpty() || session.fixedMemoriesUpdatedAt != null) {
+                w.name("fixedMemories")
+                w.beginArray()
+                for (item in session.fixedMemories) {
+                    w.beginObject()
+                    w.prop("id", item.id)
+                    w.prop("kind", item.kind)
+                    w.prop("text", item.text)
+                    w.name("sourceMessageIds")
+                    w.beginArray()
+                    item.sourceMessageIds.forEach { w.value(it) }
+                    w.endArray()
+                    w.name("sourceFileIds")
+                    w.beginArray()
+                    item.sourceFileIds.forEach { w.value(it) }
+                    w.endArray()
+                    item.sourceSpanId?.let { w.prop("sourceSpanId", it) }
+                    w.prop("enabled", item.enabled)
+                    w.prop("edited", item.edited)
+                    w.prop("updatedAt", item.updatedAt)
+                    w.endObject()
+                }
+                w.endArray()
+            }
 
             if (session.compactions != null) {
                 w.name("compactions")
@@ -1030,6 +1056,8 @@ class ChatDatabase(
                 runCatching { decodeMessage(m) }.getOrNull()?.let { messages.add(it) }
             }
             val cArr = obj.optJSONArray("compactions")
+            val pins = obj.optJSONArray("fixedMemories")?.let { FixedMemoryJson.decode(it, messages) }
+            val pinRevision = FixedMemoryJson.timestamp(obj.opt("fixedMemoriesUpdatedAt"))
             val compactions = if (cArr != null) {
                 List(cArr.length()) { idx ->
                     cArr.optJSONObject(idx)?.let { runCatching { decodeCompactionSpan(it) }.getOrNull() }
@@ -1041,6 +1069,8 @@ class ChatDatabase(
                 // must never save that partial result over an unreadable original.
                 require(messages.size == mArr.length() && messages.map { it.id }.toSet().size == messages.size)
                 require(obj.isNull("compactions") || cArr != null && compactions?.size == cArr.length())
+                require(obj.isNull("fixedMemories") || pins != null)
+                require(obj.isNull("fixedMemoriesUpdatedAt") || pinRevision != null)
             }
             val pinnedAt = if (obj.has("pinnedAt") && !obj.isNull("pinnedAt")) obj.optLong("pinnedAt") else null
             val isPinned = if (obj.has("isPinned")) obj.optBoolean("isPinned", pinnedAt != null) else (pinnedAt != null)
@@ -1051,6 +1081,8 @@ class ChatDatabase(
                 rootMessageId = obj.optSafeString("rootMessageId"),
                 messages = messages,
                 compactions = compactions,
+                fixedMemories = pins.orEmpty(),
+                fixedMemoriesUpdatedAt = pinRevision,
                 compactionsUpdatedAt = if (obj.has("compactionsUpdatedAt") && !obj.isNull("compactionsUpdatedAt")) obj.optLong("compactionsUpdatedAt") else null,
                 autoCompact = if (obj.has("autoCompact") && !obj.isNull("autoCompact")) obj.optBoolean("autoCompact") else null,
                 createdAt = obj.optLong("createdAt", System.currentTimeMillis()),

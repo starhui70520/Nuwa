@@ -64,6 +64,7 @@ import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.service.ContextStats
 import com.rankchord.nuwa.nativeapp.ui.components.copyToClipboard
+import com.rankchord.nuwa.nativeapp.ui.components.summaryLongPress
 import com.rankchord.nuwa.nativeapp.ui.theme.LocalNuwaPalette
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaProvideFontScale
 import com.rankchord.nuwa.nativeapp.ui.theme.nuwaPillSurface
@@ -184,6 +185,8 @@ fun ContextMemorySheet(
                                     else viewModel.setSessionAutoCompact(session.id, false)
                                 }
                                 SessionDivider()
+                                FixedMemorySection(session, timeline?.messages.orEmpty(), viewModel, locale)
+                                SessionDivider()
                                 ImageMemorySection(session, viewModel, locale)
                             }
                         }
@@ -217,7 +220,7 @@ fun ContextMemorySheet(
                                 showRestoreAllConfirm = true
                             }
                         }
-                        // 横竖屏重排时保留正在编辑的摘要、图片别名和分页，避免重新加载附件。
+                        // 横竖屏重排时保留正在编辑的摘要、固定记忆、图片别名和分页。
                         val placeControls = remember { movableContentOf<@Composable () -> Unit> { it() } }
                         val placeMemory = remember { movableContentOf<@Composable () -> Unit> { it() } }
                         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false).padding(horizontal = 16.dp)) {
@@ -365,6 +368,7 @@ private fun SessionSummaries(
     }
 
     if (stats.activeCompactions.isEmpty()) return
+    var pin by remember(sessionId) { mutableStateOf<FixedMemoryDraft?>(null) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier
@@ -406,7 +410,11 @@ private fun SessionSummaries(
                     val note = if (span.editedByUser == true) {
                         range + if (english) " · Edited" else " · 已编辑"
                     } else range
-                    SessionDisclosure(Icons.Outlined.Description, span.title, expanded, english, note) {
+                    val saved = session.fixedMemories.forSummary(span.id)
+                    val memoryLabel = fixedMemoryLabel(english, saved != null)
+                    val onRemember = { pin = FixedMemoryDraft(saved, spanId = span.id, source = span.summary) }
+                    SessionDisclosure(Icons.Outlined.Description, span.title, expanded, english, note,
+                        longClickLabel = memoryLabel, onLongClick = if (editing) null else onRemember) {
                         expanded = !expanded
                     }
                     SessionExpansion(expanded) {
@@ -444,7 +452,8 @@ private fun SessionSummaries(
                                     },
                                 )
                             } else {
-                                Text(span.summary, fontSize = 13.sp, lineHeight = 20.sp, color = palette.labelSecondary)
+                                Text(span.summary, Modifier.fillMaxWidth().summaryLongPress(memoryLabel, onRemember),
+                                    fontSize = 13.sp, lineHeight = 20.sp, color = palette.labelSecondary)
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                                     if (!isCharacterSession) {
                                         Box(
@@ -467,6 +476,9 @@ private fun SessionSummaries(
             }
             MemoryAttachmentList(session, viewModel, english, editingEnabled)
         }
+    }
+    pin?.let { draft ->
+        FixedMemoryEditor(draft, sessionId, session.fixedMemories, viewModel, locale) { pin = null }
     }
 }
 

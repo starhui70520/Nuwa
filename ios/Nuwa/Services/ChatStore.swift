@@ -327,7 +327,9 @@ final class ChatStore: ObservableObject {
     var isActiveSessionGenerating: Bool {
         isGenerating && streamingSessionId != nil && streamingSessionId == activeSessionId
     }
-    @Published private(set) var importingHistory = false
+    @Published private(set) var importingHistory = false {
+        didSet { if importingHistory { fixedRules.cancel() } }
+    }
     @Published private(set) var importProgress: ImportProgress?
     @Published var toastMessage: String?
     @Published var pendingIncomingFile: IncomingFileRequest?
@@ -353,6 +355,7 @@ final class ChatStore: ObservableObject {
     let liveReply = LiveReplyStore()
     let studioStore = CharacterStudioStore()
     let imageMemory = ImageMemoryController()
+    let fixedRules = FixedRuleController()
     private(set) var pendingBranchImages = [UUID: [ImageMemoryNote]]()
 
     private var activeTask: Task<Void, Never>?
@@ -678,7 +681,7 @@ final class ChatStore: ObservableObject {
         guard !NuwaUITestMode.isStressTestEnabled else { return }
         guard !loadedSessionIds.isEmpty else { return }
         var toEvict: [(Int, UUID)] = []
-        for id in loadedSessionIds where id != activeSessionId && id != streamingSessionId {
+        for id in loadedSessionIds where id != activeSessionId && id != streamingSessionId && !fixedRules.running.contains(id) {
             let curRev = sessionRevisions[id] ?? 0
             if curRev > 0 && persistedRevisions[id] == curRev,
                let idx = sessionIndex(for: id),
@@ -1557,6 +1560,7 @@ final class ChatStore: ObservableObject {
               let sessionId = activeSessionId,
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
+        fixedRules.cancel(sessionId)
         sessions[sIdx].selectVersion(messageId: messageId)
         bumpSessionRevision(sessionId)
         scheduleSave()
@@ -1570,6 +1574,7 @@ final class ChatStore: ObservableObject {
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
         let beforeCount = sessions[sIdx].messages.count
+        fixedRules.cancel(sessionId)
         let orphans = sessions[sIdx].deleteBranch(targetMessageId: messageId)
         guard sessions[sIdx].messages.count < beforeCount else { return }
         sessions[sIdx].updatedAt = Date()
@@ -1591,6 +1596,7 @@ final class ChatStore: ObservableObject {
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
         let beforeCount = sessions[sIdx].messages.count
+        fixedRules.cancel(sessionId)
         let orphans = sessions[sIdx].pruneOtherBranches(keeping: messageId)
         guard sessions[sIdx].messages.count < beforeCount else { return }
         sessions[sIdx].updatedAt = Date()
@@ -1715,7 +1721,7 @@ final class ChatStore: ObservableObject {
                 compactions: activeCompactions,
                 request: DocumentRecall(query: liveQuestion.content, context: context,
                                         preparingUpload: true, currentFiles: liveQuestion.files),
-                imageMemory: imageMemory
+                imageMemory: imageMemory, fixedMemories: session(withId: sessionId)?.fixedMemories ?? []
             )
             try Task.checkCancellation()
             try verifyRoute()
@@ -1795,7 +1801,7 @@ final class ChatStore: ObservableObject {
             compactions: sessions[idx].compactions,
             request: DocumentRecall(query: originalDocumentQuery ?? prepared.question.content,
                                     context: context, currentFiles: prepared.question.files),
-            imageMemory: imageMemory
+            imageMemory: imageMemory, fixedMemories: sessions[idx].fixedMemories ?? []
         )
         try Task.checkCancellation()
         guard route.current(settings), sessionIndex(for: sessionId) != nil else { return nil }
@@ -2133,6 +2139,7 @@ final class ChatStore: ObservableObject {
                                     try await executeCreationDirectorTurn(
                                         generation: generation,
                                         sourceDraft: sourceDraft,
+                                        mayExtractRules: routeIndex == 0 && sourceDraft != nil,
                                         sessionId: sessionId,
                                         assistantId: assistantId,
                                         currentHistory: prepared.history,
@@ -2189,6 +2196,9 @@ final class ChatStore: ObservableObject {
                             let documentRequest = DocumentRecall(query: prepared.question.content,
                                 context: attachmentContext, currentFiles: prepared.question.files)
                             let currentFiles = requestQuestion.files
+                            let fixedMemories = latestSessionForStats?.fixedMemories ?? []
+                            let canFocusPins = currentFiles.isEmpty && cachedImageMemory?.hits.isEmpty != false
+                                && cachedImageMemory?.focused != true
                             let compactionsUpdatedAt = latestSessionForStats?.compactionsUpdatedAt
                             let isCurrently1M = sessionsRequiring1M.contains(sessionId)
                             let check1M = await Task.detached(priority: .userInitiated) { () -> (estimatedTokens: Int, shouldRelease: Bool) in
@@ -2197,13 +2207,17 @@ final class ChatStore: ObservableObject {
                                     compactions: sessionCompactions,
                                     compactionsUpdatedAt: compactionsUpdatedAt
                                 )
-                                let qTok = ContextCompaction.estimateTextTokens(questionText)
+                                let pins = FixedMemory.projection(fixedMemories, history: historySnapshot,
+                                    query: documentRequest.query, allowFocus: canFocusPins).prompt
+                                let qTok = ContextCompaction.estimateTextTokens(questionText) +
+                                    (pins.map { ContextCompaction.estimateTextTokens($0) } ?? 0)
                                 let release: Bool
                                 if isCurrently1M {
                                     let projected = ContextCompaction.projectContextItems(
                                         history: historySnapshot,
                                         compactions: sessionCompactions,
                                         documentRequest: documentRequest,
+                                        fixedMemories: fixedMemories,
                                         readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
                                     )
                                     release = ContextCompaction.shouldRelease1MMode(
@@ -2263,7 +2277,8 @@ final class ChatStore: ObservableObject {
                         requestScope: recovery.scope,
                         maxOutputTokens: settings.maxOutputTokens,
                         imageMemory: cachedImageMemory, markUnsent: hasNextQuota,
-                        originalDocumentQuery: prepared.question.content
+                        originalDocumentQuery: prepared.question.content,
+                        fixedMemories: session(withId: sessionId)?.fixedMemories ?? []
                     )
 
                     guard let initSIdx = sessions.firstIndex(where: { $0.id == sessionId }),
@@ -2647,6 +2662,8 @@ final class ChatStore: ObservableObject {
                     commitReply(draft, sessionId: sessionId, title: pendingTitle ?? (wantsTitle ? provisionalTitle : nil))
                     if routeIndex == 0, sourceDraft != nil, route.current(settings) {
                         describeNewImages(in: sessionId, question: prepared.question, reply: draft, settings: settings)
+                        extractNewRules(session: sessionId, history: history, question: question,
+                                        reply: draft, route: route, settings: settings)
                     }
                     if requestAiTitle && !parallelTitleLaunched && pendingTitle == nil && draft.stopReason != "refusal" && !questionForTitle.isEmpty {
                         scheduleParallelTitleGeneration(
@@ -2964,6 +2981,7 @@ final class ChatStore: ObservableObject {
 
     func cancelProviderWork(keeping generation: UUID) {
         imageMemory.cancel()
+        fixedRules.cancel()
         prepareDraftTask?.cancel()
         prepareDraftTicket = nil
         prepareDraftTask = nil
@@ -3239,6 +3257,43 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    private func extractNewRules(session: UUID, history: [ChatMessage], question: ChatMessage,
+                                 reply: ChatMessage, route: ChatQuotaRoute, settings: SettingsStore) {
+        guard settings.automaticRuleExtraction, route.mode == settings.authMode,
+              !question.files.isEmpty || history.dropLast().last?.files.isEmpty == false,
+              CharacterCreationService.isCompletedReplyForMemory(reply) else { return }
+        fixedRules.schedule(session: session, question: question.id, route: route, store: self, settings: settings)
+    }
+
+    func saveFixedMemory(_ entry: FixedMemory, session: UUID, replacing original: FixedMemory? = nil) throws {
+        guard !importingHistory, let index = sessionIndex(for: session), sessions[index].hasLoadedMessages else {
+            throw FixedMemoryError.changed
+        }
+        try sessions[index].saveFixedMemory(entry, replacing: original)
+        bumpSessionRevision(session)
+        scheduleSave(immediate: true)
+    }
+
+    func removeFixedMemory(_ entry: FixedMemory, session: UUID) throws {
+        guard !importingHistory, let index = sessionIndex(for: session), sessions[index].hasLoadedMessages else {
+            throw FixedMemoryError.changed
+        }
+        try sessions[index].removeFixedMemory(entry)
+        bumpSessionRevision(session)
+        scheduleSave(immediate: true)
+    }
+
+    func clearFixedRules(for key: ImageMemoryKey) {
+        fixedRules.cancel(key.session)
+        guard let index = sessionIndex(for: key.session), sessions[index].hasLoadedMessages else { return }
+        let previous = sessions[index].fixedMemoriesUpdatedAt
+        sessions[index].discardFixedMemories(referencing: [key.message], file: key.attachment)
+        if previous != sessions[index].fixedMemoriesUpdatedAt {
+            bumpSessionRevision(key.session)
+            scheduleSave(immediate: true)
+        }
+    }
+
     @discardableResult
     func removeImage(_ row: ImageMemoryRow, settings: SettingsStore) -> Bool {
         guard !row.external, row.owner == settings.imageMemoryOwner, !row.owner.isEmpty,
@@ -3252,6 +3307,7 @@ final class ChatStore: ObservableObject {
             return false
         }
         imageMemory.cancel(row.id)
+        clearFixedRules(for: row.id)
         stopCompaction(row.id.session)
         sessions[index].messages[message].files.remove(at: file)
         bumpSessionRevision(row.id.session)
@@ -3273,6 +3329,7 @@ final class ChatStore: ObservableObject {
               sessions[s].messages[m].files[fileIndex].id == fileID else { return }
         stopCompaction(sessionID)
         imageMemory.cancel(ImageMemoryKey(session: sessionID, message: messageID, attachment: fileID))
+        fixedRules.cancel(sessionID)
         sessions[s].messages[m].files[fileIndex].excludeFromMemory = excluded ? true : nil
         bumpSessionRevision(sessionID)
         scheduleSave(immediate: true)
@@ -4837,6 +4894,8 @@ final class ChatStore: ObservableObject {
                     pinnedAt: item.pinnedAt
                 )
                 incomingBranched.archiveAutoCompact = item.archiveAutoCompact
+                incomingBranched.fixedMemories = item.fixedMemories
+                incomingBranched.fixedMemoriesUpdatedAt = item.fixedMemoriesUpdatedAt
                 incomingBranched.archiveCompactionsUpdatedAtMS = item.archiveCompactionsUpdatedAtMS
                 existingById[incomingBranched.id] = merged.count
                 merged.append(try staging?.append(incomingBranched) ?? incomingBranched)
@@ -5316,6 +5375,7 @@ final class ChatStore: ObservableObject {
     private func executeCreationDirectorTurn(
         generation: UUID,
         sourceDraft: DraftEntry?,
+        mayExtractRules: Bool,
         sessionId: UUID,
         assistantId: UUID,
         currentHistory: [ChatMessage],
@@ -5526,7 +5586,8 @@ final class ChatStore: ObservableObject {
             openAISearchMode: openAISearchMode,
             openAIIncludeThinking: openAIIncludeThinking,
             maxOutputTokens: settings.maxOutputTokens, imageMemory: imageMemoryPlan, markUnsent: hasNextQuota,
-            originalDocumentQuery: rawQuestionText
+            originalDocumentQuery: rawQuestionText,
+            fixedMemories: session(withId: sessionId)?.fixedMemories ?? []
         )
 
         let accepted: AIClient.StreamParams
@@ -5615,6 +5676,10 @@ final class ChatStore: ObservableObject {
             let doneDraft = makeLiveSnapshot(visibleText: cleanDirect, status: .done)
             liveReply.message = nil
             commitReply(doneDraft, sessionId: sessionId, title: finalTitle)
+            if mayExtractRules {
+                extractNewRules(session: sessionId, history: currentHistory, question: currentQuestion,
+                                reply: doneDraft, route: route, settings: settings)
+            }
             if requestAiTitle && useAccount && pendingTitle == nil && lastStopReason != "refusal" && !rawQuestionText.isEmpty {
                 scheduleParallelTitleGeneration(
                     sessionId: sessionId,
@@ -5822,6 +5887,10 @@ final class ChatStore: ObservableObject {
         let doneDraft = makeLiveSnapshot(visibleText: finalAnswer, status: .done)
         liveReply.message = nil
         commitReply(doneDraft, sessionId: sessionId, title: finalTitle)
+        if mayExtractRules {
+            extractNewRules(session: sessionId, history: currentHistory, question: currentQuestion,
+                            reply: doneDraft, route: route, settings: settings)
+        }
         if requestAiTitle && useAccount && pendingTitle == nil && lastStopReason != "refusal" && !rawQuestionText.isEmpty {
             scheduleParallelTitleGeneration(
                 sessionId: sessionId,

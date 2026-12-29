@@ -228,7 +228,10 @@ extension ChatStore {
               sessionIndex(for: row.id.session) != nil else { throw ImageMemoryError.changed }
         let character = imageCharacter(row.id.session)
         if visibility == .character, row.character != character { throw ImageMemoryError.changed }
-        if visibility == .off { imageMemory.cancel(row.id) }
+        if visibility == .off {
+            imageMemory.cancel(row.id)
+            fixedRules.cancel(row.id.session)
+        }
         let url = Self.storageURL
         let owner = settings.imageMemoryOwner
         let generation = settings.providerGeneration
@@ -238,6 +241,7 @@ extension ChatStore {
                                  generated: generated, legacyURL: url)
         }
         guard generation == settings.providerGeneration else { throw ImageMemoryError.changed }
+        if visibility == .off { clearFixedRules(for: row.id) }
         imageMemory.changed()
     }
 

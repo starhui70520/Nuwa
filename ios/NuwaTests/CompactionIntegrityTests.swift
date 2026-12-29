@@ -53,6 +53,18 @@ final class CompactionIntegrityTests: XCTestCase {
     }
 
     /// 验证超长纯文本与 Word XML 在文本提取及压缩转写预算截断后均同时保留首部开篇规则与尾部约束，并对标记 `excludeFromMemory` 的文件返回 `nil`。
+    func testWordRuleExtractionKeepsUnicodeEntitiesAndParagraphBoundaries() throws {
+        let xml = "<w:t>👩🏽‍🚀 &#x1F387; &amp; &#xA;é</w:t><w:tab/><w:t>终点</w:t></w:p><w:br/><w:br/>尾声 &unknown;"
+        let expected = "👩🏽‍🚀 🎇 & \né\t终点\n\n尾声 &unknown;"
+        let parsed = try XCTUnwrap(AttachmentStore.extractPlainTextFromWordXmlWithCompleteness(xml, maxChars: expected.count))
+        XCTAssertTrue(parsed.complete)
+        XCTAssertEqual(parsed.text, expected)
+        let small = try XCTUnwrap(AttachmentStore.extractPlainTextFromWordXmlWithCompleteness(xml, maxChars: 8))
+        XCTAssertFalse(small.complete)
+        XCTAssertTrue(small.text.hasPrefix("👩🏽‍🚀") && small.text.hasSuffix(";"))
+        XCTAssertLessThanOrEqual(small.text.count, 8)
+    }
+
     func testDocumentHeadAndTailSurviveBothExtractionAndTranscriptBudget() throws {
         let name = UUID().uuidString + ".txt"
         let url = AttachmentStore.filesDirectory.appendingPathComponent(name)

@@ -174,9 +174,9 @@ fun ExportActionSheet(
             if (onLocalBackup != null && !isMarkdown) {
                 ActionOptionCard(
                     icon = Icons.Rounded.CreateNewFolder,
-                    title = if (english) "Save with documents and summaries" else "另存为含文档和记忆的备份",
-                    description = if (english) "Includes available local originals and summaries. Keep this ZIP private."
-                        else "包含本地可用的文档原件和压缩摘要，请妥善保管。常规分享不含这些内容。",
+                    title = if (english) "Save with documents and memories" else "另存为含文档和记忆的备份",
+                    description = if (english) "Includes available originals, summaries and pinned memories. Keep this ZIP private."
+                        else "包含本机可用的原件、摘要和固定记忆，请妥善保管。常规分享不含这些记忆。",
                     busy = busyMode == "backup",
                     enabled = busyMode == null,
                     onClick = onLocalBackup,

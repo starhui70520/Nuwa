@@ -187,7 +187,7 @@ final class ChatHistoryPersistence {
             phase?("catalog_check")
             try db.statement("""
                 INSERT OR REPLACE INTO session_catalog (id, metadata)
-                SELECT id, json_set(json_remove(CAST(payload AS TEXT), '$.messages', '$.compactions', '$.compactionsUpdatedAt', '$.compactionRetry', '$.autoCompact'), '$.messages', json('[]'))
+                SELECT id, json_set(json_remove(CAST(payload AS TEXT), '$.messages', '$.compactions', '$.compactionsUpdatedAt', '$.compactionRetry', '$.autoCompact', '$.fixedMemories', '$.fixedMemoriesUpdatedAt'), '$.messages', json('[]'))
                 FROM sessions WHERE rowid = ?
                 """) { statement in
                 for row in missing {

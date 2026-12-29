@@ -107,6 +107,7 @@ export interface NativeSettings {
   authMode: NativeAuthMode;
   autoUseOtherQuotas?: boolean;
   imageDescriptionScope?: string;
+  fixedRuleScope?: string;
   signedOut: boolean;
   deepSeekSignedOut?: boolean;
   locale: NativeLocale;
@@ -341,6 +342,7 @@ export class NativeSettingsController {
       signedOut,
       autoUseOtherQuotas: !signedOut && await store.get('autoUseOtherQuotas', false) === true,
       imageDescriptionScope: signedOut ? '' : await store.get('imageDescriptionScope', '') as string,
+      fixedRuleScope: signedOut ? '' : await store.get('fixedRuleScope', '') as string,
       deepSeekSignedOut,
       locale: locale === 'zh-CN' || locale === 'en-US' ? locale : defaultNativeLocale(),
       location,
@@ -479,6 +481,7 @@ export class NativeSettingsController {
           store.put('authMode', settings.authMode),
           store.put('autoUseOtherQuotas', !settings.signedOut && settings.autoUseOtherQuotas === true),
           store.put('imageDescriptionScope', settings.signedOut ? '' : settings.imageDescriptionScope ?? ''),
+          store.put('fixedRuleScope', settings.signedOut ? '' : settings.fixedRuleScope ?? ''),
           store.put('signedOut', settings.signedOut),
           store.put('deepSeekSignedOut', settings.signedOut || settings.deepSeekSignedOut === true),
           store.put('theme', settings.theme),

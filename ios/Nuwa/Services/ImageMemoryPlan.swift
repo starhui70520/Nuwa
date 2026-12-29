@@ -226,9 +226,11 @@ extension AIClient.StreamParams {
 
     func projectedItems(onDocumentOmitted: (() -> Void)? = nil,
                         onLongTermRules: (() -> Void)? = nil,
+                        onFixedMemory: ((FixedMemory.Projection) -> Void)? = nil,
                         readRuleText: ((FileAttachment) -> String?)? = nil) -> [ProjectedContextItem] {
         ContextCompaction.projectContextItems(history: history, compactions: compactions,
             documentRequest: documentRequest, imageMemory: imageMemory, imageCap: imageCap,
+            fixedMemories: fixedMemories, onFixedMemory: onFixedMemory,
             onLongTermRules: onLongTermRules, onDocumentOmitted: onDocumentOmitted, readRuleText: readRuleText)
     }
 }

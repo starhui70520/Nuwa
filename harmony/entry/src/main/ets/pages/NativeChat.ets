@@ -10,7 +10,7 @@
 import { NativeFileOrigin, nativeFileOrigin, omitRejectedNativeHistoryImages } from '../native/NativeWireImages';
 import { nativeIconTint } from '../native/NativeIconTint';
 import {
-  NativeImageMemory, NativeImagePlan, NativeImageRow, NativeImageSource, NativeImageVisibility, nativeImageDescriptionScope,
+  NativeImageMemory, NativeImagePlan, NativeImageRow, NativeImageSource, NativeImageVisibility, nativeImageDescriptionScope, nativeFixedRuleScope,
   nativeImageKey, nativeImageOwner, nativeImagePlan, nativePhotoPrompt,
 } from '../native/NativeImageMemory';
 import { NativeNuwaLaunch } from '../native/NativeNuwaLaunch';
@@ -131,13 +131,23 @@ import {
   messageVersions, NativeCompactionSpan, NativeConversation, NativeConversationGroup, NativeConversationMessage,
   NativeConversationState, editNativePhotoOccurrence, pruneOtherConversationBranches, renameConversation, replaceConversationAttachment,
   selectConversation, selectMessageVersion,
-  setConversationAutoCompact, setConversationsPinned, toggleConversationPin,
+  setConversationAutoCompact, setConversationFixedMemories, setConversationsPinned, toggleConversationPin,
   restoreConversationMessage, unloadedConversation, unreadableConversation, usableNativeReplyText, updateConversationCompactions,
   updateConversationMessage, upsertConversation, visibleMessages,
 } from '../native/NativeConversation';
 import { mergeNativeRequestUsage, NativeMessageUsage } from '../native/NativeRequestUsage';
 import type { NativeDocumentRequest } from '../native/NativeDocumentRecall';
 import { NativeRequestAttachments, nativeRuleSuspended } from '../native/NativeRequestAttachments';
+import {
+  copyNativeFixedMemory, NativeFixedAction, NativeFixedMemory, nativeFixedExcerpt, nativeFixedMatch, nativeFixedRows,
+  nativeFixedLength, nativeFixedText, NATIVE_FIXED_TEXT_LIMIT, NATIVE_FIXED_COUNT_LIMIT, NATIVE_FIXED_TOTAL_LIMIT,
+  putNativeFixedMemory,
+} from '../native/NativeFixedMemory';
+import {
+  nativeFixedPinText, nativeFixedProjection, nativeFixedRuleGroups, nativeFixedRuleSource,
+  NativeRuleGroup, NativeRuleSource, requestNativeFixedRules,
+} from '../native/NativeFixedRules';
+import { nativePinSelectionMenu } from '../native/NativeMessageSelection';
 import {
   buildFilteredConversationForRounds, buildNativeSessionHandoffText, clearNativeCompactionDocTextCache, clearNativeTokenEstimateCache,
   disableAllNativeCompactionSpans,
@@ -272,6 +282,7 @@ interface NativeReply {
   requestAttachments?: NativeRequestAttachments;
   documentRequest?: NativeDocumentRequest;
   newPrompt?: boolean;
+  fixedRuleRefs?: Map<string, NativeChatFileRef>;
   imageNotified?: boolean;
   sessionId: string;
   message: NativeConversationMessage;
@@ -720,6 +731,8 @@ struct NativeChat {
   private readonly attachments = new NativeChatAttachments();
   private readonly imageMemory = new NativeImageMemory();
   private readonly imageJobs = new Map<string, NativeChatClient>();
+  private readonly fixedJobs = new Map<string, NativeChatClient>();
+  @State private fixedBusyIds: string[] = [];
   private imageQueue: Promise<void> = Promise.resolve();
   @State private imageRevision: number = 0;
   private readonly backup = new NativeChatBackup();
@@ -1509,6 +1522,7 @@ struct NativeChat {
       ttsMuted: this.settings.ttsMuted, authMode: this.settings.authMode,
       autoUseOtherQuotas: this.settings.autoUseOtherQuotas === true,
       imageDescriptionScope: this.settings.imageDescriptionScope ?? '',
+      fixedRuleScope: this.settings.fixedRuleScope ?? '',
       signedOut: this.settings.signedOut, deepSeekSignedOut: this.settings.deepSeekSignedOut,
       speechEngine: this.settings.speechEngine, speechVoice: this.settings.speechVoice,
       hapticFeedback: this.settings.hapticFeedback,
@@ -1893,6 +1907,7 @@ struct NativeChat {
     if (settings.authMode === 'api-key' || settings.authMode !== this.settings.authMode) {
       settings.attachmentBinding = util.generateRandomUUID(true);
       settings.imageDescriptionScope = '';
+      settings.fixedRuleScope = '';
     }
     await this.settingsStore.save(this.host(), settings, undefined, true);
     settings.credentialDraft = null;
@@ -1938,6 +1953,9 @@ struct NativeChat {
     if (this.settingsVerifying || !model || !this.settingsEndpointMatches() || model === this.settings.model) return;
     if (this.settings.authMode === 'api-key') {
       this.settings.imageDescriptionScope = '';
+      this.settings.fixedRuleScope = '';
+      this.fixedJobs?.forEach((client: NativeChatClient): void => client.cancel());
+      this.fixedJobs?.clear();
       this.imageJobs?.forEach((client: NativeChatClient): void => { client.cancel(); });
       this.imageJobs?.clear();
     }
@@ -2171,6 +2189,7 @@ struct NativeChat {
       if (settings.authMode === 'deepseek-account' || settings.authMode !== this.settings.authMode) {
         settings.attachmentBinding = util.generateRandomUUID(true);
         settings.imageDescriptionScope = '';
+        settings.fixedRuleScope = '';
       }
       const context = this.host();
       this.storingAccount = true;
@@ -2228,6 +2247,7 @@ struct NativeChat {
       this.settings.authMode = nativePreferredQuota(this.settings, this.isRankChordSignedIn(), this.account?.token ?? '');
     }
     this.settings.imageDescriptionScope = '';
+    this.settings.fixedRuleScope = '';
     this.settings.attachmentBinding = util.generateRandomUUID(true);
     this.stopChannelRequests();
     this.refreshDraftRetriesForChannelChange?.();
@@ -2264,6 +2284,7 @@ struct NativeChat {
     const settings = this.settingsSnapshot();
     settings.authMode = mode;
     settings.imageDescriptionScope = '';
+    settings.fixedRuleScope = '';
     settings.attachmentBinding = util.generateRandomUUID(true);
     this.switchingChannel = true;
     try {
@@ -2306,6 +2327,7 @@ struct NativeChat {
     const settings = this.settingsSnapshot();
     settings.authMode = 'rankai-free';
     settings.imageDescriptionScope = '';
+    settings.fixedRuleScope = '';
     settings.signedOut = false;
     settings.attachmentBinding = util.generateRandomUUID(true);
     // FL-20：先切换到新渠道绑定再取消旧渠道在途任务，避免上传取消瞬间仍命中旧 binding 而误报失败。
@@ -2554,6 +2576,7 @@ struct NativeChat {
     settings.signedOut = true;
     settings.autoUseOtherQuotas = false;
     settings.imageDescriptionScope = '';
+    settings.fixedRuleScope = '';
     settings.deepSeekSignedOut = true;
     settings.attachmentBinding = util.generateRandomUUID(true);
     try {
@@ -4131,6 +4154,8 @@ struct NativeChat {
    * 彻底取消指定会话的流式回复、上下文压缩、角色记忆提炼及关联附件上传任务（用于删除会话、切渠道或退出页面）。
    */
   private cancelReply(id: string): void {
+    this.fixedJobs?.get(id)?.cancel();
+    this.fixedJobs?.delete(id);
     this.compactionRunners.get(id)?.abort();
     this.nextCompactionBatch.delete(id);
     const titleJob = this.titleJobs.get(id);
@@ -4158,6 +4183,8 @@ struct NativeChat {
   }
 
   private cancelAllReplies(): void {
+    this.fixedJobs?.forEach((job: NativeChatClient): void => job.cancel());
+    this.fixedJobs?.clear();
     this.cardVision?.cancel();
     this.cardVision = undefined;
     this.titleJobs.forEach((job: NativeChatClient): void => job.cancel());
@@ -5444,6 +5471,7 @@ struct NativeChat {
     if (next.authMode !== this.settings.authMode) {
       next.attachmentBinding = util.generateRandomUUID(true);
       next.imageDescriptionScope = '';
+      next.fixedRuleScope = '';
     }
     this.switchingChannel = true;
     this.stopChannelRequests();
@@ -5793,6 +5821,206 @@ struct NativeChat {
   private imageOwner(): string {
     return nativeImageOwner(this.settings.authMode, this.requestConfig(),
       this.rcSession ? currentRankChordSession(this.rcSession)?.user.id ?? '' : '');
+  }
+
+  private fixedRuleConsent(): string {
+    const route = this.requestConfig();
+    if (this.settings.signedOut || !canRequestNativeModel(route)) return '';
+    // Local keyless APIs still have a unique attachment binding, rotated on every channel change.
+    const owner = this.imageOwner() || (this.settings.authMode === 'api-key' && !route.apiKey ?
+      this.settings.attachmentBinding : '');
+    return nativeFixedRuleScope(owner, route.model, this.settings.attachmentBinding);
+  }
+
+  private async toggleFixedRules(enabled: boolean): Promise<void> {
+    const scope = this.fixedRuleConsent();
+    const route = this.requestConfig();
+    if (enabled) {
+      const host = nativeVisionDestination(route);
+      if (!scope || !host) {
+        this.toast(this.label('请先选择可用的模型渠道', 'Select an available provider first.'));
+        return;
+      }
+      if (!await this.photoConfirmation(this.label('自动提炼规则？', 'Extract rules automatically?'),
+        this.label('此账号、渠道和模型下，成功回复后会将新图片、文档或刚确认的附件组再发送至 ' + host +
+          '，每组额外请求一次，可能消耗额度或产生费用。提炼出的规则会保存在对应会话，并随以后的消息发送。可随时关闭。',
+          'For this account, provider and model, new images, documents or a just-confirmed batch will be sent again to ' +
+          host + ' after a successful reply. One extra request per batch may use quota or incur charges. Rules stay in their chat and are sent with future messages. You can turn this off anytime.'),
+        this.label('开启', 'Turn on'))) return;
+      if (scope !== this.fixedRuleConsent() || !sameNativeVisionRoute(route, this.requestConfig())) return;
+    } else {
+      this.fixedJobs.forEach((job: NativeChatClient): void => job.cancel());
+      this.fixedJobs.clear();
+      this.fixedBusyIds = [];
+    }
+    this.settings.fixedRuleScope = enabled ? scope : '';
+    try {
+      await this.settingsStore.save(this.host(), this.settingsSnapshot());
+    } catch {
+      this.settings.fixedRuleScope = '';
+      this.toast(this.label('自动提炼设置未保存，请检查存储空间', 'Unable to save this setting. Check storage.'));
+    }
+  }
+
+  private writeFixedMemory(session: NativeConversation, item: NativeFixedMemory, remove: boolean = false): boolean {
+    if (!this.canModifyHistory() || session.unloaded || session.unreadable || this.deletingSessionIds.has(session.id) ||
+      session.id !== this.history.activeId || this.session(session.id)?.fixedMemoriesUpdatedAt !== session.fixedMemoriesUpdatedAt) {
+      this.toast(this.label('会话有变更，请重新打开固定记忆', 'Chat changed. Reopen fixed memories.'));
+      return false;
+    }
+    const next = putNativeFixedMemory(session.fixedMemories, item, remove);
+    if (!next) {
+      this.toast(this.label('最多 32 条，启用的内容合计不超过 12000 字', 'Limit of 32 entries and 12,000 enabled characters.'));
+      return false;
+    }
+    this.history = upsertConversation(this.history, setConversationFixedMemories(session, next));
+    void this.save();
+    return true;
+  }
+
+  private editFixedMemory(sessionId: string, action: NativeFixedAction, previous?: NativeFixedMemory, text?: string): boolean {
+    const create = !sessionId && !this.history.activeId && !previous && action === 'save' && !!nativeFixedText(text ?? '') &&
+      this.canModifyHistory();
+    const session = create ? this.ensureActiveSessionForContextSettings() : this.session(sessionId);
+    if (!session || session.id !== this.history.activeId) return false;
+    const old = previous ? session.fixedMemories?.find((item: NativeFixedMemory): boolean => item.id === previous.id) : undefined;
+    if (previous && (!old || old.updatedAt !== previous.updatedAt || !old.text)) {
+      this.toast(this.label('这条记忆已更改，请重新打开', 'This memory changed. Reopen it.'));
+      return false;
+    }
+    const item: NativeFixedMemory = old ? copyNativeFixedMemory(old) : {
+      id: util.generateRandomUUID(true), kind: 'manual', sourceMessageIds: [], sourceFileIds: [],
+      text: '', enabled: true, edited: true, updatedAt: Date.now(),
+    };
+    if (action === 'save') {
+      item.text = nativeFixedText(text ?? '');
+      if (!item.text || item.text.length > NATIVE_FIXED_TEXT_LIMIT) return false;
+      if (old && old.text === item.text) return true;
+      item.edited = true;
+    } else if (!old) return false;
+    else if (action === 'toggle') item.enabled = !old.enabled;
+    item.updatedAt = Math.max(Date.now(), (old?.updatedAt ?? 0) + 1);
+    return this.writeFixedMemory(session, item, action === 'remove');
+  }
+
+  private async pinFixedMemory(sessionId: string, sourceId: string, summary: boolean = false): Promise<void> {
+    const session = this.session(sessionId);
+    if (!session || sessionId !== this.history.activeId || this.reply(sessionId)) {
+      this.toast(this.label('请等本轮回复结束后再固定', 'Wait for the reply to finish before pinning.'));
+      return;
+    }
+    const path = visibleMessages(session);
+    const message = summary ? undefined : path.find((item: NativeConversationMessage): boolean => item.id === sourceId);
+    const span = summary ? session.compactions?.find((item: NativeCompactionSpan): boolean =>
+      item.id === sourceId && !item.disabled && path.some((m: NativeConversationMessage): boolean => m.id === item.startMessageId) &&
+      path.some((m: NativeConversationMessage): boolean => m.id === item.endMessageId)) : undefined;
+    const content = message ? nativeFixedPinText(session, message) : nativeFixedText(span?.summary ?? '');
+    if (!content) return;
+    const item: NativeFixedMemory = {
+      id: util.generateRandomUUID(true), kind: summary ? 'summary' : 'message', sourceSpanId: span?.id,
+      sourceMessageIds: span ? [span.startMessageId, span.endMessageId] : [sourceId], sourceFileIds: [],
+      text: nativeFixedExcerpt(content), enabled: true, edited: false, updatedAt: Date.now(),
+    };
+    const existing = nativeFixedMatch(session.fixedMemories, item);
+    if (existing) {
+      this.toast(this.label('已固定，可在会话设置中编辑或启用', 'Already pinned. Edit or enable it in Chat Settings.'));
+      return;
+    }
+    if (content.length > NATIVE_FIXED_TEXT_LIMIT && !await this.photoConfirmation(
+      this.label('仅固定前 2000 字？', 'Pin just the first 2,000 characters?'),
+      this.label('内容较长。固定后可在会话设置中编辑摘录。', 'You can edit the excerpt in Chat Settings.'),
+      this.label('固定摘录', 'Pin excerpt'))) return;
+    const live = this.session(sessionId);
+    if (!live || live.messages !== session.messages || live.compactionsUpdatedAt !== session.compactionsUpdatedAt ||
+      live.fixedMemoriesUpdatedAt !== session.fixedMemoriesUpdatedAt || this.reply(sessionId)) return;
+    if (this.writeFixedMemory(live, item)) {
+      triggerNativeHaptic('success');
+      this.toast(this.label('已加入固定记忆，每轮都会带入', 'Pinned for every turn in this chat.'));
+    }
+  }
+
+  private async extractFixedRules(sessionId: string, route: NativeChatConfig, newReplyId?: string,
+    accepted?: Map<string, NativeChatFileRef>): Promise<void> {
+    const automatic = !!newReplyId;
+    const session = this.session(sessionId);
+    const scope = this.fixedRuleConsent();
+    const host = nativeVisionDestination(route);
+    if (!session || session.id !== this.history.activeId || this.fixedJobs.has(sessionId)) return;
+    if (!scope || !host || this.reply(sessionId) || !sameNativeVisionRoute(route, this.requestConfig()) ||
+      (automatic && scope !== this.settings.fixedRuleScope)) {
+      if (!automatic) this.toast(this.label('请先选择模型并等待本轮回复结束', 'Select a model and wait for this reply to finish.'));
+      return;
+    }
+    if (nativeFixedRows(session.fixedMemories).length >= NATIVE_FIXED_COUNT_LIMIT ||
+      nativeFixedLength(session.fixedMemories) >= NATIVE_FIXED_TOTAL_LIMIT) {
+      if (!automatic) this.toast(this.label('固定记忆已满，请先整理', 'Fixed memories are full. Free up some space first.'));
+      return;
+    }
+    const owner = this.imageOwner();
+    const binding = this.settings.attachmentBinding;
+    const context = this.host();
+    const client = new NativeChatClient();
+    this.fixedJobs.set(sessionId, client);
+    this.fixedBusyIds = [...this.fixedBusyIds, sessionId];
+    const revision = this.imageMemory.revision;
+    const current = (): boolean => {
+      const live = this.session(sessionId);
+      return !!live && this.history.activeId === sessionId && this.fixedJobs.get(sessionId) === client &&
+        live.rootMessageId === session.rootMessageId && live.messages === session.messages &&
+        live.compactionsUpdatedAt === session.compactionsUpdatedAt && live.fixedMemoriesUpdatedAt === session.fixedMemoriesUpdatedAt &&
+        !this.deletingSessionIds.has(sessionId) && this.canModifyHistory() && !this.switchingChannel &&
+        this.imageMemory.revision === revision && binding === this.settings.attachmentBinding &&
+        (!automatic || this.settings.fixedRuleScope === scope) && sameNativeVisionRoute(route, this.requestConfig());
+    };
+    try {
+      await this.imageMemory.loadPermissions(context);
+      if (!current() || this.fixedRuleConsent() !== scope) return;
+      const groups = (): NativeRuleGroup[] => nativeFixedRuleGroups(session, (messageId: string, file: NativeAttachment): boolean =>
+        this.imageMemory.permitsFixedImage(sessionId, messageId, file, owner), newReplyId);
+      let source: NativeRuleSource | undefined = undefined;
+      let selected = '';
+      for (const group of groups()) {
+        selected = JSON.stringify(group);
+        source = await nativeFixedRuleSource(context, session, group, binding, current);
+        if (!current()) return;
+        if (source) break;
+      }
+      // A status, opt-out or branch pointer can also change in place. Recheck the approved group
+      // immediately before dispatch and commit, without re-reading the complete chat for each chunk.
+      const approved = (): boolean => current() && this.fixedRuleConsent() === scope &&
+        groups().some((group: NativeRuleGroup): boolean => JSON.stringify(group) === selected);
+      if (!source) {
+        if (!automatic) this.toast(this.label('未找到可提炼的新规则附件', 'No new eligible rule attachments found.'));
+        return;
+      }
+      if (!automatic) {
+        const files = source.group.files;
+        const names = files.map((f: NativeAttachment): string => f.name.slice(0, 36)).join('、');
+        if (!await this.photoConfirmation(this.label('提炼已有规则？', 'Extract existing rules?'),
+          this.label('仅本次将这组附件发送至 ' + host + '，额外请求一次，可能消耗额度或产生费用。提炼后每轮带入，可编辑或移除。',
+            'Send this batch once to ' + host + '. One extra request may use quota or incur charges. Extracted rules apply to future turns and can be edited or removed.') +
+            '\n\n' + names, this.label('提炼这组', 'Extract once'))) return;
+      }
+      if (!current() || this.fixedRuleConsent() !== scope) return;
+      const text = await requestNativeFixedRules(context, session, source, route, binding, this.attachments, client,
+        current, accepted, approved);
+      const live = this.session(sessionId);
+      if (!live || !approved() || nativeFixedMatch(live.fixedMemories, source.memory)) return;
+      if (!text) {
+        if (!automatic) this.toast(this.label('未提炼出可用规则，请检查原件或手动添加', 'No rules found. Check the originals or add a memory manually.'));
+        return;
+      }
+      source.memory.text = text;
+      source.memory.updatedAt = Date.now();
+      if (this.writeFixedMemory(live, source.memory)) {
+        this.toast(this.label('已提炼规则，可在会话设置的固定记忆中编辑', 'Rules saved. Edit them in Chat Settings under Fixed memories.'));
+      }
+    } catch {
+      if (!automatic && current()) this.toast(this.label('提炼未完成，可稍后重试或手动添加', 'Extraction failed. Retry or add a memory manually.'));
+    } finally {
+      if (this.fixedJobs.get(sessionId) === client) this.fixedJobs.delete(sessionId);
+      if (!this.fixedJobs.has(sessionId)) this.fixedBusyIds = this.fixedBusyIds.filter((id: string): boolean => id !== sessionId);
+    }
   }
 
   private imageConsent(): string {
@@ -6467,6 +6695,11 @@ struct NativeChat {
       rootCandidate : undefined;
     const projected = projectNativeContextItems(session, historySlice, path[path.length - 2]?.files, opening,
       reply?.documentRequest, path[path.length - 2]?.content, true, reply?.requestAttachments?.images);
+    const omissions = reply && !reply.wireBinding && session.fixedMemories?.length && session.compactions?.length &&
+      !reply.documentRequest && !reply.imagePlan?.hits.length ? nativeFixedProjection(session, path,
+      (id: string, file: NativeAttachment): boolean =>
+        this.imageMemory.permitsFixedImage(session.id, id, file, this.imageOwner()), this.settings.locale === 'en-US').compactOmissions :
+      undefined;
     const out: NativeAttachment[] = [];
     const seen = new Set<string>();
     for (const file of path[path.length - 2]?.files ?? []) seen.add(file.id);
@@ -6476,6 +6709,7 @@ struct NativeChat {
       const files = item.kind === 'compaction' ? (item.carriedFiles ?? []) : (item.round?.question.files ?? []);
       for (let j = files.length - 1; j >= 0; j--) {
         const f = files[j];
+        if (item.kind === 'compaction' && omissions?.has(f.id)) continue;
         if (f.isImage && reply?.imagePlan?.hidden.has(f.id) && !reply.requestAttachments?.alternative(f.id)) continue;
         if (!f.excludeFromMemory && !seen.has(f.id)) {
           seen.add(f.id);
@@ -6579,6 +6813,10 @@ struct NativeChat {
     const openingOnCurrentPrompt = !!characterOpening && !historySlice.some((item: NativeConversationMessage): boolean =>
       item.role === 'user');
     const realUserIndexes: number[] = [];
+    const fixed = !reply.wireBinding && current.fixedMemories?.length ? nativeFixedProjection(current, path,
+      (id: string, file: NativeAttachment): boolean =>
+        this.imageMemory.permitsFixedImage(current.id, id, file, this.imageOwner()), this.settings.locale === 'en-US',
+      !!reply.documentRequest || !!reply.imagePlan?.hits.length) : undefined;
 
     const appendTurnMessage = (message: NativeConversationMessage,
       associatedReply: NativeConversationMessage | undefined,
@@ -6604,6 +6842,7 @@ struct NativeChat {
         }
       }
       let content = message.content || duplicate;
+      if (isCurrentPrompt && fixed?.prefix) content = fixed.prefix + content;
       if (message.role === 'user') {
         const recalledBlock = isCurrentPrompt
           ? (reply.transientRecallBlock || reply.message.recalledMemory?.blockText)
@@ -6651,6 +6890,11 @@ struct NativeChat {
     const selection = reply.requestAttachments;
     const projected = projectNativeContextItems(current, historySlice, prompt?.files, characterOpening, requested,
       prompt?.content, true, selection?.images);
+    // Only the transient compacted projection may omit sources replaced by an applicable fixed rule. Recent turns, other files and explicit requests stay intact.
+    if (fixed?.compactOmissions.size) {
+      filterNativeRequestAnchors(current, projected, requested,
+        (file: NativeAttachment): boolean => !fixed.compactOmissions.has(file.id));
+    }
     if (selection && projected[0]?.anchorFiles) {
       const latest = new Map<string, NativeAttachment>();
       for (const file of projected[0].anchorFiles) {
@@ -6667,7 +6911,8 @@ struct NativeChat {
     for (const item of projected) {
       if (item.kind === 'compaction' && item.span) {
         const carried = (item.carriedFiles ?? []).filter((f: NativeAttachment): boolean =>
-          !f.excludeFromMemory && (!f.isImage || !reply.imagePlan?.hidden.has(f.id) || selection?.alternative(f.id) === true));
+          !f.excludeFromMemory && !fixed?.compactOmissions.has(f.id) &&
+          (!f.isImage || !reply.imagePlan?.hidden.has(f.id) || selection?.alternative(f.id) === true));
         descriptions.set(messages.length, item.span);
         carriedFiles.set(messages.length, carried);
         const compFiles: NativeChatFileRef[] = [];
@@ -6749,7 +6994,7 @@ struct NativeChat {
       }
     }
     const last = limited[limited.length - 1];
-    if (!config.prefill && last?.role === 'user' && selection?.hasStandingRules(limited, prepared, projected)) {
+    if (!config.prefill && !fixed?.overrides && last?.role === 'user' && selection?.hasStandingRules(limited, prepared, projected)) {
       last.content = this.label('【此前用户约定】请逐项核对随附图文中仍有效的长期规则，以用户后续修改和本轮要求为准。',
         '[Prior user agreement] Check the still-applicable rules in the supplied materials. Later user changes and this request take precedence.') +
         '\n\n' + last.content;
@@ -7213,6 +7458,20 @@ struct NativeChat {
         reply.quotaCommitted = true;
         if (!reply.stopped) {
           this.applyReplyOutcome(reply, outcome, prefixBlocks);
+          if (reply.newPrompt && !director && !reply.wireBinding && !config.prefill && this.settings.fixedRuleScope &&
+            outcome.stopReason === 'end_turn') {
+            // Retain at most the accepted current batch until the asynchronous job has picked it up.
+            const latest = this.session(session.id);
+            const path = latest ? visibleMessages(latest) : [];
+            const files = path[path.length - 2]?.files ?? [];
+            if (files.length && files.length <= 12) {
+              reply.fixedRuleRefs = new Map<string, NativeChatFileRef>();
+              for (const file of files) {
+                const ref = cachedPrepared.get(file.id);
+                if (ref) reply.fixedRuleRefs.set(file.id, ref);
+              }
+            }
+          }
           if (director) {
             director.prepared = cachedPrepared;
             director.imageCap = imageCap;
@@ -7596,6 +7855,12 @@ struct NativeChat {
       if (!this.replies.length) this.cancelStreamCheckpoint();
       this.syncReplyKeepAlive();
       this.queueBalanceRefresh(reply.attachmentBinding);
+      if (reply.newPrompt && !reply.wireBinding && !restoredRetry && !error && !reply.stopped && !config.prefill &&
+        !boundGroup && settledMessage?.stopReason === 'end_turn' && this.settings.fixedRuleScope &&
+        reply.attachmentBinding === this.settings.attachmentBinding) {
+        void this.extractFixedRules(session.id, config, reply.message.id, reply.fixedRuleRefs);
+      }
+      reply.fixedRuleRefs = undefined;
       if (reply.newPrompt && !reply.wireBinding && !restoredRetry && !error && !reply.stopped &&
         settledMessage?.stopReason === 'end_turn' && this.settings.imageDescriptionScope &&
         reply.attachmentBinding === this.settings.attachmentBinding) {
@@ -9444,6 +9709,20 @@ struct NativeChat {
   }
 
   @Builder
+  private sessionMemoryButton(size: number) {
+    if (this.activeCharacter() && !this.isPushingUpNewChat) {
+      // The character name opens its card. Keep session-level pins discoverable independently.
+      this.iconButton($r('app.media.native_pin'), this.label('会话设置与固定记忆', 'Chat settings and fixed memories'),
+        (): void => { triggerNativeHaptic('light'); this.openContextSheet(); }, size)
+    } else if (this.shouldShowContextRing() && !this.isPushingUpNewChat) {
+      Row() {
+        this.contextRingButton(size)
+      }
+      .transition(nativeActionButtonTransition())
+    }
+  }
+
+  @Builder
   private contextRingButton(size: number) {
     Button({ type: ButtonType.Circle }) {
       if (this.activeCompactSessionId === (this.history.activeId ?? '') && this.activeCompactProgress !== null) {
@@ -9557,12 +9836,7 @@ struct NativeChat {
       }
 
       Row({ space: 2 }) {
-        if (this.shouldShowContextRing() && !this.isPushingUpNewChat) {
-          Row() {
-            this.contextRingButton(36)
-          }
-          .transition(nativeActionButtonTransition())
-        }
+        this.sessionMemoryButton(36)
         this.iconButton(
           this.settings.ttsMuted && !this.readingId ? $r('app.media.native_muted') : $r('app.media.native_speaker'),
           this.speakerAccessibilityLabel(),
@@ -9674,12 +9948,7 @@ struct NativeChat {
       }
 
       Row({ space: 2 }) {
-        if (this.shouldShowContextRing() && !this.isPushingUpNewChat) {
-          Row() {
-            this.contextRingButton(this.compact() ? 26 : 36)
-          }
-          .transition(nativeActionButtonTransition())
-        }
+        this.sessionMemoryButton(this.compact() ? 26 : 36)
         this.iconButton(
           this.settings.ttsMuted && !this.readingId ? $r('app.media.native_muted') : $r('app.media.native_speaker'),
           this.speakerAccessibilityLabel(),
@@ -10363,6 +10632,23 @@ struct NativeChat {
     }
   }
 
+  @Builder
+  private fixedMessageMenu(sessionId: string, messageId: string) {
+    Menu() {
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_pin'), this.label('必须记住', 'Pin to fixed memories')))
+        .enabled(!this.reply(sessionId) && this.canModifyHistory())
+        .onClick((): void => { void this.pinFixedMemory(sessionId, messageId); })
+      MenuItem(this.sidebarMenuLabel($r('app.media.native_copy'), this.label('复制正文', 'Copy message')))
+        .onClick((): void => {
+          const session = this.session(sessionId);
+          const message = session ? visibleMessages(session).find((m: NativeConversationMessage): boolean => m.id === messageId) : undefined;
+          if (!session || !message || this.history.activeId !== sessionId) return;
+          const text = nativeFixedPinText(session, message);
+          if (text) void pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text));
+        })
+    }
+  }
+
   private showMessageActions(message: NativeConversationMessage, index: number): boolean {
     const latest = message.role === 'user' ? this.visibleMessageCount - 2 : this.visibleMessageCount - 1;
     return index >= latest || this.messageActionsId === message.id || this.hoveredMessageId === message.id ||
@@ -10483,6 +10769,9 @@ struct NativeChat {
             .borderRadius({ topLeft: 20, topRight: 7, bottomLeft: 20, bottomRight: 20 })
             .backgroundColor(this.blinkingJumpMessageId === message.id && this.blinkingJumpPhaseOn
               ? 'rgba(37, 99, 235, 0.30)' : $r('app.color.native_chat_bubble')).copyOption(CopyOptions.LocalDevice)
+            .editMenuOptions(nativePinSelectionMenu(this.label('必须记住', 'Pin message'),
+              (): void => { void this.pinFixedMemory(this.history.activeId ?? '', message.id); }))
+            .bindContextMenu(this.fixedMessageMenu(this.history.activeId ?? '', message.id), ResponseType.LongPress)
         }
         Row({ space: 10 }) {
           Row({ space: 10 }) {
@@ -10623,6 +10912,7 @@ struct NativeChat {
     if (message().content.length > (message().toolTimeline?.answerOffset ?? 0)) {
       NativeMarkdown({
         content: this.withCitationMarkers(message().content, message().citations ?? [], message().toolTimeline?.answerOffset ?? 0),
+        onPinMemory: (): void => { void this.pinFixedMemory(this.history.activeId ?? '', message().id); },
         fontScale: this.appFontScale(), viewportWidth: this.viewportWidth, hasCitations: true,
         citationSources: message().sources ?? [], citationHoverEnabled: this.wide(),
         locale: this.settings.locale, theme: this.settings.theme,
@@ -10633,6 +10923,7 @@ struct NativeChat {
           if (this.followLatest && this.laterCount === 0) this.scrollToLatest();
         },
       })
+      .bindContextMenu(this.fixedMessageMenu(this.history.activeId ?? '', message().id), ResponseType.LongPress)
     }
   }
 
@@ -10706,9 +10997,12 @@ struct NativeChat {
       if (this.plainCharacterBubble(bubble)) {
         Text(bubble).fontSize(this.appFontSize(16)).lineHeight(this.appFontSize(24))
           .fontColor($r('app.color.native_chat_primary')).copyOption(CopyOptions.LocalDevice)
+          .editMenuOptions(nativePinSelectionMenu(this.label('必须记住', 'Pin message'),
+            (): void => { void this.pinFixedMemory(this.history.activeId ?? '', message().id); }))
       } else {
         NativeMarkdown({
           content: bubble,
+          onPinMemory: (): void => { void this.pinFixedMemory(this.history.activeId ?? '', message().id); },
           fontScale: this.appFontScale(),
           viewportWidth: Math.max(200, this.viewportWidth - 96),
           hasCitations: true,
@@ -10728,6 +11022,7 @@ struct NativeChat {
     .backgroundColor($r('app.color.native_chat_surface'))
     .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
     .width(this.plainCharacterBubble(bubble) ? undefined : '88%').constraintSize({ maxWidth: '88%' })
+    .bindContextMenu(this.fixedMessageMenu(this.history.activeId ?? '', message().id), ResponseType.LongPress)
   }
 
   @Builder
@@ -11376,8 +11671,8 @@ struct NativeChat {
     const formatChoice = await this.getUIContext().getPromptAction().showDialog({
       title: this.label('导出全部对话', 'Export All Chats'),
       message: this.label(
-        '请选择导出格式：Nuwa 备份 (.zip) 保留附件与分支，Markdown 文档 (.md) 便于阅读与编辑。',
-        'Choose format: Nuwa Backup (.zip) preserves attachments & branches; Markdown (.md) is ready to read and edit.'
+        'Nuwa 备份 (.zip) 保留附件、分支与固定记忆，请妥善保管。Markdown (.md) 只导出对话内容。',
+        'Nuwa Backup (.zip) includes attachments, branches and fixed memories. Keep it private. Markdown (.md) exports chat content only.'
       ),
       buttons: [
         { text: this.label('取消', 'Cancel'), color: '#61666B' },
@@ -11401,7 +11696,7 @@ struct NativeChat {
           plan.loadBody, plan.checkCurrent, this.currentMarkdownExportOptions())) {
           this.showHistoryExportCount(plan.sessions.length, plan.skipped);
         }
-      } else if (await this.backup.exportToPicker(context, plan.sessions, this.settings.locale, plan.loadBody, plan.checkCurrent)) {
+      } else if (await this.backup.exportToPicker(context, plan.sessions, this.settings.locale, plan.loadBody, plan.checkCurrent, true)) {
         this.showHistoryExportCount(plan.sessions.length, plan.skipped);
       }
     } catch (error) {
@@ -12760,7 +13055,7 @@ struct NativeChat {
   private chatSettings() {
     Column() {
       this.settingsRow($r('app.media.native_settings_document'),
-        () => this.label('会话设置与图片记忆', 'Session & photo memory'), () => '',
+        () => this.label('会话设置与记忆', 'Chat settings & memory'), () => '',
         () => { this.closeSettings(); this.openContextSheet(); })
       Divider().color($r('app.color.native_chat_stroke'))
       Row({ space: 12 }) {
@@ -14690,6 +14985,10 @@ struct NativeChat {
                 NativeCompactionTimelineCard({
                   spanTitle: this.compactedSpanEndingAt(row.message.id)?.title ?? '',
                   coveredRounds: this.compactedSpanEndingAt(row.message.id)?.coveredRounds ?? 0,
+                  onPin: (): void => {
+                    const span = this.compactedSpanEndingAt(row.message.id);
+                    if (span) void this.pinFixedMemory(id, span.id, true);
+                  },
                   locale: this.settings.locale,
                   fontScale: this.appFontScale(),
                   onTap: (): void => { this.openContextSheet(); },
@@ -14826,6 +15125,14 @@ struct NativeChat {
     }
   }
 
+  private fixedItemsForBranch(): NativeFixedMemory[] {
+    const items = nativeFixedRows(this.session()?.fixedMemories);
+    if (!items.length) return [];
+    const ids = new Set<string>(this.messages().map((message: NativeConversationMessage): string => message.id));
+    return items.filter((item: NativeFixedMemory): boolean =>
+      item.sourceMessageIds.every((id: string): boolean => ids.has(id))).reverse();
+  }
+
   @Builder
   private contextMemorySheetPage() {
     NativeContextMemorySheet({
@@ -14837,6 +15144,14 @@ struct NativeChat {
       isReading: !!this.readingId,
       sessionAutoCompact: this.currentSessionAutoCompact(),
       imageRevision: this.imageRevision,
+      fixedItems: this.fixedItemsForBranch(),
+      fixedAutomatic: !!this.settings.fixedRuleScope && this.settings.fixedRuleScope === this.fixedRuleConsent(),
+      fixedExtracting: this.fixedBusyIds.includes(this.history.activeId ?? ''),
+      onFixedAuto: (enabled: boolean): Promise<void> => this.toggleFixedRules(enabled),
+      onFixedExtract: (sid: string): void => { void this.extractFixedRules(sid, this.requestConfig()); },
+      onFixedSummary: (sid: string, spanId: string): void => { void this.pinFixedMemory(sid, spanId, true); },
+      onFixedCommit: (sid: string, action: NativeFixedAction, previous?: NativeFixedMemory, text?: string): boolean =>
+        this.editFixedMemory(sid, action, previous, text),
       automaticPhotos: !!this.settings.imageDescriptionScope && this.settings.imageDescriptionScope === this.imageConsent(),
       loadPhotoRows: (): Promise<NativeImageRow[]> => this.loadPhotoRows(),
       savePhoto: (row: NativeImageRow, alias: string, mode: NativeImageVisibility): Promise<boolean> =>

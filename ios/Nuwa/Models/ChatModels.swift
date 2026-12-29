@@ -618,6 +618,8 @@ struct ChatSession: Identifiable, Codable, Equatable {
     var compactions: [CompactionSpan]?
     var compactionsUpdatedAt: Date?
     var compactionRetry: CompactionRetryState?
+    var fixedMemories: [FixedMemory]?
+    var fixedMemoriesUpdatedAt: Int64?
     var autoCompact: Bool?
     // Preserve backup preferences without turning on local automatic processing.
     var archiveAutoCompact: Bool?
@@ -630,6 +632,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, rootMessageId, messages, compactions, compactionsUpdatedAt, compactionRetry, autoCompact, archiveAutoCompact, archiveCompactionsUpdatedAtMS, createdAt, updatedAt, isPinned, pinnedAt
+        case fixedMemories, fixedMemoriesUpdatedAt
     }
 
     /// 生成剥离全部消息体与压缩摘要的轻量级会话目录元数据副本（`hasLoadedMessages = false`），用于低内存列表展示与后台页面卸载。
@@ -639,6 +642,8 @@ struct ChatSession: Identifiable, Codable, Equatable {
         result.compactions = nil
         result.compactionsUpdatedAt = nil
         result.compactionRetry = nil
+        result.fixedMemories = nil
+        result.fixedMemoriesUpdatedAt = nil
         result.autoCompact = nil
         result.archiveAutoCompact = nil
         result.archiveCompactionsUpdatedAtMS = nil
@@ -855,6 +860,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
             }
         }
         messages = surviving
+        discardFixedMemories(referencing: removedIds)
         if resolvedParent == nil || (rootMessageId.map { removedIds.contains($0) } ?? true) {
             rootMessageId = nextSelectedId
         }
@@ -922,13 +928,16 @@ struct ChatSession: Identifiable, Codable, Equatable {
         }
 
         var clonedCompactions: [CompactionSpan]? = nil
+        var spanMap: [String: String] = [:]
         if let compactions, !compactions.isEmpty {
             let remapped: [CompactionSpan] = compactions.compactMap { span in
                 guard let newStart = idMap[span.startMessageId],
                       let newEnd = idMap[span.endMessageId]
                 else { return nil }
+                let newSpanID = UUID()
+                spanMap[span.archiveID ?? span.id.uuidString.lowercased()] = newSpanID.uuidString.lowercased()
                 return CompactionSpan(
-                    id: UUID(),
+                    id: newSpanID,
                     startMessageId: newStart,
                     endMessageId: newEnd,
                     title: span.title,
@@ -959,7 +968,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
             branchSuffix: branchSuffix
         )
 
-        return ChatSession(
+        var branch = ChatSession(
             id: UUID(),
             title: newTitle,
             rootMessageId: newRoot,
@@ -972,6 +981,9 @@ struct ChatSession: Identifiable, Codable, Equatable {
             isPinned: false,
             pinnedAt: nil
         )
+        branch.fixedMemories = fixedMemories?.compactMap { $0.remapped(by: idMap, spans: spanMap) }
+        branch.fixedMemoriesUpdatedAt = fixedMemoriesUpdatedAt
+        return branch
     }
 }
 

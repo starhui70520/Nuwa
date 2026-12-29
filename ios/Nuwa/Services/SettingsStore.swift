@@ -87,6 +87,7 @@ final class SettingsStore: ObservableObject {
         static let authMode = "nuwa.authMode"
         static let autoUseOtherQuotas = "nuwa.autoUseOtherQuotas"
         static let imageDescriptionConsent = "nuwa.image.description.consent"
+        static let ruleExtractionConsent = "nuwa.fixedMemory.ruleConsent"
         static let dshAccountLabel = "nuwa.dshAccountLabel"
         static let dshAccountEmail = "nuwa.dshAccountEmail"
         static let rcAccessExpiresAt = "nuwa.rcAccessExpiresAt"
@@ -150,6 +151,17 @@ final class SettingsStore: ObservableObject {
 
     @Published private(set) var autoUseOtherQuotas: Bool
     @Published private var imageDescriptionConsent: String
+    @Published private var ruleExtractionConsent: String
+
+    var automaticRuleExtraction: Bool {
+        hasActiveCredential && !ruleExtractionConsent.isEmpty && ruleExtractionConsent == imageDescriptionScope
+    }
+
+    func setAutomaticRuleExtraction(_ enabled: Bool) {
+        ruleExtractionConsent = enabled && hasActiveCredential ? imageDescriptionScope : ""
+        defaults.set(ruleExtractionConsent, forKey: Keys.ruleExtractionConsent)
+    }
+
     var automaticImageDescriptions: Bool {
         hasActiveCredential && !imageDescriptionConsent.isEmpty && imageDescriptionConsent == imageDescriptionScope
     }
@@ -461,6 +473,7 @@ final class SettingsStore: ObservableObject {
                                                deepSeek: hasToken, apiKey: hasKey, uncertain: uncertain)
         autoUseOtherQuotas = defaults.bool(forKey: Keys.autoUseOtherQuotas)
         imageDescriptionConsent = defaults.string(forKey: Keys.imageDescriptionConsent) ?? ""
+        ruleExtractionConsent = defaults.string(forKey: Keys.ruleExtractionConsent) ?? ""
         authMode = storedAuthMode
         if previous == nil && (hasToken || hasKey || account.signedIn) {
             defaults.set(storedAuthMode.rawValue, forKey: Keys.authMode)
@@ -505,6 +518,7 @@ final class SettingsStore: ObservableObject {
 
         preferAvailableQuota()
         if !imageDescriptionConsent.isEmpty && !automaticImageDescriptions { setAutomaticImageDescriptions(false) }
+        if !ruleExtractionConsent.isEmpty && !automaticRuleExtraction { setAutomaticRuleExtraction(false) }
 
         // The old cache had no owner identifier. Never display it after a restart.
         defaults.removeObject(forKey: Keys.cachedBalance)
@@ -743,6 +757,7 @@ final class SettingsStore: ObservableObject {
         providerGeneration = UUID()
         if resetPermissions {
             setAutomaticImageDescriptions(false)
+            setAutomaticRuleExtraction(false)
             allowExternalCompaction = false
             allowCompactionImageText = false
             allowAutomaticCharacterMemory = false

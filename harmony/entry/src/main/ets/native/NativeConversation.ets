@@ -9,6 +9,7 @@
  * 3. 时间分组效率：`groupConversations` 基于本地日历零点边界对已排序列表单遍扫描，仅在跨自然月时才实例化 `Date` 对象。
  */
 import { util } from '@kit.ArkTS';
+import { copyNativeFixedMemories, NativeFixedMemory, remapNativeFixedMemories } from './NativeFixedMemory';
 import { NativeChatSource, NativeChatCitation } from './NativeChatSources';
 import type { NativeAttachment } from './NativeChatAttachments';
 import type { NativeMessageUsage } from './NativeRequestUsage';
@@ -96,6 +97,8 @@ export interface NativeConversation extends NativeConversationSummary {
   // Non-destructive chunked context compaction spans and per-session auto-compact toggle.
   compactions?: NativeCompactionSpan[];
   compactionsUpdatedAt?: number;
+  fixedMemories?: NativeFixedMemory[];
+  fixedMemoriesUpdatedAt?: number;
   autoCompact?: boolean;
   // Imported fragments and original image bytes are retained for portable exports.
   archiveJson?: string;
@@ -216,6 +219,8 @@ function copyConversation(session: NativeConversation): NativeConversation {
     messages: session.messages,
     compactions: copyCompactionSpans(session.compactions),
     compactionsUpdatedAt: session.compactionsUpdatedAt,
+    fixedMemories: copyNativeFixedMemories(session.fixedMemories),
+    fixedMemoriesUpdatedAt: session.fixedMemoriesUpdatedAt,
     autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
     archiveSessionId: session.archiveSessionId,
@@ -460,6 +465,14 @@ function removeConversationSubtrees(
       next.compactionsUpdatedAt = now;
     }
   }
+  if (next.fixedMemories?.length) {
+    const kept = next.fixedMemories.filter((item: NativeFixedMemory): boolean =>
+      !item.sourceMessageIds.some((id: string): boolean => removedIds.has(id)));
+    if (kept.length !== next.fixedMemories.length) {
+      next.fixedMemories = kept;
+      next.fixedMemoriesUpdatedAt = Math.max(now, (session.fixedMemoriesUpdatedAt ?? 0) + 1);
+    }
+  }
   const orphanedLocalIds: string[] = [];
   removedLocalIds.forEach((id: string): void => {
     if (!survivingLocalIds.has(id)) orphanedLocalIds.push(id);
@@ -573,6 +586,16 @@ export function updateConversationCompactions(session: NativeConversation,
   return next;
 }
 
+/** Keep even an empty collection and revision, so an older import cannot resurrect removed pins. */
+export function setConversationFixedMemories(session: NativeConversation, items: NativeFixedMemory[],
+  now: number = Date.now()): NativeConversation {
+  const next = copyConversation(session);
+  next.fixedMemories = copyNativeFixedMemories(items);
+  next.fixedMemoriesUpdatedAt = Math.max(now, (session.fixedMemoriesUpdatedAt ?? 0) + 1);
+  next.updatedAt = Math.max(session.updatedAt, now);
+  return next;
+}
+
 /** 切换单条会话的自动上下文压缩开关。 */
 export function setConversationAutoCompact(session: NativeConversation, enabled: boolean): NativeConversation {
   if (session.autoCompact === enabled) {
@@ -633,6 +656,11 @@ export function editNativePhotoOccurrence(session: NativeConversation, messageId
     item.id === source.id ? replacement : item);
   next.updatedAt = Date.now();
   next.compactionsUpdatedAt = next.updatedAt;
+  if (remove && next.fixedMemories?.length) {
+    const kept = next.fixedMemories.filter((item: NativeFixedMemory): boolean =>
+      !item.sourceMessageIds.includes(messageId) || !item.sourceFileIds.includes(file.archiveId ?? file.id));
+    if (kept.length !== next.fixedMemories.length) return setConversationFixedMemories(next, kept);
+  }
   return next;
 }
 
@@ -749,6 +777,7 @@ export function branchConversation(source: NativeConversation, existingTitles: S
     return next;
   });
   const rootMessageId = source.rootMessageId !== null ? (idMap.get(source.rootMessageId) ?? null) : null;
+  const spanMap = new Map<string, string>();
   let branchedCompactions: NativeCompactionSpan[] | undefined = undefined;
   if (source.compactions && source.compactions.length > 0) {
     const mapped: NativeCompactionSpan[] = [];
@@ -758,6 +787,7 @@ export function branchConversation(source: NativeConversation, existingTitles: S
       if (startId && endId) {
         const cloned = copyCompactionSpan(span);
         cloned.id = util.generateRandomUUID(true);
+        spanMap.set(span.id, cloned.id);
         cloned.startMessageId = startId;
         cloned.endMessageId = endId;
         mapped.push(cloned);
@@ -777,6 +807,8 @@ export function branchConversation(source: NativeConversation, existingTitles: S
     messages: messages,
     compactions: branchedCompactions,
     compactionsUpdatedAt: branchedCompactions ? source.compactionsUpdatedAt : undefined,
+    fixedMemories: remapNativeFixedMemories(source.fixedMemories, idMap, spanMap),
+    fixedMemoriesUpdatedAt: source.fixedMemoriesUpdatedAt,
     autoCompact: source.autoCompact,
     // 归档原图/片段为只读共享记录；分支必须继续引用，否则备份会丢掉其消息仍在引用的图片字节。
     archiveJson: source.archiveJson,

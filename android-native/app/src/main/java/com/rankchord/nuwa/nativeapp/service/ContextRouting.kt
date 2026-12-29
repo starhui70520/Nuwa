@@ -44,7 +44,8 @@ internal object ContextRouting {
             return sizes[key]
         }
         val stats = ContextCompaction.inspectContextStats(
-            history, session?.compactions, session?.compactionsUpdatedAt, ::size, readRuleText,
+            history, session?.compactions, RequestUsage.contextVersion(session), ::size,
+            fixedMemories = session?.fixedMemories.orEmpty(), readRuleText = readRuleText,
         )
         val cost = ContextCompaction.estimateTextTokens(question.content)
         val keep = previouslyLong && !ContextCompaction.shouldRelease1MMode(

@@ -38,7 +38,7 @@ export function nativeRuleSuspended(text: string): boolean {
   return revokesRules(text) || nativeDocumentOptOut(text) || nativeDeclinedDocumentRound(text) !== undefined;
 }
 
-function standingRuleInstruction(text: string): boolean {
+export function standingRuleInstruction(text: string): boolean {
   const scope = DURATION.exec(text);
   if (!scope || nativeDocumentOptOut(text)) return false;
   // Keep the scope and instruction together, even for a long multi-topic attachment caption.
@@ -60,11 +60,18 @@ function restoresRules(text: string): boolean {
     !RECENT_MATERIAL.test(text.replace(/\s/g, ''));
 }
 
+/** Ignore a turn-only suspension once that turn has ended. Explicit restoration can revive a prior rule. */
+export function nativeFixedRuleChange(text: string, current: boolean): number {
+  if (!current && TEMPORARY.test(text) && !PERMANENT.test(text)) return 0;
+  if (nativeRuleSuspended(text)) return -1;
+  return restoresRules(text) ? 1 : 0;
+}
+
 function materialCount(value: string): number {
   return value === '两' ? 2 : Number(value) || '零一二三四'.indexOf(value);
 }
 
-function confirmedMaterials(session: NativeConversation, history: NativeConversationMessage[], index: number,
+export function confirmedMaterials(session: NativeConversation, history: NativeConversationMessage[], index: number,
   eligible: Set<string>): NativeAttachment[] | undefined {
   const text = history[index].content;
   if (text.length > 160 || !DURATION.test(text) || !/遵守|遵循|执行|照做|为准/.test(text) ||

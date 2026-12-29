@@ -19,7 +19,7 @@ import { NativeLocale } from './NativeLocation';
 import { NativeMathEquation } from './NativeMathEquation';
 import { NativeMathPictureFiles, NativeStoredMathPicture } from './NativeMathPictureFiles';
 import { NativeMessageCopyButton } from './NativeMessageCopyButton';
-import { NativeMessageSelection } from './NativeMessageSelection';
+import { NativeMessageSelection, nativePinSelectionMenu } from './NativeMessageSelection';
 import {
   NativeMathPictureRequest, nativeMathPictureKey, requestNativeMathPicture,
 } from './NativeMathRenderQueue';
@@ -92,6 +92,7 @@ export struct NativeMarkdown {
   onCitation: (number: number) => void = () => {};
   onOpenLink: (target: string) => void = (_target: string) => {};
   onStreamTick: () => void = () => {};
+  onPinMemory?: () => void;
   @State private mermaidCodeBlocks: string[] = [];
   @State private mathPictures: Map<string, NativeStoredMathPicture> = new Map<string, NativeStoredMathPicture>();
   @State private contentWidth: number = 0;
@@ -932,6 +933,8 @@ export struct NativeMarkdown {
     .width('100%')
     .accessibilityText(this.inlineAccessibilityText(parts))
     .copyOption(CopyOptions.LocalDevice)
+    .editMenuOptions(nativePinSelectionMenu(this.locale === 'en-US' ? 'Pin message' : '必须记住',
+      this.loading ? undefined : this.onPinMemory))
   }
 
   private previewCitations(parts: NativeMarkdownPart[]): boolean {
@@ -1347,6 +1350,7 @@ export struct NativeMarkdown {
   }
 
   build() {
-    NativeMessageSelection({ streaming: this.loading, content: () => { this.markdownBody() } })
+    NativeMessageSelection({ streaming: this.loading, pinLabel: this.locale === 'en-US' ? 'Pin message' : '必须记住',
+      onPinMemory: this.onPinMemory, content: () => { this.markdownBody() } })
   }
 }

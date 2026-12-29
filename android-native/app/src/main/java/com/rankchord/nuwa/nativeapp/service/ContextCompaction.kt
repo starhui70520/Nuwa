@@ -3,6 +3,7 @@ package com.rankchord.nuwa.nativeapp.service
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
+import com.rankchord.nuwa.nativeapp.model.FixedMemory
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import org.json.JSONObject
 import java.lang.ref.WeakReference
@@ -246,6 +247,7 @@ object ContextCompaction {
         compactions: List<CompactionSpan>?,
         compactionsUpdatedAt: Long?,
         resolveMissingSize: ((FileAttachment) -> Long?)? = null,
+        fixedMemories: List<FixedMemory> = emptyList(),
         readRuleText: ((FileAttachment) -> String?)? = null,
     ): ContextStats {
         val rounds = contextRounds(visibleMessages)
@@ -254,7 +256,8 @@ object ContextCompaction {
 
         val coveredFlags = BooleanArray(rounds.size)
         var compactedCount = 0
-        var projectedTokens = 0
+        var projectedTokens = if (fixedMemories.isEmpty()) 0 else
+            estimateTextTokens(FixedMemories.render(fixedMemories, visibleMessages, ""))
         for (a in active) {
             // Saved estimates can come from a different tokenizer or a previous edit.
             projectedTokens += estimateTextTokens(a.span.summary)
@@ -384,6 +387,7 @@ object ContextCompaction {
         compactions: List<CompactionSpan>?,
         isAuto: Boolean,
         compactionsUpdatedAt: Long? = null,
+        fixedMemories: List<FixedMemory> = emptyList(),
         readRuleText: ((FileAttachment) -> String?)? = null,
     ): List<CompactionTarget> {
         val rounds = contextRounds(visibleMessages)
@@ -403,7 +407,7 @@ object ContextCompaction {
         var remainingUncompactedTokens = rounds.indices.sumOf { idx -> if (!covered[idx]) estimateRoundTokens(rounds[idx]) else 0 }
         var remainingProjectedTokens = active.sumOf { estimateTextTokens(it.span.summary) } + remainingUncompactedTokens
         val statsForAuto = if (isAuto) inspectContextStats(
-            visibleMessages, compactions, compactionsUpdatedAt, readRuleText = readRuleText,
+            visibleMessages, compactions, compactionsUpdatedAt, fixedMemories = fixedMemories, readRuleText = readRuleText,
         ) else null
         if (isAuto && statsForAuto?.shouldAutoCompact != true) {
             return emptyList()

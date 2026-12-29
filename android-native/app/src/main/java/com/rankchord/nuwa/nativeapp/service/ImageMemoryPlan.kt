@@ -10,7 +10,7 @@ import com.rankchord.nuwa.nativeapp.network.AiStreamClient
  */
 class ImageMemoryPlan internal constructor(
     internal val hits: List<ImageHit>,
-    private val blocked: Set<String>,
+    internal val blocked: Set<String>,
     private val trimUnrelated: Boolean,
     private val uncertain: Boolean,
     private val focused: Boolean = false,

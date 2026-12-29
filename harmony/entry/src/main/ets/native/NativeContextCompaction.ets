@@ -853,7 +853,7 @@ export function shouldReleaseNative1MMode(
   return true;
 }
 
-function lookupNativeSpanDocType(docTypes: Record<string, string> | undefined, file: NativeAttachment): string | undefined {
+export function lookupNativeSpanDocType(docTypes: Record<string, string> | undefined, file: NativeAttachment): string | undefined {
   if (!docTypes) return undefined;
   const byId = docTypes[file.id];
   if (byId) return byId;
@@ -1067,7 +1067,7 @@ function attachmentMatchesRuleTarget(file: NativeAttachment, target: string): bo
  * 按时间顺序收集被 `rule_replace:<target>` 明确取代的旧规则附件 ID：
  * 仅标记严格早于替换项（更早活跃段，或同段内更早轮次/文件序号）的具体文件，绝不误杀同内容的新版附件。
  */
-function collectSupersededRuleFileIds(rounds: NativeContextRound[], active: NativeResolvedCompaction[]): Set<string> {
+export function collectSupersededRuleFileIds(rounds: NativeContextRound[], active: NativeResolvedCompaction[]): Set<string> {
   const superseded = new Set<string>();
   const earlierFiles: NativeAttachment[] = [];
   const markEarlier = (targetValue: string, currentId?: string): void => {

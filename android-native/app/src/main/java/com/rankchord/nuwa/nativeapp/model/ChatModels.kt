@@ -573,6 +573,8 @@ data class ChatSession(
     val hasLoadedMessages: Boolean = true,
     // In-memory only. Until a character retry finishes, every durable snapshot keeps the old answer.
     val retryOriginal: ChatMessage? = null,
+    val fixedMemories: List<FixedMemory> = emptyList(),
+    val fixedMemoriesUpdatedAt: Long? = null,
 ) {
     /** 开启角色回复原地重试：将旧回复暂存至内存态 [retryOriginal]，确保重试完成前任何落盘均保留原回复。 */
     fun beginCharacterRetry(target: ChatMessage, draft: ChatMessage): ChatSession {
@@ -621,6 +623,8 @@ data class ChatSession(
     fun metadataOnly(): ChatSession = copy(
         messages = emptyList(),
         retryOriginal = null,
+        fixedMemories = emptyList(),
+        fixedMemoriesUpdatedAt = null,
         compactions = null,
         compactionsUpdatedAt = null,
         hasLoadedMessages = false,
@@ -842,9 +846,13 @@ data class ChatSession(
             ?.filterNot { it.startMessageId in removedIds || it.endMessageId in removedIds }
             ?.takeIf { it.isNotEmpty() }
         val compactionsChanged = nextCompactions != norm.compactions
+        val retainedPins = norm.fixedMemories.filterNot { item -> item.sourceMessageIds.any(removedIds::contains) }
         val updatedSession = norm.copy(
             rootMessageId = nextRoot,
             messages = surviving,
+            fixedMemories = retainedPins,
+            fixedMemoriesUpdatedAt = if (retainedPins.size == norm.fixedMemories.size) norm.fixedMemoriesUpdatedAt
+                else maxOf(System.currentTimeMillis(), (norm.fixedMemoriesUpdatedAt ?: 0L) + 1),
             compactions = nextCompactions,
             compactionsUpdatedAt = if (compactionsChanged) System.currentTimeMillis() else norm.compactionsUpdatedAt,
         )
@@ -871,11 +879,12 @@ data class ChatSession(
                 status = if (m.status.isLive) ReplyStatus.STOPPED else m.status,
             )
         }
+        val spanIds = mutableMapOf<String, String>()
         val clonedCompactions = norm.compactions?.mapNotNull { span ->
             val sId = idMap[span.startMessageId] ?: return@mapNotNull null
             val eId = idMap[span.endMessageId] ?: return@mapNotNull null
             span.copy(
-                id = UUID.randomUUID().toString(),
+                id = UUID.randomUUID().toString().also { spanIds[span.id] = it },
                 startMessageId = sId,
                 endMessageId = eId,
             )
@@ -886,6 +895,8 @@ data class ChatSession(
             rootMessageId = norm.rootMessageId?.let { idMap[it] },
             messages = clonedMsgs,
             compactions = clonedCompactions,
+            fixedMemories = norm.fixedMemories.mapNotNull { it.remap(idMap, spanIds) },
+            fixedMemoriesUpdatedAt = norm.fixedMemoriesUpdatedAt,
             compactionsUpdatedAt = norm.compactionsUpdatedAt,
             autoCompact = norm.autoCompact,
             createdAt = now,

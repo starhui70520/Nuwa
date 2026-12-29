@@ -97,6 +97,9 @@ import com.rankchord.nuwa.nativeapp.service.LiveReplyDelivery
 import com.rankchord.nuwa.nativeapp.service.MemoryAttachments
 import com.rankchord.nuwa.nativeapp.service.ContextDiagnostics
 import com.rankchord.nuwa.nativeapp.service.GeneratedTurnGuard
+import com.rankchord.nuwa.nativeapp.service.FixedMemories
+import com.rankchord.nuwa.nativeapp.service.FixedRuleFocus
+import com.rankchord.nuwa.nativeapp.service.RequestUsage
 import com.rankchord.nuwa.nativeapp.data.ClientDiagnostics
 import com.rankchord.nuwa.nativeapp.service.CharacterAvatarStore
 import com.rankchord.nuwa.nativeapp.service.DraftAttachmentCheck
@@ -251,7 +254,8 @@ internal fun canApplyTimelineProjection(state: ChatUiState, session: ChatSession
         active.rootMessageId == session.rootMessageId &&
         active.messages === session.messages &&
         active.compactions === session.compactions &&
-        active.compactionsUpdatedAt == session.compactionsUpdatedAt
+        active.compactionsUpdatedAt == session.compactionsUpdatedAt &&
+        active.fixedMemoriesUpdatedAt == session.fixedMemoriesUpdatedAt
 }
 
 /**
@@ -675,9 +679,42 @@ class ChatViewModel @JvmOverloads internal constructor(
     val automaticImageDescriptions get() = pictureMemory.automatic
     suspend fun imageMemoryRows(sessionId: String) = pictureMemory.rows(sessionId)
     fun setAutomaticImageDescriptions(enabled: Boolean) = pictureMemory.setEnabled(enabled)
-    fun saveImageMemory(row: ImageMemoryRow, alias: String, visibility: ImageVisibility) =
+    fun saveImageMemory(row: ImageMemoryRow, alias: String, visibility: ImageVisibility) {
+        if (visibility == ImageVisibility.OFF) fixedNotes.forget(setOf(row.sessionId))
         pictureMemory.save(row,alias,visibility)
+    }
     fun describeImageMemory(row: ImageMemoryRow) = pictureMemory.describe(row)
+
+    private val fixedNotes by lazy {
+        FixedMemoryController(
+            this, load = ::loadedSessionById, pin = backgroundSessions::pin,
+            commit = {
+                if (historyMutationBusy()) false else {
+                    commitSessionUpdate(it)
+                    true
+                }
+            },
+            authorize = { request -> managedAccess.chatSettings(request.settings, request.rank) },
+            upload = { file, settings -> uploadDraftFile(checkNotNull(attachmentStore.localFile(file)), file, settings) },
+            release = { ids, settings -> pictureMemory.release(ids, settings) },
+        )
+    }
+    val automaticFixedRules get() = fixedNotes.automatic
+    val fixedRuleProgress get() = fixedNotes.progress
+    fun setAutomaticFixedRules(enabled: Boolean) = fixedNotes.setEnabled(enabled)
+    suspend fun fixedRuleSources(sessionId: String) = fixedNotes.options(sessionId)
+    fun clearFixedRuleSources(sessionId: String) = fixedNotes.clearOptions(sessionId)
+    fun extractFixedRules(sessionId: String, messageId: String? = null) {
+        if (!historyMutationBusy()) fixedNotes.manual(sessionId, messageId)
+    }
+    fun saveFixedMemory(sessionId: String, text: String, memoryId: String? = null,
+                        messageId: String? = null, spanId: String? = null): Boolean =
+        !historyMutationBusy() && fixedNotes.save(sessionId, text, memoryId, messageId, spanId)
+    fun setFixedMemoryEnabled(sessionId: String, memoryId: String, enabled: Boolean): Boolean =
+        !historyMutationBusy() && fixedNotes.toggle(sessionId, memoryId, enabled)
+    fun removeFixedMemory(sessionId: String, memoryId: String) {
+        if (!historyMutationBusy()) fixedNotes.remove(sessionId, memoryId)
+    }
 
     private val mediaCleanup by lazy {
         MediaCleanupQueue(
@@ -1981,7 +2018,8 @@ class ChatViewModel @JvmOverloads internal constructor(
                 if (prefixReply == null && curSession != null && autoCompactActive) {
                     val stats = withContext(Dispatchers.IO) {
                         ContextCompaction.inspectContextStats(
-                            currentHistory, curSession.compactions, curSession.compactionsUpdatedAt,
+                            currentHistory, curSession.compactions, RequestUsage.contextVersion(curSession),
+                            fixedMemories = curSession.fixedMemories,
                             readRuleText = { file -> attachmentStore.readTextForCompaction(file, 16_000) },
                         )
                     }
@@ -2159,6 +2197,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                                         group = boundGroup,
                                         cast = cast,
                                         groupLore = groupLore,
+                                        submittedSettings = if (submittedDraft != null) request.settings else null,
                                         recoverDraft = ::recoverRejectedDraft,
                                     )
                                     return
@@ -2205,6 +2244,11 @@ class ChatViewModel @JvmOverloads internal constructor(
 
                 val requestSession = loadedSessionById(sessionId)
                 val reply = LiveReply(attemptDraft, requestSession, prefixReply?.usage)
+                val fixed = withContext(Dispatchers.Default) {
+                    FixedMemories.project(requestSession?.fixedMemories.orEmpty(), currentHistory,
+                        currentQuestion.content, imagePlan?.blocked.orEmpty(),
+                        allowFocus = currentQuestion.files.isEmpty() && imagePlan?.hits.isNullOrEmpty())
+                }
                 val params = StreamChatParams(
                     protocol = protocol,
                     baseUrl = baseUrl,
@@ -2217,6 +2261,8 @@ class ChatViewModel @JvmOverloads internal constructor(
                     imageMemory = imagePlan,
                     question = qWithRecall,
                     documentQuery = currentQuestion.content,
+                    fixedMemoryText = fixed.text,
+                    focusedRuleSources = fixed.coveredSources,
                     prefixReply = prefixReply,
                     thinkingEnabled = settings.thinkingEnabled,
                     searchEnabled = settings.searchEnabled,
@@ -2258,7 +2304,10 @@ class ChatViewModel @JvmOverloads internal constructor(
                     draft = reply.complete(localDraft, continuing = prefixReply != null)
                     _liveReply.value = null
                     if (!commitLiveReply(sessionId, draft, title = finalTitle)) return
-                    if (!quota.backup && submittedDraft != null) pictureMemory.afterReply(sessionId, currentQuestion, draft)
+                    if (!quota.backup && submittedDraft != null) {
+                        pictureMemory.afterReply(sessionId, currentQuestion, draft)
+                        fixedNotes.afterReply(sessionId, currentQuestion, draft, request.settings)
+                    }
                     if (requestAiTitle && !parallelTitleLaunched && reply.title.isNullOrBlank() &&
                         draft.stopReason != "refusal" && questionForTitle.isNotBlank()
                     ) {
@@ -2394,9 +2443,13 @@ class ChatViewModel @JvmOverloads internal constructor(
 
         // Inspect uncompacted active context turns + carried rule attachments in compacted spans + current question
         val activeFileGroups = ArrayList<List<FileAttachment>>()
+        val fixedItems = loadedSessionById(sessionId)?.fixedMemories.orEmpty()
         val projected = withContext(Dispatchers.IO) {
+            val sources = FixedMemories.project(fixedItems, history, question.content, imagePlan?.blocked.orEmpty(),
+                allowFocus = question.files.isEmpty() && imagePlan?.hits.isNullOrEmpty()).coveredSources
+            val forWire = FixedRuleFocus.history(history, compactions, sources)
             val base = ContextCompaction.projectContextItems(
-                history,
+                forWire,
                 compactions,
                 documentQuery = question.content,
                 currentFiles = question.files,
@@ -2408,7 +2461,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             val available: (FileAttachment) -> Boolean = { file ->
                 file.canReferenceFrom(currentScope) || attachmentStore.localFile(file) != null
             }
-            val selected = imagePlan?.project(base, history, question.files, question.content, available) ?: base
+            val selected = imagePlan?.project(base, forWire, question.files, question.content, available) ?: base
             ContextTransmission.distinctUploads(selected, question.files, available)
         }
         for (item in projected) {
@@ -2726,7 +2779,8 @@ class ChatViewModel @JvmOverloads internal constructor(
         val existingCompactions = if (purgeDisabled) session.compactions?.filterNot { it.disabled == true } else session.compactions
         val ruleTextCache = CompactionRuleTextCache.forAttachmentStore(attachmentStore)
         val targets = withContext(Dispatchers.IO) {
-            ContextCompaction.selectBatchCompactionTargets(visible, existingCompactions, isAuto, session.compactionsUpdatedAt) { file ->
+            ContextCompaction.selectBatchCompactionTargets(visible, existingCompactions, isAuto,
+                RequestUsage.contextVersion(session), session.fixedMemories) { file ->
                 ruleTextCache.readOrLoad(file, ContextCompaction.MAX_COMPACTION_CLASSIFICATION_CHARS)
             }
         }
@@ -2866,7 +2920,8 @@ class ChatViewModel @JvmOverloads internal constructor(
         ruleTextCache: CompactionRuleTextCache? = null,
     ): ContextStats = withContext(Dispatchers.IO) {
         ContextCompaction.inspectContextStats(
-            session.visibleMessages(), session.compactions, session.compactionsUpdatedAt, ::attachmentBytes,
+            session.visibleMessages(), session.compactions, RequestUsage.contextVersion(session), ::attachmentBytes,
+            fixedMemories = session.fixedMemories,
             readRuleText = { file ->
                 ruleTextCache?.readOrLoad(file, ContextCompaction.MAX_COMPACTION_CLASSIFICATION_CHARS)
                     ?: attachmentStore.readTextForCompaction(file, ContextCompaction.MAX_COMPACTION_CLASSIFICATION_CHARS)
@@ -2887,6 +2942,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         }
         val session = _uiState.value.activeSession?.takeIf { it.id == sessionId && it.hasLoadedMessages } ?: return
         val next = MemoryAttachments.setExcluded(session, key, excluded, System.currentTimeMillis())
+        if (next !== session && excluded) fixedNotes.forget(setOf(sessionId))
         if (next !== session) commitSessionUpdate(next)
     }
 
@@ -3616,6 +3672,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 val retiredAvatars = _creationStudioState.value.characters
                     .firstOrNull { it.id == characterId }?.avatarUri?.let { setOf(File(it).name) }.orEmpty()
                 contextDiagnostics.forget(if (clearAll) null else ids)
+                fixedNotes.forget(if (clearAll) null else ids)
                 // The catalog reflects the committed primary transaction, even when a
                 // secondary store still needs recovery. Never acknowledge a failed DELETE.
                 if (clearAll) {
@@ -3979,6 +4036,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val changed = merge.summaries
         // 合并导入原地扩展数据库记录后，必须立即取消受影响会话的在途记忆提炼并驱逐其固定的旧快照，
         // 避免切回该会话时命中陈旧 backgroundSessions 副本并在后续发消息时整树覆盖新增轮次。
+        fixedNotes.forget(merge.changedIds)
         if (invalidateBackgroundAfterImport(
                 changedIds = merge.changedIds,
                 autoExtractionJobs = autoExtractionJobs,
@@ -4567,6 +4625,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         ) DeepSeekWebSession.signedOut()
         _uiState.update { it.copy(settings = saved) }
         if (routeChanged) pictureMemory.changedSettings(prev,saved)
+        if (routeChanged) fixedNotes.routeChanged()
         if (routeChanged || summaryChanged || extractionChanged) viewModelScope.launch {
             memoryApproval.reset()
             if (routeChanged) {
@@ -5582,6 +5641,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         group: CreationGroup,
         cast: List<CharacterCard>,
         groupLore: List<WorldbookEntry>,
+        submittedSettings: AppSettings?,
         recoverDraft: () -> Unit,
     ) {
         val protocol = settings.effectiveProtocol
@@ -5624,7 +5684,14 @@ class ChatViewModel @JvmOverloads internal constructor(
         val statsDirector1M = route.stats
         val reply = DirectorReply(initialDraft, refreshedFor1M)
         val requestAiTitle = wantsTitle && !quota.backup && settings.effectiveAutoGenerateTitle
+        val fixed = withContext(Dispatchers.Default) {
+            FixedMemories.project(refreshedFor1M?.fixedMemories.orEmpty(), currentHistory,
+                currentQuestion.content, imagePlan?.blocked.orEmpty(),
+                allowFocus = currentQuestion.files.isEmpty() && imagePlan?.hits.isNullOrEmpty())
+        }
         val pass1Params = StreamChatParams(
+            fixedMemoryText = fixed.text,
+            focusedRuleSources = fixed.coveredSources,
             protocol = protocol,
             baseUrl = baseUrl,
             secret = secret,
@@ -5693,6 +5760,8 @@ class ChatViewModel @JvmOverloads internal constructor(
             activeStreamGeneration.publish(generation) { _liveReply.value = null }
             if (!commitLiveReply(sessionId, done, title = finalTitle)) return
             if (!quota.backup) pictureMemory.afterReply(sessionId, currentQuestion, done)
+            if (!quota.backup && submittedSettings != null)
+                fixedNotes.afterReply(sessionId, currentQuestion, done, submittedSettings)
             if (requestAiTitle && settings.isUsingDeepSeekAccount && reply.title.isNullOrBlank() &&
                 done.stopReason != "refusal" && questionForTitle.isNotBlank()
             ) {

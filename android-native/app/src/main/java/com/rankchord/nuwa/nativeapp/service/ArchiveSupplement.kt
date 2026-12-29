@@ -63,7 +63,7 @@ import com.rankchord.nuwa.nativeapp.model.FileAttachment
         local: ChatSession, incoming: ChatSession,
         localKeys: Map<String, String>, incomingKeys: Map<String, String>,
     ): ChatSession {
-        if (incoming.compactions.isNullOrEmpty() &&
+        if (incoming.compactions.isNullOrEmpty() && incoming.fixedMemoriesUpdatedAt == null && incoming.fixedMemories.isEmpty() &&
             incoming.messages.none { it.files.isNotEmpty() }
         ) return local
         val byPath = local.messages.groupBy { localKeys[it.id] }
