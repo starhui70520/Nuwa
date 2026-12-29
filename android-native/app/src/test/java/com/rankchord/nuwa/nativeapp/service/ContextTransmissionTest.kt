@@ -322,6 +322,56 @@ class ContextTransmissionTest {
         assertTrue(ContextTransmission.layout(items, original, "继续", true).reminder.isBlank())
     }
 
+    @Test fun classifiedLongTextKeepsTheWholeConfirmedBatchUpToTheExistingRuleLimit() {
+        // Two pickers with neutral captions. The explicit standing instruction comes later.
+        val query = "继续。"
+        val fullWord = "这是一份持续执行的约定。".repeat(24)
+        val base = bundle(1)
+        for (bytes in listOf(40_960L, 40_961L, 81_920L, 81_921L)) {
+            val file = base[2].copy(size = bytes, name = "trail.txt", mimeType = "text/plain")
+            val history = groupedHistory(bundles = listOf(base.take(2), listOf(file, base[3])))
+            val items = ContextCompaction.projectContextItems(history, spans, documentQuery = query,
+                readRuleText = { if (it.id == file.id) DocumentExcerpt.fit("x".repeat(bytes.toInt()), 16_000) else fullWord })
+            val visible = ImageMemoryPlan(emptyList(), emptySet(), trimUnrelated = true, uncertain = false)
+                .project(items, history, emptyList(), query)
+            val layout = ContextTransmission.layout(visible, history, query, true)
+            val expected = bytes <= 81_920L
+            val stats = ContextCompaction.inspectContextStats(history, spans, null)
+            assertEquals("size warning $bytes", if (expected) 0 else 1, stats.oversizedRuleDocuments)
+            assertEquals("TXT $bytes", expected, layout.items.files().contains(file))
+            assertEquals("PNG $bytes", if (expected) 2 else 0, layout.items.files().count { it.isImage })
+            assertEquals("reminder $bytes", expected, layout.reminder.isNotBlank())
+            val text = layout.items.filterIsInstance<Compaction>().joinToString { it.span.summary }
+            assertEquals(1, text.split(fullWord).size - 1)
+            assertFalse("truncated text must not be used as a rule", "x".repeat(100) in text)
+            assertEquals(2_992, layout.items.filterIsInstance<Compaction>().sumOf { it.span.coveredRounds })
+        }
+    }
+
+    @Test fun aDocumentSizeAllowanceNeedsARuleIdentityAndRespectsRequestsAndExclusions() {
+        val base = bundle(1)[2].copy(name = "notes.md", size = 62_000L, mimeType = "text/markdown")
+        val other = base.copy(id = "other", localFileName = "f".repeat(24) + "_other.md")
+        val history = groupedHistory(bundles = listOf(listOf(base, other)))
+        fun docs(types: Map<String, String>?, rows: List<ChatMessage> = history, query: String = "继续") =
+            ContextCompaction.projectContextItems(rows, listOf(spans.first().copy(docTypes = types)) + spans.drop(1),
+                documentQuery = query).files().filterNot { it.isImage }
+        val tag = "rule_or_persona"
+        assertEquals(listOf(base), docs(mapOf(base.id to tag)))
+        assertEquals(listOf(base), docs(mapOf(ContextCompaction.attachmentDedupKey(base) to tag)))
+        assertEquals(listOf(base), docs(mapOf(base.id to "rule_replace:previous")))
+        for (type in listOf("one_off", "reference", "unknown")) {
+            assertTrue(docs(mapOf(base.id to type)).isEmpty())
+        }
+        assertTrue(docs(null).isEmpty())
+        assertTrue(docs(mapOf(base.id to "reference", ContextCompaction.attachmentDedupKey(base) to tag)).isEmpty())
+        assertTrue(docs(mapOf(base.name to tag)).isEmpty())
+        assertTrue(docs(mapOf(base.id to tag), query = "不要读取历史文档").isEmpty())
+        val excluded = history.toMutableList().apply {
+            this[0] = this[0].copy(files = listOf(base.copy(excludeFromMemory = true), other))
+        }
+        assertTrue(docs(mapOf(base.id to tag), excluded).isEmpty())
+    }
+
     @Test fun unrelatedImageTrimmingKeepsOnlyAnExplicitlyConfirmedCompleteGroup() {
         val query = "我们走到第1站了，继续。"
         val history = groupedHistory().toMutableList().apply {

@@ -161,8 +161,14 @@ internal object CompactionAttachmentPolicy {
                 for (fIdx in files.indices) {
                     val f = files[fIdx]
                     if (f.excludeFromMemory) continue
-                    val filePriority = if (hasRuleSignal(f.name)) 3 else roundPriority
                     val key = attachmentDedupKey(f)
+                    // A separate picker upload may have a neutral caption and filename. Use
+                    // the span's classification for this source before checking the byte limit.
+                    // A shared display name alone must not enlarge another document's budget.
+                    val identifiedType = if (f.isImage) null else docTypes?.get(f.id) ?: docTypes?.get(key)
+                    val classifiedRule = identifiedType == "rule_or_persona" ||
+                        identifiedType?.startsWith("rule_replace:") == true
+                    val filePriority = if (classifiedRule || hasRuleSignal(f.name)) 3 else roundPriority
                     if (f.isImage) {
                         inventory?.images?.add(key)
                     } else {
