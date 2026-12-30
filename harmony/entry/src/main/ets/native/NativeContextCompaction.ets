@@ -1627,6 +1627,7 @@ export function inspectNativeContextStats(session: NativeConversation | undefine
   const inputOf = (message: NativeConversationMessage): number =>
     message.usage?.lastRequestInputTokens ?? message.usage?.inputTokens ?? 0;
   const currentProjection = (message: NativeConversationMessage): boolean => {
+    if (message.contextMeasurementStale) return false;
     // An automatic compaction can complete after the pending reply was created but
     // before its request was assembled. Only older messages need the timestamp fallback.
     const revision = message.usage?.requestCompactionsUpdatedAt;
@@ -2485,8 +2486,9 @@ function pushNativeMarkdownAssistantBlock(lines: string[], msg: NativeConversati
   options: NativeMarkdownExportOptions): void {
   const isEn = locale === 'en-US';
   lines.push(isEn ? '**Assistant:**' : '**助手：**', '');
+  if (msg.replyEdit) lines.push(isEn ? '*Edited by user*' : '*用户已编辑*', '');
   const reasoning = (msg.reasoning || '').trim();
-  if (options.includeThinking && reasoning) {
+  if (!msg.replyEdit && options.includeThinking && reasoning) {
     lines.push('<details>');
     lines.push(isEn ? '<summary>Deep Thinking</summary>' : '<summary>深度思考</summary>');
     lines.push('', reasoning, '', '</details>', '');
@@ -2596,8 +2598,9 @@ export function buildFilteredConversationForRounds(session: NativeConversation,
     const replyNode: NativeConversationMessage = {
       id: round.reply.id,
       role: 'assistant',
+      replyEdit: round.reply.replyEdit ? { edited_at: round.reply.replyEdit.edited_at } : undefined,
       content: round.reply.content,
-      reasoning: round.reply.reasoning,
+      reasoning: round.reply.replyEdit ? '' : round.reply.reasoning,
       createdAt: round.reply.createdAt,
       parentId: userNode.id,
       selectedChildId: undefined,
@@ -2606,11 +2609,12 @@ export function buildFilteredConversationForRounds(session: NativeConversation,
       stopReason: round.reply.stopReason,
       thinking: round.reply.thinking,
       search: round.reply.search,
+      searchProvider: round.reply.searchProvider,
       sources: round.reply.sources,
       citations: round.reply.citations,
-      toolTimeline: round.reply.toolTimeline,
+      toolTimeline: round.reply.replyEdit ? undefined : round.reply.toolTimeline,
       readLinks: round.reply.readLinks,
-      prefillBlocks: round.reply.prefillBlocks,
+      prefillBlocks: round.reply.replyEdit ? undefined : round.reply.prefillBlocks,
     };
     pickedMessages.push(userNode, replyNode);
   }

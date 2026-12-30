@@ -206,6 +206,7 @@ class SettingsNavigationTest {
         assertEquals("账号与 API", SettingsPage.ACCOUNT.title(zh))
         assertEquals("问题反馈", SettingsPage.FEEDBACK.title(zh))
         assertEquals("关于 Nuwa", SettingsPage.ABOUT.title(zh))
+        assertEquals("搜索与工具", SettingsPage.SEARCH_TOOLS.title(zh))
         assertEquals("Account & API", SettingsPage.ACCOUNT.title(AppLocale.EN_US))
         assertEquals("Feedback", SettingsPage.FEEDBACK.title(AppLocale.EN_US))
         for (locale in AppLocale.entries) {
@@ -218,7 +219,7 @@ class SettingsNavigationTest {
     @Test
     fun onlyIndependentSectionsArePairedInWideWindows() {
         val pairs = setOf(
-            SettingsPage.ROOT, SettingsPage.ACCOUNT, SettingsPage.API_EDITOR, SettingsPage.BALANCE, SettingsPage.DATA,
+            SettingsPage.ROOT, SettingsPage.ACCOUNT, SettingsPage.API_EDITOR, SettingsPage.BALANCE, SettingsPage.DATA, SettingsPage.SEARCH_TOOLS,
             SettingsPage.CHAT, SettingsPage.INTERFACE, SettingsPage.VOICE, SettingsPage.FEEDBACK,
         )
         assertEquals(pairs, SettingsPage.entries.filter { it.canSplit() }.toSet())

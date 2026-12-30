@@ -16,7 +16,11 @@ struct ChatComposerView: View {
     let sessionID: UUID?
     let providerID: UUID
     @Binding var thinkingEnabled: Bool
-    @Binding var searchEnabled: Bool
+    let searchEnabled: Bool
+    let searchProvider: WebSearchProvider
+    let onToggleSearch: () -> Void
+    let onSelectSearch: (WebSearchProvider) -> Void
+    let onSearchSettings: () -> Void
     @Binding var isAttachmentPanelOpen: Bool
     @Binding var isInlineCameraOpen: Bool
     let locale: AppLocale
@@ -187,15 +191,27 @@ struct ChatComposerView: View {
                         .accessibilityIdentifier("nuwa.composer.thinkingToggle")
 
                         togglePill(
-                            title: L10n.t("search", locale: locale),
+                            title: searchEnabled && searchProvider != .native
+                                ? searchProvider.label(english: locale == .enUS) : L10n.t("search", locale: locale),
                             systemImage: "globe",
                             selected: searchEnabled
                         ) {
                             if hapticFeedbackEnabled { Self.lightImpact.impactOccurred() }
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                searchEnabled.toggle()
+                            onToggleSearch()
+                        }
+                        .contextMenu {
+                            ForEach(WebSearchProvider.allCases) { provider in
+                                Button { onSelectSearch(provider) } label: {
+                                    Label(provider.label(english: locale == .enUS),
+                                          systemImage: provider == searchProvider ? "checkmark" : "globe")
+                                }
+                            }
+                            Divider()
+                            Button(action: onSearchSettings) {
+                                Label(locale == .enUS ? "Search & tools" : "搜索与工具", systemImage: "gearshape")
                             }
                         }
+                        .accessibilityHint(searchProvider.label(english: locale == .enUS))
                         .accessibilityIdentifier("nuwa.composer.searchToggle")
                     }
 

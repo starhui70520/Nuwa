@@ -25,12 +25,16 @@ import {
   readNativeDocumentText, readNativeDocumentTextResult,
 } from './NativeChatAttachments';
 import { NativeChatCitation, NativeChatSource, nativeSearchResults, safeNativeSourceUrl } from './NativeChatSources';
+import { nativeExternalProvider } from './NativeSearchTools';
 import {
   copyCompactionSpans,
+  copyMessage,
   NativeCompactionSpan,
   NativeConversation,
   NativeConversationMessage,
   NativeConversationState,
+  NativeReplyEdit,
+  readNativeReplyEdit,
   usableNativeReplyText,
   visibleMessages,
 } from './NativeConversation';
@@ -102,6 +106,7 @@ interface ArchiveFile {
 }
 
 interface ArchiveFragment {
+  nuwa_search_provider?: string;
   type: string;
   content?: string;
   elapsed_secs?: number | null;
@@ -145,6 +150,7 @@ interface ArchiveMessage {
   accumulated_token_usage: number;
   inserted_at: string;
   fragments: ArchiveFragment[];
+  nuwa_reply_edit?: NativeReplyEdit;
   nuwa_harmony_sources?: ArchiveSourceMetadata;
 }
 
@@ -645,6 +651,9 @@ function portableSourceDate(value: string | null): string | null {
 }
 
 function appendPortableSources(message: ArchiveMessage, item: NativeConversationMessage): void {
+  // Keep native tool transcripts but rebuild external rows from the live, vetted source cards.
+  message.fragments = message.fragments.filter((fragment: ArchiveFragment): boolean =>
+    fragment.type !== 'TOOL_SEARCH' || (!item.searchProvider && fragment.nuwa_search_provider === undefined));
   const metadata: ArchiveSourceMetadata = { version: 1, sources: item.sources ?? [], citations: item.citations ?? [] };
   const validated = readSourceMetadata(metadata, item.content.length);
   message.nuwa_harmony_sources = validated;
@@ -660,7 +669,8 @@ function appendPortableSources(message: ArchiveMessage, item: NativeConversation
     return;
   }
   // The v3 schema has source rows but no inline citation offsets.
-  const fragment: ArchiveFragment = { type: 'TOOL_SEARCH', queries: [], results: results, status: 'FINISHED' };
+  const fragment: ArchiveFragment = { type: 'TOOL_SEARCH', queries: [], results: results, status: 'FINISHED',
+    nuwa_search_provider: nativeExternalProvider(item.searchProvider) };
   const responseIndex = message.fragments.findIndex((row: ArchiveFragment): boolean => row.type === 'RESPONSE');
   if (responseIndex < 0) {
     message.fragments.push(fragment);
@@ -1188,9 +1198,16 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
       reasoning: refused ? '' : textFragments(raw, 'THINK'),
       createdAt: timestamp(raw.inserted_at),
       status: role === 'user' ? undefined : nativeStatus(raw.status),
+      replyEdit: role === 'assistant' && parent && raw.status === 'FINISHED' && body.trim() ?
+        readNativeReplyEdit(raw.nuwa_reply_edit) : undefined,
+      archiveStructuredReply: role === 'assistant' && (raw.status !== 'FINISHED' ||
+        raw.fragments.some((part: ArchiveFragment): boolean => part.type !== 'RESPONSE' && part.type !== 'THINK')) ?
+        true : undefined,
       stopReason: refused ? 'refusal' : undefined,
       thinking: role === 'assistant' ? raw.thinking_enabled : undefined,
       search: role === 'assistant' ? raw.search_enabled : undefined,
+      searchProvider: sources?.sources.length ? nativeExternalProvider(raw.fragments.find((row: ArchiveFragment): boolean =>
+        row.type === 'TOOL_SEARCH' && !!nativeExternalProvider(row.nuwa_search_provider))?.nuwa_search_provider) : undefined,
       sources: sources?.sources,
       citations: sources?.citations,
       toolTimeline: role === 'assistant' && !refused ? importedTimeline(raw) : undefined,
@@ -1892,7 +1909,9 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupO
       (item.parentId !== null && parent === undefined)) {
       throw new Error('本地对话的消息分支不符合历史备份格式。');
     }
-    const preexisting = rawById.get(item.id);
+    // A retained THINK block (or a producer-specific field) can quote the original answer.
+    const publicEdit = !privateBackup && role === 'ASSISTANT' && !!item.replyEdit;
+    const preexisting = publicEdit ? undefined : rawById.get(item.id);
     let message = preexisting;
     if (!message) {
       const request = role === 'ASSISTANT' ? item : firstReplies.get(item.id);
@@ -1916,10 +1935,14 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupO
       }
       message.inserted_at = archiveDate(item.createdAt, message.inserted_at);
     }
+    // Always overwrite the retained origin, including after restore and on public re-export.
+    message.nuwa_reply_edit = role === 'ASSISTANT' ? readNativeReplyEdit(item.replyEdit, privateBackup) : undefined;
     if (role === 'ASSISTANT') {
       message.thinking_enabled = item.thinking ?? message.thinking_enabled;
       message.search_enabled = item.search ?? message.search_enabled;
-      if (!preexisting && item.toolTimeline) {
+      if (publicEdit) {
+        message.fragments = [{ type: 'RESPONSE', content: item.content }];
+      } else if (!preexisting && item.toolTimeline) {
         exportTimeline(message, item, item.toolTimeline);
       } else {
         updateText(message, 'THINK', item.reasoning);
@@ -1928,7 +1951,7 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupO
     } else {
       updateText(message, 'REQUEST', item.content);
     }
-    if (role === 'ASSISTANT') {
+    if (role === 'ASSISTANT' && !publicEdit) {
       appendPortableSources(message, item);
       exportReadLinks(message, item);
       if (!message.fragments.some((fragment: ArchiveFragment): boolean => fragment.type === 'TEMPLATE_RESPONSE')) {
@@ -1972,7 +1995,9 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupO
   backup.inserted_at = archiveDate(session.createdAt, backup.inserted_at);
   backup.updated_at = archiveDate(session.updatedAt, backup.updated_at);
   backup.messages = messages;
-  if (session.compactions?.length) {
+  // A hand-edited summary can quote a private draft. Strip it from all sharing paths,
+  // including a re-export whose retained archive origin was a private backup.
+  if (privateBackup && session.compactions?.length) {
     const mapping = new Map<string, string>();
     ids.forEach((id: number, key: string): void => { mapping.set(key, id.toString()); });
     const templates = archiveTemplateIds(messages);
@@ -2191,6 +2216,24 @@ function messagePathDigestsById(session: NativeConversation): Map<string, string
   return parents;
 }
 
+// Matching a path alone can confuse identical sibling replies. Keep edit revisions separate,
+// match each row at most once, and leave ambiguous siblings without private metadata.
+function archiveRowKeys(msg: NativeConversationMessage, digest: string): string[] {
+  const path = digest + ':' + (msg.replyEdit?.edited_at ?? 0).toString();
+  const created = path + ':' + msg.createdAt.toString();
+  return [path, created, created + ':' + msg.id];
+}
+
+function uniqueArchiveRows(session: NativeConversation, digests: Map<string, string>): Map<string, NativeConversationMessage | null> {
+  const rows = new Map<string, NativeConversationMessage | null>();
+  for (const msg of session.messages) {
+    const digest = digests.get(msg.id);
+    if (!digest) continue;
+    for (const key of archiveRowKeys(msg, digest)) rows.set(key, rows.has(key) ? null : msg);
+  }
+  return rows;
+}
+
 // The second argument owns the visible transcript. For an identical import, retain
 // local IDs and user edits, filling only missing memory or stricter exclusions.
 function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeConversation,
@@ -2198,20 +2241,40 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
   let changed = false;
   const existingDigests = messagePathDigestsById(existing);
   const incomingDigests = messagePathDigestsById(incoming);
-  const existingByDigest = new Map<string, NativeConversationMessage>();
-  for (const m of existing.messages) {
-    const d = existingDigests.get(m.id);
-    if (d && !existingByDigest.has(d)) existingByDigest.set(d, m);
-  }
-  const incomingIdByDigest = new Map<string, string>();
-  for (const m of incoming.messages) {
-    const d = incomingDigests.get(m.id);
-    if (d && !incomingIdByDigest.has(d)) incomingIdByDigest.set(d, m.id);
-  }
+  const existingRows = uniqueArchiveRows(existing, existingDigests);
+  const incomingRows = uniqueArchiveRows(incoming, incomingDigests);
+  const mapping = new Map<string, string>();
   const mergedMessages: NativeConversationMessage[] = incoming.messages.map((msg: NativeConversationMessage): NativeConversationMessage => {
     const d = incomingDigests.get(msg.id);
-    const localMsg = d ? existingByDigest.get(d) : undefined;
+    if (!d) return msg;
+    let localMsg: NativeConversationMessage | undefined = undefined;
+    for (const key of archiveRowKeys(msg, d)) {
+      const candidate = existingRows.get(key);
+      if (candidate && incomingRows.get(key)?.id === msg.id && !mapping.has(candidate.id) &&
+        msg.role === candidate.role && msg.content === candidate.content) {
+        localMsg = candidate;
+        mapping.set(candidate.id, msg.id);
+        break;
+      }
+    }
     if (!localMsg) return msg;
+    // Enrich a public import only from the same edited revision. An unedited reply with
+    // the same visible text must never acquire attribution, an original or hidden thinking.
+    let edit = msg.replyEdit;
+    let restoredThinking: NativeConversationMessage | undefined = undefined;
+    const privateEdit = readNativeReplyEdit(localMsg.replyEdit);
+    if (edit && privateEdit?.original && privateEdit.edited_at === edit.edited_at &&
+      (!edit.original || privateEdit.original === edit.original) && msg.role === 'assistant' &&
+      msg.status === 'done' && localMsg.status === 'done' && !msg.archiveStructuredReply && !localMsg.archiveStructuredReply) {
+      if (!edit.original) {
+        edit = privateEdit;
+        changed = true;
+      }
+      if (!msg.reasoning && localMsg.reasoning) {
+        restoredThinking = copyMessage(localMsg);
+        changed = true;
+      }
+    }
     const localById = new Map<string, NativeAttachment>();
     for (const lf of localMsg.files ?? []) {
       localById.set(lf.archiveId ?? lf.id, lf);
@@ -2245,9 +2308,11 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     });
     const copied: NativeConversationMessage = {
       id: msg.id,
+      replyEdit: edit,
+      archiveStructuredReply: msg.archiveStructuredReply,
       role: msg.role,
       content: msg.content,
-      reasoning: msg.reasoning,
+      reasoning: restoredThinking?.reasoning ?? msg.reasoning,
       createdAt: msg.createdAt,
       parentId: msg.parentId,
       selectedChildId: msg.selectedChildId,
@@ -2258,17 +2323,19 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
       creationStage: msg.creationStage ?? localMsg.creationStage,
       stopReason: msg.stopReason,
       canPrefill: msg.canPrefill,
-      prefillBlocks: msg.prefillBlocks,
-      thinking: msg.thinking,
+      prefillBlocks: restoredThinking?.prefillBlocks ?? msg.prefillBlocks,
+      thinking: restoredThinking?.thinking ?? msg.thinking,
       search: msg.search,
-      thinkingSignature: msg.thinkingSignature,
+      searchProvider: msg.searchProvider,
+      thinkingSignature: restoredThinking?.thinkingSignature ?? msg.thinkingSignature,
       latestReminder: msg.latestReminder,
       sources: msg.sources,
-      toolTimeline: msg.toolTimeline,
+      toolTimeline: restoredThinking?.toolTimeline ?? msg.toolTimeline,
       readLinks: msg.readLinks,
       citations: msg.citations,
       files: nextFiles.length > 0 ? nextFiles : msg.files,
       usage: msg.usage ?? localMsg.usage,
+      contextMeasurementStale: msg.usage ? msg.contextMeasurementStale : localMsg.contextMeasurementStale,
       recalledMemory: msg.recalledMemory ?? localMsg.recalledMemory,
     };
     return copied;
@@ -2282,11 +2349,6 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     (!fillOnly || (!mergedCompactions?.length && incoming.compactionsUpdatedAt === undefined)) &&
     (!mergedCompactions || mergedCompactions.length === 0 ||
       (existing.compactionsUpdatedAt ?? 0) >= (incoming.compactionsUpdatedAt ?? 0))) {
-    const mapping = new Map<string, string>();
-    existingDigests.forEach((digest: string, id: string): void => {
-      const next = incomingIdByDigest.get(digest);
-      if (next) mapping.set(id, next);
-    });
     const remapped = remapArchiveMemory(localCompactions, mapping);
     if (remapped?.length) {
       changed = true;
@@ -2301,11 +2363,6 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
   if (existing.fixedMemories !== undefined && (fixed === undefined ||
     (existing.fixedMemoriesUpdatedAt ?? 0) > (fixedAt ?? 0) ||
     (!fillOnly && (existing.fixedMemoriesUpdatedAt ?? 0) === (fixedAt ?? 0)))) {
-    const mapping = new Map<string, string>();
-    existingDigests.forEach((digest: string, id: string): void => {
-      const next = incomingIdByDigest.get(digest);
-      if (next) mapping.set(id, next);
-    });
     const remapped = remapNativeFixedMemories(existing.fixedMemories, mapping);
     const validated = readNativeFixedMemories(remapped, mergedMessages, mergedCompactions);
     if (validated && validated.length === existing.fixedMemories.length) {
@@ -2353,7 +2410,7 @@ function fillMissingArchiveMemory(local: NativeConversation, incoming: NativeCon
       (local.fixedMemoriesUpdatedAt ?? 0) >= (incoming.fixedMemoriesUpdatedAt ?? 0))) &&
     (local.autoCompact !== undefined || incoming.autoCompact !== false) &&
     !incoming.messages.some((message: NativeConversationMessage): boolean =>
-      message.files?.some((file: NativeAttachment): boolean => file.excludeFromMemory === true) === true)) return local;
+      !!message.replyEdit || message.files?.some((file: NativeAttachment): boolean => file.excludeFromMemory === true) === true)) return local;
   return carryOverLocalMetadata(incoming, local, true);
 }
 

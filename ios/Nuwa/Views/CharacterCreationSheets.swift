@@ -128,6 +128,7 @@ struct CharacterIMMessageRowView: View {
     var onSelectText: (String) -> Void = { _ in }
     var pinned = false
     var onPinText: ((String) -> Void)? = nil
+    var onEditReply: (() -> Void)? = nil
     let onRetry: () -> Void
     let onOpenSources: ([WebSearchResultItem], Int?) -> Void
 
@@ -219,6 +220,7 @@ struct CharacterIMMessageRowView: View {
                         } label: {
                             Label(L10n.t("selectText", locale: locale), systemImage: "selection.pin.in.out")
                         }
+                        if let onEditReply { EditReplyAction(locale: locale, action: onEditReply) }
                         if let onPinText {
                             FixedMemoryAction(locale: locale, saved: pinned) { onPinText(segment) }
                         }
@@ -235,6 +237,9 @@ struct CharacterIMMessageRowView: View {
                     .frame(maxWidth: ChatBubbleStyle.maxWidth, alignment: .leading)
                 }
 
+                if message.replyEdit != nil {
+                    EditedReplyLabel(locale: locale, action: onEditReply)
+                }
                 if showTyping {
                     CharacterTypingDotsBubbleView(searchStatusLabel: searchLabel)
                 }

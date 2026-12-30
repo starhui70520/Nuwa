@@ -49,6 +49,10 @@ data class StreamChatParams(
     val documentQuery: String = question.content,
     /** Ephemeral user-level text. Never used for routing, recall, indexing or storage. */
     val fixedMemoryText: String = "",
+    /** Already fetched for this turn. Excluded from history, recall and native tool selection. */
+    val independentSearchText: String = "",
+    /** Keep automatic link reading restricted to the current channel in non-private chats. */
+    val allowNativeLinkReading: Boolean = true,
     /** Only compacted originals fully covered by an exact conditional rule this turn. */
     val focusedRuleSources: Set<String> = emptySet(),
 ) {

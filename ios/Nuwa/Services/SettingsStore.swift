@@ -103,6 +103,7 @@ final class SettingsStore: ObservableObject {
         static let oneClickMigrationUsed = "nuwa.oneClickMigrationUsed"
         static let thinkingEnabled = "nuwa.thinkingEnabled"
         static let searchEnabled = "nuwa.searchEnabled"
+        static let searchProvider = "nuwa.search.provider"
         static let ttsMuted = "nuwa.ttsMuted"
         static let hapticFeedbackEnabled = "nuwa.hapticFeedbackEnabled"
         static let alwaysExpandThinking = "nuwa.alwaysExpandThinking"
@@ -232,7 +233,74 @@ final class SettingsStore: ObservableObject {
     }
 
     @Published var searchEnabled: Bool {
-        didSet { defaults.set(searchEnabled, forKey: Keys.searchEnabled) }
+        didSet {
+            defaults.set(searchEnabled, forKey: Keys.searchEnabled)
+            if oldValue != searchEnabled { searchGeneration = UUID() }
+        }
+    }
+    @Published private(set) var searchProvider: WebSearchProvider
+    @Published private var scopedSearch: WebSearchScope?
+    private(set) var searchGeneration = UUID()
+
+    func savedSearchProfile(_ provider: WebSearchProvider) -> WebSearchProfile? {
+        guard provider != .native, !defaults.bool(forKey: provider.account + ".revoked"),
+              let saved = vault.restore(WebSearchProfile.self, account: provider.account),
+              saved.provider == provider else { return nil }
+        return saved
+    }
+
+    func saveSearchProfile(_ profile: WebSearchProfile) throws {
+        _ = try profile.validatedURL()
+        try vault.commit(profile, account: profile.provider.account)
+        defaults.removeObject(forKey: profile.provider.account + ".revoked")
+        selectSearchProvider(profile.provider)
+    }
+
+    func removeSearchProfile(_ provider: WebSearchProvider) throws {
+        guard provider != .native else { return }
+        guard vault.save("", provider.account) else { throw CredentialVault.Failure.unavailable }
+        if provider == searchProvider { selectSearchProvider(.native) }
+    }
+
+    func selectSearchProvider(_ provider: WebSearchProvider) {
+        // Never carry an enabled toggle (or consent for another endpoint) across a change.
+        scopedSearch = nil
+        searchEnabled = false
+        searchProvider = provider
+        defaults.set(provider.rawValue, forKey: Keys.searchProvider)
+        searchGeneration = UUID()
+    }
+
+    func searchIsOn(in scope: WebSearchScope) -> Bool {
+        if searchProvider == .native, scope.binding == nil { return searchEnabled }
+        return scopedSearch == scope
+    }
+
+    func setSearch(_ enabled: Bool, in scope: WebSearchScope) {
+        if searchProvider == .native, scope.binding == nil {
+            searchEnabled = enabled
+        } else {
+            scopedSearch = enabled ? scope : nil
+            searchGeneration = UUID()
+        }
+    }
+
+    func moveSearchScope(from original: WebSearchScope, to next: WebSearchScope) {
+        if scopedSearch == original { scopedSearch = next }
+    }
+
+    func leaveOtherSearchScopes(_ current: WebSearchScope) {
+        guard let scopedSearch, scopedSearch != current else { return }
+        self.scopedSearch = nil
+        // An attachment may still be preparing when the user leaves and reopens the chat.
+        searchGeneration = UUID()
+    }
+
+    func turnSearch(in scope: WebSearchScope, text: String) throws -> TurnSearchPlan {
+        guard searchIsOn(in: scope) else { return .off }
+        guard searchProvider != .native else { return .native }
+        guard let profile = savedSearchProfile(searchProvider) else { throw WebSearchError.configuration }
+        return try TurnSearchPlan.prepare(profile: profile, text: text)
     }
 
     @Published var ttsMuted: Bool {
@@ -484,6 +552,7 @@ final class SettingsStore: ObservableObject {
         hasUsedOneClickMigration = defaults.bool(forKey: Keys.oneClickMigrationUsed)
         thinkingEnabled = defaults.object(forKey: Keys.thinkingEnabled) as? Bool ?? false
         searchEnabled = defaults.object(forKey: Keys.searchEnabled) as? Bool ?? false
+        searchProvider = defaults.string(forKey: Keys.searchProvider).flatMap(WebSearchProvider.init(rawValue:)) ?? .native
         ttsMuted = defaults.object(forKey: Keys.ttsMuted) as? Bool ?? true
         hapticFeedbackEnabled = defaults.bool(forKey: Keys.hapticFeedbackEnabled)
         alwaysExpandThinking = defaults.bool(forKey: Keys.alwaysExpandThinking)
@@ -891,6 +960,11 @@ final class SettingsStore: ObservableObject {
     }
 
     func signOutAll() {
+        selectSearchProvider(.native)
+        for provider in WebSearchProvider.allCases where provider != .native {
+            defaults.set(true, forKey: provider.account + ".revoked")
+            _ = vault.save("", provider.account)
+        }
         setAutoUseOtherQuotas(false)
         RankChordAccountService.logout(settings: self)
         signOutDeepSeekAccount()

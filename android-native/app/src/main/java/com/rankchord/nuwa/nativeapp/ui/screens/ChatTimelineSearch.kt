@@ -104,7 +104,7 @@ internal fun shouldExpandSearchThought(
     alwaysExpandThinking: Boolean,
     modeOverride: ThinkingDisplayMode?,
 ): Boolean = clauses.isNotEmpty() && !alwaysExpandThinking &&
-    message.reasoning.isNotEmpty() && modeOverride != ThinkingDisplayMode.EXPANDED &&
+    message.replyEdit == null && message.reasoning.isNotEmpty() && modeOverride != ThinkingDisplayMode.EXPANDED &&
     !SearchTokenizer.matchesAllClauses(message.content, clauses) &&
     SearchTokenizer.matchesAllClauses(message.reasoning, clauses)
 

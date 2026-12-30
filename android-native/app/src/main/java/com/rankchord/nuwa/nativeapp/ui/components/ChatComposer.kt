@@ -10,6 +10,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -154,7 +155,7 @@ import kotlin.math.sin
  */
 @Composable
 fun ChatComposer(
-    showModelControls: Boolean = true,
+    showThinkingControl: Boolean = true,
     text: String,
     attachments: List<DraftAttachment>,
     thinkingEnabled: Boolean,
@@ -175,6 +176,8 @@ fun ChatComposer(
     onStop: () -> Unit,
     onToggleThinking: () -> Unit,
     onToggleSearch: () -> Unit,
+    onChooseSearch: () -> Unit,
+    searchProviderLabel: String? = null,
     onToggleAttachmentPanel: (Boolean) -> Unit,
     onToggleInlineCamera: (Boolean) -> Unit = {},
     onPickInlineCameraBytes: (ByteArray, String) -> Boolean = { _, _ -> true },
@@ -477,7 +480,7 @@ fun ChatComposer(
 
                 // Row 3: Bottom control bar — Classic v0.1.39 uses 34dp toggles (10dp gap) & 34dp right buttons (6dp gap)
                 ChatComposerControlBar(
-                    showModelControls = showModelControls,
+                    showThinkingControl = showThinkingControl,
                     action = action,
                     thinkingEnabled = thinkingEnabled,
                     searchEnabled = searchEnabled,
@@ -497,6 +500,8 @@ fun ChatComposer(
                     onReleaseHoldVoiceState = onReleaseHoldVoiceState,
                     onToggleThinking = onToggleThinking,
                     onToggleSearch = onToggleSearch,
+                    onChooseSearch = onChooseSearch,
+                    searchProviderLabel = searchProviderLabel,
                     onToggleAttachmentPanel = onToggleAttachmentPanel,
                     onToggleInlineCamera = onToggleInlineCamera,
                     onEnterHoldBarMode = { isHoldBarMode = true },
@@ -865,7 +870,7 @@ internal fun composerAction(
 
 @Composable
 private fun ChatComposerControlBar(
-    showModelControls: Boolean,
+    showThinkingControl: Boolean,
     action: ComposerAction,
     thinkingEnabled: Boolean,
     searchEnabled: Boolean,
@@ -885,6 +890,8 @@ private fun ChatComposerControlBar(
     onReleaseHoldVoiceState: androidx.compose.runtime.State<() -> Unit>,
     onToggleThinking: () -> Unit,
     onToggleSearch: () -> Unit,
+    onChooseSearch: () -> Unit,
+    searchProviderLabel: String?,
     onToggleAttachmentPanel: (Boolean) -> Unit,
     onToggleInlineCamera: (Boolean) -> Unit,
     onEnterHoldBarMode: () -> Unit,
@@ -913,9 +920,9 @@ private fun ChatComposerControlBar(
     ) {
         // Reserve both right-hand slots before measuring the space left for the two labels.
         BoxWithConstraints(Modifier.weight(1f)) {
-            if (showModelControls) {
-                val thinking = L10n.t("thinking", locale)
-                val search = L10n.t("search", locale)
+            val thinking = L10n.t("thinking", locale)
+            val search = searchProviderLabel?.takeIf { searchEnabled } ?: L10n.t("search", locale)
+            if (showThinkingControl) {
                 val style = LocalTextStyle.current.copy(fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium)
                 val measurer = rememberTextMeasurer()
                 val labelWidth = with(LocalDensity.current) {
@@ -950,6 +957,8 @@ private fun ChatComposerControlBar(
                     )
                     ComposerTogglePill(
                         label = search,
+                        onLongClick = onChooseSearch,
+                        longClickLabel = if (english) "Choose a search provider" else "选择搜索提供商",
                         textStyle = style,
                         horizontalPadding = padding,
                         showIcon = showIcons,
@@ -961,6 +970,19 @@ private fun ChatComposerControlBar(
                         },
                     )
                 }
+            } else {
+                ComposerTogglePill(
+                    label = search,
+                    textStyle = LocalTextStyle.current.copy(fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
+                    horizontalPadding = 12.dp, showIcon = true, iconKind = ComposerPillIconKind.SMART_SEARCH,
+                    selected = searchEnabled,
+                    onLongClick = onChooseSearch,
+                    longClickLabel = if (english) "Choose a search provider" else "选择搜索提供商",
+                    onClick = {
+                        if (hapticEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleSearch()
+                    },
+                )
             }
         }
 
@@ -1361,6 +1383,8 @@ private fun ComposerTogglePill(
     showIcon: Boolean,
     iconKind: ComposerPillIconKind,
     selected: Boolean,
+    onLongClick: (() -> Unit)? = null,
+    longClickLabel: String? = null,
     onClick: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
@@ -1385,7 +1409,8 @@ private fun ComposerTogglePill(
                     Modifier
                 }
             )
-            .nuwaTactileClickable(pressedScale = 0.92f, onClick = onClick)
+            .nuwaTactilePress(pressedScale = 0.92f)
+            .combinedClickable(onLongClick = onLongClick, onLongClickLabel = longClickLabel, onClick = onClick)
             .padding(horizontal = horizontalPadding, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),

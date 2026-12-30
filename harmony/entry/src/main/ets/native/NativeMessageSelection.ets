@@ -9,23 +9,32 @@ import type { SelectionContainerAttribute } from '@kit.ArkUI';
 
 // Native selection wins over a long-press context menu on copyable Text. Keep Copy, Select All
 // and the system extensions, and pin the entire visible message rather than a single selected word.
-function pinItems(items: TextMenuItem[], label: string, pin?: () => void): TextMenuItem[] {
-  if (!pin) return items;
+function pinItems(items: TextMenuItem[], label: string, pin?: () => void,
+  editLabel: string = '', edit?: () => void): TextMenuItem[] {
   const id = TextMenuItemId.of('nuwa_pin_fixed_memory');
-  if (!items.some((entry: TextMenuItem): boolean => entry.id.equals(id))) items.unshift({ content: label, id });
+  if (pin && !items.some((entry: TextMenuItem): boolean => entry.id.equals(id))) items.unshift({ content: label, id });
+  const editId = TextMenuItemId.of('nuwa_edit_reply');
+  if (edit && editLabel && !items.some((entry: TextMenuItem): boolean => entry.id.equals(editId))) {
+    items.unshift({ content: editLabel, id: editId });
+  }
   return items;
 }
 
-function pinItemClick(item: TextMenuItem, pin?: () => void): boolean {
+function pinItemClick(item: TextMenuItem, pin?: () => void, edit?: () => void): boolean {
+  if (edit && item.id.equals(TextMenuItemId.of('nuwa_edit_reply'))) {
+    edit();
+    return true;
+  }
   if (!pin || !item.id.equals(TextMenuItemId.of('nuwa_pin_fixed_memory'))) return false;
   pin();
   return true;
 }
 
-export function nativePinSelectionMenu(label: string, pin?: () => void): EditMenuOptions {
+export function nativePinSelectionMenu(label: string, pin?: () => void,
+  editLabel: string = '', edit?: () => void): EditMenuOptions {
   return {
-    onCreateMenu: (items: TextMenuItem[]): TextMenuItem[] => pinItems(items, label, pin),
-    onMenuItemClick: (item: TextMenuItem): boolean => pinItemClick(item, pin),
+    onCreateMenu: (items: TextMenuItem[]): TextMenuItem[] => pinItems(items, label, pin, editLabel, edit),
+    onMenuItemClick: (item: TextMenuItem): boolean => pinItemClick(item, pin, edit),
   };
 }
 
@@ -36,7 +45,9 @@ export function nativePinSelectionMenu(label: string, pin?: () => void): EditMen
 export struct NativeMessageSelection {
   @Prop streaming: boolean = false;
   @Prop pinLabel: string = '';
+  @Prop editLabel: string = '';
   onPinMemory?: () => void;
+  onEditReply?: () => void;
   @BuilderParam content: () => void;
 
   build() {
@@ -52,8 +63,10 @@ export struct NativeMessageSelection {
         .align(Alignment.TopStart)
         .copyOption(CopyOptions.LocalDevice)
         .editMenuOptions({
-          onCreateMenu: (items: TextMenuItem[]): TextMenuItem[] => pinItems(items, this.pinLabel, this.onPinMemory),
-          onMenuItemClick: (item: TextMenuItem): boolean => pinItemClick(item, this.onPinMemory),
+          onCreateMenu: (items: TextMenuItem[]): TextMenuItem[] => pinItems(items, this.pinLabel, this.onPinMemory,
+            this.editLabel, this.onEditReply),
+          onMenuItemClick: (item: TextMenuItem): boolean => pinItemClick(item, this.onPinMemory,
+            this.editLabel ? this.onEditReply : undefined),
         })
         .textJoinStyle(SelectionContainerTextJoinStyle.NEWLINE)
       } else {

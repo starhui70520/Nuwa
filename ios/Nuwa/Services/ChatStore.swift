@@ -805,9 +805,7 @@ final class ChatStore: ObservableObject {
                         msgRounds.append((m, max(1, currentRound)))
                     }
                     for (m, round) in msgRounds.reversed() {
-                        let combined = m.reasoning.isEmpty
-                            ? m.content
-                            : (m.content.isEmpty ? m.reasoning : "\(m.content)\n\(m.reasoning)")
+                        let combined = m.historySearchText
                         if SearchTokenizer.matchesAllClauses(combined, clauses: parsed.clauses) {
                             matchedMsg = (m.id, round, combined)
                             break
@@ -1235,6 +1233,20 @@ final class ChatStore: ObservableObject {
         return true
     }
 
+    var activeSearchScope: WebSearchScope {
+        let pending = activeSessionId == pendingSettingsSessionId && activeSession?.messages.isEmpty == true
+            ? studioStore.pendingNewSessionBinding : nil
+        return WebSearchScope(session: activeSessionId, binding: pending ?? studioStore.activeBinding(for: activeSessionId))
+    }
+
+    private func searchPlan(_ text: String, settings: SettingsStore) -> TurnSearchPlan? {
+        do { return try settings.turnSearch(in: activeSearchScope, text: text) }
+        catch {
+            showToast(((error as? WebSearchError) ?? .configuration).message(english: settings.locale == .enUS))
+            return nil
+        }
+    }
+
     private func requireResolvedRole(_ id: UUID?) -> Bool {
         guard studioStore.canResolveRole(for: id) else {
             studioStore.loadAsync()
@@ -1252,6 +1264,9 @@ final class ChatStore: ObservableObject {
         guard draftStore.canSend(for: targetId, isBusy: importingHistory || isGenerating) else { return }
         guard requireResolvedRole(targetId) else { return }
         let original = draftStore.draft(for: targetId)
+        let searchScope = activeSearchScope
+        let searchGeneration = settings.searchGeneration
+        guard let search = searchPlan(original.text, settings: settings) else { return }
         let newConversation = targetId == nil || (targetId == pendingSettingsSessionId && activeSession?.messages.isEmpty == true)
         if newConversation && !requireResolvedRole(nil) { return }
         let pending = newConversation ? studioStore.pendingNewSessionBinding : nil
@@ -1285,6 +1300,7 @@ final class ChatStore: ObservableObject {
                         && !draftStore.hasPendingFiles(for: targetId)
                         && draftStore.draft(for: targetId) == original
                         && AttachmentRequestContext(settings: settings) == context
+                        && settings.searchGeneration == searchGeneration
                         && studioStore.canResolveRole(for: targetId)
                         && studioStore.activeBinding(for: targetId) == originalBinding
                         && (!newConversation || (studioStore.pendingNewSessionBinding == pending && studioStore.canResolveRole(for: nil)))
@@ -1317,7 +1333,8 @@ final class ChatStore: ObservableObject {
                 try Task.checkCancellation()
                 guard prepareDraftTicket == ticket else { return }
                 _ = draftStore.consumeDraft(for: targetId)
-                appendPreparedDraft(prepared, sessionId: sid, index: index, settings: settings)
+                settings.moveSearchScope(from: searchScope, to: activeSearchScope)
+                appendPreparedDraft(prepared, sessionId: sid, index: index, settings: settings, search: search)
             } catch is CancellationError {
                 return
             } catch {
@@ -1329,7 +1346,8 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func appendPreparedDraft(_ draft: DraftEntry, sessionId: UUID, index sIdx: Int, settings: SettingsStore) {
+    private func appendPreparedDraft(_ draft: DraftEntry, sessionId: UUID, index sIdx: Int, settings: SettingsStore,
+                                     search: TurnSearchPlan) {
         let trimmed = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = draft.attachments.map(\.file)
         let visible = currentVisibleMessages(for: sIdx)
@@ -1355,7 +1373,7 @@ final class ChatStore: ObservableObject {
             content: "",
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
-            searchEnabled: settings.searchEnabled,
+            searchEnabled: search.enabled,
             latestReminder: settings.includeTimeContext
                 ? LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
                 : nil,
@@ -1381,6 +1399,7 @@ final class ChatStore: ObservableObject {
             prefixReply: nil,
             latestReminder: assistantMsg.latestReminder,
             settings: settings,
+            search: search,
             sourceDraft: draft
         )
     }
@@ -1398,6 +1417,7 @@ final class ChatStore: ObservableObject {
         guard let idx = path.firstIndex(where: { $0.id == messageId && $0.role == .user }) else { return }
         let original = path[idx]
         guard !trimmed.isEmpty || !original.files.isEmpty else { return }
+        guard let search = searchPlan(trimmed, settings: settings) else { return }
         let history = Array(path.prefix(idx))
 
         let editedUser = ChatMessage(role: .user, content: trimmed, files: original.files)
@@ -1406,7 +1426,7 @@ final class ChatStore: ObservableObject {
             content: "",
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
-            searchEnabled: settings.searchEnabled,
+            searchEnabled: search.enabled,
             latestReminder: settings.includeTimeContext
                 ? LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
                 : nil,
@@ -1428,8 +1448,35 @@ final class ChatStore: ObservableObject {
             question: editedUser,
             prefixReply: nil,
             latestReminder: assistantMsg.latestReminder,
-            settings: settings
+            settings: settings, search: search
         )
+    }
+
+    private func replyEditIndex(session: UUID, message: UUID) throws -> Int {
+        guard session == activeSessionId, let index = activeSessionIndex, sessions[index].hasLoadedMessages,
+              studioStore.canResolveRole(for: session), studioStore.activeBinding(for: session)?.mode != .creationSession,
+              studioStore.invocationsByMessageId[message.uuidString]?.isEmpty != false else { throw ReplyEditError.changed }
+        guard !importingHistory, !committingImport, !isActiveSessionGenerating, !draftStore.preparingSend,
+              compactionTasks[session] == nil, !deletingHistory,
+              !studioStore.isCharacterSession(session) || studioStore.extractingMemoryCharacterId == nil
+        else { throw ReplyEditError.busy }
+        return index
+    }
+
+    func replyEditDraft(session: UUID, message: UUID) throws -> ReplyEditDraft {
+        let index = try replyEditIndex(session: session, message: message)
+        return try sessions[index].replyEditDraft(message, character: studioStore.isCharacterSession(session))
+    }
+
+    func saveReplyEdit(_ draft: ReplyEditDraft, replacement: String?) throws {
+        let index = try replyEditIndex(session: draft.session, message: draft.id)
+        guard draft.character == studioStore.isCharacterSession(draft.session) else { throw ReplyEditError.changed }
+        try sessions[index].saveReplyEdit(draft, replacement: replacement)
+        studioStore.cancelAutomaticMemoryExtraction(for: draft.session)
+        fixedRules.cancel(draft.session)
+        bumpSessionRevision(draft.session)
+        listStore.sync(from: sessions)
+        scheduleSave(immediate: true)
     }
 
     /// 针对同一条用户提问重新生成回答。普通会话挂兄弟分支；角色单聊的末条回复原地替换，失败前保留原文。
@@ -1454,13 +1501,14 @@ final class ChatStore: ObservableObject {
         else { return }
 
         let question = path[targetIdx - 1]
+        guard let search = searchPlan(question.content, settings: settings) else { return }
         let history = Array(path.prefix(targetIdx - 1))
         let assistantMsg = ChatMessage(
             role: .assistant,
             content: "",
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
-            searchEnabled: settings.searchEnabled,
+            searchEnabled: search.enabled,
             latestReminder: settings.includeTimeContext
                 ? LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
                 : nil,
@@ -1493,7 +1541,7 @@ final class ChatStore: ObservableObject {
                 question: question,
                 prefixReply: nil,
                 latestReminder: draft.latestReminder,
-                settings: settings
+                settings: settings, search: search
             )
             return
         }
@@ -1511,7 +1559,7 @@ final class ChatStore: ObservableObject {
             question: question,
             prefixReply: nil,
             latestReminder: assistantMsg.latestReminder,
-            settings: settings
+            settings: settings, search: search
         )
     }
 
@@ -1532,6 +1580,12 @@ final class ChatStore: ObservableObject {
         else { return }
 
         let prefixSnapshot = path[idx]
+        let search: TurnSearchPlan
+        if let previous = prefixSnapshot.existingSearchReference { search = .reuse(previous) }
+        else {
+            search = prefixSnapshot.searchEnabled && settings.searchProvider == .native
+                && settings.searchIsOn(in: activeSearchScope) ? .native : .off
+        }
         let question = path[idx - 1]
         let history = Array(path.prefix(idx - 1))
 
@@ -1550,7 +1604,7 @@ final class ChatStore: ObservableObject {
             question: question,
             prefixReply: prefixSnapshot,
             latestReminder: settings.includeTimeContext ? prefixSnapshot.latestReminder : nil,
-            settings: settings
+            settings: settings, search: search
         )
     }
 
@@ -1865,6 +1919,7 @@ final class ChatStore: ObservableObject {
         prefixReply: ChatMessage?,
         latestReminder: String?,
         settings: SettingsStore,
+        search: TurnSearchPlan,
         sourceDraft: DraftEntry? = nil
     ) {
         let generation = UUID()
@@ -1880,7 +1935,9 @@ final class ChatStore: ObservableObject {
         let expectedRole = studioStore.activeBinding(for: sessionId)
         let customSystemPrompt = settings.systemPrompt
         let thinkingEnabled = prefixReply?.thinkingEnabled ?? settings.thinkingEnabled
-        let searchEnabled = prefixReply?.searchEnabled ?? settings.searchEnabled
+        let searchEnabled = search.nativeEnabled
+        let searchGeneration = settings.searchGeneration
+        let allowAutomaticLinkReading = expectedRole == nil && settings.searchProvider == .native
         let firstUserForTitle: ChatMessage = sessions.first(where: { $0.id == sessionId })?.messages.first(where: { $0.role == .user }) ?? question
         let questionForTitle = ChatTitleGenerator.questionSummary(firstUserForTitle)
         let provisionalTitle = ChatTitleGenerator.provisionalTitle(questionForTitle, fallback: "新对话")
@@ -1900,7 +1957,8 @@ final class ChatStore: ObservableObject {
             return
         }
 
-        let parallelTitleLaunched = routes.count == 1 && initialRequestAiTitle && !useAccount && !questionForTitle.isEmpty
+        let parallelTitleLaunched = search.independentProvider == nil && routes.count == 1
+            && initialRequestAiTitle && !useAccount && !questionForTitle.isEmpty
         if parallelTitleLaunched {
             scheduleParallelTitleGeneration(
                 sessionId: sessionId,
@@ -1921,6 +1979,43 @@ final class ChatStore: ObservableObject {
         activeTask = Task {
             beginNetworkKeepAlive()
             defer { endNetworkKeepAlive() }
+            // Resolve once, before entering the model retry loop. A failure here must
+            // never be interpreted as a model quota or capability failure.
+            let searchReference: SearchReference?
+            do {
+                if case .independent(let profile, let query) = search {
+                    guard generationID == generation, !Task.isCancelled,
+                          settings.searchGeneration == searchGeneration,
+                          routes.first?.current(settings) == true, settings.hasChatCredential,
+                          studioStore.activeBinding(for: sessionId) == expectedRole,
+                          var pending = session(withId: sessionId)?.messages.first(where: { $0.id == assistantId })
+                    else { throw WebSearchError.changed }
+                    pending.blocks = [SearchReference.pending(provider: profile.provider, query: query)]
+                    liveReply.revision &+= 1
+                    liveReply.message = pending
+                }
+                searchReference = try await search.resolve()
+                guard generationID == generation, !Task.isCancelled else { return }
+                if let searchReference, prefixReply == nil {
+                    guard settings.searchGeneration == searchGeneration, let s = sessionIndex(for: sessionId),
+                          let m = sessions[s].messages.firstIndex(where: { $0.id == assistantId }) else {
+                        throw WebSearchError.changed
+                    }
+                    sessions[s].messages[m].blocks = searchReference.blocks
+                    liveReply.revision &+= 1
+                    liveReply.message = sessions[s].messages[m]
+                    bumpSessionRevision(sessionId)
+                }
+            } catch {
+                guard generationID == generation else { return }
+                let en = settings.locale == .enUS
+                let service = search.independentProvider?.label(english: en) ?? (en ? "Search" : "搜索")
+                let reason = ((error as? WebSearchError) ?? .failed).message(english: en)
+                let hint = en ? "Turn off Search to retry without web results." : "本轮已停止，可关闭智能搜索后重试。"
+                setStreamError(sessionId: sessionId, assistantId: assistantId, message: "\(service) · \(reason) \(hint)")
+                finishStream()
+                return
+            }
             let supportsReplyHaptics = UIDevice.current.userInterfaceIdiom == .phone
             var lastReplyHaptic: TimeInterval?
             var replyHaptics: UIImpactFeedbackGenerator?
@@ -2156,6 +2251,7 @@ final class ChatStore: ObservableObject {
                                         fileStyle: currentOpenAIFileStyle,
                                         openAISearchMode: activeOpenAISearchMode,
                                         openAIIncludeThinking: activeOpenAIIncludeThinking,
+                                        searchEnabled: searchEnabled, searchReference: searchReference,
                                         route: route, hasNextQuota: hasNextQuota, imageMemoryPlan: cachedImageMemory
                                     )
                                     return
@@ -2192,7 +2288,7 @@ final class ChatStore: ObservableObject {
                         let hasUrlInQuestion = prepared.question.content.range(of: "https?://", options: [.regularExpression, .caseInsensitive]) != nil
                         if !hasUrlInQuestion {
                             let historySnapshot = prepared.history
-                            let questionText = requestQuestion.content
+                            let questionText = requestQuestion.content + (searchReference?.prompt ?? "")
                             let documentRequest = DocumentRecall(query: prepared.question.content,
                                 context: attachmentContext, currentFiles: prepared.question.files)
                             let currentFiles = requestQuestion.files
@@ -2278,7 +2374,9 @@ final class ChatStore: ObservableObject {
                         maxOutputTokens: settings.maxOutputTokens,
                         imageMemory: cachedImageMemory, markUnsent: hasNextQuota,
                         originalDocumentQuery: prepared.question.content,
-                        fixedMemories: session(withId: sessionId)?.fixedMemories ?? []
+                        fixedMemories: session(withId: sessionId)?.fixedMemories ?? [],
+                        searchReference: searchReference,
+                        allowAutomaticLinkReading: allowAutomaticLinkReading
                     )
 
                     guard let initSIdx = sessions.firstIndex(where: { $0.id == sessionId }),
@@ -2762,16 +2860,20 @@ final class ChatStore: ObservableObject {
             }
 
             guard generationID == generation else { return }
-            generationID = nil
-            streamingSessionId = nil
-            streamingAssistantId = nil
-            liveReply.message = nil
-            isGenerating = false
-            activeTask = nil
-            listStore.sync(from: sessions)
-            scheduleSave(immediate: true)
+            finishStream()
             settings.schedulePostReplyBalanceRefresh()
         }
+    }
+
+    private func finishStream() {
+        generationID = nil
+        streamingSessionId = nil
+        streamingAssistantId = nil
+        liveReply.message = nil
+        isGenerating = false
+        activeTask = nil
+        listStore.sync(from: sessions)
+        scheduleSave(immediate: true)
     }
 
     /// Offline deterministic streaming loop strictly for `-NUWA_UI_TEST_STRESS` real-device runs.
@@ -3726,7 +3828,8 @@ final class ChatStore: ObservableObject {
                         recalledMemory: r.reply.recalledMemory,
                         usage: r.reply.usage,
                         createdAt: r.reply.createdAt,
-                        errorMessage: r.reply.errorMessage
+                        errorMessage: r.reply.errorMessage,
+                        replyEdit: r.reply.replyEdit
                     )
                     msgs.append(q)
                     msgs.append(a)
@@ -5392,6 +5495,8 @@ final class ChatStore: ObservableObject {
         fileStyle: OpenAIFileBlockStyle,
         openAISearchMode: OpenAISearchMode,
         openAIIncludeThinking: Bool,
+        searchEnabled: Bool,
+        searchReference: SearchReference?,
         route: ChatQuotaRoute,
         hasNextQuota: Bool,
         imageMemoryPlan: ImageMemoryPlan?
@@ -5436,7 +5541,6 @@ final class ChatStore: ObservableObject {
         let secret = route.secret
         let model = route.context.model
         let thinkingEnabled = settings.thinkingEnabled
-        let searchEnabled = settings.searchEnabled
 
         let recentTailText = currentHistory.suffix(4).map {
             let ft = $0.fullTextContent
@@ -5509,7 +5613,7 @@ final class ChatStore: ObservableObject {
         let textBlockId = UUID()
 
         func makeLiveSnapshot(visibleText: String, status: ReplyStatus = .streaming) -> ChatMessage {
-            var blocks: [ReplyBlock] = []
+            var blocks = initialDraft.blocks
             if !pass1Thinking.isEmpty {
                 blocks.append(
                     .thinking(
@@ -5587,7 +5691,9 @@ final class ChatStore: ObservableObject {
             openAIIncludeThinking: openAIIncludeThinking,
             maxOutputTokens: settings.maxOutputTokens, imageMemory: imageMemoryPlan, markUnsent: hasNextQuota,
             originalDocumentQuery: rawQuestionText,
-            fixedMemories: session(withId: sessionId)?.fixedMemories ?? []
+            fixedMemories: session(withId: sessionId)?.fixedMemories ?? [],
+            searchReference: searchReference,
+            allowAutomaticLinkReading: false
         )
 
         let accepted: AIClient.StreamParams

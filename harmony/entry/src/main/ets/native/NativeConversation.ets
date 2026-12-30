@@ -11,6 +11,7 @@
 import { util } from '@kit.ArkTS';
 import { copyNativeFixedMemories, NativeFixedMemory, remapNativeFixedMemories } from './NativeFixedMemory';
 import { NativeChatSource, NativeChatCitation } from './NativeChatSources';
+import type { NativeExternalProvider } from './NativeSearchTools';
 import type { NativeAttachment } from './NativeChatAttachments';
 import type { NativeMessageUsage } from './NativeRequestUsage';
 import { NativeReplyFailure } from './NativeReplyNotice';
@@ -51,9 +52,39 @@ export interface NativeStoredMessage {
   reasoning: string;
 }
 
+// Public archives retain attribution but intentionally omit the first, private draft.
+export interface NativeReplyEdit {
+  edited_at: number;
+  original?: string;
+}
+
+export const NATIVE_REPLY_EDIT_LIMIT: number = 32768;
+export const NATIVE_REPLY_EDIT_LAST_MS: number = 253402300799999;
+
+// Restored originals are literal text, including technical examples of reasoning tags.
+export function validNativeReplyOriginal(text: string): boolean {
+  return typeof text === 'string' && text.length <= NATIVE_REPLY_EDIT_LIMIT && !!text.trim() &&
+    !text.includes('\u0000');
+}
+
+export function validNativeReplyBody(text: string): boolean {
+  return validNativeReplyOriginal(text) &&
+    !/<\/?(?:think|thinking|reasoning|analysis)(?:\s|>)/i.test(text);
+}
+
+export function readNativeReplyEdit(value?: NativeReplyEdit, includeOriginal: boolean = true): NativeReplyEdit | undefined {
+  if (!value || !Number.isSafeInteger(value.edited_at) || value.edited_at <= 0 ||
+    value.edited_at > NATIVE_REPLY_EDIT_LAST_MS) return undefined;
+  const edit: NativeReplyEdit = { edited_at: value.edited_at };
+  if (includeOriginal && value.original && validNativeReplyOriginal(value.original)) edit.original = value.original;
+  return edit;
+}
+
 /** 多分支会话树中的完整消息节点模型（包含父子指针、流式状态、工具时间线、引用角标、附件、Token 用量等）。 */
 export interface NativeConversationMessage extends NativeStoredMessage {
   id: string;
+  replyEdit?: NativeReplyEdit;
+  archiveStructuredReply?: boolean;
   createdAt: number;
   parentId: string | null;
   selectedChildId?: string;
@@ -67,6 +98,7 @@ export interface NativeConversationMessage extends NativeStoredMessage {
   prefillBlocks?: NativePrefillBlock[];
   thinking?: boolean;
   search?: boolean;
+  searchProvider?: NativeExternalProvider;
   thinkingSignature?: string;
   latestReminder?: string;
   sources?: NativeChatSource[];
@@ -75,6 +107,8 @@ export interface NativeConversationMessage extends NativeStoredMessage {
   citations?: NativeChatCitation[];
   files?: NativeAttachment[];
   usage?: NativeMessageUsage;
+  /** The bill is still accurate but its input no longer describes this branch after an edit. */
+  contextMeasurementStale?: boolean;
   recalledMemory?: NativeRecalledMemory;
 }
 
@@ -232,6 +266,9 @@ function copyConversation(session: NativeConversation): NativeConversation {
 export function copyMessage(message: NativeConversationMessage): NativeConversationMessage {
   return {
     id: message.id,
+    replyEdit: readNativeReplyEdit(message.replyEdit),
+    archiveStructuredReply: message.archiveStructuredReply,
+    contextMeasurementStale: message.contextMeasurementStale,
     role: message.role,
     content: message.content,
     reasoning: message.reasoning,
@@ -248,6 +285,7 @@ export function copyMessage(message: NativeConversationMessage): NativeConversat
     prefillBlocks: copyNativePrefillBlocks(message.prefillBlocks),
     thinking: message.thinking,
     search: message.search,
+    searchProvider: message.searchProvider,
     thinkingSignature: message.thinkingSignature,
     latestReminder: message.latestReminder,
     sources: message.sources,
@@ -536,6 +574,8 @@ export function updateConversationMessage(session: NativeConversation, message: 
   const previous = session.messages[index];
   const updated = copyMessage(previous);
   updated.content = message.content;
+  updated.replyEdit = readNativeReplyEdit(message.replyEdit);
+  updated.archiveStructuredReply = message.archiveStructuredReply;
   updated.reasoning = message.reasoning;
   updated.status = message.status;
   updated.failure = message.failure;
@@ -547,6 +587,7 @@ export function updateConversationMessage(session: NativeConversation, message: 
   updated.prefillBlocks = copyNativePrefillBlocks(message.prefillBlocks);
   updated.thinking = message.thinking;
   updated.search = message.search;
+  updated.searchProvider = message.searchProvider;
   updated.thinkingSignature = message.thinkingSignature;
   updated.latestReminder = message.latestReminder;
   updated.sources = message.sources;
@@ -555,6 +596,7 @@ export function updateConversationMessage(session: NativeConversation, message: 
   updated.citations = message.citations;
   updated.files = message.files ?? previous.files;
   updated.usage = message.usage ?? previous.usage;
+  updated.contextMeasurementStale = message.usage ? message.contextMeasurementStale : previous.contextMeasurementStale;
   updated.recalledMemory = message.recalledMemory ?? previous.recalledMemory;
   const next = copyConversation(session);
   next.updatedAt = updatedAt;

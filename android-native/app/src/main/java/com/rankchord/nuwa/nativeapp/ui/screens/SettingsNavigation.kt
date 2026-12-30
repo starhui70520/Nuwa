@@ -9,7 +9,7 @@ import com.rankchord.nuwa.nativeapp.network.ProviderEndpoints
 
 enum class SettingsPage {
     ROOT, ACCOUNT, API_EDITOR, BALANCE, DATA, LOCATION, CHANGELOG, FEEDBACK,
-    CHAT, INTERFACE, VOICE, ABOUT;
+    CHAT, INTERFACE, VOICE, ABOUT, SEARCH_TOOLS;
 
     val parent: SettingsPage?
         get() = when (this) {
@@ -100,6 +100,7 @@ internal fun SettingsPage.title(locale: AppLocale): String {
         SettingsPage.CHANGELOG -> L10n.t("releaseNotes", locale)
         SettingsPage.FEEDBACK -> if (english) "Feedback" else "问题反馈"
         SettingsPage.CHAT -> if (english) "Chat & memory" else "对话与记忆"
+        SettingsPage.SEARCH_TOOLS -> if (english) "Search & tools" else "搜索与工具"
         SettingsPage.INTERFACE -> if (english) "Interface & gestures" else "界面与交互"
         SettingsPage.VOICE -> if (english) "Speech & voice" else "语音与朗读"
         SettingsPage.ABOUT -> if (english) "About Nuwa" else "关于 Nuwa"
@@ -110,6 +111,6 @@ internal fun SettingsPage.title(locale: AppLocale): String {
 // labels. Keep sequential content (release notes, location) readable.
 internal fun SettingsPage.canSplit(): Boolean = when (this) {
     SettingsPage.ROOT, SettingsPage.ACCOUNT, SettingsPage.API_EDITOR, SettingsPage.BALANCE, SettingsPage.DATA, SettingsPage.CHAT,
-    SettingsPage.INTERFACE, SettingsPage.VOICE, SettingsPage.FEEDBACK -> true
+    SettingsPage.INTERFACE, SettingsPage.VOICE, SettingsPage.FEEDBACK, SettingsPage.SEARCH_TOOLS -> true
     SettingsPage.ABOUT, SettingsPage.CHANGELOG, SettingsPage.LOCATION -> false
 }

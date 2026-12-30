@@ -93,6 +93,8 @@ export struct NativeMarkdown {
   onOpenLink: (target: string) => void = (_target: string) => {};
   onStreamTick: () => void = () => {};
   onPinMemory?: () => void;
+  @Prop editableReply: boolean = false;
+  onEditReply?: () => void;
   @State private mermaidCodeBlocks: string[] = [];
   @State private mathPictures: Map<string, NativeStoredMathPicture> = new Map<string, NativeStoredMathPicture>();
   @State private contentWidth: number = 0;
@@ -934,7 +936,8 @@ export struct NativeMarkdown {
     .accessibilityText(this.inlineAccessibilityText(parts))
     .copyOption(CopyOptions.LocalDevice)
     .editMenuOptions(nativePinSelectionMenu(this.locale === 'en-US' ? 'Pin message' : '必须记住',
-      this.loading ? undefined : this.onPinMemory))
+      this.loading ? undefined : this.onPinMemory, this.locale === 'en-US' ? 'Edit reply' : '编辑回复',
+      this.loading || !this.editableReply ? undefined : this.onEditReply))
   }
 
   private previewCitations(parts: NativeMarkdownPart[]): boolean {
@@ -1351,6 +1354,8 @@ export struct NativeMarkdown {
 
   build() {
     NativeMessageSelection({ streaming: this.loading, pinLabel: this.locale === 'en-US' ? 'Pin message' : '必须记住',
-      onPinMemory: this.onPinMemory, content: () => { this.markdownBody() } })
+      onPinMemory: this.onPinMemory, onEditReply: this.onEditReply,
+      editLabel: this.editableReply ? (this.locale === 'en-US' ? 'Edit reply' : '编辑回复') : '',
+      content: () => { this.markdownBody() } })
   }
 }

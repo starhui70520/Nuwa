@@ -294,6 +294,7 @@ struct WebSearchResultItem: Identifiable, Codable, Equatable {
     let siteName: String?
     let siteIcon: String?
     let pageAge: String?
+    var searchProvider: WebSearchProvider? = nil
 }
 
 /// 网页抓取工具（`web_fetch` / `read_link`）返回的正文与元信息。
@@ -444,6 +445,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var billingSource: String?
     var createdAt: Date
     var errorMessage: String?
+    var replyEdit: ReplyEdit?
     // Only the first message of a branching v3 ZIP entry carries this hint.
     // Keep it out of the catalog and out of the identity of cloned messages.
     var archiveEntryDigest: Data? = nil
@@ -456,7 +458,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
             files: files, blocks: blocks, status: status, stopReason: stopReason,
             thinkingEnabled: thinkingEnabled, searchEnabled: searchEnabled, prefixEnabled: prefixEnabled,
             latestReminder: latestReminder, recalledMemory: recalledMemory, usage: usage, model: model,
-            billingSource: billingSource, createdAt: createdAt, errorMessage: errorMessage
+            billingSource: billingSource, createdAt: createdAt, errorMessage: errorMessage, replyEdit: replyEdit
         )
     }
 
@@ -511,7 +513,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
             default: return false
             }
         }
-        if hasServerTools { return false }
+        if hasServerTools && existingSearchReference == nil { return false }
         return status == .stopped
             || (status == .done && stopReason == "max_tokens")
             || (status == .error && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -539,7 +541,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         billingSource: String? = nil,
         createdAt: Date = Date(),
         isStreaming: Bool = false,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        replyEdit: ReplyEdit? = nil
     ) {
         self.id = id
         self.parentId = parentId
@@ -562,12 +565,14 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.billingSource = billingSource
         self.createdAt = createdAt
         self.errorMessage = errorMessage
+        self.replyEdit = replyEdit
     }
 
     enum CodingKeys: String, CodingKey {
         case id, parentId, selectedChildId, role, content, reasoning, thinkingSeconds
         case files, blocks, status, stopReason, thinkingEnabled, searchEnabled, prefixEnabled
         case latestReminder, recalledMemory, usage, model, billingSource, createdAt, errorMessage, archiveEntryDigest
+        case replyEdit = "nuwa_reply_edit"
     }
 
     init(from decoder: Decoder) throws {
@@ -594,6 +599,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         billingSource = try c.decodeIfPresent(String.self, forKey: .billingSource)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        if role == .assistant { replyEdit = try? c.decode(ReplyEdit.self, forKey: .replyEdit) }
         if c.contains(.archiveEntryDigest), let digest = try? c.decode(Data.self, forKey: .archiveEntryDigest), digest.count == 32 {
             archiveEntryDigest = digest
         }

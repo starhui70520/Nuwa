@@ -27,6 +27,7 @@ struct NuwaMessageActions: ViewModifier {
     let onSelect: (String) -> Void
     var pinned = false
     var onPin: (() -> Void)? = nil
+    var onEditReply: (() -> Void)? = nil
 
     func body(content: Content) -> some View {
         content.contextMenu {
@@ -36,6 +37,7 @@ struct NuwaMessageActions: ViewModifier {
             Button { onSelect(text) } label: {
                 Label(L10n.t("selectText", locale: locale), systemImage: "selection.pin.in.out")
             }
+            if let onEditReply { EditReplyAction(locale: locale, action: onEditReply) }
             if let onPin { FixedMemoryAction(locale: locale, saved: pinned, action: onPin) }
         }
     }

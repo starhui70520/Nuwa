@@ -1115,6 +1115,9 @@ enum AIClient {
         /// User-authored text before recall, role knowledge or director synthesis is prefixed.
         var originalDocumentQuery: String? = nil
         var fixedMemories: [FixedMemory] = []
+        /// Already fetched once for this user turn. Never add native web tools alongside it.
+        var searchReference: SearchReference? = nil
+        var allowAutomaticLinkReading = true
 
         /// Inspect the provider's reason before mapping it to the chat UI's stop reasons.
         func validateFinish(_ reason: String?) throws {
@@ -1401,7 +1404,8 @@ enum AIClient {
 
             case .round(_, let reply):
                 guard let turn = historyTurnsByIndex[index] else { continue }
-                let blocks = buildAnthropicAssistantBlocks(reply, includeReadLinks: isDeepSeekTarget)
+                let blocks = buildAnthropicAssistantBlocks(reply, includeReadLinks: isDeepSeekTarget
+                    && params.searchReference == nil && (params.allowAutomaticLinkReading || params.searchEnabled))
                 guard !blocks.isEmpty else { continue }
                 appendReminder(reply.latestReminder)
                 let msgIdx = payloadMessages.count
@@ -1518,7 +1522,9 @@ enum AIClient {
                 if params.searchEnabled {
                     tools.append(["type": "deepseek_web_search", "name": "deepseek_web_search"])
                 }
-                body["tools"] = tools
+                if params.searchReference == nil && (params.searchEnabled || params.allowAutomaticLinkReading) {
+                    body["tools"] = tools
+                }
                 if params.wantsTitle {
                     body["title"] = ["enabled": true]
                 }
@@ -1530,7 +1536,7 @@ enum AIClient {
             if params.thinkingEnabled {
                 body["thinking"] = ["type": "enabled", "budget_tokens": budgetTokens]
             }
-            if params.searchEnabled && !params.omitExtendedFor1M {
+            if params.searchReference == nil && params.searchEnabled && !params.omitExtendedFor1M {
                 body["tools"] = [
                     ["type": "web_search_20250305", "name": "web_search"],
                 ]
@@ -2120,7 +2126,7 @@ enum AIClient {
         if params.openAIIncludeThinking {
             body["thinking"] = ["type": params.thinkingEnabled ? "enabled" : "disabled"]
         }
-        switch params.openAISearchMode {
+        switch params.searchReference == nil ? params.openAISearchMode : .none {
         case .deepseekTools:
             body["tools"] = [
                 ["type": "deepseek_read_url", "name": "deepseek_read_url"],
@@ -2770,7 +2776,7 @@ enum AIClient {
 
         let trimmedSystem = params.customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         var includeThinking = params.thinkingEnabled && scope.allows(.geminiThinking)
-        var includeSearch = params.searchEnabled && scope.allows(.geminiSearch)
+        var includeSearch = params.searchReference == nil && params.searchEnabled && scope.allows(.geminiSearch)
 
         for _ in 0..<3 {
             var body: [String: Any] = ["contents": contents]

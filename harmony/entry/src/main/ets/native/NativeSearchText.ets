@@ -160,6 +160,8 @@ export function extractSearchSnippet(rawText: string, clauses: string[],
 export function extractMessageSearchableText(message: NativeConversationMessage): string {
   if (message.role === 'user') return message.content;
   if (message.stopReason === 'refusal') return '';
+  // Thinking is retained for private viewing and can quote superseded text.
+  if (message.replyEdit) return message.content;
   const parts: string[] = [];
   const timeline = message.toolTimeline;
   const answer = timeline ? message.content.slice(timeline.answerOffset) : message.content;

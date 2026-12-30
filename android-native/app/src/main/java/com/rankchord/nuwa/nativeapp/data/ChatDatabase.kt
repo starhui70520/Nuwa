@@ -10,6 +10,7 @@ import com.rankchord.nuwa.nativeapp.model.CompactionSource
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.FixedMemoryJson
+import com.rankchord.nuwa.nativeapp.model.ReplyEdit
 import com.rankchord.nuwa.nativeapp.model.MessageTokenUsage
 import com.rankchord.nuwa.nativeapp.model.RecalledMemory
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
@@ -638,7 +639,7 @@ class ChatDatabase(
         internal fun buildSearchBodyLower(session: ChatSession): String {
             var estCap = session.title.length + 64
             for (m in session.messages) {
-                estCap += m.fullTextContent.length + m.fullThinkingContent.length + 8
+                estCap += m.fullTextContent.length + m.searchableThinking.length + 8
                 if (estCap >= MAX_SEARCH_BODY_CHARS) break
             }
             val sb = StringBuilder(estCap.coerceAtMost(MAX_SEARCH_BODY_CHARS))
@@ -647,7 +648,7 @@ class ChatDatabase(
                 if (sb.length >= MAX_SEARCH_BODY_CHARS) break
                 appendLowerBounded(sb, m.fullTextContent, MAX_SEARCH_BODY_CHARS)
                 if (sb.length >= MAX_SEARCH_BODY_CHARS) break
-                appendLowerBounded(sb, m.fullThinkingContent, MAX_SEARCH_BODY_CHARS)
+                appendLowerBounded(sb, m.searchableThinking, MAX_SEARCH_BODY_CHARS)
                 for (f in m.files) {
                     if (sb.length >= MAX_SEARCH_BODY_CHARS) break
                     appendLowerBounded(sb, f.name, MAX_SEARCH_BODY_CHARS)
@@ -898,6 +899,13 @@ class ChatDatabase(
             msg.latestReminder?.let { w.prop("latestReminder", it) }
             msg.model?.let { w.prop("model", it) }
             msg.billingSource?.let { w.prop("billingSource", it) }
+            msg.replyEdit?.let { edit ->
+                w.name(ReplyEdit.ARCHIVE_KEY)
+                w.beginObject()
+                w.prop("edited_at", edit.editedAt)
+                edit.original?.let { w.prop("original", it) }
+                w.endObject()
+            }
             if (!msg.errorMessage.isNullOrEmpty()) w.prop("errorMessage", msg.errorMessage)
             w.prop("createdAt", msg.createdAt)
 
@@ -1245,6 +1253,8 @@ class ChatDatabase(
                 usage = usage,
                 model = m.optSafeString("model"),
                 billingSource = m.optSafeString("billingSource"),
+                replyEdit = if (m.optSafeString("role") == "assistant")
+                    ReplyEdit.parse(m.optJSONObject(ReplyEdit.ARCHIVE_KEY)) else null,
                 createdAt = m.optLong("createdAt", System.currentTimeMillis()),
                 errorMessage = m.optSafeString("errorMessage"),
             )

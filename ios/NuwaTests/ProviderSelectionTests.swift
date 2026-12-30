@@ -92,6 +92,56 @@ final class ProviderSelectionTests: XCTestCase {
         XCTAssertFalse(CharacterLLMConfig.from(settings).hasActiveCredential)
     }
 
+    @MainActor
+    func testIndependentSearchCredentialsAndConsentStayIsolatedAcrossRolesAndReopen() throws {
+        let fixture = Fixture()
+        let settings = fixture.open()
+        let ordinary = WebSearchScope(session: UUID(), binding: nil)
+        let role = WebSearchScope(session: UUID(), binding: SessionCreationBinding(
+            sessionId: "first", mode: .characterChat, characterId: "character"))
+        let other = WebSearchScope(session: UUID(), binding: role.binding)
+        XCTAssertEqual(settings.searchProvider, .native)
+        settings.setSearch(true, in: ordinary)
+        XCTAssertEqual(try settings.turnSearch(in: ordinary, text: "test"), .native)
+        XCTAssertEqual(try settings.turnSearch(in: role, text: "story"), .off)
+
+        let key = UUID().uuidString
+        let endpoint = "https://search.test.invalid/private"
+        let profile = WebSearchProfile(provider: .custom, endpoint: endpoint, key: key)
+        try settings.saveSearchProfile(profile)
+        XCTAssertNotNil(fixture.values[WebSearchProvider.custom.account])
+        let stored = String(describing: fixture.defaults.dictionaryRepresentation())
+        XCTAssertFalse(stored.contains(key))
+        XCTAssertFalse(stored.contains(endpoint))
+        XCTAssertFalse(settings.searchIsOn(in: ordinary))
+        XCTAssertFalse(settings.searchIsOn(in: role))
+        settings.setSearch(true, in: role)
+        XCTAssertEqual(try settings.turnSearch(in: role, text: "  story  "), .independent(profile, query: "story"))
+        XCTAssertEqual(try settings.turnSearch(in: other, text: "secret"), .off)
+        let preparingAttachment = settings.searchGeneration
+        settings.leaveOtherSearchScopes(role)
+        XCTAssertEqual(settings.searchGeneration, preparingAttachment)
+        settings.leaveOtherSearchScopes(other)
+        settings.leaveOtherSearchScopes(role)
+        XCTAssertNotEqual(settings.searchGeneration, preparingAttachment)
+        XCTAssertFalse(settings.searchIsOn(in: role))
+        XCTAssertEqual(try settings.turnSearch(in: role, text: "story"), .off)
+        let reopened = fixture.open()
+        XCTAssertEqual(reopened.searchProvider, .custom)
+        XCTAssertFalse(reopened.searchIsOn(in: role))
+        XCTAssertEqual(reopened.savedSearchProfile(.custom), profile)
+        reopened.removeAPIKey()
+        XCTAssertEqual(reopened.savedSearchProfile(.custom), profile)
+        fixture.denyWrites = true
+        XCTAssertThrowsError(try reopened.saveSearchProfile(.init(provider: .tavily, key: key)))
+        XCTAssertEqual(reopened.searchProvider, .custom)
+        reopened.signOutAll()
+        fixture.denyWrites = false
+        let signedOut = fixture.open()
+        XCTAssertNil(signedOut.savedSearchProfile(.custom))
+        XCTAssertEqual(signedOut.searchProvider, .native)
+    }
+
     /// 验证旧版未登录账号的 `rankaiFree` 配置启动后保持未激活等待用户手选渠道，且升级提示关闭后不再重复弹出。
     @MainActor
     func testLegacyFreeWithoutAccountWaitsForChoiceAndShowsUpgradeOnlyOnce() async throws {

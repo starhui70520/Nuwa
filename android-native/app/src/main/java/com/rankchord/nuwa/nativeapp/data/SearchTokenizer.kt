@@ -436,6 +436,8 @@ object SearchTokenizer {
             // Adjacent answer blocks form a single displayed string. Thinking
             // blocks are separated by newlines in ChatMessage.fullThinkingContent.
             val answer = if (role == "assistant" && answers.isNotEmpty()) answers.joinToString("") else content.orEmpty()
+            if (role == "assistant" && findTopLevelContainer(rawJson, objStart, objEnd,
+                    com.rankchord.nuwa.nativeapp.model.ReplyEdit.ARCHIVE_KEY, '{') != null) return answer
             val thinking = if (role == "assistant" && thoughts.isNotEmpty()) thoughts.joinToString("\n") else reasoning.orEmpty()
             return when {
                 answer.isEmpty() -> thinking.takeIf { it.isNotEmpty() }
@@ -525,8 +527,11 @@ object SearchTokenizer {
         return if (out.isEmpty()) records.map { it.id }.toCollection(LinkedHashSet()) else out
     }
 
-    /** 仅定位顶层对象 [objStart, objEnd) 中指定字段对应的数组起始下标 `[`。 */
-    private fun findTopLevelArrayStart(json: String, objStart: Int, objEnd: Int, fieldName: String): Int? {
+    private fun findTopLevelArrayStart(json: String, objStart: Int, objEnd: Int, fieldName: String) =
+        findTopLevelContainer(json, objStart, objEnd, fieldName, '[')
+
+    /** Locate a direct child container without mistaking JSON quoted in a chat for metadata. */
+    private fun findTopLevelContainer(json: String, objStart: Int, objEnd: Int, fieldName: String, open: Char): Int? {
         var i = objStart + 1
         var depth = 0
         while (i < objEnd) {
@@ -541,7 +546,7 @@ object SearchTokenizer {
                     if (j < objEnd && json[j] == ':') {
                         j += 1
                         while (j < objEnd && json[j].isWhitespace()) j += 1
-                        if (keyMatches && j < objEnd && json[j] == '[') return j
+                        if (keyMatches && j < objEnd && json[j] == open) return j
                     }
                 }
                 i = keyEnd + 1

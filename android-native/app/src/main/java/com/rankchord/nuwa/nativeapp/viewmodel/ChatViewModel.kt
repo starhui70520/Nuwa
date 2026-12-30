@@ -32,6 +32,7 @@ import com.rankchord.nuwa.nativeapp.data.LocationCatalog
 import com.rankchord.nuwa.nativeapp.data.SearchHit
 import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import com.rankchord.nuwa.nativeapp.data.WebSearchStore
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
@@ -79,6 +80,7 @@ import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.network.AiFailureKind
 import com.rankchord.nuwa.nativeapp.network.AiStreamClient
+import com.rankchord.nuwa.nativeapp.network.WebSearchClient
 import com.rankchord.nuwa.nativeapp.network.canReferenceFrom
 import com.rankchord.nuwa.nativeapp.network.AiStreamException
 import com.rankchord.nuwa.nativeapp.network.AppUpdateInfo
@@ -130,6 +132,11 @@ import com.rankchord.nuwa.nativeapp.service.MemorySlotPolicy
 import com.rankchord.nuwa.nativeapp.service.ProjectedContextItem
 import com.rankchord.nuwa.nativeapp.service.RecentPhotoItem
 import com.rankchord.nuwa.nativeapp.service.ReplyBilling
+import com.rankchord.nuwa.nativeapp.service.ReplyEdits
+import com.rankchord.nuwa.nativeapp.service.IndependentSearch
+import com.rankchord.nuwa.nativeapp.service.SearchToolClient
+import com.rankchord.nuwa.nativeapp.service.WebSearchProvider
+import com.rankchord.nuwa.nativeapp.service.WebSearchException
 import com.rankchord.nuwa.nativeapp.service.SpeechService
 import com.rankchord.nuwa.nativeapp.service.SpeechUiState
 import kotlinx.coroutines.CancellationException
@@ -264,6 +271,8 @@ internal fun canApplyTimelineProjection(state: ChatUiState, session: ChatSession
 class ChatViewModel @JvmOverloads internal constructor(
     application: Application,
     private val timelineProjection: TimelineProjection = TimelineProjection(),
+    chatClient: AiStreamClient? = null,
+    private val searchClient: SearchToolClient<WebSearchProvider>? = null,
 ) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val storage = HistoryStorage.get(application)
@@ -271,11 +280,22 @@ class ChatViewModel @JvmOverloads internal constructor(
     val searchIndex = storage.searchIndex
     val knowledgeDb = storage.knowledgeDb
     val prefs = SettingsPrefs(appContext)
+    val webSearchStore = WebSearchStore(appContext)
+    // Authorization for an independent destination or a private conversation lives only
+    // in this open chat. A new grant is a different object even for the same provider.
+    internal class SearchGrant(val draft: String, val destination: WebSearchStore.Selection)
+    private val _searchGrant = MutableStateFlow<SearchGrant?>(null)
+    internal val searchGrant = _searchGrant.asStateFlow()
+    private data class SearchPlan(
+        val target: WebSearchStore.Selection,
+        val grant: SearchGrant?,
+        val enabled: Boolean,
+    )
     val logStore = storage.logStore
     private val contextDiagnostics = ContextDiagnostics()
     val attachmentStore = storage.attachments
     private val characterAvatars = storage.portraits
-    val aiClient = AiStreamClient(attachmentStore)
+    val aiClient = chatClient ?: AiStreamClient(attachmentStore)
     val accountService = RankChordAccountService()
     val balanceService = RankAIBalanceService()
     val updateService = AppUpdateService(appContext)
@@ -1039,6 +1059,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             }
             return
         }
+        _searchGrant.value = null
         saveCurrentDraftToMemory()
         // Keep any actively streaming session running in background (1:1 parity with legacy WebView & HarmonyOS!)
         // instead of aborting a novel chapter mid-token when the user checks another chat.
@@ -1165,6 +1186,7 @@ class ChatViewModel @JvmOverloads internal constructor(
     fun newChat(silentIfAlreadyNew: Boolean = false) {
         cancelCharacterOpen()
         if (historyMutationBusy()) return
+        _searchGrant.value = null
         // 新建对话立即取消在途录音/转写，避免迟到语音写入新对话或自动发送（FL-22）。
         speechService.cancelRecording()
         saveCurrentDraftToMemory()
@@ -1519,7 +1541,8 @@ class ChatViewModel @JvmOverloads internal constructor(
             showToast("正在读取所选文件，请稍后发送")
             return
         }
-        if (draft.attachments.isEmpty()) return submitCheckedDraft()
+        val plan = searchPlan(state)
+        if (draft.attachments.isEmpty()) return submitCheckedDraft(plan)
         if (draft.attachments.any { it.status == DraftAttachmentStatus.FAILED }) {
             showToast("有附件上传失败，请重试或移除后再发送")
             return
@@ -1531,11 +1554,12 @@ class ChatViewModel @JvmOverloads internal constructor(
                 withContext(Dispatchers.IO) {
                     DraftAttachmentCheck(attachmentStore, aiClient).checkFiles(draft.attachments.map { it.file }, state.settings)
                 }
-                if (key != currentDraftKey() || draft != _composerDraft.value || _uiState.value.settings != state.settings) {
+                if (key != currentDraftKey() || draft != _composerDraft.value ||
+                    _uiState.value.settings != state.settings || plan != searchPlan(_uiState.value)) {
                     showToast("草稿或渠道已变化，请确认后重新发送")
                     return@launch
                 }
-                if (!historyMutationBusy()) submitCheckedDraft()
+                if (!historyMutationBusy()) submitCheckedDraft(plan)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1561,7 +1585,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         return false
     }
 
-    private fun submitCheckedDraft() {
+    private fun submitCheckedDraft(plan: SearchPlan) {
         val st = _uiState.value
         if (!canSubmitToSelection(st)) return
         if ((st.activeSessionId != null || _creationStudioState.value.pendingNewSessionBinding != null) &&
@@ -1576,6 +1600,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val text = draftNow.text.trim()
         val files = draftNow.attachments.filter { it.status == DraftAttachmentStatus.READY }.map { it.file }
         if (text.isEmpty() && files.isEmpty()) return
+        if (!validateSearch(st, plan, text)) return
 
         speechService.stopSpeaking()
         val draftKey = currentDraftKey()
@@ -1615,7 +1640,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             }
         }
         val visible = session.visibleMessages()
-        val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
+        val settings = settingsForTurn(st.settings, session.id, plan)
         val reminder = if (settings.includeTimeContext) {
             LocationCatalog.createLatestReminder(settings.locale, settings.location)
         } else null
@@ -1669,7 +1694,11 @@ class ChatViewModel @JvmOverloads internal constructor(
             .copy(updatedAt = nowMs + 1)
 
         commitSessionUpdate(updatedSession, insertIfNew = isBrandNew, makeActive = true)
+        if (isBrandNew && plan.grant != null && _searchGrant.value === plan.grant) {
+            _searchGrant.value = SearchGrant(updatedSession.id, plan.target)
+        }
         launchStreamReply(
+            plan = plan,
             sessionId = updatedSession.id,
             assistantId = assistantMsg.id,
             history = effectiveHistory,
@@ -1680,6 +1709,47 @@ class ChatViewModel @JvmOverloads internal constructor(
             submittedDraft = draftNow,
         )
     }
+
+    internal fun supportsReplyEdit(sessionId: String, messageId: String): Boolean {
+        val studio = _creationStudioState.value
+        return studioBindingsReady && studio.activeBinding(sessionId)?.mode != SessionRoleMode.CREATION_SESSION &&
+            studio.invocationsByMessageId[messageId].isNullOrEmpty()
+    }
+
+    private inline fun <T> withEditableReply(sessionId: String, messageId: String, action: (ChatSession) -> T): T? {
+        if (historyMutationBusy() || memoryWriteBusy(sessionId) || !requireStudioBindings()) return null
+        val state = _uiState.value
+        val english = state.settings.locale == AppLocale.EN_US
+        return try {
+            if (!supportsReplyEdit(sessionId, messageId)) throw ReplyEdits.Blocked(ReplyEdits.Problem.UNAVAILABLE)
+            val session = state.activeSession?.takeIf { it.id == sessionId && state.activeSessionId == sessionId }
+                ?: throw ReplyEdits.Blocked(ReplyEdits.Problem.CHANGED)
+            action(session)
+        } catch (blocked: ReplyEdits.Blocked) {
+            showToast(when (blocked.problem) {
+                ReplyEdits.Problem.SUMMARIZED -> if (english) "Restore the summary covering this reply before editing."
+                    else "这条回复已整理进摘要，请先还原对应摘要再编辑。"
+                ReplyEdits.Problem.TOO_LONG -> if (english) "This reply is too long to edit." else "这条回复过长，暂时无法编辑。"
+                ReplyEdits.Problem.CHANGED -> if (english) "The conversation changed. Reopen this reply to edit it."
+                    else "对话有变动，请重新打开这条回复。"
+                ReplyEdits.Problem.UNAVAILABLE -> if (english) "This reply can't be edited." else "这条回复暂时无法编辑。"
+            })
+            null
+        }
+    }
+
+    internal fun beginReplyEdit(sessionId: String, message: ChatMessage) =
+        withEditableReply(sessionId, message.id) { ReplyEdits.begin(it, message) }
+
+    internal fun saveReplyEdit(draft: ReplyEdits.Draft, value: String?): Boolean =
+        withEditableReply(draft.sessionId, draft.message.id) { session ->
+            val changed = ReplyEdits.apply(session, draft, value)
+            if (changed !== session) {
+                speechService.stopSpeaking()
+                commitSessionUpdate(changed)
+            }
+            true
+        } ?: false
 
     /**
      * 编辑历史用户消息并从其父节点分叉创建新对话分支（角色单聊模式严格单线叙事，禁止编辑分叉）。
@@ -1697,9 +1767,11 @@ class ChatViewModel @JvmOverloads internal constructor(
         val original = path[idx]
         val trimmed = newContent.trim()
         if (trimmed.isEmpty() && original.files.isEmpty()) return
+        val plan = searchPlan(st)
+        if (!validateSearch(st, plan, trimmed)) return
 
         speechService.stopSpeaking()
-        val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
+        val settings = settingsForTurn(st.settings, session.id, plan)
         val reminder = if (settings.includeTimeContext) {
             LocationCatalog.createLatestReminder(settings.locale, settings.location)
         } else null
@@ -1729,6 +1801,7 @@ class ChatViewModel @JvmOverloads internal constructor(
 
         commitSessionUpdate(updatedSession)
         launchStreamReply(
+            plan = plan,
             sessionId = updatedSession.id,
             assistantId = assistantMsg.id,
             history = history,
@@ -1759,10 +1832,12 @@ class ChatViewModel @JvmOverloads internal constructor(
         if (isCharSession && targetIdx != path.lastIndex) return
         val question = path[targetIdx - 1]
         if (question.role != "user") return
+        val plan = searchPlan(st)
+        if (!validateSearch(st, plan, question.content)) return
         val history = path.subList(0, targetIdx - 1)
 
         speechService.stopSpeaking()
-        val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
+        val settings = settingsForTurn(st.settings, session.id, plan)
         val reminder = if (settings.includeTimeContext) {
             LocationCatalog.createLatestReminder(settings.locale, settings.location)
         } else null
@@ -1789,6 +1864,7 @@ class ChatViewModel @JvmOverloads internal constructor(
 
         commitSessionUpdate(updatedSession)
         launchStreamReply(
+            plan = plan,
             sessionId = updatedSession.id,
             assistantId = updatedSession.retryOriginal?.id ?: assistantMsg.id,
             history = history,
@@ -1810,6 +1886,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         if (idx <= 0 || idx != path.lastIndex) return
         val target = path[idx]
         if (!target.canContinueReply) return
+        val plan = searchPlan(st)
         // 续写将改写末尾回复正文，先停止正在朗读的旧正文，避免隐藏/过期音频继续播放（FL-50）。
         speechService.stopSpeaking()
         val question = path[idx - 1]
@@ -1823,6 +1900,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val updatedSession = session.copy(messages = updatedMsgs, updatedAt = System.currentTimeMillis())
         commitSessionUpdate(updatedSession)
         launchStreamReply(
+            plan = plan,
             sessionId = updatedSession.id,
             assistantId = assistantMessageId,
             history = history,
@@ -1944,6 +2022,7 @@ class ChatViewModel @JvmOverloads internal constructor(
      * 5. 分流角色单聊知识检索、导演多智能体编排（`executeCreationDirectorTurn`）或标准单流推理（含 32K -> 1M 长上下文动态路由）。
      */
     private fun launchStreamReply(
+        plan: SearchPlan,
         sessionId: String,
         assistantId: String,
         history: List<ChatMessage>,
@@ -1955,6 +2034,8 @@ class ChatViewModel @JvmOverloads internal constructor(
     ) {
         // A settings change while auto-compacting must not redirect a pending request or its files.
         val request = accounts.beginChatRequest()
+        val searchProvider = plan.target.provider
+        val searchEnabled = plan.enabled
         val generation = activeStreamGeneration.advance()
         streamJob?.cancel()
         streamingSessionId = sessionId
@@ -1991,10 +2072,11 @@ class ChatViewModel @JvmOverloads internal constructor(
                 ?: loadedSessionById(sessionId)?.messages?.firstOrNull { it.id == assistantId }
                 ?: ChatMessage(id = assistantId, role = "assistant", status = ReplyStatus.STREAMING)
             var draft = initialDraft
+            var evidence: IndependentSearch? = null
 
             suspend fun sendAttempt(quota: ChatQuotaAttempt, settings: AppSettings, temporaryImages: MutableSet<String>) {
                 if (activeStreamGeneration.get() != generation) return
-                draft = initialDraft
+                draft = evidence?.attach(initialDraft) ?: initialDraft
                 if (!settings.hasActiveCredential) throw AiStreamException("请先登录账号或配置 API Key")
                 val isCharSess = isCharacterSession(sessionId)
                 val firstUserForTitle = currentHistory.firstOrNull { it.role == "user" } ?: currentQuestion
@@ -2188,6 +2270,8 @@ class ChatViewModel @JvmOverloads internal constructor(
                                         sessionId = sessionId,
                                         assistantId = assistantId,
                                         initialDraft = draft,
+                                        independentSearchText = evidence?.references.orEmpty(),
+                                        allowNativeLinkReading = !searchProvider.isIndependent && evidence == null,
                                         imagePlan = imagePlan,
                                         currentHistory = currentHistory,
                                         currentQuestion = currentQuestion,
@@ -2262,6 +2346,8 @@ class ChatViewModel @JvmOverloads internal constructor(
                     question = qWithRecall,
                     documentQuery = currentQuestion.content,
                     fixedMemoryText = fixed.text,
+                    independentSearchText = evidence?.references.orEmpty(),
+                    allowNativeLinkReading = !isCharSess && !searchProvider.isIndependent && evidence == null,
                     focusedRuleSources = fixed.coveredSources,
                     prefixReply = prefixReply,
                     thinkingEnabled = settings.thinkingEnabled,
@@ -2375,10 +2461,19 @@ class ChatViewModel @JvmOverloads internal constructor(
 
             try {
                 request.bind(protectBackup = true)
+                if (!request.settings.hasActiveCredential) throw AiStreamException("请先登录账号或配置 API Key")
+                val lookup = searchClient ?: WebSearchClient(webSearchStore, plan.target)
+                evidence = IndependentSearch.run(lookup, searchProvider, searchEnabled, question.content, prefixReply) { tool ->
+                    _liveReply.value = initialDraft.copy(blocks = listOf(tool), status = ReplyStatus.STREAMING)
+                }
+                if (activeStreamGeneration.get() != generation) return@launch
+                evidence?.let { _liveReply.value = it.attach(initialDraft).copy(status = ReplyStatus.STREAMING) }
                 withChatQuotas(request.settings, ::showToast) { quota ->
                     request.bind()
                     val selected = CharacterTurnPolicy.settings(quota.settings, isCharacterSession(sessionId))
-                    val settings = managedAccess.chatSettings(selected, request.rank)
+                    val nativeSearch = searchEnabled && !searchProvider.isIndependent && evidence == null &&
+                        (prefixReply == null || prefixReply.searchEnabled)
+                    val settings = managedAccess.chatSettings(selected.copy(searchEnabled = nativeSearch), request.rank)
                     request.bind()
                     val temporaryImages = mutableSetOf<String>()
                     try {
@@ -2386,6 +2481,15 @@ class ChatViewModel @JvmOverloads internal constructor(
                     } finally {
                         if (temporaryImages.isNotEmpty()) pictureMemory.release(temporaryImages, settings)
                     }
+                }
+            } catch (problem: WebSearchException) {
+                if (activeStreamGeneration.get() == generation) {
+                    val detail = problem.userMessage(request.settings.locale)
+                    val retry = loadedSessionById(sessionId)?.retryOriginal != null
+                    _liveReply.value = null
+                    commitLiveReply(sessionId, initialDraft.copy(status = ReplyStatus.ERROR, errorMessage = detail), title = null)
+                    // An unsuccessful character retry restores the last good response, including its edit mark.
+                    if (retry || isCharacterSession(sessionId)) showToast(detail)
                 }
             } catch (_: CancellationException) {
                 // Account revocation also cancels this job. Settle the same draft as a user stop.
@@ -4480,7 +4584,12 @@ class ChatViewModel @JvmOverloads internal constructor(
             )
         }
         if (!saved) return
+        _searchGrant.value = null
         viewModelScope.launch {
+            if (!withContext(Dispatchers.IO) { webSearchStore.clearAll() }) {
+                showToast(if (s.locale == AppLocale.EN_US) "Couldn’t clear search credentials. Check Search & tools."
+                    else "搜索密钥清除失败，请在「搜索与工具」中检查。")
+            }
             accountService.logout(s.rcAccessToken, s.rcRefreshToken, s.rcRankaiApiKey)
             accountService.logoutDeepSeekPlatform(s.dshToken)
         }
@@ -4654,7 +4763,40 @@ class ChatViewModel @JvmOverloads internal constructor(
     }
 
     fun toggleThinking() = updateSettings { it.copy(thinkingEnabled = !it.thinkingEnabled) }
-    fun toggleSearch() = updateSettings { it.copy(searchEnabled = !it.searchEnabled) }
+    private fun settingsForTurn(settings: AppSettings, sessionId: String?, plan: SearchPlan): AppSettings =
+        CharacterTurnPolicy.settings(settings, isCharacterSession(sessionId)).copy(searchEnabled = plan.enabled)
+
+    internal fun hasSearchGrant(target: WebSearchStore.Selection, grant: SearchGrant?): Boolean =
+        grant != null && grant.destination === target && grant.draft == currentDraftKey()
+
+    private fun searchPlan(state: ChatUiState): SearchPlan {
+        val target = webSearchStore.selection.value
+        if (!target.provider.isIndependent && !isCharacterSession(state.activeSessionId))
+            return SearchPlan(target, null, state.settings.searchEnabled)
+        val permission = _searchGrant.value?.takeIf { hasSearchGrant(target, it) }
+        return SearchPlan(target, permission, permission != null)
+    }
+
+    private fun validateSearch(state: ChatUiState, plan: SearchPlan, text: String): Boolean {
+        if (plan != searchPlan(state)) {
+            showToast(if (state.settings.locale == AppLocale.EN_US) "Search settings changed. Send again to confirm."
+                else "搜索设置已变化，请确认后重新发送。")
+            return false
+        }
+        val provider = plan.target.provider
+        if (!provider.isIndependent || !plan.enabled) return true
+        val problem = IndependentSearch.validate(text, webSearchStore.isConfigured(provider)) ?: return true
+        showToast(WebSearchException(problem).userMessage(state.settings.locale))
+        return false
+    }
+
+    fun toggleSearch() {
+        val state = _uiState.value
+        val plan = searchPlan(state)
+        if (plan.target.provider.isIndependent || isCharacterSession(state.activeSessionId)) {
+            _searchGrant.value = if (plan.enabled) null else SearchGrant(currentDraftKey(), plan.target)
+        } else updateSettings { it.copy(searchEnabled = !it.searchEnabled) }
+    }
 
     fun toggleTtsMuted() {
         if (speechService.state.value.speakingMessageId != null) {
@@ -5632,6 +5774,8 @@ class ChatViewModel @JvmOverloads internal constructor(
         sessionId: String,
         assistantId: String,
         initialDraft: ChatMessage,
+        independentSearchText: String,
+        allowNativeLinkReading: Boolean,
         imagePlan: ImageMemoryPlan?,
         currentHistory: List<ChatMessage>,
         currentQuestion: ChatMessage,
@@ -5691,6 +5835,8 @@ class ChatViewModel @JvmOverloads internal constructor(
         }
         val pass1Params = StreamChatParams(
             fixedMemoryText = fixed.text,
+            independentSearchText = independentSearchText,
+            allowNativeLinkReading = allowNativeLinkReading,
             focusedRuleSources = fixed.coveredSources,
             protocol = protocol,
             baseUrl = baseUrl,

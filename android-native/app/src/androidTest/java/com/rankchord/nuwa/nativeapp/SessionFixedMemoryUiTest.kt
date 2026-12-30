@@ -36,8 +36,11 @@ import com.rankchord.nuwa.nativeapp.model.SessionCreationBinding
 import com.rankchord.nuwa.nativeapp.model.SessionRoleMode
 import com.rankchord.nuwa.nativeapp.model.ThemeMode
 import com.rankchord.nuwa.nativeapp.model.UiStyle
+import com.rankchord.nuwa.nativeapp.service.WebSearchProvider
 import com.rankchord.nuwa.nativeapp.ui.screens.ChatScreen
 import com.rankchord.nuwa.nativeapp.ui.screens.ContextMemorySheet
+import com.rankchord.nuwa.nativeapp.ui.screens.SettingsPage
+import com.rankchord.nuwa.nativeapp.ui.screens.SettingsScreenDialog
 import com.rankchord.nuwa.nativeapp.ui.theme.NuwaNativeTheme
 import com.rankchord.nuwa.nativeapp.viewmodel.ChatViewModel
 import kotlinx.coroutines.runBlocking
@@ -58,10 +61,12 @@ class SessionFixedMemoryUiTest {
     private lateinit var model: ChatViewModel
     private lateinit var activity: MainActivity
     private val sessionId = UUID.randomUUID().toString()
-    private val card = CharacterCard(name = "Lamp keeper", persona = "A test character.")
+    private val card = CharacterCard(name = "林澈", persona = "A test character.")
     private val user = "Keep the blue lamp lit."
     private val first = "I can see the path."
     private val last = "Use the east gate."
+    private val meeting = "明早九点，在图书馆南门。"
+    private val misspelled = "沈枝会提前到。"
     private val privateThought = "Hidden thought 941"
     private val title = "Gate notes"
     private val summary = "The gate opens at dusk."
@@ -117,8 +122,8 @@ class SessionFixedMemoryUiTest {
         check(target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "Could not click $text" }
     }
 
-    private fun hold(text: String, scroll: Boolean = false) {
-        stage("hold $text")
+    private fun hold(text: String, scroll: Boolean = false, longPress: Boolean = true) {
+        stage(if (longPress) "hold $text" else "tap $text")
         // Re-resolve after the editor closes. Its text may match the message behind it during dismissal.
         SystemClock.sleep(350)
         if (scroll) {
@@ -143,7 +148,7 @@ class SessionFixedMemoryUiTest {
         }
         event(MotionEvent.ACTION_DOWN)
         try {
-            SystemClock.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 300)
+            SystemClock.sleep(if (longPress) ViewConfiguration.getLongPressTimeout().toLong() + 300 else 60)
         } finally {
             event(MotionEvent.ACTION_UP)
         }
@@ -164,20 +169,21 @@ class SessionFixedMemoryUiTest {
         SystemClock.sleep(2_500)
     }
 
-    private fun seed(store: HistoryStorage, character: Boolean) {
+    private fun seed(store: HistoryStorage, character: Boolean, summarized: Boolean = true) {
         fun file(name: String) = store.attachments.saveBytes("$sessionId $name".toByteArray(), name, "text/plain")
-        val question = ChatMessage(id = "q", role = "user", content = user,
-            selectedChildId = "a", files = listOf(file("lamp-rules.txt")))
-        val answer = ChatMessage(id = "a", parentId = "q", role = "assistant", content = "$first\n\n$last",
-            blocks = listOf(ReplyBlock.Thinking(text = privateThought), ReplyBlock.Text(text = "$first\n\n$last")))
+        val question = ChatMessage(id = "q", role = "user", content = if (summarized) user else "明早和谁在哪儿碰面？",
+            selectedChildId = "a", files = if (summarized) listOf(file("lamp-rules.txt")) else emptyList())
+        val body = if (summarized) "$first\n\n$last" else "$meeting\n\n$misspelled"
+        val answer = ChatMessage(id = "a", parentId = "q", role = "assistant", content = body,
+            blocks = listOf(ReplyBlock.Thinking(text = privateThought), ReplyBlock.Text(text = body)))
         val other = ChatMessage(id = "b", parentId = "q", selectedChildId = "c", role = "assistant", content = "Alternative")
         val hidden = ChatMessage(id = "c", parentId = "b", selectedChildId = "d", role = "user",
             content = "A different branch", files = listOf(file("other-rules.txt")))
         val end = ChatMessage(id = "d", parentId = "c", role = "assistant", content = "Other path")
         val span = CompactionSpan(id = "s", startMessageId = "q", endMessageId = "a", title = title, summary = summary,
             coveredRounds = 1, originalTokensEstimate = 100, summaryTokensEstimate = 10)
-        val session = ChatSession(id = sessionId, title = "Memory lab", rootMessageId = "q",
-            messages = listOf(question, answer, other, hidden, end), compactions = listOf(span))
+        val session = ChatSession(id = sessionId, title = if (summarized) "Memory lab" else "图书馆之约", rootMessageId = "q",
+            messages = listOf(question, answer, other, hidden, end), compactions = if (summarized) listOf(span) else null)
         runBlocking {
             store.persistence.runSerializedMutation {
                 store.db.saveSession(session, updateSearchIndex = false)
@@ -213,12 +219,19 @@ class SessionFixedMemoryUiTest {
         runner.runOnMainSync {
             activity.setContent {
                 var sheet by remember { mutableStateOf(false) }
+                var settingsPage by remember { mutableStateOf<SettingsPage?>(null) }
                 NuwaNativeTheme(theme) {
-                    ChatScreen(model, onOpenSettings = {}, onOpenContextSheet = { sheet = true },
+                    ChatScreen(model, onOpenSettings = { settingsPage = it }, onOpenContextSheet = { sheet = true },
                         onOpenRankChordLogin = {}, onOpenUrl = {}, onRequestExportSessions = { _, _ -> },
                         onShareSessionDirectly = {}, onPickCamera = {}, onPickGallery = {}, onPickFiles = {})
                     if (sheet) ContextMemorySheet(model, onDismiss = { sheet = false },
                         onOpenSelectiveExport = {}, onOpenMemorySettings = {})
+                    settingsPage?.let {
+                        SettingsScreenDialog(model, it, onDismiss = { settingsPage = null },
+                            onOpenRankChordLogin = {}, onOpenRankChordProfile = {}, onLaunchDeepSeekOAuth = {},
+                            onLaunchOneClickMigration = { _, _ -> }, onPickImportFile = {},
+                            onRequestExportAll = {}, onSharePdf = { _, _ -> }, onSavePdf = { _, _ -> }, onOpenUrl = {})
+                    }
                 }
             }
         }
@@ -316,20 +329,131 @@ class SessionFixedMemoryUiTest {
             assertEquals(user, model.uiState.value.activeTimeline?.messages?.first()?.content)
             await("durable memory edits") { store.db.loadSession(sessionId)?.fixedMemories == pins }
         } finally {
-            if (::activity.isInitialized) {
-                runner.runOnMainSync { activity.finishAndRemoveTask() }
-                await("activity shutdown") { activity.isDestroyed }
-            }
-            runBlocking {
-                store.persistence.runSerializedMutation {
-                    store.db.deleteSession(sessionId)
-                    store.persistence.markDeleted(setOf(sessionId))
-                    HistoryCleanup.recover(store.db, store.knowledgeDb, store.attachments, store.searchIndex)
-                    if (character) store.knowledgeDb.deleteCharacter(card.id)
-                }
+            closeFixture(store, character)
+        }
+    }
+
+    private fun closeFixture(store: HistoryStorage, character: Boolean) {
+        if (::activity.isInitialized) {
+            runner.runOnMainSync { activity.finishAndRemoveTask() }
+            await("activity shutdown") { activity.isDestroyed }
+        }
+        runBlocking {
+            store.persistence.runSerializedMutation {
+                store.db.deleteSession(sessionId)
+                store.persistence.markDeleted(setOf(sessionId))
+                HistoryCleanup.recover(store.db, store.knowledgeDb, store.attachments, store.searchIndex)
+                if (character) store.knowledgeDb.deleteCharacter(card.id)
             }
         }
     }
+
+    private fun replyTools(character: Boolean) {
+        assumeTrue(app.packageName == "com.rankchord.nuwa.replylab")
+        val store = HistoryStorage.get(app)
+        val updated = "沈栀会提前到。"
+        val mode = if (character) "character" else "regular"
+        fun reply() = model.uiState.value.activeSession?.visibleMessages()?.lastOrNull()
+        try {
+            seed(store, character, summarized = false)
+            display(character)
+            val save = label("保存", "Save")
+            val edited = label("已编辑", "Edited")
+            val edit = label("编辑回复", "Edit reply")
+            val search = label("智能搜索", "Search")
+            hold(misspelled)
+            node(edit, scroll = true)
+            preview("$mode-menu")
+            click(edit)
+            val field = node(misspelled, editable = true)
+            assertTrue(field.text.toString().contains(meeting))
+            assertFalse(field.text.toString().contains(privateThought))
+            preview("$mode-editor")
+            check(field.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            check(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "$meeting\n\n$updated")
+            }))
+            node(updated, editable = true)
+            if (!character) {
+                runner.runOnMainSync { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+                await("landscape") { activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
+                node(updated, editable = true)
+                preview("landscape-editor")
+            }
+            // Accessibility ACTION_CLICK bypasses an overlapping keyboard. Tap the actual pixels.
+            hold(save, longPress = false)
+            await("edited session and original") {
+                reply()?.id == "a" && reply()?.replyEdit?.original == "$meeting\n\n$misspelled" &&
+                    reply()?.fullTextContent == "$meeting\n\n$updated" && !model.uiState.value.isGenerating
+            }
+            await("disk has corrected reply") { store.db.loadSession(sessionId)?.visibleMessages()?.lastOrNull() == reply() }
+            if (!character) {
+                runner.runOnMainSync { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+                await("portrait") { activity.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT }
+            }
+            node(updated)
+            node(edited)
+            preview("$mode-edited")
+            click(edited)
+            preview("$mode-restore")
+            click(label("恢复原文", "Restore original"))
+            node(misspelled, editable = true)
+            assertTrue(reply()?.fullTextContent?.contains(updated) == true)
+            click(save)
+            await("restored reply") { reply()?.replyEdit == null && reply()?.fullTextContent == "$meeting\n\n$misspelled" }
+            node(misspelled)
+            val previous = model.uiState.value.settings.searchEnabled
+            click(search)
+            await("tap toggled smart search") {
+                if (character) model.searchGrant.value != null else model.uiState.value.settings.searchEnabled != previous
+            }
+            if (character) assertEquals(previous, model.uiState.value.settings.searchEnabled)
+            click(search)
+            hold(search)
+            node(label("搜索来源", "Search provider"))
+            assertEquals(previous, model.uiState.value.settings.searchEnabled)
+            assertEquals(null, model.searchGrant.value)
+            preview("$mode-provider")
+            click(label("自定义 API", "Custom API"), scroll = true)
+            node(label("搜索与工具", "Search & tools"))
+            node(label("完整 HTTPS 地址", "Full HTTPS URL"), scroll = true)
+            preview("$mode-custom")
+            runner.runOnMainSync { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+            await("settings landscape") { activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
+            node(label("完整 HTTPS 地址", "Full HTTPS URL"), scroll = true)
+            preview("$mode-custom-wide")
+            runner.runOnMainSync { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+            await("settings portrait") { activity.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT }
+            node(label("完整 HTTPS 地址", "Full HTTPS URL"), scroll = true)
+            val endpoint = "https://library.example.invalid/search"
+            val custom = WebSearchProvider.CUSTOM
+            await("custom search address field") {
+                find { it.isEditable && !it.isPassword }?.performAction(
+                    AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, endpoint)
+                    },
+                ) == true
+            }
+            node(endpoint, editable = true)
+            hold(label("保存并使用", "Save and use"), scroll = true, longPress = false)
+            await("saved endpoint and manual activation") {
+                model.webSearchStore.selected.value == custom && model.webSearchStore.setup(custom).endpoint == endpoint &&
+                    model.searchGrant.value == null
+            }
+            click(label("删除此配置", "Delete configuration"), scroll = true)
+            node(label("删除此配置？", "Delete this configuration?"))
+            click(label("删除", "Delete"))
+            await("return to channel search") {
+                model.webSearchStore.selected.value == WebSearchProvider.NATIVE && !model.webSearchStore.isConfigured(custom)
+            }
+        } finally {
+            if (::model.isInitialized) model.webSearchStore.clearAll()
+            closeFixture(store, character)
+        }
+    }
+
+    @Test fun editAndSearchInRegularChat() = replyTools(character = false)
+    @Test fun editAndSearchInCharacterChat() = replyTools(character = true)
 
     @Test fun normalChatPinsPublicTextAndSummary() = exercise(character = false)
     @Test fun characterChatPinsOnlyPressedBubbleAndSummary() = exercise(character = true)

@@ -16,6 +16,7 @@ import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { NativeChatSource, NativeChatCitation } from './NativeChatSources';
+import { nativeExternalProvider } from './NativeSearchTools';
 import { fileIo } from '@kit.CoreFileKit';
 import { NativeAttachment, nativeLocalDocumentSize } from './NativeChatAttachments';
 import type { NativeMessageUsage } from './NativeRequestUsage';
@@ -36,6 +37,7 @@ import {
   NativeConversationSummary,
   NativeRecalledMemory,
   NativeStoredMessage,
+  readNativeReplyEdit,
   appendBranch,
   createConversation,
   createConversationMessage,
@@ -374,6 +376,11 @@ function validateConversation(session: NativeConversation): boolean {
     if (!isStoredMessage(message) || typeof message.id !== 'string' || !message.id || byId.has(message.id) ||
       !isTimestamp(message.createdAt) || (message.parentId !== null && !byId.has(message.parentId)) ||
       (message.status !== undefined && typeof message.status !== 'string') ||
+      (message.searchProvider !== undefined && (message.role !== 'assistant' ||
+        !nativeExternalProvider(message.searchProvider))) ||
+      (message.replyEdit !== undefined && (message.role !== 'assistant' || !readNativeReplyEdit(message.replyEdit) ||
+        readNativeReplyEdit(message.replyEdit)?.original !== message.replyEdit.original)) ||
+      (message.archiveStructuredReply !== undefined && typeof message.archiveStructuredReply !== 'boolean') ||
       (message.failure !== undefined && !validReplyFailure(message.failure)) ||
       (message.readLinks !== undefined && !validNativeReadLinks(message.readLinks, message.content.length)) ||
       (message.toolTimeline !== undefined && !isValidNativeToolTimeline(message.toolTimeline)) ||
@@ -393,6 +400,7 @@ function validateConversation(session: NativeConversation): boolean {
       (message.citations !== undefined && (!Array.isArray(message.citations) || !message.citations.every(validCitation))) ||
       (message.files !== undefined && (!Array.isArray(message.files) || !message.files.every(validAttachment))) ||
       (message.usage !== undefined && !validMessageUsage(message.usage)) ||
+      (message.contextMeasurementStale !== undefined && typeof message.contextMeasurementStale !== 'boolean') ||
       (message.recalledMemory !== undefined && !validRecalledMemory(message.recalledMemory))) {
       return false;
     }

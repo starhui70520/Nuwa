@@ -3,6 +3,7 @@ package com.rankchord.nuwa.nativeapp.service
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
+import com.rankchord.nuwa.nativeapp.model.ReplyEdit
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -255,6 +256,9 @@ object DeepSeekArchiveCodec {
                     fragments.put(JSONObject().put("type", "FILE").put("files", filesArr))
                 }
                 fragments.put(JSONObject().put("type", "REQUEST").put("content", msg.content))
+            } else if (!localBackup && msg.replyEdit != null) {
+                // Historical thoughts can quote the text the user just corrected.
+                fragments.put(JSONObject().put("type", "RESPONSE").put("content", msg.fullTextContent))
             } else {
                 exportAssistantFragments(msg).forEach { fragments.put(it) }
             }
@@ -278,6 +282,9 @@ object DeepSeekArchiveCodec {
                 put("accumulated_token_usage", 0)
                 put("inserted_at", msgIso)
                 put("fragments", fragments)
+                if (msg.role == "assistant") msg.replyEdit?.let {
+                    put(ReplyEdit.ARCHIVE_KEY, it.archive(privateBackup = localBackup))
+                }
             })
         }
 
@@ -381,8 +388,8 @@ object DeepSeekArchiveCodec {
             if (questionText.isNotEmpty()) {
                 sb.append(questionText).append("\n\n")
             }
-            sb.append("**助手：**\n\n")
-            if (options.includeThinking) {
+            sb.append(if (r.reply.replyEdit == null) "**助手：**\n\n" else "**助手（用户已编辑）：**\n\n")
+            if (options.includeThinking && r.reply.replyEdit == null) {
                 val think = r.reply.fullThinkingContent.trim()
                 if (think.isNotEmpty()) {
                     sb.append("<details><summary>深度思考</summary>\n\n").append(think).append("\n\n</details>\n\n")
@@ -434,8 +441,8 @@ object DeepSeekArchiveCodec {
                         writer.write("\n\n")
                     }
                 } else {
-                    writer.write("**助手：**\n\n")
-                    if (options.includeThinking) {
+                    writer.write(if (msg.replyEdit == null) "**助手：**\n\n" else "**助手（用户已编辑）：**\n\n")
+                    if (options.includeThinking && msg.replyEdit == null) {
                         val think = msg.fullThinkingContent.trim()
                         if (think.isNotEmpty()) {
                             writer.write("<details><summary>深度思考</summary>\n\n")
@@ -1241,6 +1248,7 @@ object DeepSeekArchiveCodec {
                             }
                             frags.add(JSONObject().apply {
                                 put("type", "TOOL_SEARCH")
+                                IndependentSearch.provider(b)?.let { put(IndependentSearch.PROVIDER_FIELD, it.id) }
                                 put("queries", JSONArray(b.info.queries))
                                 put("status", status)
                                 put("results", resArr)

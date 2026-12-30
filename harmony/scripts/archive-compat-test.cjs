@@ -24,6 +24,7 @@ function archiveEnv() {
   const env = sandbox({ '@kit.BasicServicesKit': { zlib },
     '@kit.ArkData': { uniformTypeDescriptor: { getUniformDataTypeByFilenameExtension: ext => ext,
       getTypeDescriptor: ext => ({ mimeTypes: ext === '.txt' ? ['text/plain'] : [] }) }},
+    './NativeChatSources': null,
     './NativeToolTimeline': { buildArchivedNativeTimeline: () => ({ steps: [] }) } })
   Object.assign(env.api, env.load('./NativeBackupZip'))
   const files = env.load('@kit.CoreFileKit')
@@ -398,17 +399,18 @@ test('private full backups remap fixed snapshots, tolerate corrupt rows, honor n
   assert.deepEqual(raw.nuwa_fixed_memories.map(item => item.sourceMessageIds), [['2'], ['1','4'], ['1'], []])
   assert.deepEqual(raw.nuwa_fixed_memories[2].sourceFileIds, ['wire-file-id'])
   assert.equal(raw.nuwa_fixed_memories_updated_at, row.fixedMemoriesUpdatedAt)
+  assert.equal(raw.nuwa_compactions[0].summary, row.compactions[0].summary)
   const [restored] = await api.decodeChatBackup(bytes)
   assert.deepEqual(JSON.parse(JSON.stringify(restored.fixedMemories)), raw.nuwa_fixed_memories)
   for (const variant of [row, restored]) {
     const share = ctx.filesDir + '/share-private-test.zip'
     await backup.exportSessionsToPath(ctx, [variant], share)
     const outgoing = await contents(api, fileIo.data.get(share), variant)
-    assert.doesNotMatch(JSON.stringify(outgoing.raw), /nuwa_fixed_memories|PRIVATE_EDIT|PRIVATE_RULE/)
+    assert.doesNotMatch(JSON.stringify(outgoing.raw), /nuwa_compactions|林场笔记|nuwa_fixed_memories|PRIVATE_EDIT|PRIVATE_RULE/)
     fileIo.data.set(target, Buffer.alloc(0)) // Mock picker supplies a newly created empty file.
     await backup.exportToPicker(ctx, [variant])
     const subset = await contents(api, fileIo.data.get(target), variant)
-    assert.doesNotMatch(JSON.stringify(subset.raw), /nuwa_fixed_memories|PRIVATE_EDIT|PRIVATE_RULE/)
+    assert.doesNotMatch(JSON.stringify(subset.raw), /nuwa_compactions|林场笔记|nuwa_fixed_memories|PRIVATE_EDIT|PRIVATE_RULE/)
   }
   raw.nuwa_fixed_memories.push({ ...raw.nuwa_fixed_memories[0], id: 'bad', sourceMessageIds: ['999999'] })
   raw.nuwa_fixed_memories[0].unexpected = 'discard me'
@@ -424,6 +426,145 @@ test('private full backups remap fixed snapshots, tolerate corrupt rows, honor n
   const overwritten = api.mergeChatBackup(history(restored), [clearImported]).history.sessions[0]
   assert.deepEqual(overwritten.fixedMemories, [])
   assert.equal(overwritten.fixedMemoriesUpdatedAt, cleared.fixedMemoriesUpdatedAt)
+})
+
+test('edited reply thinking stays private, including when sharing a re-imported ZIP', async () => {
+  const { api, fileIo, load } = archiveEnv()
+  const ctx = context()
+  fileIo.dirs.add(ctx.filesDir)
+  const row = conversation(api, 1, 'PRIVATE_DRAFT')
+  row.messages[1].reasoning = 'PRIVATE_THOUGHT'
+  const edit = load('./NativeReplyEdit')
+  const changed = edit.applyNativeReplyEdit(row, edit.nativeReplyEditScope(row, row.messages[1].id), 'PUBLIC_RESULT')
+  const [loaded] = await api.decodeChatBackup(api.encodeChatBackup([changed]))
+  assert.equal(loaded.messages[1].reasoning, 'PRIVATE_THOUGHT')
+  assert.equal(loaded.messages[1].replyEdit.original, 'PRIVATE_DRAFT')
+  for (const source of [changed, loaded, api.buildFilteredConversationForRounds(loaded, [0], 'en-US')]) {
+    const path = ctx.filesDir + '/shared.zip'
+    await new api.NativeChatBackup().exportSessionsToPath(ctx, [source], path)
+    const { raw } = await contents(api, fileIo.data.get(path), source)
+    assert.doesNotMatch(JSON.stringify(raw), /PRIVATE_THOUGHT|PRIVATE_DRAFT|original/)
+    assert.deepEqual(raw.messages[1].fragments, [{ type: 'RESPONSE', content: 'PUBLIC_RESULT' }])
+    const [publicCopy] = await api.decodeChatBackup(fileIo.data.get(path))
+    if (source === loaded) {
+      for (const [local, imported] of [[publicCopy, loaded], [loaded, publicCopy]]) {
+        const merged = api.mergeChatBackup(history(local), [imported]).history.sessions[0]
+        assert.equal(merged.messages[1].reasoning, 'PRIVATE_THOUGHT')
+        assert.equal(merged.messages[1].replyEdit.original, 'PRIVATE_DRAFT')
+        const [roundTrip] = await api.decodeChatBackup(api.encodeChatBackup([merged]))
+        assert.equal(roundTrip.messages[1].reasoning, 'PRIVATE_THOUGHT')
+      }
+    }
+  }
+})
+
+test('identical sibling messages recover private fields only for a one-to-one revision match', async () => {
+  const { api } = archiveEnv()
+  const row = conversation(api, 1, '同一句回复')
+  const a = row.messages[1]
+  row.messages.push({ ...a, id: randomUUID() }, { ...a, id: randomUUID() })
+  a.replyEdit = { edited_at: 1700000111111, original: 'first-A' }
+  a.reasoning = 'thought-A'
+  row.messages[2].replyEdit = { edited_at: 1700000222222, original: 'first-B' }
+  row.messages[2].reasoning = 'thought-B'
+  const visible = structuredClone(row)
+  for (const m of visible.messages.slice(1)) {
+    if (m.replyEdit) delete m.replyEdit.original
+    m.reasoning = ''
+  }
+  const [first, second] = visible.messages.slice(1)
+  visible.messages.splice(1, 2, second, first)
+  const merged = api.mergeChatBackup(history(visible), [row]).history.sessions[0]
+  assert.deepEqual(merged.messages.slice(1).map(m => [m.replyEdit?.original, m.reasoning]),
+    [['first-B','thought-B'], ['first-A','thought-A'], [undefined,'']])
+  const superset = api.appendBranch(visible, second.id, [
+    api.createConversationMessage('user','继续',''), api.createConversationMessage('assistant','好','',Date.now(),'done')])
+  const upgraded = api.mergeChatBackup(history(row), [superset]).history.sessions[0]
+  assert.equal(upgraded.messages.length, 6)
+  assert.deepEqual(upgraded.messages.slice(1,4).map(m => [m.replyEdit?.original, m.reasoning]),
+    [['first-B','thought-B'], ['first-A','thought-A'], [undefined,'']])
+  const ambiguous = structuredClone(visible)
+  ambiguous.messages[1].replyEdit.edited_at = ambiguous.messages[2].replyEdit.edited_at
+  for (const m of ambiguous.messages.slice(1)) m.id = randomUUID()
+  const skipped = api.mergeChatBackup(history(ambiguous), [row]).history.sessions[0]
+  assert.equal(skipped.messages.filter(m => m.replyEdit?.original || m.reasoning).length, 0)
+})
+
+test('external source cards and provider tags survive ZIP import, storage and re-export without query credentials', async () => {
+  const { api, load } = archiveEnv()
+  const ctx = context()
+  const row = conversation(api, 2, '引用 [citation:1]')
+  const credential = { apiKey: 'SEARCH_SECRET', provider: 'custom', endpoint: 'https://tools.invalid/find' }
+  const sources = load('./NativeSearchTools').parseNativeSearchResults(JSON.stringify({
+    results: [{ title: '例子 🐉', url: 'https://source.invalid/1', snippet: '文献摘要' }],
+  }), credential)
+  Object.assign(row.messages[1], { search: true, searchProvider: 'custom', sources })
+  Object.assign(row.messages[3], { search: true, searchProvider: 'brave', sources })
+  const [loaded] = await api.decodeChatBackup(api.encodeChatBackup([row]))
+  await new api.NativeChatStorage().saveConversations(ctx, history(loaded))
+  const cold = await new api.NativeChatStorage().loadSelectedConversation(ctx, loaded.id)
+  assert.equal(cold.messages[1].searchProvider, 'custom')
+  assert.equal(cold.messages[3].searchProvider, 'brave')
+  assert.equal(cold.messages[1].sources[0].snippet, '文献摘要')
+  for (const source of [row, loaded, cold, api.buildFilteredConversationForRounds(cold, [0], 'zh-CN')]) {
+    const { raw } = await contents(api, api.encodeChatBackup([source]), source)
+    assert.doesNotMatch(JSON.stringify(raw), /tools\.invalid|SEARCH_SECRET/)
+    const tools = raw.messages[1].fragments.filter(m => m.type === 'TOOL_SEARCH')
+    assert.equal(tools.length, 1)
+    assert.equal(tools[0].nuwa_search_provider, 'custom')
+    assert.deepEqual(tools[0].queries, [])
+    assert.equal(tools[0].results[0].url, 'https://source.invalid/1')
+    assert.equal(tools[0].results[0].title, '例子 🐉')
+  }
+})
+
+test('reply edits expose only attribution in public ZIPs and preserve the first draft across private re-imports', async () => {
+  const { api, fileIo, load } = archiveEnv()
+  const edit = load('./NativeReplyEdit')
+  const ctx = context()
+  const row = conversation(api, 2, '本轮回答')
+  const target = row.messages[1]
+  target.content = 'FIRST_PRIVATE_DRAFT'
+  const changed = edit.applyNativeReplyEdit(row, edit.nativeReplyEditScope(row, target.id), '修改正文', 1700000010000)
+  const bytes = api.encodeChatBackup([changed])
+  if (process.env.NUWA_EDIT_OUTPUT) writeFileSync(process.env.NUWA_EDIT_OUTPUT, bytes)
+  const { raw, repack } = await contents(api, bytes, row)
+  const meta = { edited_at: 1700000010000, original: target.content }
+  assert.deepEqual(raw.messages[1].nuwa_reply_edit, meta)
+  assert.deepEqual(raw.messages[1].fragments, [{ type: 'RESPONSE', content: '修改正文' }])
+  const [imported] = await api.decodeChatBackup(bytes)
+  assert.deepEqual(imported.messages[1].replyEdit, meta)
+  const backup = new api.NativeChatBackup()
+  fileIo.dirs.add(ctx.filesDir)
+  for (const source of [changed, imported, api.buildFilteredConversationForRounds(imported, [0], 'en-US')]) {
+    const path = ctx.filesDir + '/public.zip'
+    await backup.exportSessionsToPath(ctx, [source], path)
+    const shared = fileIo.data.get(path)
+    const { raw: out } = await contents(api, shared, source)
+    assert.doesNotMatch(JSON.stringify(out), /FIRST_PRIVATE_DRAFT|original/)
+    assert.deepEqual(out.messages[1].nuwa_reply_edit, { edited_at: meta.edited_at })
+    const [publicCopy] = await api.decodeChatBackup(shared)
+    assert.deepEqual(publicCopy.messages[1].replyEdit, { edited_at: meta.edited_at })
+    if (source === imported) {
+      const upgraded = api.mergeChatBackup(history(publicCopy), [imported]).history.sessions[0]
+      assert.deepEqual(upgraded.messages[1].replyEdit, meta)
+      assert.deepEqual(api.mergeChatBackup(history(imported), [publicCopy]).history.sessions[0].messages[1].replyEdit, meta)
+    }
+  }
+  const restored = edit.applyNativeReplyEdit(imported, edit.nativeReplyEditScope(imported, '2'), target.content)
+  const after = await contents(api, api.encodeChatBackup([restored]), restored)
+  assert.equal(after.raw.messages[1].nuwa_reply_edit, undefined)
+  assert.equal(after.raw.messages[1].fragments[0].content, target.content)
+  raw.messages[0].nuwa_reply_edit = meta
+  raw.messages[1].nuwa_reply_edit = { ...meta, original: 'x'.repeat(32769), ignored: 'must not escape' }
+  raw.messages[3].nuwa_reply_edit = { edited_at: -8, original: 'bad' }
+  const [bad] = await api.decodeChatBackup(repack())
+  assert.equal(bad.messages[0].replyEdit, undefined)
+  assert.deepEqual(bad.messages[1].replyEdit, { edited_at: meta.edited_at })
+  assert.equal(bad.messages[3].replyEdit, undefined)
+  const cleaned = (await contents(api, api.encodeChatBackup([bad]), bad)).raw.messages
+  assert.deepEqual(cleaned.map(m => m.nuwa_reply_edit), [undefined, { edited_at: meta.edited_at }, undefined, undefined])
+  assert.doesNotMatch(JSON.stringify(cleaned), /must not escape|"bad"|xxx/)
 })
 
 if (process.env.NUWA_FIXED_FIXTURE) {

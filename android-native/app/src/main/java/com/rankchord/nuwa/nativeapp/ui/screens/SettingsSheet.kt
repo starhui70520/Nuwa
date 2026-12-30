@@ -681,6 +681,10 @@ fun SettingsScreenDialog(
                         )
                     }
 
+                    SettingsPage.SEARCH_TOOLS -> SearchToolsSettings(
+                        store = viewModel.webSearchStore, locale = locale, split = split,
+                    )
+
                     SettingsPage.CHAT -> {
                         val s = state.settings
                         SettingsPanes(
@@ -1242,7 +1246,8 @@ fun SettingsScreenDialog(
         AlertDialog(
             onDismissRequest = { showSignOutConfirm = false },
             title = { Text("确认退出登录？") },
-            text = { Text("将清除本地保存的 RankChord 账号、DeepSeek 账号与 API Key 凭据，历史对话仍保留在设备上。") },
+            text = { Text(if (english) "Remove all saved accounts, API keys and search settings from this device? Chat history will stay here."
+                else "将清除本地保存的 RankChord 和 DeepSeek 账号、API Key 与搜索配置。历史对话仍保留在设备上。") },
             confirmButton = {
                 TextButton(onClick = {
                     showSignOutConfirm = false
@@ -1342,6 +1347,7 @@ private fun SettingsHome(
     val palette = LocalNuwaPalette.current
     val classicUi = LocalNuwaClassicUi.current
     val billing = settingsBilling(s)
+    val searchProvider by viewModel.webSearchStore.selected.collectAsState()
     val fontLabel: (Float) -> String = { size ->
         when {
             size < 0f -> if (english) "System" else "跟随系统"
@@ -1465,6 +1471,13 @@ private fun SettingsHome(
                 title = SettingsPage.CHAT.title(locale),
                 trailingValue = if (english) "Replies, context" else "回复、位置与上下文",
                 onClick = { onNavigate(SettingsPage.CHAT) },
+            )
+            SettingsRowDivider()
+            SettingsNavRow(
+                icon = ClassicWebViewIcons.GlobeLanguageOutline14,
+                title = SettingsPage.SEARCH_TOOLS.title(locale),
+                trailingValue = searchProvider.title(locale),
+                onClick = { onNavigate(SettingsPage.SEARCH_TOOLS) },
             )
             SettingsRowDivider()
             SettingsNavRow(
@@ -2493,7 +2506,7 @@ private fun SettingsVisualEffectRow(
  * 设置表单输入字段组件，支持密码掩码、多行文本域高度扩展及尾部动作图标插槽。
  */
 @Composable
-private fun SettingsFormField(
+internal fun SettingsFormField(
     label: String,
     value: String,
     onValueChange: (String) -> Unit,
@@ -2520,6 +2533,9 @@ private fun SettingsFormField(
                 onValueChange = onValueChange,
                 singleLine = minLines == 1,
                 minLines = minLines,
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = if (isSecret) androidx.compose.ui.text.input.KeyboardType.Password else androidx.compose.ui.text.input.KeyboardType.Text,
+                ),
                 visualTransformation = if (isSecret) PasswordVisualTransformation() else VisualTransformation.None,
                 textStyle = TextStyle(color = palette.labelPrimary, fontSize = 15.sp, lineHeight = 21.sp),
                 cursorBrush = SolidColor(palette.brand),

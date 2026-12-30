@@ -475,8 +475,8 @@ class AiStreamClient internal constructor(
             allowReminder = params.prefixReply == null && params.question.files.isEmpty() &&
                 params.imageMemory?.hits.isNullOrEmpty() && params.allowedHistoryImages == null,
             available = available)
-        if (params.fixedMemoryText.isBlank()) return layout
-        return layout.copy(reminder = listOf(layout.reminder, params.fixedMemoryText)
+        if (params.fixedMemoryText.isBlank() && params.independentSearchText.isBlank()) return layout
+        return layout.copy(reminder = listOf(layout.reminder, params.independentSearchText, params.fixedMemoryText)
             .filter { it.isNotBlank() }.joinToString("\n\n"))
     }
 
@@ -807,7 +807,8 @@ class AiStreamClient internal constructor(
                     !Regex("https?://", RegexOption.IGNORE_CASE).containsMatchIn(params.question.content)
                 val omitExtended = params.omitExtendedFor1M || hasDocWithoutSearch
                 put("safety_check", JSONObject().put("level", if (omitExtended) "low" else "high"))
-                if (!omitExtended) {
+                if (!omitExtended && params.independentSearchText.isBlank() &&
+                    (params.searchEnabled || params.allowNativeLinkReading)) {
                     val tools = JSONArray().put(
                         JSONObject().put("type", "deepseek_read_url").put("name", "deepseek_read_url")
                     )
@@ -815,8 +816,8 @@ class AiStreamClient internal constructor(
                         tools.put(JSONObject().put("type", "deepseek_web_search").put("name", "deepseek_web_search"))
                     }
                     put("tools", tools)
-                    if (params.wantsTitle) put("title", JSONObject().put("enabled", true))
                 }
+                if (!omitExtended && params.wantsTitle) put("title", JSONObject().put("enabled", true))
             } else {
                 val budgetTokens = 4096
                 val configuredMax = params.maxOutputTokens?.coerceIn(256, 131_072)

@@ -162,6 +162,8 @@ import com.rankchord.nuwa.nativeapp.data.SearchTokenizer
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
+import com.rankchord.nuwa.nativeapp.service.IndependentSearch
+import com.rankchord.nuwa.nativeapp.service.ReplyEdits
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.FixedMemory
@@ -1001,12 +1003,23 @@ private fun ChatComposerHost(
     modifier: Modifier = Modifier,
 ) {
     val draft by viewModel.composerDraft.collectAsState()
+    var choosingSearch by remember(activeSessionId) { mutableStateOf(false) }
+    val target by viewModel.webSearchStore.selection.collectAsState()
+    val provider = target.provider
+    val searchGrant by viewModel.searchGrant.collectAsState()
+    if (choosingSearch) WebSearchProviderSheet(
+        store = viewModel.webSearchStore, locale = settings.locale,
+        onDismiss = { choosingSearch = false },
+        onOpenSettings = { onOpenSettings(SettingsPage.SEARCH_TOOLS) },
+    )
     ChatComposer(
-        showModelControls = !isCharacterSession,
+        showThinkingControl = !isCharacterSession,
         text = draft.text,
         attachments = draft.attachments,
         thinkingEnabled = settings.thinkingEnabled,
-        searchEnabled = settings.searchEnabled,
+        searchEnabled = if (isCharacterSession || provider.isIndependent)
+            viewModel.hasSearchGrant(target, searchGrant) else settings.searchEnabled,
+        searchProviderLabel = provider.takeIf { it.isIndependent }?.title(settings.locale),
         isAttachmentPanelOpen = isAttachmentPanelOpen,
         isInlineCameraOpen = isInlineCameraOpen,
         sessionKey = activeSessionId,
@@ -1023,6 +1036,7 @@ private fun ChatComposerHost(
         onStop = viewModel::stopGenerating,
         onToggleThinking = viewModel::toggleThinking,
         onToggleSearch = viewModel::toggleSearch,
+        onChooseSearch = { choosingSearch = true },
         onToggleAttachmentPanel = { open ->
             if (open && !settings.hasActiveCredential) {
                 onOpenSettings(SettingsPage.ACCOUNT)
@@ -2254,6 +2268,10 @@ internal fun ChatTimelinePane(
     var disclosureVersion by remember(activeSessionId) { mutableIntStateOf(0) }
     val expandedCompactions = remember { mutableStateMapOf<String, Boolean>() }
     var editingMemory by remember(activeSessionId) { mutableStateOf<FixedMemoryDraft?>(null) }
+    var editingReply by remember(activeSessionId) { mutableStateOf<ReplyEdits.Draft?>(null) }
+    val openReplyEditor: (ChatMessage) -> Unit = remember(viewModel, activeSessionId) {
+        { message -> if (activeSessionId != null) editingReply = viewModel.beginReplyEdit(activeSessionId, message) }
+    }
     var pendingHistoricalRegenerate by remember(activeSessionId) { mutableStateOf<Pair<String, Int>?>(null) }
 
     val baseMessages = timeline?.messages.orEmpty()
@@ -3107,6 +3125,7 @@ internal fun ChatTimelinePane(
                     Box(modifier = Modifier.fillMaxWidth().padding(top = row.topPadding)) {
                         AssistantFooterRow(
                             message = row.message,
+                            onEdit = openReplyEditor,
                             presentation = row.presentation,
                             isLast = row.isLast,
                             versionInfo = if (isCharacterSession) null else row.versionInfo,
@@ -3183,6 +3202,7 @@ internal fun ChatTimelinePane(
                     } else null
                     CharacterBubbleRow(
                         row = row,
+                        onEdit = openReplyEditor,
                         character = activeCharacter,
                         locale = locale,
                         blinkAlphaProvider = bubbleBlinkProvider,
@@ -3661,6 +3681,9 @@ internal fun ChatTimelinePane(
                         rows.firstOrNull { it.key == rowKey }
                     }
                     if (activeSessionId != null && !isPushingUpOut) {
+                        ReplyEditSelectionAction(selectedRow, selection, locale, openReplyEditor) {
+                            viewModel.supportsReplyEdit(activeSessionId, it)
+                        }
                         FixedMemorySelectionAction(selectedRow, selection, fixedMemories, locale) { editingMemory = it }
                     }
                     if (isCharacterSession && key.startsWith("cb_")) {
@@ -3681,6 +3704,10 @@ internal fun ChatTimelinePane(
                                 onOpenBilling = { estimate ->
                                     selection.dismiss()
                                     onOpenBilling(estimate)
+                                },
+                                onContinue = {
+                                    selection.dismiss()
+                                    viewModel.continueReply(bubble.message.id)
                                 },
                                 onRegenerate = {
                                     selection.dismiss()
@@ -3717,6 +3744,9 @@ internal fun ChatTimelinePane(
 
     if (activeSessionId != null && !isPushingUpOut) editingMemory?.let { draft ->
         FixedMemoryEditor(draft, activeSessionId, fixedMemories, viewModel, locale) { editingMemory = null }
+    }
+    if (activeSessionId != null && !isPushingUpOut) editingReply?.let { draft ->
+        ReplyEditor(draft, locale, isCharacterSession, viewModel) { editingReply = null }
     }
 
     pendingHistoricalRegenerate?.let { (targetMessageId, followingRounds) ->
@@ -4610,6 +4640,7 @@ private fun InlineUserMessageEditor(
 @Composable
 private fun AssistantFooterRow(
     message: ChatMessage,
+    onEdit: (ChatMessage) -> Unit,
     presentation: ReplyPresentation,
     isLast: Boolean,
     versionInfo: MessageVersionInfo?,
@@ -4781,10 +4812,12 @@ private fun AssistantFooterRow(
         }
 
         if (!message.isStreaming) {
+            if (message.replyEdit != null) ReplyEditMark(message, locale, onEdit)
             if (!presentation.refused && presentation.results.isNotEmpty()) {
                 Box(modifier = if (classicUi) Modifier.padding(top = 6.dp) else Modifier) {
                     SearchSourcesSummaryButton(
                         results = presentation.results,
+                        providerTitle = IndependentSearch.sourceTitle(message, locale),
                         locale = locale,
                         onClick = { onOpenSources(presentation.results) },
                     )

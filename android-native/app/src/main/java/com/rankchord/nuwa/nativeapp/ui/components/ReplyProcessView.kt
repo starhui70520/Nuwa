@@ -1386,6 +1386,7 @@ fun SourceBadgesOverlap(items: List<WebSearchResultItem>) {
 fun SearchSourcesSummaryButton(
     results: List<WebSearchResultItem>,
     locale: AppLocale,
+    providerTitle: String? = null,
     onClick: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
@@ -1415,7 +1416,10 @@ fun SearchSourcesSummaryButton(
     ) {
         SourceBadgesOverlap(results.take(4))
         Text(
-            text = L10n.count(results.size, "messageSearchSummary", "messageSearchSummaries", locale),
+            text = providerTitle?.let { "$it · " }.orEmpty() +
+                L10n.count(results.size, "messageSearchSummary", "messageSearchSummaries", locale),
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             style = nuwaCenteredSingleLineStyle(fontSizeSp = if (classicUi) 14f else 13f),
             color = if (classicUi) palette.labelPrimary else palette.labelSecondary,
         )

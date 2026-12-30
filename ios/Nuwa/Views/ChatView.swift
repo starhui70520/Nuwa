@@ -44,6 +44,7 @@ struct ChatView: View {
 
     @State private var showSettings = false
     @State private var settingsInitialPage: SettingsSubpage = .root
+    @State private var settingsSearchProvider: WebSearchProvider?
     @State private var showRankChordUpgradeLogin = false
     @State private var showMigrationWeb = false
     @State private var showZipImporter = false
@@ -75,6 +76,7 @@ struct ChatView: View {
     @State private var billingSheetTarget: ReplyBillingEstimate?
     @State private var textSelectionTarget: TextSelectionSheetItem?
     @State private var fixedMemoryTarget: FixedMemoryDraft?
+    @State private var replyEditTarget: ReplyEditDraft?
     @State private var searchPanelResults: [WebSearchResultItem]?
     @State private var searchPanelHighlightIndex: Int?
     @State private var previewImage: UIImage?
@@ -359,6 +361,9 @@ struct ChatView: View {
                 }
             }
             .nuwaOnChange(of: settings.providerGeneration) { _ in pendingDrawerSelection = nil }
+            .nuwaOnChange(of: chatStore.activeSearchScope) { scope in
+                settings.leaveOtherSearchScopes(scope)
+            }
             .nuwaOnChange(of: chatStore.activeSessionId) { _ in
                 pendingDrawerSelection = nil
                 speech.stopSpeaking()
@@ -377,6 +382,7 @@ struct ChatView: View {
                     isInlineCameraOpen = false
                 } else {
                     settingsInitialPage = .root
+                    settingsSearchProvider = nil
                 }
                 if open || !sidebarSearchFocus.isFocused {
                     dismissKeyboard()
@@ -425,7 +431,7 @@ struct ChatView: View {
 
     private func attachSheetsAndImporters<V: View>(to content: V) -> some View {
         let incomingBinding = Binding<IncomingFileRequest?>(
-            get: { (showSettings || showMigrationWeb || showContextMemory || showCharacterStudio || showProjectWorldbookSheet || exportingSessionTarget != nil || exportingProjectGroupId != nil || billingSheetTarget != nil || fixedMemoryTarget != nil || textSelectionTarget != nil || searchPanelResults != nil) ? nil : chatStore.pendingIncomingFile },
+            get: { (showSettings || showMigrationWeb || showContextMemory || showCharacterStudio || showProjectWorldbookSheet || exportingSessionTarget != nil || exportingProjectGroupId != nil || billingSheetTarget != nil || fixedMemoryTarget != nil || replyEditTarget != nil || textSelectionTarget != nil || searchPanelResults != nil) ? nil : chatStore.pendingIncomingFile },
             set: { if $0 == nil { chatStore.dismissPendingIncomingFile() } }
         )
         let searchResultsBinding = Binding<Bool>(
@@ -435,7 +441,8 @@ struct ChatView: View {
         let visualTierValue = settings.effectiveVisualTier
         return content
             .sheet(isPresented: $showSettings, onDismiss: { settingsInitialPage = .root }) {
-                SettingsView(settings: settings, chatStore: chatStore, initialPage: settingsInitialPage)
+                SettingsView(settings: settings, chatStore: chatStore, initialPage: settingsInitialPage,
+                             initialSearchProvider: settingsSearchProvider)
                     .environment(\.nuwaFontScale, fontScale)
                     .environment(\.nuwaVisualTier, visualTierValue)
             }
@@ -609,6 +616,9 @@ struct ChatView: View {
             }
             .sheet(item: $fixedMemoryTarget) { target in
                 FixedMemoryEditor(target: target, store: chatStore, settings: settings)
+            }
+            .sheet(item: $replyEditTarget) { target in
+                ReplyEditor(target: target, store: chatStore, locale: settings.locale)
             }
             .sheet(item: $textSelectionTarget) { item in
                 MessageTextSelectionSheetView(
@@ -1170,6 +1180,11 @@ struct ChatView: View {
                 settings: settings,
                 speech: speech,
                 sessionId: chatStore.activeSessionId,
+                searchScope: chatStore.activeSearchScope,
+                onOpenSearchSettings: { selected in
+                    settingsSearchProvider = selected
+                    openSettingsFromDrawer(initialPage: .searchTools)
+                },
                 isAttachmentPanelOpen: $isAttachmentPanelOpen,
                 isInlineCameraOpen: $isInlineCameraOpen,
                 isGenerating: chatStore.isActiveSessionGenerating,
@@ -1686,6 +1701,7 @@ struct ChatView: View {
                 },
                 pinned: isFixed(message.id),
                 onPinText: pinAction(for: message),
+                onEditReply: editReplyAction(for: message),
                 onRetry: {
                     requestRegenerate(messageId: message.id, isLast: isLast)
                 },
@@ -1900,6 +1916,9 @@ struct ChatView: View {
                         }
                     }
                     if !refused && !displayText.isEmpty {
+                        if message.replyEdit != nil {
+                            EditedReplyLabel(locale: settings.locale, action: editReplyAction(for: message))
+                        }
                         Text(settings.locale == .enUS
                             ? "AI-generated content. Verify important information."
                             : "本回答由 AI 生成，内容仅供参考，请仔细甄别")
@@ -2326,7 +2345,24 @@ struct ChatView: View {
             chatStore.showToast(L10n.t("copied", locale: settings.locale))
         }, onSelect: { selected in
             textSelectionTarget = TextSelectionSheetItem(text: selected)
-        }, pinned: isFixed(message.id), onPin: pin.map { action in { action(text) } })
+        }, pinned: isFixed(message.id), onPin: pin.map { action in { action(text) } },
+           onEditReply: editReplyAction(for: message))
+    }
+
+    private func editReplyAction(for message: ChatMessage) -> (() -> Void)? {
+        guard message.canEditReply, let session = chatStore.activeSessionId,
+              studioStore.activeBinding(for: session)?.mode != .creationSession,
+              studioStore.invocationsByMessageId[message.id.uuidString]?.isEmpty != false else { return nil }
+        return {
+            do {
+                let draft = try chatStore.replyEditDraft(session: session, message: message.id)
+                dismissKeyboardAndPanels()
+                speech.stopSpeaking()
+                replyEditTarget = draft
+            } catch {
+                chatStore.showToast(((error as? ReplyEditError) ?? .changed).message(english: settings.locale == .enUS))
+            }
+        }
     }
 
     private func requestRegenerate(messageId: UUID, isLast: Bool) {
@@ -3120,6 +3156,9 @@ private struct ChatComposerContainer: View {
     @ObservedObject var settings: SettingsStore
     @ObservedObject var speech: SpeechService
     let sessionId: UUID?
+    let searchScope: WebSearchScope
+    let onOpenSearchSettings: (WebSearchProvider) -> Void
+    @State private var searchConsent: SearchConsent?
     @Binding var isAttachmentPanelOpen: Bool
     @Binding var isInlineCameraOpen: Bool
     let isGenerating: Bool
@@ -3148,7 +3187,11 @@ private struct ChatComposerContainer: View {
             sessionID: sessionId,
             providerID: settings.providerGeneration,
             thinkingEnabled: $settings.thinkingEnabled,
-            searchEnabled: $settings.searchEnabled,
+            searchEnabled: settings.searchIsOn(in: searchScope),
+            searchProvider: settings.searchProvider,
+            onToggleSearch: toggleSearch,
+            onSelectSearch: selectSearch,
+            onSearchSettings: { onOpenSearchSettings(settings.searchProvider) },
             isAttachmentPanelOpen: $isAttachmentPanelOpen,
             isInlineCameraOpen: $isInlineCameraOpen,
             locale: settings.locale,
@@ -3203,8 +3246,59 @@ private struct ChatComposerContainer: View {
         .nuwaOnChange(of: speech.errorMessage) { newError in
             if let newError { onToast(newError) }
         }
+        .nuwaOnChange(of: searchScope) { _ in searchConsent = nil }
+        .alert(item: $searchConsent) { approval in
+            let en = settings.locale == .enUS
+            return Alert(title: Text(en ? "Enable Search in this chat?" : "在本会话开启智能搜索？"),
+                message: Text(approval.detail),
+                primaryButton: .default(Text(en ? "Enable" : "开启")) {
+                    guard settings.searchGeneration == approval.id, searchScope == approval.scope else { return }
+                    settings.setSearch(true, in: searchScope)
+                }, secondaryButton: .cancel(Text(en ? "Cancel" : "取消")))
+        }
     }
 
+    private struct SearchConsent: Identifiable {
+        let id: UUID
+        let scope: WebSearchScope
+        let detail: String
+    }
+
+    private func selectSearch(_ provider: WebSearchProvider) {
+        guard provider == .native || settings.savedSearchProfile(provider) != nil else {
+            onOpenSearchSettings(provider)
+            return
+        }
+        guard provider != settings.searchProvider else { return }
+        settings.selectSearchProvider(provider)
+        let en = settings.locale == .enUS
+        let name = provider.label(english: en)
+        onToast(en ? "\(name) selected. Tap Search to enable it." : "已选择\(name)，轻点「智能搜索」开启。")
+    }
+
+    private func toggleSearch() {
+        let provider = settings.searchProvider
+        let active = settings.searchIsOn(in: searchScope)
+        if active || (provider == .native && searchScope.binding == nil) {
+            withAnimation(.easeInOut(duration: 0.16)) { settings.setSearch(!active, in: searchScope) }
+            return
+        }
+        let en = settings.locale == .enUS
+        let detail: String
+        if provider == .native {
+            detail = en ? "The current model channel may use role-play context to search the web. Leaving this chat turns search off."
+                : "当前模型渠道可能根据角色对话内容联网检索。离开本会话后自动关闭。"
+        } else {
+            guard let profile = settings.savedSearchProfile(provider), let url = try? profile.validatedURL() else {
+                onOpenSearchSettings(provider)
+                return
+            }
+            let name = provider == .custom ? (url.host ?? provider.label(english: en)) : provider.label(english: en)
+            detail = en ? "While enabled, \(name) receives the text of each question you send or retry, up to 400 characters. No attachments, chat history, role cards or memories are added. Separate fees may apply. Leaving this chat turns search off."
+                : "开启期间，会把每次发送或重试的问题正文交给\(name)检索，限 400 字。不附加文件、历史、角色卡或记忆，可能单独计费。离开本会话后自动关闭。"
+        }
+        searchConsent = SearchConsent(id: settings.searchGeneration, scope: searchScope, detail: detail)
+    }
 }
 
 // MARK: - Isolated Inline User Message Editor (Zero ChatView / UIHostingConfiguration Rebuilds While Typing!)

@@ -135,6 +135,15 @@ import {
   restoreConversationMessage, unloadedConversation, unreadableConversation, usableNativeReplyText, updateConversationCompactions,
   updateConversationMessage, upsertConversation, visibleMessages,
 } from '../native/NativeConversation';
+import { applyNativeReplyEdit, canEditNativeReply, NativeReplyEditScope, nativeReplyEditScope } from '../native/NativeReplyEdit';
+import { NativeReplyEditSheet } from '../native/NativeReplyEditSheet';
+import { NativeSearchSettings } from '../native/NativeSearchSettings';
+import { NativeSearchStore } from '../native/NativeSearchStore';
+import { NativeSearchClient } from '../native/NativeSearchClient';
+import {
+  emptyNativeSearchProfiles, NativeExternalProvider, NativeQueryTool, nativeSearchFailure, nativeSearchHost,
+  nativeSearchLabel, NativeSearchProfiles, NativeSearchProvider, nativeSearchQuery, nativeSearchReferences,
+} from '../native/NativeSearchTools';
 import { mergeNativeRequestUsage, NativeMessageUsage } from '../native/NativeRequestUsage';
 import type { NativeDocumentRequest } from '../native/NativeDocumentRecall';
 import { NativeRequestAttachments, nativeRuleSuspended } from '../native/NativeRequestAttachments';
@@ -275,6 +284,10 @@ import {
  * 单条正在执行的助手流式回复上下文，跟踪网络客户端、附件上传、自动压缩、用量快照及重试唤醒句柄。
  */
 interface NativeReply {
+  /** Transient search state. No endpoint, credential or assembled prompt enters a conversation. */
+  cancelSearch?: () => void;
+  searching?: NativeExternalProvider;
+  externalReferences?: string;
   /** Once the provider emitted any frame or completed a director stage the turn is pinned. */
   quotaCommitted?: boolean;
   wireBinding?: string;
@@ -553,6 +566,12 @@ struct NativeChat {
   @State private authorizationRetry: boolean = false;
   @State private authAttempt: number = 0;
   @State private settingsSection: string = 'root';
+  private readonly searchStore: NativeSearchStore = new NativeSearchStore();
+  @State private searchProfiles: NativeSearchProfiles = emptyNativeSearchProfiles();
+  @State private searchUnavailable: boolean = false;
+  @State private roleSearchSession: string = '';
+  private searchConsentSession: string = '';
+  private searchRevision: number = 0;
   @State private settingsKey: string = '';
   @State private settingsKeyEditing: boolean = false;
   @State private settingsBase: string = '';
@@ -604,6 +623,10 @@ struct NativeChat {
   @State private editId: string = '';
   @State private renameText: string = '';
   @State private editText: string = '';
+  @State private replyEditorVisible: boolean = false;
+  @State private replyEditScope: NativeReplyEditScope | null = null;
+  @State private replyEditPreview: boolean = false;
+  @State private replyEditGuidance: string = '';
   private editorComposing: boolean = false;
   private editorFocusPending: string = '';
   private editorFocused: boolean = false;
@@ -1159,6 +1182,10 @@ struct NativeChat {
    */
   onBackPress(): boolean {
     if (this.signingOut) return true;
+    if (this.replyEditorVisible) {
+      this.replyEditorVisible = false;
+      return true;
+    }
     if (this.chatLinkUrl) {
       this.backFromChatLink();
       return true;
@@ -1277,6 +1304,14 @@ struct NativeChat {
         void this.syncRankChordOnActive();
       } catch {
         this.toast(this.label('无法读取已保存的服务设置', 'Unable to load the saved API configuration'));
+      }
+      try {
+        if (this.settings.signedOut) await this.searchStore.clear();
+        this.searchProfiles = await this.searchStore.profiles();
+        this.searchUnavailable = false;
+      } catch {
+        // A locked or damaged store must never switch an enabled search to another provider.
+        this.searchUnavailable = true;
       }
       await this.loadDrafts(context);
       void this.attachments.pruneStaleTemps(context).catch(() => {});
@@ -2584,6 +2619,11 @@ struct NativeChat {
       this.stopChannelRequests();
       this.refreshDraftRetriesForChannelChange?.();
       await this.settingsStore.markSignedOut(context);
+      this.searchRevision++;
+      this.searchConsentSession = '';
+      this.roleSearchSession = '';
+      this.searchProfiles = emptyNativeSearchProfiles();
+      this.searchUnavailable = false;
       const locale = settings.locale === 'en-US' ? 'en_US' : 'zh_CN';
       this.account = null;
       this.rcSession = null;
@@ -2598,7 +2638,7 @@ struct NativeChat {
       if (!await clearDeepSeekWebSession()) this.toast(this.label(
         '已退出账号，网页登录数据清理未完成。登录时请确认账号。', 'Signed out. Web data cleanup was incomplete. Check your next sign-in.'));
       const results = await Promise.allSettled([this.rcController.logout(context, rcSession, false),
-        saveNativeAccount(null), this.settingsStore.save(context, settings)]);
+        saveNativeAccount(null), this.settingsStore.save(context, settings), this.searchStore.clear()]);
       if (results.some((result: PromiseSettledResult<void>): boolean => result.status === 'rejected')) {
         this.toast(this.label('已退出登录，本地凭据清理将在下次启动时重试',
           'Signed out. Local credential cleanup will retry at next launch.'));
@@ -2740,6 +2780,10 @@ struct NativeChat {
     const sessionChanged = session?.id !== this.visibleSession?.id;
     const previousLastId = this.messagePath[this.messagePath.length - 1]?.id;
     if (sessionChanged) {
+      this.roleSearchSession = '';
+      this.searchConsentSession = '';
+      this.replyEditorVisible = false;
+      this.replyEditScope = null;
       if (session) this.conversationCache.touch(session.id);
       this.cancelLatestScroll();
       this.branchScrollAnchor.cancel();
@@ -4137,6 +4181,7 @@ struct NativeChat {
     const reply = this.reply();
     if (!reply || reply.stopped) return;
     reply.stopped = true;
+    reply.cancelSearch?.();
     // Keep shared attachment uploads available to later requests.
     if (reply.uploadingIds.length > 0) this.stoppedUploadReplies.set(reply.client, reply);
     reply.stopPreparing?.();
@@ -4172,6 +4217,7 @@ struct NativeChat {
     const reply = this.reply(id);
     if (reply) {
       reply.stopped = true;
+      reply.cancelSearch?.();
       this.cancelReplyUploads(reply);
       reply.stopPreparing?.();
       reply.client.cancel();
@@ -5232,6 +5278,10 @@ struct NativeChat {
   }
 
   private characterLiveSearchStatus(message: NativeConversationMessage): string {
+    const active = this.reply?.();
+    if (active?.searching && active.message.id === message.id) {
+      return nativeSearchLabel(active.searching, this.settings.locale === 'en-US') + this.label(' 搜索中…', ' searching…');
+    }
     const timeline = message.toolTimeline;
     if (!timeline || timeline.steps.length === 0) return '';
     for (let i = timeline.steps.length - 1; i >= 0; i--) {
@@ -5295,6 +5345,7 @@ struct NativeChat {
       system: directorSystem,
       thinking: baseConfig.thinking,
       search: baseConfig.search,
+      suppressNativeTools: baseConfig.suppressNativeTools,
       omitExtended: baseConfig.omitExtended,
       requestTitle: baseConfig.requestTitle,
       prefill: baseConfig.prefill,
@@ -6860,6 +6911,7 @@ struct NativeChat {
           if (openingOnCurrentPrompt && characterOpening) {
             content = NATIVE_OPENING_GREETING_PREFIX + characterOpening.content + NATIVE_OPENING_GREETING_SUFFIX + content;
           }
+          if (reply.externalReferences) content += reply.externalReferences;
         }
       }
       if (content || files.length) {
@@ -6881,7 +6933,8 @@ struct NativeChat {
           fileOrigins: origins.length > 0 ? origins : undefined,
           readLinks: reply.wireBinding ? undefined : usesFiles ? readLinks?.filter((link: NativeReadLink): boolean =>
             useNativeReadLink(link, reply.wireBinding ?? reply.attachmentBinding, config.baseUrl, !!config.accountToken)) : readLinks,
-          prefillBlocks: message.role === 'assistant' && !reply.wireBinding ? message.prefillBlocks : undefined,
+          prefillBlocks: message.role === 'assistant' && !message.replyEdit && !reply.wireBinding ?
+            message.prefillBlocks : undefined,
         });
       }
     };
@@ -7147,8 +7200,21 @@ struct NativeChat {
     }
     // FL-32：角色单聊回合局部关闭思考并降级 reasoner（不改写用户全局设置），与 Android 对齐，避免 IM 隐藏思考块导致长时静默假死与空耗推理 Token。
     if (this.bindingForSession?.(session.id)?.mode === 'character_chat') {
+      config.search = this.roleSearchSession === session.id;
       config.thinking = false;
       if (config.model.trim().toLowerCase() === 'deepseek-reasoner') config.model = 'deepseek-chat';
+    }
+    if (config.search && this.searchUnavailable) {
+      this.toast(this.label('无法读取搜索设置。请检查「搜索与工具」或关闭智能搜索。',
+        'Search settings unavailable. Check Search & tools or turn off Search.'));
+      return false;
+    }
+    const independent = config.search && this.searchProfiles && this.searchProfiles.selected !== 'native';
+    if (independent && !nativeSearchQuery(prompt?.content ?? session.messages.find(
+      (row: NativeConversationMessage): boolean => row.id === parentId && row.role === 'user')?.content ?? '')) {
+      this.toast(this.label('检索文字需要 1 至 400 个字符，请调整输入或关闭智能搜索。',
+        'Search needs 1–400 characters. Edit your text or turn off Search.'));
+      return false;
     }
     const message = createConversationMessage('assistant', '', '', Date.now(), 'pending',
       config.accountToken ? 'deepseek-flash' : config.model);
@@ -7195,7 +7261,7 @@ struct NativeChat {
       }, 0);
     }
     this.jumpToNewestMessages();
-    if (config.requestTitle === true && !config.accountToken) {
+    if (config.requestTitle === true && !config.accountToken && !independent) {
       const pathForTitle = visibleMessages(next);
       let questionText = '';
       for (let i = 0; i < pathForTitle.length; i++) {
@@ -7229,11 +7295,13 @@ struct NativeChat {
       failure: reply.message.failure,
       stopReason: reply.message.stopReason, canPrefill: reply.message.canPrefill, creationStage: reply.message.creationStage,
       thinking: reply.message.thinking, search: reply.message.search, thinkingSignature: reply.message.thinkingSignature,
+      searchProvider: reply.message.searchProvider,
       prefillBlocks: reply.message.prefillBlocks,
       latestReminder: reply.message.latestReminder,
       sources: reply.message.sources, citations: reply.message.citations, toolTimeline: reply.message.toolTimeline,
       readLinks: reply.message.readLinks,
       usage: reply.message.usage,
+      contextMeasurementStale: reply.message.contextMeasurementStale,
       recalledMemory: reply.message.recalledMemory,
     };
   }
@@ -7441,7 +7509,7 @@ struct NativeChat {
             hasTimeline = true;
             reply.message.toolTimeline = this.mergeReplyTimeline(prefix, prefixTimeline, timeline.snapshot());
           }
-          const changedSources = sources.apply(event);
+          const changedSources = !reply.externalReferences && sources.apply(event);
           if (changedSources) {
             reply.message.sources = sources.snapshot();
             reply.message.citations = sources.citationSnapshot();
@@ -7557,7 +7625,10 @@ struct NativeChat {
     const message = reply.message;
     if (message.stopReason === 'refusal') return;
     if (outcome.usage) {
-      if (outcome.usage.inputTokens > 0) reply.reportedInput = outcome.usage.inputTokens;
+      if (outcome.usage.inputTokens > 0) {
+        reply.reportedInput = outcome.usage.inputTokens;
+        message.contextMeasurementStale = undefined;
+      }
       message.usage = mergeNativeRequestUsage(reply.usageBeforeRequest, outcome.usage, reply.requestRevision ?? 0);
     }
     if (outcome.stopReason) message.stopReason = outcome.stopReason;
@@ -7622,6 +7693,67 @@ struct NativeChat {
     };
   }
 
+  /** Run before the model's quota, file and protocol retry loops. Only the raw current question is a search query. */
+  private async prepareExternalSearch(session: NativeConversation, reply: NativeReply,
+    provider: NativeExternalProvider): Promise<void> {
+    const english = this.settings.locale === 'en-US';
+    const revision = this.searchRevision;
+    const endpoint = this.searchProfiles.customEndpoint;
+    const current = (): boolean => !reply.stopped && !this.signingOut && this.history.activeId === session.id &&
+      this.searchRevision === revision && this.settings.attachmentBinding === reply.attachmentBinding;
+    try {
+      if (reply.message.searchProvider) {
+        // Continuation or resuming an interrupted upload reuses the exact reference set, even after a provider change.
+        reply.externalReferences = nativeSearchReferences(reply.message.sources ?? [], english);
+        return;
+      }
+      const path = visibleMessages(session);
+      const prompt = path[path.length - 2];
+      const query = prompt?.role === 'user' && path[path.length - 1]?.id === reply.message.id ?
+        nativeSearchQuery(prompt.content) : '';
+      if (!query) throw new Error('query');
+      if (!current()) {
+        reply.stopped = true;
+        return;
+      }
+      const credential = await this.searchStore.credential(provider, endpoint);
+      if (!current()) {
+        reply.stopped = true;
+        return;
+      }
+      if (!reply.newPrompt || this.searchConsentSession !== session.id) {
+        const name = nativeSearchLabel(provider, english) + ' (' + nativeSearchHost(provider, endpoint) + ')';
+        const accepted = await this.photoConfirmation(this.label('允许联网搜索？', 'Allow web search?'),
+          this.label('智能搜索开启时，每轮只将你输入的文字发给 ' + name +
+            '，不含历史、角色设定和附件。结果会提供给模型，搜索可能额外收费。切换会话后会再次询问。\n\n本轮检索文字\n',
+            'While Search is on, ' + name + ' receives only your text for each turn, without history, character settings or files. ' +
+            'Results go to the model. Search may cost extra. You will be asked again when switching chats.\n\nThis query\n') +
+          query, this.label('允许搜索', 'Allow search'));
+        if (!accepted || !current()) {
+          reply.stopped = true;
+          return;
+        }
+        this.searchConsentSession = session.id;
+      }
+      const job: NativeQueryTool = new NativeSearchClient(credential);
+      reply.searching = provider;
+      reply.cancelSearch = (): void => { job.cancel(); };
+      this.paintLiveReplies();
+      const sources = await job.run(query);
+      if (reply.stopped) return;
+      reply.externalReferences = nativeSearchReferences(sources, english);
+      reply.message.sources = sources;
+      reply.message.searchProvider = provider;
+      reply.message.citations = [];
+    } catch (error) {
+      if (!reply.stopped) throw new Error(nativeSearchFailure((error as Error).message, provider, english));
+    } finally {
+      reply.cancelSearch = undefined;
+      reply.searching = undefined;
+      this.paintLiveReplies();
+    }
+  }
+
   /**
    * 单轮助手回复的完整生命周期总控管线：依次执行发送前自动上下文压缩、相关压缩历史召回、角色单聊设定与知识库检索（或转交三阶段创作导演编排）、流式响应落盘、401/附件失败回填草稿、余额延迟补刷、后台角色自动记忆提炼及未静音 TTS 自动朗读。
    */
@@ -7634,12 +7766,32 @@ struct NativeChat {
     const characterSession = binding?.mode === 'character_chat';
     const boundCharacter = binding?.mode === 'character_chat' ? this.characterById(binding.characterId) : undefined;
     const boundGroup = binding?.mode === 'creation_session' ? this.projectById(binding.groupId) : undefined;
+    const currentlyAllowed = characterSession ? this.roleSearchSession === session.id :
+      config.search === true && (!config.prefill || this.settings.search === true);
+    const enabled = currentlyAllowed && (!config.prefill || reply.message.search === true);
+    const selected = this.searchProfiles?.selected ?? 'native';
+    const provider = reply.message.searchProvider ?? (enabled && selected !== 'native' && !config.prefill ?
+      selected : undefined);
+    const nativeSearch = enabled && !provider && selected === 'native';
+    const suppressNativeTools = !!provider || selected !== 'native' || !!this.searchUnavailable ||
+      (characterSession && !nativeSearch);
+    config.search = nativeSearch;
+    config.suppressNativeTools = suppressNativeTools;
+    reply.message.search = !!provider || nativeSearch;
     // FL-32：即使调用方直接传入思考配置，角色单聊回合也强制局部关闭思考并降级 reasoner，确保不向模型请求推理内容。
     if (characterSession) {
       config.thinking = false;
       if (config.model.trim().toLowerCase() === 'deepseek-reasoner') config.model = 'deepseek-chat';
     }
     try {
+      if (enabled && this.searchUnavailable && !reply.message.searchProvider) {
+        throw new Error(this.label('无法读取搜索设置。请检查「搜索与工具」或关闭智能搜索。',
+          'Search settings unavailable. Check Search & tools or turn off Search.'));
+      }
+      if (provider) {
+        await this.prepareExternalSearch(session, reply, provider);
+        if (reply.stopped) return;
+      }
       if (!config.prefill) {
         const beforeSend = this.session(session.id) ?? session;
         const characterDefault = !!boundCharacter && !nativeCompactionNeedsConsent(this.settings);
@@ -7706,6 +7858,8 @@ struct NativeChat {
           const next = routes[index];
           config = next.config;
           config.system = initialSystem;
+          config.search = nativeSearch;
+          config.suppressNativeTools = suppressNativeTools;
           config.requestTitle = false;
           if (characterSession) {
             config.thinking = false;
@@ -7714,7 +7868,7 @@ struct NativeChat {
           reply.wireBinding = util.generateRandomUUID(true);
           reply.message.model = config.model;
           reply.message.thinking = config.thinking;
-          reply.message.search = config.search;
+          reply.message.search = !!provider || nativeSearch;
           reply.message.billingSource = resolveNativeBillingSource(this.settings, false, !!config.accountToken);
           reply.message.failure = undefined;
           const target = next.mode === 'deepseek-account' ? this.label('DeepSeek 账号', 'DeepSeek account') : 'API';
@@ -7872,7 +8026,7 @@ struct NativeChat {
         void this.extractCharacterMemoriesFromSession(boundCharacter, session.id);
       }
       if (!reply.wireBinding && !restoredRetry && !error && !reply.stopped && config.requestTitle === true &&
-        !!config.accountToken &&
+        (!!config.accountToken || !!reply.externalReferences) &&
         this.bindingForSession(session.id)?.mode !== 'character_chat' && settledMessage &&
         settledMessage.stopReason !== 'refusal' && settledMessage.content.trim().length > 0 &&
         reply.attachmentBinding === this.settings.attachmentBinding &&
@@ -8708,9 +8862,12 @@ struct NativeChat {
       return;
     }
     config.thinking = message.thinking ?? config.thinking;
-    config.search = message.search ?? config.search;
+    const priorNativeSearch = message.search === true && !message.searchProvider &&
+      (this.searchProfiles?.selected ?? 'native') === 'native';
+    config.search = priorNativeSearch && config.search === true;
     // FL-32：角色单聊续写保持局部关闭思考（含历史遗留 thinking=true 的旧消息），避免重开长时静默推理。
     if (this.bindingForSession?.(session.id)?.mode === 'character_chat') {
+      config.search = priorNativeSearch && this.roleSearchSession === session.id;
       config.thinking = false;
       if (config.model.trim().toLowerCase() === 'deepseek-reasoner') config.model = 'deepseek-chat';
     }
@@ -8751,7 +8908,8 @@ struct NativeChat {
     this.syncReplyKeepAlive();
     this.history = upsertConversation(this.history, next);
     this.jumpToNewestMessages();
-    if (config.requestTitle === true && !config.accountToken) {
+    if (config.requestTitle === true && !config.accountToken && !message.searchProvider &&
+      !(config.search && this.searchProfiles && this.searchProfiles.selected !== 'native')) {
       const pathForTitle = visibleMessages(next);
       let questionText = '';
       for (let i = 0; i < pathForTitle.length; i++) {
@@ -8813,7 +8971,7 @@ struct NativeChat {
       return;
     }
     config.thinking = failed.thinking ?? config.thinking;
-    config.search = failed.search ?? config.search;
+    config.search = failed.search === true && config.search !== false;
     config.requestTitle = !session.title && nativeAutoGenerateTitleEnabled(this.settings) &&
       this.bindingForSession?.(session.id)?.mode !== 'character_chat';
     this.resumeReplyInPlace(session, failed, config);
@@ -8860,6 +9018,7 @@ struct NativeChat {
     }
     // FL-32：角色单聊原地重试同样局部关闭思考并降级 reasoner。
     if (this.bindingForSession?.(session.id)?.mode === 'character_chat') {
+      config.search = this.roleSearchSession === session.id;
       config.thinking = false;
       if (config.model.trim().toLowerCase() === 'deepseek-reasoner') config.model = 'deepseek-chat';
     }
@@ -8911,6 +9070,101 @@ struct NativeChat {
     this.jumpToNewestMessages();
     reply.completion = this.receive(this.host(), config, next, reply);
     return true;
+  }
+
+  private canShowReplyEditor(message: NativeConversationMessage): boolean {
+    const session = this.session();
+    return !!session && canEditNativeReply(message, nativeArchivedReplyTemplate(session, message.id) !== undefined);
+  }
+
+  private openReplyEditor(sessionId: string, messageId: string, preview: boolean = false): void {
+    const session = this.session();
+    if (!session || session.id !== sessionId || !this.canModifyHistory() || this.reply(sessionId) || this.deletingSessions) {
+      this.toast(this.label('请等当前操作完成后再编辑回复', 'Wait for the current operation to finish.'));
+      return;
+    }
+    const scope = nativeReplyEditScope(session, messageId);
+    if (!scope) {
+      this.toast(this.label('仅支持编辑已完成的纯文字回复', 'Only completed text replies can be edited.'));
+      return;
+    }
+    const summaryWarning = this.label('这条回复已整理。请先在相应分支的「会话设置」中为这段记忆选择「恢复原文」。',
+      'This reply was summarized. Choose Restore Verbatim for the relevant memory in each affected branch’s chat settings.');
+    if (scope.summarized && (!preview || !scope.original)) {
+      this.toast(summaryWarning);
+      return;
+    }
+    const card = this.activeCharacter();
+    const lines: string[] = [];
+    if (scope.summarized) lines.push(summaryWarning);
+    else {
+      lines.push(card ? this.label('编辑这次回复的全部气泡。保存后不重写后文，也不会发送请求。',
+        'Edit all bubbles in this reply. Saving leaves later messages unchanged and sends no request.') :
+        this.label('只修改回复正文。保存后不重写后文，也不会发送请求。',
+          'Edit only the reply text. Saving leaves later messages unchanged and sends no request.'));
+      if (scope.shared) lines.push(this.label('此修改会同步到共用这条回复的所有分支。',
+        'This change applies to every branch that shares this reply.'));
+      if (scope.expiredSpans.length) lines.push(this.label('保存后将移除包含旧稿的已停用摘要，避免误用。',
+        'Saving removes disabled summaries that refer to the outdated reply.'));
+      if (scope.fixed) lines.push(this.label('关联的固定记忆不会同步修改，可在「会话设置 → 固定记忆」中单独调整。',
+        'Associated fixed memories stay unchanged. Review them in Chat settings → Fixed memories.'));
+      if (card?.memories.length) lines.push(this.label('角色记忆不会同步修改，可点角色头像单独调整。',
+        'Character memories stay unchanged. Review them by tapping the character avatar.'));
+      if (scope.editedAt && !scope.original) lines.push(this.label('导入的分享未包含回复原文，无法恢复。',
+        'This shared reply did not include the original and cannot be restored.'));
+    }
+    this.replyEditScope = scope;
+    this.replyEditGuidance = lines.join('\n');
+    this.replyEditPreview = preview;
+    this.replyEditorVisible = true;
+  }
+
+  private saveReplyEdit(text: string): void {
+    const scope = this.replyEditScope;
+    const session = this.session();
+    const next = this.replyEditorVisible && scope && session && this.canModifyHistory() && !this.deletingSessions &&
+      !this.reply(session.id) ? applyNativeReplyEdit(session, scope, text) : undefined;
+    if (!next || !scope) {
+      this.toast(this.label('会话或记忆有变更，请重新打开回复后再试。', 'The chat or memory changed. Reopen the reply to edit it.'));
+      return;
+    }
+    this.replyEditorVisible = false;
+    if (next === session) return;
+    if (this.readingId === scope.messageId) this.stopReadAloud();
+    this.memoryExtractions.forEach((job: NativeMemoryExtraction, characterId: string): void => {
+      if (job.sessionId === scope.sessionId) {
+        this.memoryExtractions.delete(characterId);
+        job.client.cancel();
+      }
+    });
+    clearNativeTokenEstimateCache();
+    this.history = upsertConversation(this.history, next);
+    void this.save();
+  }
+
+  private replyEditSheetOptions(): SheetOptions {
+    const options = this.auxiliarySheetOptions(0.83);
+    // Keep the content mounted while ArkUI dismisses the keyboard and sheet.
+    options.onDisappear = (): void => {
+      if (!this.replyEditorVisible) {
+        this.replyEditScope = null;
+        this.replyEditGuidance = '';
+      }
+    };
+    return options;
+  }
+
+  @Builder
+  private replyEditSheetPage() {
+    if (this.replyEditScope) {
+      NativeReplyEditSheet({
+        locale: this.settings.locale, fontScale: this.appFontScale(),
+        initial: this.replyEditScope.content, original: this.replyEditScope.original ?? '',
+        showOriginal: this.replyEditPreview, guidance: this.replyEditGuidance, readOnly: this.replyEditScope.summarized,
+        onSave: (value: string): void => { this.saveReplyEdit(value); },
+        onClose: (): void => { this.replyEditorVisible = false; },
+      })
+    }
   }
 
   private openMessageEditor(message: NativeConversationMessage): void {
@@ -9999,7 +10253,8 @@ struct NativeChat {
   private composerTooltipContent(toggle: ComposerToggle) {
     Text(toggle === 'thinking' ? this.label('先思考后回答，解决推理问题',
       'Think before responding to solve reasoning problems') :
-      this.label('按需搜索网页', 'Search the web when necessary'))
+      nativeSearchLabel(this.searchProfiles.selected, this.settings.locale === 'en-US') +
+        this.label(' · 长按更换来源', ' · Hold to change provider'))
       .fontSize(this.appFontSize(12)).lineHeight(this.appFontSize(18))
       .fontColor($r('app.color.native_composer_tooltip_text'))
       .padding({ left: 8, right: 8, top: 4, bottom: 4 })
@@ -10053,6 +10308,9 @@ struct NativeChat {
       });
     })
     .onHover((hovered: boolean): void => { this.hoverComposerToggle(toggle, hovered); })
+    .gesture(LongPressGesture({ repeat: false }).onAction((): void => {
+      if (toggle === 'search') this.openSettings('search');
+    }))
     .bindPopup(this.composerTooltip === toggle, {
       builder: () => { this.composerTooltipContent(toggle); },
       placement: Placement.Top, targetSpace: 4, enableArrow: false, mask: false,
@@ -10466,9 +10724,16 @@ struct NativeChat {
       void this.saveSettings();
       this.syncContinuationState();
     })
-    this.togglePill('search', $r('app.media.native_web_search'), () => this.label('智能搜索', 'Search'), () => this.settings.search, () => {
-      this.settings.search = !this.settings.search;
-      void this.saveSettings();
+    this.togglePill('search', $r('app.media.native_web_search'), () => this.label('智能搜索', 'Search'),
+      () => this.activeBinding()?.mode === 'character_chat' ? this.roleSearchSession === this.history.activeId :
+        this.settings.search, () => {
+      if (this.activeBinding()?.mode === 'character_chat') {
+        this.roleSearchSession = this.roleSearchSession === this.history.activeId ? '' : this.history.activeId ?? '';
+      } else {
+        this.settings.search = !this.settings.search;
+        void this.saveSettings();
+      }
+      this.searchConsentSession = '';
       this.syncContinuationState();
     })
   }
@@ -10633,8 +10898,13 @@ struct NativeChat {
   }
 
   @Builder
-  private fixedMessageMenu(sessionId: string, messageId: string) {
+  private fixedMessageMenu(sessionId: string, messageId: string, editableReply: boolean = false) {
     Menu() {
+      if (editableReply) {
+        MenuItem(this.sidebarMenuLabel($r('app.media.native_edit'), this.label('编辑回复', 'Edit reply')))
+          .enabled(!this.reply(sessionId) && this.canModifyHistory())
+          .onClick((): void => { this.openReplyEditor(sessionId, messageId); })
+      }
       MenuItem(this.sidebarMenuLabel($r('app.media.native_pin'), this.label('必须记住', 'Pin to fixed memories')))
         .enabled(!this.reply(sessionId) && this.canModifyHistory())
         .onClick((): void => { void this.pinFixedMemory(sessionId, messageId); })
@@ -10837,7 +11107,7 @@ struct NativeChat {
   }
 
   @Builder
-  private sourcesSummary(entry: string, sources: NativeChatSource[]) {
+  private sourcesSummary(entry: string, sources: NativeChatSource[], provider?: NativeExternalProvider) {
     if (sources.length) {
       Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
         Row({ space: 6 }) {
@@ -10845,7 +11115,8 @@ struct NativeChat {
             sources: sources, borderTint: this.sourcePanelEntry === entry ? $r('app.color.native_chat_field') :
               $r('app.color.native_chat_bg'),
           })
-          Text(this.label(`${sources.length} 个网页`, sources.length === 1 ? '1 web page' : `${sources.length} web pages`))
+          Text((provider ? nativeSearchLabel(provider, this.settings.locale === 'en-US') + ' · ' : '') +
+            this.label(`${sources.length} 个网页`, sources.length === 1 ? '1 web page' : `${sources.length} web pages`))
             .fontSize(this.appFontSize(13)).fontColor($r('app.color.native_chat_primary'))
         }
       }
@@ -10913,6 +11184,8 @@ struct NativeChat {
       NativeMarkdown({
         content: this.withCitationMarkers(message().content, message().citations ?? [], message().toolTimeline?.answerOffset ?? 0),
         onPinMemory: (): void => { void this.pinFixedMemory(this.history.activeId ?? '', message().id); },
+        editableReply: this.canShowReplyEditor(message()),
+        onEditReply: (): void => { this.openReplyEditor(this.history.activeId ?? '', message().id); },
         fontScale: this.appFontScale(), viewportWidth: this.viewportWidth, hasCitations: true,
         citationSources: message().sources ?? [], citationHoverEnabled: this.wide(),
         locale: this.settings.locale, theme: this.settings.theme,
@@ -10923,7 +11196,8 @@ struct NativeChat {
           if (this.followLatest && this.laterCount === 0) this.scrollToLatest();
         },
       })
-      .bindContextMenu(this.fixedMessageMenu(this.history.activeId ?? '', message().id), ResponseType.LongPress)
+      .bindContextMenu(this.fixedMessageMenu(this.history.activeId ?? '', message().id, this.canShowReplyEditor(message())),
+        ResponseType.LongPress)
     }
   }
 
@@ -10998,11 +11272,15 @@ struct NativeChat {
         Text(bubble).fontSize(this.appFontSize(16)).lineHeight(this.appFontSize(24))
           .fontColor($r('app.color.native_chat_primary')).copyOption(CopyOptions.LocalDevice)
           .editMenuOptions(nativePinSelectionMenu(this.label('必须记住', 'Pin message'),
-            (): void => { void this.pinFixedMemory(this.history.activeId ?? '', message().id); }))
+            (): void => { void this.pinFixedMemory(this.history.activeId ?? '', message().id); },
+            this.canShowReplyEditor(message()) ? this.label('编辑回复', 'Edit reply') : '',
+            (): void => { this.openReplyEditor(this.history.activeId ?? '', message().id); }))
       } else {
         NativeMarkdown({
           content: bubble,
           onPinMemory: (): void => { void this.pinFixedMemory(this.history.activeId ?? '', message().id); },
+          editableReply: this.canShowReplyEditor(message()),
+          onEditReply: (): void => { this.openReplyEditor(this.history.activeId ?? '', message().id); },
           fontScale: this.appFontScale(),
           viewportWidth: Math.max(200, this.viewportWidth - 96),
           hasCitations: true,
@@ -11022,7 +11300,8 @@ struct NativeChat {
     .backgroundColor($r('app.color.native_chat_surface'))
     .border({ width: 0.75, color: $r('app.color.native_chat_stroke') })
     .width(this.plainCharacterBubble(bubble) ? undefined : '88%').constraintSize({ maxWidth: '88%' })
-    .bindContextMenu(this.fixedMessageMenu(this.history.activeId ?? '', message().id), ResponseType.LongPress)
+    .bindContextMenu(this.fixedMessageMenu(this.history.activeId ?? '', message().id, this.canShowReplyEditor(message())),
+      ResponseType.LongPress)
   }
 
   @Builder
@@ -11156,7 +11435,7 @@ struct NativeChat {
               dark: this.settings.theme === 'dark',
             })
             NativeActivityShimmerText({
-              text: this.label('正在思考', 'Thinking'),
+              text: this.reply()?.searching ? this.characterLiveSearchStatus(message()) : this.label('正在思考', 'Thinking'),
               shimmering: true,
               fontSize: this.appFontSize(15),
             })
@@ -11262,13 +11541,20 @@ struct NativeChat {
    */
   @Builder
   private settledReplyControls(message: NativeConversationMessage, index: number) {
+    if (message.replyEdit) {
+      Text(this.label('已编辑', 'Edited')).fontSize(this.appFontSize(12))
+        .fontColor($r('app.color.native_chat_secondary')).padding({ top: 4, bottom: 4, right: 8 })
+        .accessibilityText(message.replyEdit.original ? this.label('已编辑，查看原文', 'Edited. View original') :
+          this.label('已编辑，分享中没有原文', 'Edited. Original unavailable in this share'))
+        .onClick((): void => { this.openReplyEditor(this.history.activeId ?? '', message.id, true); })
+    }
     if (message.stopReason !== 'refusal') {
       if (message.status !== 'error' && this.archivedReplyTemplate(message)) {
         NativeMarkdown({ content: this.archivedReplyTemplate(message), fontScale: this.appFontScale(),
           locale: this.settings.locale, theme: this.settings.theme,
           onOpenLink: (target: string): void => { this.openChatLink(target); } })
       }
-      this.sourcesSummary(message.id + ':summary', nativeSearchResults(message.sources ?? []))
+      this.sourcesSummary(message.id + ':summary', nativeSearchResults(message.sources ?? []), message.searchProvider)
     }
     // FL-32：思考期/正文产出前点击停止后，正文为空的已停止消息必须展示明确的「已停止生成」占位气泡与显式重试入口，
     // 避免角色单聊只残留头像与空白气泡区（或普通对话只留一块无提示空白）。
@@ -11375,6 +11661,29 @@ struct NativeChat {
   private switchSettingsSection(section: string): void {
     this.settingsSection = section;
     this.resetSettingsScroll();
+  }
+
+  private async saveSearchProfile(provider: NativeSearchProvider, endpoint: string, key: string,
+    forget: boolean): Promise<void> {
+    if (this.signingOut || !this.loaded) return;
+    if (forget && provider !== 'native' && !await this.photoConfirmation(
+      this.label('删除搜索配置？', 'Remove search settings?'),
+      this.label('此服务的地址和密钥将从本机删除。如果正在使用此服务，将恢复为跟随当前渠道。',
+        'This removes the service settings from this device. If active, search will follow the current channel.'),
+      this.label('删除', 'Remove'), true)) return;
+    if (this.signingOut || !this.settingsVisible || this.settingsSection !== 'search') return;
+    const revision = ++this.searchRevision;
+    this.searchConsentSession = '';
+    this.roleSearchSession = '';
+    this.searchUnavailable = true;
+    const profiles = forget && provider !== 'native' ? await this.searchStore.forget(provider) :
+      await this.searchStore.select(provider, endpoint, key);
+    if (revision !== this.searchRevision || this.signingOut) return;
+    this.searchProfiles = profiles;
+    this.searchUnavailable = false;
+    if (this.settingsVisible && this.settingsSection === 'search') this.switchSettingsSection('root');
+    this.toast(this.label('当前搜索来源为', 'Search provider · ') +
+      nativeSearchLabel(profiles.selected, this.settings.locale === 'en-US'));
   }
 
   private openSettings(section: string = 'root'): void {
@@ -12566,6 +12875,7 @@ struct NativeChat {
       case 'account': return this.label('账号与 API', 'Accounts & API');
       case 'api': return this.label('API 设置', 'API settings');
       case 'chat': return this.label('对话与记忆', 'Chat & memory');
+      case 'search': return this.label('搜索与工具', 'Search & tools');
       case 'interface': return this.label('界面与交互', 'Appearance & interaction');
       case 'speech': return this.label('语音与朗读', 'Speech & read aloud');
       case 'about': return this.label('关于 Nuwa', 'About Nuwa');
@@ -12816,6 +13126,11 @@ struct NativeChat {
       Divider().color($r('app.color.native_chat_stroke'))
       this.settingsRow($r('app.media.native_think'), () => this.label('对话与记忆', 'Chat & memory'), () => '',
         () => { this.switchSettingsSection('chat'); })
+      Divider().color($r('app.color.native_chat_stroke'))
+      this.settingsRow($r('app.media.native_web_search'), () => this.label('搜索与工具', 'Search & tools'),
+        () => this.searchUnavailable ? this.label('请检查', 'Check settings') :
+          nativeSearchLabel(this.searchProfiles.selected, this.settings.locale === 'en-US'),
+        () => { this.switchSettingsSection('search'); }, () => this.loaded)
       Divider().color($r('app.color.native_chat_stroke'))
       this.settingsRow($r('app.media.native_settings_theme'), () => this.label('界面与交互', 'Appearance & interaction'), () => '',
         () => { this.switchSettingsSection('interface'); })
@@ -13722,6 +14037,13 @@ struct NativeChat {
             this.apiEditor()
           } else if (this.settingsSection === 'chat') {
             this.chatSettings()
+          } else if (this.settingsSection === 'search') {
+            NativeSearchSettings({
+              locale: this.settings.locale, fontScale: this.appFontScale(), profiles: this.searchProfiles,
+              unavailable: this.searchUnavailable,
+              onApply: (provider: NativeSearchProvider, endpoint: string, key: string, forget: boolean): Promise<void> =>
+                this.saveSearchProfile(provider, endpoint, key, forget),
+            })
           } else if (this.settingsSection === 'interface') {
             this.interfaceSettings()
           } else if (this.settingsSection === 'speech') {
@@ -15450,6 +15772,9 @@ struct NativeChat {
         Column()
           .width(0).height(0)
           .bindSheet($$this.billingSheetVisible, this.billingSheetPage(), this.billingSheetOptions())
+        Column()
+          .width(0).height(0)
+          .bindSheet($$this.replyEditorVisible, this.replyEditSheetPage(), this.replyEditSheetOptions())
         Column()
           .width(0).height(0)
           .bindSheet($$this.characterStudioSheetVisible, this.characterStudioSheetPage(), this.auxiliarySheetOptions(0.92))

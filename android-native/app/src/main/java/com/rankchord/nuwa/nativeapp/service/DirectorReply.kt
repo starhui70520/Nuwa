@@ -70,6 +70,7 @@ internal class DirectorReply(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val tools = linkedMapOf<String, ReplyBlock>()
+    init { draft.blocks.forEach(::addTool) }
     private val citations = linkedSetOf<TextCitation>()
     private val raw = StringBuilder()
     private val thinking = StringBuilder()

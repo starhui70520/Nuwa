@@ -4,6 +4,7 @@ import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
 import com.rankchord.nuwa.nativeapp.model.ReplyBlock
+import com.rankchord.nuwa.nativeapp.model.ReplyEdit
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
 import com.rankchord.nuwa.nativeapp.model.ServerToolUseInfo
 import com.rankchord.nuwa.nativeapp.model.WebFetchResultInfo
@@ -216,7 +217,8 @@ internal object ArchiveSessionReader {
                                 val qArr = f.optJSONArray("queries") ?: JSONArray()
                                 val queries = List(qArr.length()) { qArr.textOr(it) }.filter { it.isNotBlank() }
                                 val kind = if (hasDeepTool) "deep_search" else "search"
-                                blocks.add(ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, "deepseek_web_search", kind, "search", queries)))
+                                val provider = WebSearchProvider.fromId(f.optString(IndependentSearch.PROVIDER_FIELD))
+                                blocks.add(ReplyBlock.ServerToolUse(info = ServerToolUseInfo(tid, IndependentSearch.name(provider), kind, "search", queries)))
                                 val rArr = f.optJSONArray("results") ?: JSONArray()
                                 val items = List(rArr.length()) { j ->
                                     rArr.optJSONObject(j)?.let { r ->
@@ -296,6 +298,7 @@ internal object ArchiveSessionReader {
                         stopReason = stopReason,
                         thinkingEnabled = m.optBoolean("thinking_enabled", thinkBuf.isNotEmpty()),
                         searchEnabled = m.optBoolean("search_enabled", false),
+                        replyEdit = ReplyEdit.parse(m.optJSONObject(ReplyEdit.ARCHIVE_KEY)),
                         prefixEnabled = false,
                         createdAt = msgTs,
                     )

@@ -1119,7 +1119,7 @@ enum SearchTokenizer {
                let role = obj["role"] as? String,
                (role == "user" || role == "assistant") {
                 let content = obj["content"] as? String ?? ""
-                let reasoning = obj["reasoning"] as? String ?? ""
+                let reasoning = obj["nuwa_reply_edit"] is [String: Any] ? "" : (obj["reasoning"] as? String ?? "")
                 if content.isEmpty && reasoning.isEmpty { return nil }
                 if reasoning.isEmpty { return content }
                 if content.isEmpty { return reasoning }
@@ -1437,14 +1437,7 @@ final class SearchIndexStore: @unchecked Sendable {
         for msg in visible {
             if msg.role == .user { currentRound += 1 }
             let roundNum = max(1, currentRound)
-            let combined: String
-            if msg.reasoning.isEmpty {
-                combined = msg.content
-            } else if msg.content.isEmpty {
-                combined = msg.reasoning
-            } else {
-                combined = "\(msg.content)\n\(msg.reasoning)"
-            }
+            let combined = msg.historySearchText
             if combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
             let roleCode: Int32 = msg.role == .user ? 1 : 2
             desired.append(DesiredDoc(

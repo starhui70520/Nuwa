@@ -1078,7 +1078,7 @@ enum DeepSeekZipImporter {
             }
             let fragments = raw["fragments"] as? [[String: Any]] ?? []
 
-            let built: ChatMessage
+            var built: ChatMessage
             if roleStr == "USER" {
                 var contentParts: [String] = []
                 var files: [FileAttachment] = []
@@ -1177,13 +1177,15 @@ enum DeepSeekZipImporter {
 
                     case "TOOL_SEARCH":
                         let queries = frag["queries"] as? [String] ?? []
+                        let provider = (frag["nuwa_search_provider"] as? String).flatMap(WebSearchProvider.init(rawValue:))
+                            .flatMap { $0 == .native ? nil : $0 }
                         let fragStatus = (frag["status"] as? String ?? "FINISHED").uppercased()
                         blocks.append(
                             .serverToolUse(
                                 id: UUID(),
                                 info: ServerToolUseInfo(
                                     id: toolId,
-                                    name: "deepseek_web_search",
+                                    name: provider.map { "nuwa_search_\($0.rawValue)" } ?? "deepseek_web_search",
                                     kind: searchKind,
                                     action: "search",
                                     queries: queries,
@@ -1207,7 +1209,8 @@ enum DeepSeekZipImporter {
                                         snippet: r["snippet"] as? String,
                                         siteName: r["site_name"] as? String,
                                         siteIcon: (r["site_icon"] as? String).flatMap { isWebUrl($0) ? $0 : nil },
-                                        pageAge: r["published_at"] as? String
+                                        pageAge: r["published_at"] as? String,
+                                        searchProvider: provider
                                     )
                                 }
                                 blocks.append(.webSearchResult(id: UUID(), toolUseId: toolId, kind: searchKind, items: items, errorCode: nil))
@@ -1314,6 +1317,9 @@ enum DeepSeekZipImporter {
                     prefixEnabled: false,
                     createdAt: insertedAt
                 )
+                if raw["nuwa_reply_edit"] != nil, built.canEditReply {
+                    built.replyEdit = ReplyEdit.fromArchive(raw["nuwa_reply_edit"])
+                }
             }
 
             if let pIdx = parentIndex {

@@ -6,6 +6,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.ReplyStatus
+import com.rankchord.nuwa.nativeapp.service.ReplyEdits
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -50,6 +51,42 @@ class SearchJournalDeviceTest {
 
     /** 同步执行一轮完整的后台 [HistoryIndexer.backfill] 将待处理票据刷入 FTS 索引库。 */
     private fun sync() = runBlocking { writer.backfill(index.writeGeneration, { false }, {}) }
+
+    @Test
+    fun editedReplySurvivesReopenAndOnlyCurrentBodyMatchesBeforeAndAfterReindex() {
+        val source = ChatSession(id = "correction", title = "书馆").appendBranch(null, listOf(
+            ChatMessage(id = "q", role = "user", content = "在哪里汇合？"),
+            ChatMessage(id = "a", role = "assistant", content = "在朱雀门碰面。", reasoning = "先经过杏花巷。"),
+        ))
+        store.saveSession(source, false)
+        sync()
+        assertEquals(setOf(source.id), hits("朱雀门").keys)
+        assertEquals(setOf(source.id), hits("杏花巷").keys)
+        val draft = ReplyEdits.begin(source, source.visibleMessages().last())
+        store.saveSession(ReplyEdits.apply(source, draft, "在白石桥碰面。"), false)
+        store.close()
+        index.close()
+        ChatDatabase(context, "$name.db").use { db ->
+            SearchIndexDatabase(context, "$name-fts.db").use { fts ->
+                val reopened = requireNotNull(db.loadSession(source.id))
+                val saved = reopened.visibleMessages().last()
+                assertEquals("在朱雀门碰面。", saved.replyEdit?.original)
+                fun verify(corrected: Boolean) {
+                    assertEquals(corrected, source.id in hits("白石桥", db, fts))
+                    assertEquals(!corrected, source.id in hits("朱雀门", db, fts))
+                    assertEquals(!corrected, source.id in hits("杏花巷", db, fts))
+                }
+                fun reindex() = runBlocking { HistoryIndexer(db, fts) { throw it }.backfill(fts.writeGeneration, { false }, {}) }
+                verify(true)
+                reindex()
+                verify(true)
+                db.saveSession(ReplyEdits.apply(reopened, ReplyEdits.begin(reopened, saved), null), false)
+                verify(false)
+                reindex()
+                verify(false)
+            }
+        }
+    }
 
     /** 关闭并物理清理测试专属的主库与 FTS 索引库。 */
     @After

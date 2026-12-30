@@ -301,6 +301,8 @@ enum DeepSeekZipExporter {
                             fragments.append(["type": "FILE", "files": fileObjs])
                         }
                         fragments.append(["type": "REQUEST", "content": msg.content])
+                    } else if msg.replyEdit != nil && !includePrivateData {
+                        fragments = [["type": "RESPONSE", "content": msg.fullTextContent]]
                     } else {
                         fragments = exportAssistantFragments(msg)
                     }
@@ -319,7 +321,7 @@ enum DeepSeekZipExporter {
                         }
                     }
 
-                    exportedMessages.append([
+                    var exportedMessage: [String: Any] = [
                         "id": numId,
                         "parent_id": parentNum,
                         "role": msg.role == .user ? "USER" : "ASSISTANT",
@@ -329,7 +331,11 @@ enum DeepSeekZipExporter {
                         "accumulated_token_usage": 0,
                         "inserted_at": msgTimeStr,
                         "fragments": fragments,
-                    ])
+                    ]
+                    if msg.role == .assistant, let edit = msg.replyEdit {
+                        exportedMessage["nuwa_reply_edit"] = edit.archive(includePrivateData: includePrivateData)
+                    }
+                    exportedMessages.append(exportedMessage)
                 }
 
                 let visible = session.visibleMessages()
@@ -508,8 +514,10 @@ enum DeepSeekZipExporter {
                 if info.action == "search" {
                     var statusStr = "WIP"
                     var resArr: [[String: Any]] = []
+                    var provider: WebSearchProvider?
                     if case .webSearchResult(_, _, _, let items, let errCode) = resultBlock {
                         statusStr = errCode != nil ? "FAILED" : "FINISHED"
+                        provider = items.first?.searchProvider
                         resArr = items.map { item in
                             [
                                 "url": item.url,
@@ -521,12 +529,14 @@ enum DeepSeekZipExporter {
                             ]
                         }
                     }
-                    fragments.append([
+                    var searchFragment: [String: Any] = [
                         "type": "TOOL_SEARCH",
                         "queries": info.queries,
                         "status": statusStr,
                         "results": resArr,
-                    ])
+                    ]
+                    if let provider, provider != .native { searchFragment["nuwa_search_provider"] = provider.rawValue }
+                    fragments.append(searchFragment)
                 } else if info.action == "read_link" {
                     if case .webFetchResult(_, _, _, let fetchInfo, let sig) = resultBlock,
                        let sig, !sig.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -720,8 +730,8 @@ enum DeepSeekZipExporter {
             md += markdownAttachmentsLine(r.question)
             let questionText = r.question.content.trimmingCharacters(in: .whitespacesAndNewlines)
             if !questionText.isEmpty { md += "\(questionText)\n\n" }
-            md += "**助手：**\n\n"
-            if options.includeThinking {
+            md += r.reply.replyEdit == nil ? "**助手：**\n\n" : "**助手（用户已编辑）：**\n\n"
+            if options.includeThinking && r.reply.replyEdit == nil {
                 let think = r.reply.fullThinkingContent.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !think.isEmpty {
                     md += "<details><summary>深度思考</summary>\n\n\(think)\n\n</details>\n\n"
@@ -776,9 +786,9 @@ enum DeepSeekZipExporter {
                         let text = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !text.isEmpty { chunk += "\(text)\n\n" }
                     } else {
-                        chunk += "**助手：**\n\n"
+                        chunk += msg.replyEdit == nil ? "**助手：**\n\n" : "**助手（用户已编辑）：**\n\n"
                         // 思考块固定位于 `**助手：**` 之后、助手正文之前（四端统一）
-                        if options.includeThinking {
+                        if options.includeThinking && msg.replyEdit == nil {
                             let think = msg.fullThinkingContent.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !think.isEmpty {
                                 chunk += "<details><summary>深度思考</summary>\n\n\(think)\n\n</details>\n\n"

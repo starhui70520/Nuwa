@@ -64,6 +64,9 @@ enum TurnContext {
                 current.content = memory + "\n" + current.content
             }
         }
+        if let reference = params.searchReference {
+            current.content += "\n\n" + reference.prompt
+        }
         return current
     }
 
