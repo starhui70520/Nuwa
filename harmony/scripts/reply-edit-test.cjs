@@ -2,7 +2,7 @@
 
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { sandbox, conversation, context, pageMethods } = require('./native-test-runtime.cjs')
+const { sandbox, conversation, context, pageMethods, componentMethods } = require('./native-test-runtime.cjs')
 const { turn, config } = require('./native-test-turn.cjs')
 const { fakeResponses, finished } = require('./native-test-stream.cjs')
 
@@ -19,6 +19,83 @@ function fixture(count = 3) {
     createdAt: chat.createdAt, updatedAt: chat.createdAt })
   return { ...env, chat, a, q, span }
 }
+
+test('reply selection actions run once and let the system dismiss the selection menu', t => {
+  const { load } = sandbox({ '@kit.ArkUI': {} })
+  const { nativePinSelectionMenu } = load('./NativeMessageSelection')
+  const id = key => ({ key, equals: other => key === other.key })
+  const previous = globalThis.TextMenuItemId
+  globalThis.TextMenuItemId = { of: id }
+  t.after(() => {
+    if (previous === undefined) delete globalThis.TextMenuItemId
+    else globalThis.TextMenuItemId = previous
+  })
+  const calls = []
+  const menu = nativePinSelectionMenu('Pin', () => calls.push('pin'), 'Edit', () => calls.push('edit'))
+  const items = menu.onCreateMenu([{ id: id('copy'), content: 'Copy' }])
+  assert.deepEqual(menu.onCreateMenu(items).map(item => item.content), ['Edit', 'Pin', 'Copy'])
+  for (const item of items) assert.equal(menu.onMenuItemClick(item), false)
+  assert.deepEqual(calls, ['edit', 'pin'])
+})
+
+test('reply sheet keeps a draft through IME resize, phone rotation and original preview', () => {
+  const { api } = fixture()
+  const sheet = componentMethods(api, 'NativeReplyEditSheet', 'NativeReplyEditSheet',
+    ['aboutToAppear', 'resizeEditor', 'canSave'])
+  Object.assign(sheet, { initial: '修订正文', original: '最初正文', showOriginal: false, readOnly: false })
+  sheet.aboutToAppear()
+  assert.equal(sheet.canSave(), false)
+  const draft = Array.from({ length: 36 }, (_, i) => i === 21 ? '会面地点在图书馆南门。' : '行程 ' + i).join('\n')
+  sheet.draft = draft
+  sheet.composing = true
+  for (const [width, height, compact, inline] of [
+    [390, 640, false, false], [759, 319, true, false], [759, 139, true, true],
+    [0, 0, true, true], [390, 178, true, false], [390, 640, false, false], [759, 139, true, true],
+  ]) {
+    sheet.resizeEditor(width, height)
+    assert.equal(sheet.compact, compact)
+    assert.equal(sheet.sideActions, inline)
+    assert.equal(sheet.draft, draft)
+    assert.equal(sheet.canSave(), false, 'unfinished IME text cannot be committed')
+  }
+  sheet.composing = false
+  assert.equal(sheet.canSave(), true)
+  sheet.draft = '   '
+  assert.equal(sheet.canSave(), false)
+  sheet.preview = true
+  sheet.resizeEditor(390, 640)
+  assert.equal(sheet.canSave(), true)
+  sheet.readOnly = true
+  sheet.resizeEditor(759, 139)
+  assert.equal(sheet.canSave(), false)
+  assert.equal(sheet.draft, '   ')
+})
+
+test('reply editor stays within the resized chat and blocks stale selection, drawer and file actions', async () => {
+  const page = pageMethods({}, ['replyEditorHeight', 'dismissReplyEditor', 'canPanDrawer', 'canReceiveFileDrop',
+    'pinFixedMemory', 'openReplyEditor'])
+  page.replyEditorVisible = true
+  page.replyEditScope = { content: 'unchanged' }
+  page.replyEditPreview = true
+  page.replyEditGuidance = 'summary'
+  page.session = () => assert.fail('selection menu callbacks must not reach the obscured chat')
+  await page.pinFixedMemory('chat', 'reply')
+  page.openReplyEditor('chat', 'reply')
+  for (const height of [849, 386, 206, 139, 151, 331, 820]) {
+    page.viewportHeight = height
+    const panel = page.replyEditorHeight()
+    assert.ok(panel > 0 && panel < height)
+    if (height < 500) assert.equal(height - panel, 12)
+    assert.equal(page.replyEditScope.content, 'unchanged')
+    assert.equal(page.canPanDrawer(), false)
+    assert.equal(page.canReceiveFileDrop(), false)
+  }
+  page.dismissReplyEditor()
+  assert.equal(page.replyEditorVisible, false)
+  assert.equal(page.replyEditScope, null)
+  assert.equal(page.replyEditPreview, false)
+  assert.equal(page.replyEditGuidance, '')
+})
 
 test('in-place editing preserves thinking, original, usage and branch identity across cold storage and restore', async () => {
   const { api, chat, a } = fixture()
@@ -180,7 +257,7 @@ for (const role of [false, true]) test('3000-round ' + (role ? 'character' : 'or
     saves: 0, activeCharacter: () => role ? { memories: [{}] } : undefined, label: zh => zh,
     bindingForSession: () => role ? { mode: 'character_chat', characterId: 'character' } : undefined })
   const { page, question, reply } = state
-  const methods = ['openReplyEditor', 'saveReplyEdit', 'assistantResponseText', 'copyableReply', 'archivedReplyTemplate']
+  const methods = ['openReplyEditor', 'saveReplyEdit', 'dismissReplyEditor', 'assistantResponseText', 'copyableReply', 'archivedReplyTemplate']
   const tested = pageMethods(api, methods)
   for (const name of methods) page[name] = tested[name]
   chat.compactions = []

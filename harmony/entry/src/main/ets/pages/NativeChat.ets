@@ -1183,7 +1183,7 @@ struct NativeChat {
   onBackPress(): boolean {
     if (this.signingOut) return true;
     if (this.replyEditorVisible) {
-      this.replyEditorVisible = false;
+      this.dismissReplyEditor();
       return true;
     }
     if (this.chatLinkUrl) {
@@ -2784,6 +2784,8 @@ struct NativeChat {
       this.searchConsentSession = '';
       this.replyEditorVisible = false;
       this.replyEditScope = null;
+      this.replyEditGuidance = '';
+      this.replyEditPreview = false;
       if (session) this.conversationCache.touch(session.id);
       this.cancelLatestScroll();
       this.branchScrollAnchor.cancel();
@@ -5714,7 +5716,7 @@ struct NativeChat {
   }
 
   private canReceiveFileDrop(): boolean {
-    return this.loaded && this.attachmentIntakeDraftId === null && this.canModifyHistory() &&
+    return !this.replyEditorVisible && this.loaded && this.attachmentIntakeDraftId === null && this.canModifyHistory() &&
       !this.settingsVisible && !this.authorizing && !this.imagePreview && !this.chatLinkUrl &&
       !this.migrationPromptVisible && !this.migrationChoice && !this.shareImportVisible;
   }
@@ -5955,6 +5957,7 @@ struct NativeChat {
   }
 
   private async pinFixedMemory(sessionId: string, sourceId: string, summary: boolean = false): Promise<void> {
+    if (this.replyEditorVisible) return;
     const session = this.session(sessionId);
     if (!session || sessionId !== this.history.activeId || this.reply(sessionId)) {
       this.toast(this.label('请等本轮回复结束后再固定', 'Wait for the reply to finish before pinning.'));
@@ -9078,6 +9081,7 @@ struct NativeChat {
   }
 
   private openReplyEditor(sessionId: string, messageId: string, preview: boolean = false): void {
+    if (this.replyEditorVisible) return;
     const session = this.session();
     if (!session || session.id !== sessionId || !this.canModifyHistory() || this.reply(sessionId) || this.deletingSessions) {
       this.toast(this.label('请等当前操作完成后再编辑回复', 'Wait for the current operation to finish.'));
@@ -9128,7 +9132,7 @@ struct NativeChat {
       this.toast(this.label('会话或记忆有变更，请重新打开回复后再试。', 'The chat or memory changed. Reopen the reply to edit it.'));
       return;
     }
-    this.replyEditorVisible = false;
+    this.dismissReplyEditor();
     if (next === session) return;
     if (this.readingId === scope.messageId) this.stopReadAloud();
     this.memoryExtractions.forEach((job: NativeMemoryExtraction, characterId: string): void => {
@@ -9142,29 +9146,42 @@ struct NativeChat {
     void this.save();
   }
 
-  private replyEditSheetOptions(): SheetOptions {
-    const options = this.auxiliarySheetOptions(0.83);
-    // Keep the content mounted while ArkUI dismisses the keyboard and sheet.
-    options.onDisappear = (): void => {
-      if (!this.replyEditorVisible) {
-        this.replyEditScope = null;
-        this.replyEditGuidance = '';
-      }
-    };
-    return options;
+  private dismissReplyEditor(): void {
+    this.replyEditorVisible = false;
+    this.replyEditScope = null;
+    this.replyEditGuidance = '';
+    this.replyEditPreview = false;
+  }
+
+  private replyEditorHeight(): number {
+    // The root already uses KeyboardAvoidMode.RESIZE. A separate sheet can still
+    // anchor to the physical screen bottom after rotation, behind the keyboard.
+    return Math.max(1, this.viewportHeight < 500 ? this.viewportHeight - 12 :
+      Math.min(640, Math.round(this.viewportHeight * 0.83)));
   }
 
   @Builder
   private replyEditSheetPage() {
-    if (this.replyEditScope) {
-      NativeReplyEditSheet({
-        locale: this.settings.locale, fontScale: this.appFontScale(),
-        initial: this.replyEditScope.content, original: this.replyEditScope.original ?? '',
-        showOriginal: this.replyEditPreview, guidance: this.replyEditGuidance, readOnly: this.replyEditScope.summarized,
-        onSave: (value: string): void => { this.saveReplyEdit(value); },
-        onClose: (): void => { this.replyEditorVisible = false; },
-      })
+    Stack({ alignContent: Alignment.Center }) {
+      Column().width('100%').height('100%').backgroundColor('#66000000')
+        .onClick((): void => { this.dismissReplyEditor(); })
+        .accessibilityLevel('no')
+      Column() {
+        if (this.replyEditScope) {
+          NativeReplyEditSheet({
+            locale: this.settings.locale, fontScale: this.appFontScale(),
+            initial: this.replyEditScope.content, original: this.replyEditScope.original ?? '',
+            showOriginal: this.replyEditPreview, guidance: this.replyEditGuidance, readOnly: this.replyEditScope.summarized,
+            onSave: (value: string): void => { this.saveReplyEdit(value); },
+            onClose: (): void => { this.dismissReplyEditor(); },
+          })
+        }
+      }
+      .width('94%').constraintSize({ maxWidth: this.landscapeChat() ? 760 : 540 })
+      .height(this.replyEditorHeight()).borderRadius(18).clip(true)
+      .backgroundColor($r('app.color.native_chat_sidebar'))
     }
+    .width('100%').height('100%')
   }
 
   private openMessageEditor(message: NativeConversationMessage): void {
@@ -9810,7 +9827,7 @@ struct NativeChat {
   }
 
   private canPanDrawer(): boolean {
-    return !this.wide() && this.authenticated() && !this.settingsVisible && !this.contextSheetVisible &&
+    return !this.replyEditorVisible && !this.wide() && this.authenticated() && !this.settingsVisible && !this.contextSheetVisible &&
       !this.editId && !this.renamingId && !this.authorizing &&
       !this.imagePreview && !this.shareImportVisible && !this.sourcePanelEntry && !this.migrationPromptVisible &&
       !this.migrationChoice && !this.deleteNotice && !this.updateNotice && !this.chatLinkUrl;
@@ -15774,9 +15791,6 @@ struct NativeChat {
           .bindSheet($$this.billingSheetVisible, this.billingSheetPage(), this.billingSheetOptions())
         Column()
           .width(0).height(0)
-          .bindSheet($$this.replyEditorVisible, this.replyEditSheetPage(), this.replyEditSheetOptions())
-        Column()
-          .width(0).height(0)
           .bindSheet($$this.characterStudioSheetVisible, this.characterStudioSheetPage(), this.auxiliarySheetOptions(0.92))
         Column()
           .width(0).height(0)
@@ -16015,13 +16029,16 @@ struct NativeChat {
         width: { left: this.drawerProgress() > 0.005 ? 0.75 : 0 },
         color: $r('app.color.native_chat_stroke'),
       })
-      .accessibilityLevel(this.chatLinkUrl ? 'no-hide-descendants' : 'auto')
+      .accessibilityLevel(this.chatLinkUrl || this.replyEditorVisible ? 'no-hide-descendants' : 'auto')
       NativeMathRendererHost()
       CollaborationServiceStateDialog({
         onState: (stateCode: number, bufferType: string, buffer: ArrayBuffer): void => {
           this.handleCollaborationMedia(stateCode, bufferType, buffer);
         },
       })
+      if (this.replyEditorVisible && this.replyEditScope) {
+        this.replyEditSheetPage()
+      }
       if (this.legacyWebMigrationPending) {
         NativeLegacyWebMigration({
           onImport: (data: NativeLegacyWebData): Promise<void> => this.applyLegacyWebMigration(data),

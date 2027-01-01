@@ -21,13 +21,14 @@ function pinItems(items: TextMenuItem[], label: string, pin?: () => void,
 }
 
 function pinItemClick(item: TextMenuItem, pin?: () => void, edit?: () => void): boolean {
+  // Keep the default selection cleanup for our custom IDs. Consuming the event
+  // leaves the system toolbar above the editor, where the next tap can pin a reply.
   if (edit && item.id.equals(TextMenuItemId.of('nuwa_edit_reply'))) {
     edit();
-    return true;
+  } else if (pin && item.id.equals(TextMenuItemId.of('nuwa_pin_fixed_memory'))) {
+    pin();
   }
-  if (!pin || !item.id.equals(TextMenuItemId.of('nuwa_pin_fixed_memory'))) return false;
-  pin();
-  return true;
+  return false;
 }
 
 export function nativePinSelectionMenu(label: string, pin?: () => void,
