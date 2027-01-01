@@ -1,6 +1,7 @@
 package com.rankchord.nuwa.nativeapp
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Application
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -11,10 +12,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -282,6 +285,9 @@ class SessionFixedMemoryUiTest {
             }
 
             click(label("会话设置与记忆", "Chat settings and memory"))
+            // A full-page scroll during the sheet's entrance can skip the first visible controls.
+            node(label("会话设置", "Chat Settings"))
+            ui.waitForIdle(350, 5_000)
             val wasAutomatic = model.automaticFixedRules.value
             if (!wasAutomatic) {
                 click(label("自动提炼规则", "Auto-extract rules"), scroll = true)
@@ -291,6 +297,7 @@ class SessionFixedMemoryUiTest {
             }
             val memories = label("固定记忆", "Pinned memories")
             click(memories, scroll = true)
+            ui.waitForIdle(350, 5_000)
             if (!character) preview("settings")
             click(label("提炼已有规则", "Extract from files"), scroll = true)
             node("lamp-rules.txt")
@@ -348,8 +355,70 @@ class SessionFixedMemoryUiTest {
         }
     }
 
-    private fun replyTools(character: Boolean) {
-        assumeTrue(app.packageName == "com.rankchord.nuwa.replylab")
+    private fun inReplyLab(test: () -> Unit) {
+        val offline = app.packageName == "com.rankchord.nuwa.scalelab" &&
+            app.checkSelfPermission(Manifest.permission.INTERNET) == PackageManager.PERMISSION_DENIED
+        assumeTrue(offline || app.packageName == "com.rankchord.nuwa.replylab")
+        val originalFlags = ui.serviceInfo.flags
+        try {
+            ui.serviceInfo = ui.serviceInfo.apply {
+                flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            }
+            test()
+        } finally {
+            ui.serviceInfo = ui.serviceInfo.apply { flags = originalFlags }
+        }
+    }
+
+    private fun rotateEditor(landscape: Boolean) {
+        runner.runOnMainSync {
+            activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        val expected = if (landscape) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        await("editor rotation") { activity.resources.configuration.orientation == expected }
+    }
+
+    private fun visibleKeyboard(): Rect? {
+        val wide = activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        return ui.windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+            ?.let { Rect().also(it::getBoundsInScreen) }
+            ?.takeIf { it.top > 0 && !it.isEmpty && (it.width() > it.bottom) == wide }
+    }
+
+    private fun awaitEditorKeyboard(): Rect {
+        await("soft keyboard after rotation") { visibleKeyboard() != null }
+        ui.waitForIdle(350, 5_000)
+        return checkNotNull(visibleKeyboard())
+    }
+
+    private fun returnToChatPortrait() {
+        // The data update precedes dismissal. Don't rotate the chat behind the closing dialog.
+        await("reply editor dismissal") {
+            ui.windows.none { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } &&
+                ui.rootInActiveWindow?.packageName?.toString() == app.packageName &&
+                find { it.isEditable && it.text?.contains(meeting) == true } == null
+        }
+        ui.waitForIdle(350, 5_000)
+        rotateEditor(landscape = false)
+    }
+
+    private fun checkReplyField(expected: String, caret: Int) {
+        val keyboard = awaitEditorKeyboard()
+        val focused = node(expected, editable = true)
+        assertTrue(focused.isFocused)
+        assertEquals(expected, focused.text.toString())
+        assertEquals(caret, focused.textSelectionStart)
+        assertEquals(caret, focused.textSelectionEnd)
+        val bounds = Rect().also(focused::getBoundsInScreen)
+        val save = Rect().also(node(label("保存", "Save"))::getBoundsInScreen)
+        stage("editor field $bounds selection=$caret save=$save keyboard=$keyboard")
+        assertTrue(bounds.height() >= (40 * app.resources.displayMetrics.density).toInt())
+        assertTrue("Reply hidden by the keyboard", bounds.bottom <= keyboard.top + 1)
+        assertFalse("Save behind keyboard", keyboard.contains(save.centerX(), save.centerY()))
+    }
+
+    private fun replyTools(character: Boolean) = inReplyLab {
         val store = HistoryStorage.get(app)
         val updated = "沈栀会提前到。"
         val mode = if (character) "character" else "regular"
@@ -370,16 +439,20 @@ class SessionFixedMemoryUiTest {
             assertFalse(field.text.toString().contains(privateThought))
             preview("$mode-editor")
             check(field.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            val draft = "$meeting\n\n$updated"
             check(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "$meeting\n\n$updated")
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, draft)
             }))
-            node(updated, editable = true)
-            if (!character) {
-                runner.runOnMainSync { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
-                await("landscape") { activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
-                node(updated, editable = true)
-                preview("landscape-editor")
-            }
+            await("focused reply draft") { node(updated, editable = true).isFocused }
+            preview("$mode-before-rotation")
+            rotateEditor(landscape = true)
+            preview("landscape-editor")
+            checkReplyField(draft, draft.length)
+            runner.sendKeyDownUpSync(KeyEvent.KEYCODE_1)
+            node(updated + "1", editable = true)
+            preview("$mode-landscape-typed")
+            runner.sendKeyDownUpSync(KeyEvent.KEYCODE_DEL)
+            await("landscape edit retained") { node(updated, editable = true).text.toString() == draft }
             // Accessibility ACTION_CLICK bypasses an overlapping keyboard. Tap the actual pixels.
             hold(save, longPress = false)
             await("edited session and original") {
@@ -387,20 +460,31 @@ class SessionFixedMemoryUiTest {
                     reply()?.fullTextContent == "$meeting\n\n$updated" && !model.uiState.value.isGenerating
             }
             await("disk has corrected reply") { store.db.loadSession(sessionId)?.visibleMessages()?.lastOrNull() == reply() }
-            if (!character) {
-                runner.runOnMainSync { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
-                await("portrait") { activity.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT }
-            }
+            returnToChatPortrait()
             node(updated)
             node(edited)
             preview("$mode-edited")
             click(edited)
             preview("$mode-restore")
-            click(label("恢复原文", "Restore original"))
+            val restore = label("恢复原文", "Restore original")
+            if (character) {
+                check(node(updated, editable = true).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                await("focus before restoring") { node(updated, editable = true).isFocused }
+                rotateEditor(landscape = true)
+                val keyboard = awaitEditorKeyboard()
+                val button = Rect().also(node(restore)::getBoundsInScreen)
+                assertTrue("Restore behind keyboard", !button.isEmpty && button.bottom <= keyboard.top)
+                preview("$mode-restore-typing")
+                hold(restore, longPress = false)
+            } else click(restore)
             node(misspelled, editable = true)
             assertTrue(reply()?.fullTextContent?.contains(updated) == true)
-            click(save)
+            if (character) {
+                preview("$mode-restoring")
+                hold(save, longPress = false)
+            } else click(save)
             await("restored reply") { reply()?.replyEdit == null && reply()?.fullTextContent == "$meeting\n\n$misspelled" }
+            if (character) returnToChatPortrait()
             node(misspelled)
             val previous = model.uiState.value.settings.searchEnabled
             click(search)
@@ -449,6 +533,43 @@ class SessionFixedMemoryUiTest {
         } finally {
             if (::model.isInitialized) model.webSearchStore.clearAll()
             closeFixture(store, character)
+        }
+    }
+
+    @Test fun replySelectionAfterRotation() = inReplyLab {
+        val store = HistoryStorage.get(app)
+        val anchor = "会面地点在图书馆"
+        val text = (1..36).joinToString("\n") { if (it == 22) "${anchor}南门。" else "这是第 ${it} 行行程记录。" }
+        val position = text.indexOf(anchor) + anchor.length
+        try {
+            seed(store, character = false, summarized = false)
+            display(character = false)
+            hold(misspelled)
+            click(label("编辑回复", "Edit reply"), scroll = true)
+            val field = node(misspelled, editable = true)
+            check(field.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            check(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }))
+            check(node(anchor, editable = true).performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, position)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, position)
+            }))
+            await("selected insertion point") { node(anchor, editable = true).textSelectionEnd == position }
+            preview("long-before-rotation")
+            for (wide in listOf(true, false, true)) {
+                rotateEditor(wide)
+                checkReplyField(text, position)
+                preview(if (wide) "long-cursor" else "long-back")
+            }
+            runner.sendKeyDownUpSync(KeyEvent.KEYCODE_1)
+            node("${anchor}1南门", editable = true)
+            preview("long-landscape-typed")
+            hold(label("取消", "Cancel"), longPress = false)
+            node(misspelled)
+            assertEquals("$meeting\n\n$misspelled", model.uiState.value.activeSession?.visibleMessages()?.last()?.fullTextContent)
+        } finally {
+            closeFixture(store, character = false)
         }
     }
 

@@ -55,6 +55,8 @@ Android、iOS 和 HarmonyOS 的普通聊天与角色单聊使用同一套操作�
 | 操作 | 预期结果 |
 | --- | --- |
 | 连续纠错两次，重新打开会话，复制、查询历史，再提问 | 只命中修订正文，模型上下文使用修订稿，回复 ID、时间与账单未变 |
+| Android 打开软键盘，把 36 行回复的光标放到第 22 行中间，依次切到横屏、竖屏、横屏，再输入一个数字并取消 | 每次旋转后光标仍在同一位置，输入时当前行和操作按钮都在键盘上方。数字插入正确位置，取消后原回复不变 |
+| Android 放大系统显示，在横屏键盘展开时修改多气泡回复，再点「已编辑」恢复原文 | 编辑框不会缩成只剩标题。可直接点「恢复原文」「取消」「保存」。恢复后仍需点保存，所有气泡内容与原文一致 |
 | 恢复原文，再查历史并导出 | 原文重新命中，修订标记消失，后续消息不被改写 |
 | 在 3,000 轮历史中选一条被摘要覆盖的回复，再选近期一条 | 前者受保护，后者可改，不释放整段历史 |
 | 修改分叉前的消息，同时保留手工固定的副本 | 明示共享范围，固定副本保留，旧的召回内容不再进入请求 |
@@ -68,7 +70,7 @@ Android、iOS 和 HarmonyOS 的普通聊天与角色单聊使用同一套操作�
 
 ## 复测入口
 
-- Android 单元测试用 `android-native` 下的 `:app:testDebugUnitTest`。设备测试使用独立安装标识与空白数据。将 `NUWA_APPLICATION_ID` 设为 `com.rankchord.nuwa.replylab` 后构建 Debug 和 AndroidTest，运行 `SessionFixedMemoryUiTest` 的两个 `editAndSearchIn…` 用例与 `WebSearchStoreDeviceTest`。再以 `com.rankchord.nuwa.scalelab` 构建无网络权限的包，运行 `ReplySearchTurnDeviceTest` 的四个用例。使用 AndroidJUnitRunner 原始报告核对每个用例返回 0，排除未满足隔离条件导致的跳过。
+- Android 单元测试用 `android-native` 下的 `:app:testDebugUnitTest`。设备测试使用独立安装标识与空白数据。将 `NUWA_APPLICATION_ID` 设为 `com.rankchord.nuwa.scalelab` 后构建无网络权限的 Debug 和 AndroidTest，在本地模拟器打开屏幕键盘，运行 `SessionFixedMemoryUiTest` 的两个 `editAndSearchIn…` 用例、`replySelectionAfterRotation` 和 `ReplySearchTurnDeviceTest` 的四个用例。另用 `com.rankchord.nuwa.replylab` 构建并验证 `WebSearchStoreDeviceTest`。使用 AndroidJUnitRunner 原始报告核对每个用例返回 0，排除未满足隔离条件导致的跳过。
 - iOS 使用 `NuwaTests` 的 `ReplyEditTests`、`WebSearchTests`、`ProviderSelectionTests` 和 `StreamRetryTests`，再运行 `NuwaRecoveryTests` 确认恢复旧数据不受影响。
 - HarmonyOS 在 `harmony` 下执行 `node --test scripts/reply-edit-test.cjs scripts/search-tools-test.cjs scripts/archive-compat-test.cjs scripts/native-message-list-prepend-test.cjs`，另用模拟器确认多气泡、保存后的标记和切换会话的开关状态。
 
