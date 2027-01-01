@@ -66,7 +66,9 @@ jobs:
   build-ipa:
     # Keep the original xcode-27 runner unless the repository opts into another image.
     runs-on: ${{ vars.IOS_RELEASE_RUNNER || 'xcode-27' }}
-    timeout-minutes: 35
+    # The simulator suite and two Release builds share this job. Keep room
+    # for device packaging after the recovery UI tests on slower runners.
+    timeout-minutes: 50
     outputs:
       name: ${{ steps.version.outputs.name }}
       build: ${{ steps.version.outputs.build }}
