@@ -22,7 +22,7 @@ function fixture(count = 3) {
 
 test('reply selection actions run once and let the system dismiss the selection menu', t => {
   const { load } = sandbox({ '@kit.ArkUI': {} })
-  const { nativePinSelectionMenu } = load('./NativeMessageSelection')
+  const { nativePinSelectionMenu, nativeSelectionAction } = load('./NativeMessageSelection')
   const id = key => ({ key, equals: other => key === other.key })
   const previous = globalThis.TextMenuItemId
   globalThis.TextMenuItemId = { of: id }
@@ -36,6 +36,24 @@ test('reply selection actions run once and let the system dismiss the selection 
   assert.deepEqual(menu.onCreateMenu(items).map(item => item.content), ['Edit', 'Pin', 'Copy'])
   for (const item of items) assert.equal(menu.onMenuItemClick(item), false)
   assert.deepEqual(calls, ['edit', 'pin'])
+  calls.length = 0
+  const controller = { clearTextSelection: () => calls.push('clear') }
+  const handled = items.map(item => nativeSelectionAction(item, () => calls.push('pin'), () => calls.push('edit'), controller))
+  assert.deepEqual(handled, [true, true, false])
+  assert.deepEqual(calls, ['clear', 'edit', 'clear', 'pin'])
+})
+
+test('cross-paragraph selection creates its API 26 controller lazily and reuses it on rotation', () => {
+  let created = 0
+  class SelectionContainerController {
+    constructor() { created++ }
+  }
+  const view = componentMethods({ SelectionContainerController }, 'NativeMessageSelection', 'NativeMessageSelection',
+    ['selectionController'])
+  assert.equal(created, 0)
+  const selected = view.selectionController()
+  assert.equal(view.selectionController(), selected)
+  assert.equal(created, 1)
 })
 
 test('reply sheet keeps a draft through IME resize, phone rotation and original preview', () => {

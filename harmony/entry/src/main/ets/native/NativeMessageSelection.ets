@@ -4,7 +4,7 @@
  * 核心约束：流式输出期间（`streaming === true`）严禁挂载 `SelectionContainer`，规避 API 26 每帧重排全量后代 `Span` 索引带来的 45-60ms 主线程卡顿；流式结束后自动激活跨段划词复制。
  */
 import { deviceInfo } from '@kit.BasicServicesKit';
-import lazy { SelectionContainer, SelectionContainerTextJoinStyle } from '@kit.ArkUI';
+import lazy { SelectionContainer, SelectionContainerController, SelectionContainerTextJoinStyle } from '@kit.ArkUI';
 import type { SelectionContainerAttribute } from '@kit.ArkUI';
 
 // Native selection wins over a long-press context menu on copyable Text. Keep Copy, Select All
@@ -20,22 +20,27 @@ function pinItems(items: TextMenuItem[], label: string, pin?: () => void,
   return items;
 }
 
-function pinItemClick(item: TextMenuItem, pin?: () => void, edit?: () => void): boolean {
-  // Keep the default selection cleanup for our custom IDs. Consuming the event
-  // leaves the system toolbar above the editor, where the next tap can pin a reply.
+export function nativeSelectionAction(item: TextMenuItem, pin?: () => void, edit?: () => void,
+  controller?: SelectionContainerController): boolean {
+  // A Text uses default cleanup. A SelectionContainer also retains its selection
+  // across rotation and will reopen the toolbar unless the selection is cleared.
   if (edit && item.id.equals(TextMenuItemId.of('nuwa_edit_reply'))) {
+    controller?.clearTextSelection();
     edit();
   } else if (pin && item.id.equals(TextMenuItemId.of('nuwa_pin_fixed_memory'))) {
+    controller?.clearTextSelection();
     pin();
+  } else {
+    return false;
   }
-  return false;
+  return !!controller;
 }
 
 export function nativePinSelectionMenu(label: string, pin?: () => void,
   editLabel: string = '', edit?: () => void): EditMenuOptions {
   return {
     onCreateMenu: (items: TextMenuItem[]): TextMenuItem[] => pinItems(items, label, pin, editLabel, edit),
-    onMenuItemClick: (item: TextMenuItem): boolean => pinItemClick(item, pin, edit),
+    onMenuItemClick: (item: TextMenuItem): boolean => nativeSelectionAction(item, pin, edit),
   };
 }
 
@@ -50,6 +55,12 @@ export struct NativeMessageSelection {
   onPinMemory?: () => void;
   onEditReply?: () => void;
   @BuilderParam content: () => void;
+  private controller?: SelectionContainerController;
+
+  private selectionController(): SelectionContainerController {
+    if (!this.controller) this.controller = new SelectionContainerController();
+    return this.controller;
+  }
 
   build() {
     Column() {
@@ -57,7 +68,7 @@ export struct NativeMessageSelection {
       // causing ~45-60ms main-thread stalls per chunk during long streaming replies on mid/entry SoCs.
       // Activate cross-paragraph SelectionContainer once streaming settles; individual paragraphs remain selectable.
       if (!this.streaming && deviceInfo.apiAvailable('26.0.0')) {
-        SelectionContainer() {
+        SelectionContainer({ controller: this.selectionController() }) {
           this.content()
         }
         .width('100%')
@@ -66,8 +77,8 @@ export struct NativeMessageSelection {
         .editMenuOptions({
           onCreateMenu: (items: TextMenuItem[]): TextMenuItem[] => pinItems(items, this.pinLabel, this.onPinMemory,
             this.editLabel, this.onEditReply),
-          onMenuItemClick: (item: TextMenuItem): boolean => pinItemClick(item, this.onPinMemory,
-            this.editLabel ? this.onEditReply : undefined),
+          onMenuItemClick: (item: TextMenuItem): boolean => nativeSelectionAction(item, this.onPinMemory,
+            this.editLabel ? this.onEditReply : undefined, this.controller),
         })
         .textJoinStyle(SelectionContainerTextJoinStyle.NEWLINE)
       } else {
