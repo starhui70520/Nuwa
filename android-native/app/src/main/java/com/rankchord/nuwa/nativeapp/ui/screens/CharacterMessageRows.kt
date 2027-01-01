@@ -45,6 +45,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.AppLocale
+import com.rankchord.nuwa.nativeapp.model.ChatMessage
+import com.rankchord.nuwa.nativeapp.service.IndependentSearch
 import com.rankchord.nuwa.nativeapp.model.AppSettings
 import com.rankchord.nuwa.nativeapp.model.CharacterAvatarPreset
 import com.rankchord.nuwa.nativeapp.model.CharacterCard
@@ -80,6 +82,7 @@ private val CHARACTER_BUBBLE_MD_REGEX = Regex("""(\*\*|__|`|~~|\[citation:\d+\]|
 @Composable
 internal fun CharacterBubbleRow(
     row: ChatListRow.CharacterBubble,
+    onEdit: (ChatMessage) -> Unit,
     character: CharacterCard?,
     locale: AppLocale,
     blinkAlphaProvider: (() -> Float)?,
@@ -201,10 +204,14 @@ internal fun CharacterBubbleRow(
             }
         }
 
+        if (row.isLastInGroup && !row.message.isStreaming && row.message.replyEdit != null) {
+            ReplyEditMark(row.message, locale, onEdit, Modifier.padding(start = avatarSize + 8.dp))
+        }
         if (row.isLastInGroup && !row.message.isStreaming && hasSources) {
             Box(modifier = Modifier.padding(start = avatarSize + 8.dp)) {
                 SearchSourcesSummaryButton(
                     results = row.presentation.sources,
+                    providerTitle = IndependentSearch.sourceTitle(row.message, locale),
                     locale = locale,
                     onClick = { onOpenSources(row.presentation.sources, null) },
                 )
@@ -222,6 +229,7 @@ internal fun CharacterSelectionActions(
     speakingMessageId: String?,
     onToggleSpeak: () -> Unit,
     onOpenBilling: (ReplyBillingEstimate) -> Unit,
+    onContinue: () -> Unit,
     onRegenerate: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
@@ -254,6 +262,12 @@ internal fun CharacterSelectionActions(
         }
     }
     if (row.isLastMessage && !isGenerating) {
+        if (row.message.canContinueReply) {
+            androidx.compose.material3.Text(
+                if (english) "Continue" else "继续生成", color = palette.brandText, fontSize = 14.sp, maxLines = 1,
+                modifier = Modifier.clickable(onClick = onContinue).padding(12.dp),
+            )
+        }
         Box(button.clickable(onClick = onRegenerate), contentAlignment = Alignment.Center) {
             Icon(
                 Icons.Rounded.Refresh, contentDescription = L10n.t("regenerate", settings.locale),

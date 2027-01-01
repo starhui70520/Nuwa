@@ -15,6 +15,9 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { remapArchiveMemory, validArchiveMemory, validArchiveMillis } from './NativeArchiveMemory';
+import {
+  copyNativeFixedMemories, NativeFixedMemory, readNativeFixedMemories, remapNativeFixedMemories,
+} from './NativeFixedMemory';
 import { existingNativeAvifPreview, writeNativeAvifPreview } from './NativeAvifPreview';
 import {
   attachmentMime, attachmentPurpose, attachmentRasterMime, attachmentUploadImageMime, fileAttachmentRasterMime,
@@ -22,12 +25,16 @@ import {
   readNativeDocumentText, readNativeDocumentTextResult,
 } from './NativeChatAttachments';
 import { NativeChatCitation, NativeChatSource, nativeSearchResults, safeNativeSourceUrl } from './NativeChatSources';
+import { nativeExternalProvider } from './NativeSearchTools';
 import {
   copyCompactionSpans,
+  copyMessage,
   NativeCompactionSpan,
   NativeConversation,
   NativeConversationMessage,
   NativeConversationState,
+  NativeReplyEdit,
+  readNativeReplyEdit,
   usableNativeReplyText,
   visibleMessages,
 } from './NativeConversation';
@@ -99,6 +106,7 @@ interface ArchiveFile {
 }
 
 interface ArchiveFragment {
+  nuwa_search_provider?: string;
   type: string;
   content?: string;
   elapsed_secs?: number | null;
@@ -142,6 +150,7 @@ interface ArchiveMessage {
   accumulated_token_usage: number;
   inserted_at: string;
   fragments: ArchiveFragment[];
+  nuwa_reply_edit?: NativeReplyEdit;
   nuwa_harmony_sources?: ArchiveSourceMetadata;
 }
 
@@ -159,6 +168,8 @@ interface ArchiveSession extends ArchiveSummary {
   messages: ArchiveMessage[];
   nuwa_compactions?: NativeCompactionSpan[];
   nuwa_compactions_updated_at?: number;
+  nuwa_fixed_memories?: NativeFixedMemory[];
+  nuwa_fixed_memories_updated_at?: number;
   nuwa_auto_compact?: boolean;
 }
 
@@ -640,6 +651,9 @@ function portableSourceDate(value: string | null): string | null {
 }
 
 function appendPortableSources(message: ArchiveMessage, item: NativeConversationMessage): void {
+  // Keep native tool transcripts but rebuild external rows from the live, vetted source cards.
+  message.fragments = message.fragments.filter((fragment: ArchiveFragment): boolean =>
+    fragment.type !== 'TOOL_SEARCH' || (!item.searchProvider && fragment.nuwa_search_provider === undefined));
   const metadata: ArchiveSourceMetadata = { version: 1, sources: item.sources ?? [], citations: item.citations ?? [] };
   const validated = readSourceMetadata(metadata, item.content.length);
   message.nuwa_harmony_sources = validated;
@@ -655,7 +669,8 @@ function appendPortableSources(message: ArchiveMessage, item: NativeConversation
     return;
   }
   // The v3 schema has source rows but no inline citation offsets.
-  const fragment: ArchiveFragment = { type: 'TOOL_SEARCH', queries: [], results: results, status: 'FINISHED' };
+  const fragment: ArchiveFragment = { type: 'TOOL_SEARCH', queries: [], results: results, status: 'FINISHED',
+    nuwa_search_provider: nativeExternalProvider(item.searchProvider) };
   const responseIndex = message.fragments.findIndex((row: ArchiveFragment): boolean => row.type === 'RESPONSE');
   if (responseIndex < 0) {
     message.fragments.push(fragment);
@@ -1018,6 +1033,38 @@ export function importedAttachmentContentVersion(session: NativeConversation, it
   return '';
 }
 
+/** Only compare original bytes, never a thumbnail, excerpt, filename, CRC or file timestamp.
+ * The caller limits reads to same-size candidates in one already-filtered request. */
+export async function nativeRequestAttachmentDigest(context: common.UIAbilityContext,
+  session: NativeConversation, item: NativeAttachment, stopped: () => boolean): Promise<string> {
+  if (!Number.isSafeInteger(item.size) || item.size <= 0 || stopped()) return '';
+  try {
+    const digest = async (input: NativeBackupZipInput): Promise<string> => {
+      if (input.size !== item.size) return '';
+      const md = cryptoFramework.createMd('SHA256');
+      for (let offset = 0; offset < input.size; offset += ARCHIVE_TEXT_READ_CHUNK) {
+        if (stopped()) return '';
+        const length = Math.min(ARCHIVE_TEXT_READ_CHUNK, input.size - offset);
+        const bytes = await input.read(offset, length);
+        if (bytes.length !== length) return '';
+        md.updateSync({ data: bytes });
+      }
+      return base64.encodeToStringSync(md.digestSync().data);
+    };
+    if (item.local) return await withBackupInput<string>(new NativeChatAttachments().originalPath(context, item), digest);
+    const source = retainedOriginal(session, item);
+    if (source?.blobId) return await withBackupInput<string>(backupImagePath(context, source.blobId), digest);
+    if (source?.bytes && source.bytes.length <= Math.ceil(MAX_INLINE_IMAGE_BYTES / 3) * 4) {
+      const bytes = base64.decodeSync(source.bytes);
+      if (source.crc !== undefined && backupZipChecksum(bytes) !== source.crc) return '';
+      return await digest(memoryBackupInput(bytes));
+    }
+  } catch {
+    // A missing or unreadable original cannot prove a match. Keep normal preparation and fallback.
+  }
+  return '';
+}
+
 /** 结合磁盘 `stat` 校验归档原件的实时版本标识（文件被移除或修改时自动失效缓存）。 */
 export async function importedAttachmentLiveVersion(context: common.UIAbilityContext, session: NativeConversation,
   item: NativeAttachment): Promise<string> {
@@ -1151,9 +1198,16 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
       reasoning: refused ? '' : textFragments(raw, 'THINK'),
       createdAt: timestamp(raw.inserted_at),
       status: role === 'user' ? undefined : nativeStatus(raw.status),
+      replyEdit: role === 'assistant' && parent && raw.status === 'FINISHED' && body.trim() ?
+        readNativeReplyEdit(raw.nuwa_reply_edit) : undefined,
+      archiveStructuredReply: role === 'assistant' && (raw.status !== 'FINISHED' ||
+        raw.fragments.some((part: ArchiveFragment): boolean => part.type !== 'RESPONSE' && part.type !== 'THINK')) ?
+        true : undefined,
       stopReason: refused ? 'refusal' : undefined,
       thinking: role === 'assistant' ? raw.thinking_enabled : undefined,
       search: role === 'assistant' ? raw.search_enabled : undefined,
+      searchProvider: sources?.sources.length ? nativeExternalProvider(raw.fragments.find((row: ArchiveFragment): boolean =>
+        row.type === 'TOOL_SEARCH' && !!nativeExternalProvider(row.nuwa_search_provider))?.nuwa_search_provider) : undefined,
       sources: sources?.sources,
       citations: sources?.citations,
       toolTimeline: role === 'assistant' && !refused ? importedTimeline(raw) : undefined,
@@ -1190,6 +1244,7 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
   }
   const importedCompactions = source.nuwa_compactions?.length ?
     validArchiveMemory(source.nuwa_compactions, messages, archiveTemplateIds(ordered)) : undefined;
+  const fixed = readNativeFixedMemories(source.nuwa_fixed_memories, messages, importedCompactions);
   const createdAt = timestamp(source.inserted_at);
   const updatedAt = timestamp(source.updated_at);
   const parsedPinnedAt = typeof source.pinned_at === 'string' ? parseArchiveTime(source.pinned_at) : undefined;
@@ -1203,6 +1258,9 @@ function nativeSession(source: ArchiveSession, archiveSize: number): PreparedSes
     rootMessageId: root,
     messages: messages,
     compactions: importedCompactions,
+    fixedMemories: fixed,
+    fixedMemoriesUpdatedAt: fixed && validArchiveMillis(source.nuwa_fixed_memories_updated_at) ?
+      source.nuwa_fixed_memories_updated_at : undefined,
     compactionsUpdatedAt: importedCompactions && validArchiveMillis(source.nuwa_compactions_updated_at) ?
       source.nuwa_compactions_updated_at : undefined,
     autoCompact: typeof source.nuwa_auto_compact === 'boolean' ? source.nuwa_auto_compact : undefined,
@@ -1810,7 +1868,7 @@ function outgoingFile(item: NativeAttachment, sessionId: string, originalFiles: 
 /** 将运行时 `NativeConversation` 逆向合成为 v3 `ArchiveSession`（无损合并 `previous` 原始片段、引用角标、工具时间轴、拒答/错误模板及重映射后的压缩记忆）。 */
 function archiveSession(session: NativeConversation, images: Map<string, BackupOriginalSource>,
   locale: NativeLocale = 'zh-CN', previous: ArchiveOrigin | undefined = original(session),
-  includeDocuments: boolean = false): ArchiveSession {
+  includeDocuments: boolean = false, privateBackup: boolean = false): ArchiveSession {
   if (session.unreadable || session.unloaded) {
     throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
   }
@@ -1851,7 +1909,9 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupO
       (item.parentId !== null && parent === undefined)) {
       throw new Error('本地对话的消息分支不符合历史备份格式。');
     }
-    const preexisting = rawById.get(item.id);
+    // A retained THINK block (or a producer-specific field) can quote the original answer.
+    const publicEdit = !privateBackup && role === 'ASSISTANT' && !!item.replyEdit;
+    const preexisting = publicEdit ? undefined : rawById.get(item.id);
     let message = preexisting;
     if (!message) {
       const request = role === 'ASSISTANT' ? item : firstReplies.get(item.id);
@@ -1875,10 +1935,14 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupO
       }
       message.inserted_at = archiveDate(item.createdAt, message.inserted_at);
     }
+    // Always overwrite the retained origin, including after restore and on public re-export.
+    message.nuwa_reply_edit = role === 'ASSISTANT' ? readNativeReplyEdit(item.replyEdit, privateBackup) : undefined;
     if (role === 'ASSISTANT') {
       message.thinking_enabled = item.thinking ?? message.thinking_enabled;
       message.search_enabled = item.search ?? message.search_enabled;
-      if (!preexisting && item.toolTimeline) {
+      if (publicEdit) {
+        message.fragments = [{ type: 'RESPONSE', content: item.content }];
+      } else if (!preexisting && item.toolTimeline) {
         exportTimeline(message, item, item.toolTimeline);
       } else {
         updateText(message, 'THINK', item.reasoning);
@@ -1887,7 +1951,7 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupO
     } else {
       updateText(message, 'REQUEST', item.content);
     }
-    if (role === 'ASSISTANT') {
+    if (role === 'ASSISTANT' && !publicEdit) {
       appendPortableSources(message, item);
       exportReadLinks(message, item);
       if (!message.fragments.some((fragment: ArchiveFragment): boolean => fragment.type === 'TEMPLATE_RESPONSE')) {
@@ -1931,7 +1995,9 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupO
   backup.inserted_at = archiveDate(session.createdAt, backup.inserted_at);
   backup.updated_at = archiveDate(session.updatedAt, backup.updated_at);
   backup.messages = messages;
-  if (session.compactions?.length) {
+  // A hand-edited summary can quote a private draft. Strip it from all sharing paths,
+  // including a re-export whose retained archive origin was a private backup.
+  if (privateBackup && session.compactions?.length) {
     const mapping = new Map<string, string>();
     ids.forEach((id: number, key: string): void => { mapping.set(key, id.toString()); });
     const templates = archiveTemplateIds(messages);
@@ -1946,6 +2012,22 @@ function archiveSession(session: NativeConversation, images: Map<string, BackupO
   }
   backup.nuwa_compactions_updated_at = backup.nuwa_compactions && validArchiveMillis(session.compactionsUpdatedAt) ?
     session.compactionsUpdatedAt : undefined;
+  // A retained origin can itself be a private Nuwa backup. Strip both keys on every share.
+  backup.nuwa_fixed_memories = undefined;
+  backup.nuwa_fixed_memories_updated_at = undefined;
+  if (privateBackup && session.fixedMemories !== undefined) {
+    const mapping = new Map<string, string>();
+    ids.forEach((id: number, key: string): void => { mapping.set(key, id.toString()); });
+    const files = new Map<string, string>();
+    for (const message of session.messages) {
+      for (const file of message.files ?? []) files.set(file.id, file.archiveId ?? file.id);
+    }
+    const fixed = readNativeFixedMemories(session.fixedMemories, session.messages, session.compactions);
+    backup.nuwa_fixed_memories = remapNativeFixedMemories(fixed, mapping, undefined, files);
+    if (fixed && validArchiveMillis(session.fixedMemoriesUpdatedAt)) {
+      backup.nuwa_fixed_memories_updated_at = session.fixedMemoriesUpdatedAt;
+    }
+  }
   backup.nuwa_auto_compact = session.autoCompact;
   return backup;
 }
@@ -1987,7 +2069,7 @@ export function encodeChatBackup(sessions: NativeConversation[],
   const index: ArchiveIndexEntry[] = [];
   for (const session of sessions) {
     const candidates = new Map<string, BackupOriginalSource>();
-    const file = archiveSession(session, candidates, 'zh-CN', original(session), true);
+    const file = archiveSession(session, candidates, 'zh-CN', original(session), true, true);
     collectExportOriginals(file, candidates).forEach((entry: BackupOriginalSource, name: string): void => {
       if (images.has(name)) return invalidOriginals();
       images.set(name, entry);
@@ -2134,6 +2216,24 @@ function messagePathDigestsById(session: NativeConversation): Map<string, string
   return parents;
 }
 
+// Matching a path alone can confuse identical sibling replies. Keep edit revisions separate,
+// match each row at most once, and leave ambiguous siblings without private metadata.
+function archiveRowKeys(msg: NativeConversationMessage, digest: string): string[] {
+  const path = digest + ':' + (msg.replyEdit?.edited_at ?? 0).toString();
+  const created = path + ':' + msg.createdAt.toString();
+  return [path, created, created + ':' + msg.id];
+}
+
+function uniqueArchiveRows(session: NativeConversation, digests: Map<string, string>): Map<string, NativeConversationMessage | null> {
+  const rows = new Map<string, NativeConversationMessage | null>();
+  for (const msg of session.messages) {
+    const digest = digests.get(msg.id);
+    if (!digest) continue;
+    for (const key of archiveRowKeys(msg, digest)) rows.set(key, rows.has(key) ? null : msg);
+  }
+  return rows;
+}
+
 // The second argument owns the visible transcript. For an identical import, retain
 // local IDs and user edits, filling only missing memory or stricter exclusions.
 function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeConversation,
@@ -2141,20 +2241,40 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
   let changed = false;
   const existingDigests = messagePathDigestsById(existing);
   const incomingDigests = messagePathDigestsById(incoming);
-  const existingByDigest = new Map<string, NativeConversationMessage>();
-  for (const m of existing.messages) {
-    const d = existingDigests.get(m.id);
-    if (d && !existingByDigest.has(d)) existingByDigest.set(d, m);
-  }
-  const incomingIdByDigest = new Map<string, string>();
-  for (const m of incoming.messages) {
-    const d = incomingDigests.get(m.id);
-    if (d && !incomingIdByDigest.has(d)) incomingIdByDigest.set(d, m.id);
-  }
+  const existingRows = uniqueArchiveRows(existing, existingDigests);
+  const incomingRows = uniqueArchiveRows(incoming, incomingDigests);
+  const mapping = new Map<string, string>();
   const mergedMessages: NativeConversationMessage[] = incoming.messages.map((msg: NativeConversationMessage): NativeConversationMessage => {
     const d = incomingDigests.get(msg.id);
-    const localMsg = d ? existingByDigest.get(d) : undefined;
+    if (!d) return msg;
+    let localMsg: NativeConversationMessage | undefined = undefined;
+    for (const key of archiveRowKeys(msg, d)) {
+      const candidate = existingRows.get(key);
+      if (candidate && incomingRows.get(key)?.id === msg.id && !mapping.has(candidate.id) &&
+        msg.role === candidate.role && msg.content === candidate.content) {
+        localMsg = candidate;
+        mapping.set(candidate.id, msg.id);
+        break;
+      }
+    }
     if (!localMsg) return msg;
+    // Enrich a public import only from the same edited revision. An unedited reply with
+    // the same visible text must never acquire attribution, an original or hidden thinking.
+    let edit = msg.replyEdit;
+    let restoredThinking: NativeConversationMessage | undefined = undefined;
+    const privateEdit = readNativeReplyEdit(localMsg.replyEdit);
+    if (edit && privateEdit?.original && privateEdit.edited_at === edit.edited_at &&
+      (!edit.original || privateEdit.original === edit.original) && msg.role === 'assistant' &&
+      msg.status === 'done' && localMsg.status === 'done' && !msg.archiveStructuredReply && !localMsg.archiveStructuredReply) {
+      if (!edit.original) {
+        edit = privateEdit;
+        changed = true;
+      }
+      if (!msg.reasoning && localMsg.reasoning) {
+        restoredThinking = copyMessage(localMsg);
+        changed = true;
+      }
+    }
     const localById = new Map<string, NativeAttachment>();
     for (const lf of localMsg.files ?? []) {
       localById.set(lf.archiveId ?? lf.id, lf);
@@ -2188,9 +2308,11 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     });
     const copied: NativeConversationMessage = {
       id: msg.id,
+      replyEdit: edit,
+      archiveStructuredReply: msg.archiveStructuredReply,
       role: msg.role,
       content: msg.content,
-      reasoning: msg.reasoning,
+      reasoning: restoredThinking?.reasoning ?? msg.reasoning,
       createdAt: msg.createdAt,
       parentId: msg.parentId,
       selectedChildId: msg.selectedChildId,
@@ -2201,17 +2323,19 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
       creationStage: msg.creationStage ?? localMsg.creationStage,
       stopReason: msg.stopReason,
       canPrefill: msg.canPrefill,
-      prefillBlocks: msg.prefillBlocks,
-      thinking: msg.thinking,
+      prefillBlocks: restoredThinking?.prefillBlocks ?? msg.prefillBlocks,
+      thinking: restoredThinking?.thinking ?? msg.thinking,
       search: msg.search,
-      thinkingSignature: msg.thinkingSignature,
+      searchProvider: msg.searchProvider,
+      thinkingSignature: restoredThinking?.thinkingSignature ?? msg.thinkingSignature,
       latestReminder: msg.latestReminder,
       sources: msg.sources,
-      toolTimeline: msg.toolTimeline,
+      toolTimeline: restoredThinking?.toolTimeline ?? msg.toolTimeline,
       readLinks: msg.readLinks,
       citations: msg.citations,
       files: nextFiles.length > 0 ? nextFiles : msg.files,
       usage: msg.usage ?? localMsg.usage,
+      contextMeasurementStale: msg.usage ? msg.contextMeasurementStale : localMsg.contextMeasurementStale,
       recalledMemory: msg.recalledMemory ?? localMsg.recalledMemory,
     };
     return copied;
@@ -2225,16 +2349,26 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     (!fillOnly || (!mergedCompactions?.length && incoming.compactionsUpdatedAt === undefined)) &&
     (!mergedCompactions || mergedCompactions.length === 0 ||
       (existing.compactionsUpdatedAt ?? 0) >= (incoming.compactionsUpdatedAt ?? 0))) {
-    const mapping = new Map<string, string>();
-    existingDigests.forEach((digest: string, id: string): void => {
-      const next = incomingIdByDigest.get(digest);
-      if (next) mapping.set(id, next);
-    });
     const remapped = remapArchiveMemory(localCompactions, mapping);
     if (remapped?.length) {
       changed = true;
       mergedCompactions = remapped;
       mergedCompactionsUpdatedAt = existing.compactionsUpdatedAt;
+    }
+  }
+
+  // The collection revision also represents an explicit clear. A tie keeps the device copy.
+  let fixed = copyNativeFixedMemories(incoming.fixedMemories);
+  let fixedAt = incoming.fixedMemoriesUpdatedAt;
+  if (existing.fixedMemories !== undefined && (fixed === undefined ||
+    (existing.fixedMemoriesUpdatedAt ?? 0) > (fixedAt ?? 0) ||
+    (!fillOnly && (existing.fixedMemoriesUpdatedAt ?? 0) === (fixedAt ?? 0)))) {
+    const remapped = remapNativeFixedMemories(existing.fixedMemories, mapping);
+    const validated = readNativeFixedMemories(remapped, mergedMessages, mergedCompactions);
+    if (validated && validated.length === existing.fixedMemories.length) {
+      fixed = validated;
+      fixedAt = existing.fixedMemoriesUpdatedAt;
+      changed = true;
     }
   }
 
@@ -2245,6 +2379,9 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     enriched.messages = mergedMessages;
     enriched.compactions = mergedCompactions;
     enriched.compactionsUpdatedAt = mergedCompactionsUpdatedAt;
+    enriched.fixedMemories = fixed;
+    enriched.fixedMemoriesUpdatedAt = fixedAt;
+    if (fixedAt !== incoming.fixedMemoriesUpdatedAt) enriched.updatedAt = Math.max(enriched.updatedAt, existing.updatedAt);
     if (optOut) enriched.autoCompact = false;
     return enriched;
   }
@@ -2258,6 +2395,8 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
     messages: mergedMessages,
     compactions: mergedCompactions,
     compactionsUpdatedAt: mergedCompactionsUpdatedAt,
+    fixedMemories: fixed,
+    fixedMemoriesUpdatedAt: fixedAt,
     autoCompact: existing.autoCompact ?? incoming.autoCompact,
     archiveJson: incoming.archiveJson,
     archiveSessionId: incoming.archiveSessionId ?? existing.archiveSessionId,
@@ -2267,9 +2406,11 @@ function carryOverLocalMetadata(existing: NativeConversation, incoming: NativeCo
 
 function fillMissingArchiveMemory(local: NativeConversation, incoming: NativeConversation): NativeConversation {
   if ((!incoming.compactions?.length || local.compactions?.length || local.compactionsUpdatedAt !== undefined) &&
+    (incoming.fixedMemories === undefined || (local.fixedMemories !== undefined &&
+      (local.fixedMemoriesUpdatedAt ?? 0) >= (incoming.fixedMemoriesUpdatedAt ?? 0))) &&
     (local.autoCompact !== undefined || incoming.autoCompact !== false) &&
     !incoming.messages.some((message: NativeConversationMessage): boolean =>
-      message.files?.some((file: NativeAttachment): boolean => file.excludeFromMemory === true) === true)) return local;
+      !!message.replyEdit || message.files?.some((file: NativeAttachment): boolean => file.excludeFromMemory === true) === true)) return local;
   return carryOverLocalMetadata(incoming, local, true);
 }
 
@@ -2292,6 +2433,8 @@ function copyMerged(session: NativeConversation, id: string, title: string, pinn
     messages: session.messages,
     compactions: copyCompactionSpans(session.compactions),
     compactionsUpdatedAt: session.compactionsUpdatedAt,
+    fixedMemories: copyNativeFixedMemories(session.fixedMemories),
+    fixedMemoriesUpdatedAt: session.fixedMemoriesUpdatedAt,
     autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
     archiveSessionId: id !== session.id ? session.id : session.archiveSessionId,
@@ -2414,7 +2557,9 @@ export function mergeChatBackup(history: NativeConversationState, imported: Nati
       let incomingParsed: ArchiveOrigin | undefined = undefined;
       for (let k = 0; k < existingCandidates.length; k++) {
         const stored = existingCandidates[k];
-        if (stored.archiveJson === incoming.archiveJson) {
+        if (stored.archiveJson === incoming.archiveJson &&
+          (incoming.fixedMemories === undefined || (stored.fixedMemories !== undefined &&
+            (stored.fixedMemoriesUpdatedAt ?? 0) >= (incoming.fixedMemoriesUpdatedAt ?? 0)))) {
           matched = true;
           break;
         }
@@ -2671,7 +2816,7 @@ export class NativeChatBackup {
 
   private async writeArchive(context: common.UIAbilityContext, path: string,
     sessions: NativeConversation[], locale: NativeLocale, loadBody?: LoadBackupSession,
-    checkCurrent?: () => boolean, includeDocuments: boolean = false): Promise<void> {
+    checkCurrent?: () => boolean, includeDocuments: boolean = false, privateBackup: boolean = false): Promise<void> {
     if (!sessions.length) throw new Error(NATIVE_BACKUP_UNREADABLE_CONVERSATION);
     const assertCurrent = (): void => {
       if (checkCurrent && !checkCurrent()) throw new Error(NATIVE_BACKUP_EXPORT_CHANGED);
@@ -2693,7 +2838,7 @@ export class NativeChatBackup {
         }
         const previous = await loadArchiveOrigin(context, session);
         const candidates = new Map<string, BackupOriginalSource>();
-        const file = archiveSession(session, candidates, locale, previous, includeDocuments);
+        const file = archiveSession(session, candidates, locale, previous, includeDocuments, privateBackup);
         const images = collectExportOriginals(file, candidates);
         await writer.addJson(sessionPath(file.id), file);
         for (const name of images.keys()) {
@@ -2727,7 +2872,8 @@ export class NativeChatBackup {
 
   /** 先在缓存目录流式打包完整备份 ZIP（含非图片文档原件），再拉起系统保存选择器导出至用户指定位置并清理临时文件。 */
   async exportToPicker(context: common.UIAbilityContext, sessions: NativeConversation[],
-    locale: NativeLocale = 'zh-CN', loadBody?: LoadBackupSession, checkCurrent?: () => boolean): Promise<boolean> {
+    locale: NativeLocale = 'zh-CN', loadBody?: LoadBackupSession, checkCurrent?: () => boolean,
+    privateBackup: boolean = false): Promise<boolean> {
     const options = new picker.DocumentSaveOptions();
     const date = new Date();
     const day = date.getFullYear().toString() + '-' + (date.getMonth() + 1).toString().padStart(2, '0') + '-' +
@@ -2735,7 +2881,7 @@ export class NativeChatBackup {
     options.newFileNames = ['deepseek_data-' + day + '.zip'];
     const temporary = (context.cacheDir || context.filesDir) + '/nuwa-backup-' + util.generateRandomUUID(true) + '.zip';
     try {
-      await this.writeArchive(context, temporary, sessions, locale, loadBody, checkCurrent, true);
+      await this.writeArchive(context, temporary, sessions, locale, loadBody, checkCurrent, true, privateBackup);
       const selected = await new picker.DocumentViewPicker(context).save(options);
       if (!selected[0]) {
         return false;

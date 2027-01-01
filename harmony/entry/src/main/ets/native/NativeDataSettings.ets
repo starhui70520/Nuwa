@@ -138,8 +138,8 @@ export struct NativeDataSettings {
         )
         this.settingRow(
           () => this.text('导出所有历史对话', 'Export all chat history'),
-          () => this.text('包含全部对话和本机可用的图片、文档原件，缺失的附件仅保留文件信息。请妥善保管备份。',
-            'Includes all chats and available local images and documents. Missing files keep metadata only. Keep this backup private.'),
+          () => this.text('包含全部对话、已编辑回复的原文、摘要、固定记忆和本机可用的图片与文档。缺失的附件仅保留文件信息。请妥善保管备份。',
+            'Includes chats, original replies before edits, summaries, pinned memories and available images and documents. Missing files keep metadata only. Keep this backup private.'),
           () => this.busy ? this.text('处理中…', 'Working…') : this.text('导出', 'Export'),
           'outlined',
           () => !this.busy && this.sessionCount > 0,

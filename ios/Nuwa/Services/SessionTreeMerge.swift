@@ -51,6 +51,24 @@ enum SessionTreeMerge {
         }
     }
 
+    /// A full backup can fill the original and thinking omitted by a public share of this revision.
+    /// Matching text alone is insufficient to replace an earlier private edit or its reasoning.
+    private static func mergeEdit(_ incoming: ChatMessage, into local: inout ChatMessage) {
+        guard let current = local.replyEdit, let edit = incoming.replyEdit,
+              current.original == nil, current.editedAt == edit.editedAt, edit.original != nil,
+              local.canEditReply, incoming.canEditReply, local.fullTextContent == incoming.fullTextContent else { return }
+        local.replyEdit = edit
+        if local.fullThinkingContent.isEmpty, !incoming.fullThinkingContent.isEmpty {
+            local.reasoning = incoming.reasoning
+            local.thinkingSeconds = incoming.thinkingSeconds
+            local.thinkingEnabled = incoming.thinkingEnabled
+            local.blocks.insert(contentsOf: incoming.blocks.filter {
+                if case .thinking = $0 { return true }
+                return false
+            }, at: 0)
+        }
+    }
+
     /// 归一化并逐层比对本地会话树与导入备份会话树，返回相同、本地领先、可无损扩展（携带合并后的新会话）或存在分叉。
     static func compare(local original: ChatSession, incoming backup: ChatSession) -> Comparison {
         var local = original
@@ -63,11 +81,12 @@ enum SessionTreeMerge {
 
         let oldChildren = Dictionary(grouping: local.messages.indices, by: { local.messages[$0].parentId })
         let newChildren = Dictionary(grouping: incoming.messages.indices, by: { incoming.messages[$0].parentId })
-        var parents: [(UUID?, UUID?)] = [(nil, nil)]
+        var parents: [(UUID?, UUID?, Bool)] = [(nil, nil, true)]
         var matched: [UUID: Int] = [:]
+        var uniqueEdits = Set<UUID>()
         var cursor = 0
         while cursor < parents.count {
-            let (oldID, newID) = parents[cursor]
+            let (oldID, newID, uniqueParent) = parents[cursor]
             cursor += 1
             guard let old = oldChildren[oldID], let new = newChildren[newID] else { continue }
             let candidates = Dictionary(grouping: old, by: { Key(local.messages[$0]) })
@@ -77,13 +96,14 @@ enum SessionTreeMerge {
                 let node = incoming.messages[index]
                 let key = Key(node)
                 guard let options = candidates[key] else { continue }
+                let uniqueSiblings = options.count == 1 && incomingByKey[key]?.count == 1
                 let chosen: Int
                 if let sameID = byId[node.id], Key(local.messages[sameID]) == key {
                     chosen = sameID
                 } else {
                     // Ambiguous siblings can never extend a local tree. A byte-for-byte
                     // replay may be skipped only if the entire stored tree still agrees.
-                    guard options.count == 1, incomingByKey[key]?.count == 1 else {
+                    guard uniqueSiblings else {
                         return exactReplay(local, incoming) ? .identical : .divergent
                     }
                     chosen = options[0]
@@ -102,16 +122,21 @@ enum SessionTreeMerge {
                     return true
                 }) else { continue }
                 matched[node.id] = chosen
-                parents.append((previous.id, node.id))
+                // A matching UUID can resolve a structural replay, but private originals
+                // require an unambiguous match at every level of the two paths.
+                let uniquePath = uniqueParent && uniqueSiblings
+                if uniquePath, node.replyEdit?.original != nil { uniqueEdits.insert(node.id) }
+                parents.append((previous.id, node.id, uniquePath))
             }
         }
         if matched.count == incoming.messages.count {
             // A complete backup may enrich the same or a shorter tree with
             // missing document bytes or memory settings. Never roll back turns.
             var updated = local
-            for msg in incoming.messages where !msg.files.isEmpty {
+            for msg in incoming.messages where !msg.files.isEmpty || msg.replyEdit != nil {
                 guard let i = matched[msg.id] else { return .divergent }
                 updated.messages[i].files = mergeFiles(local.messages[i].files, msg.files, extending: false)
+                if uniqueEdits.contains(msg.id) { mergeEdit(msg, into: &updated.messages[i]) }
             }
             ArchiveMemory.merge(incoming, remap: matched.mapValues { local.messages[$0].id }, into: &updated)
             if updated != local { return .extended(updated) }
@@ -131,6 +156,7 @@ enum SessionTreeMerge {
             if let index = matched[message.id] {
                 result = local.messages[index]
                 result.files = mergeFiles(result.files, message.files, extending: true)
+                if uniqueEdits.contains(message.id) { mergeEdit(message, into: &result) }
             } else if let replacement = remap[message.id], replacement != message.id {
                 result = message.reidentified(as: replacement)
             } else {

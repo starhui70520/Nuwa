@@ -8,8 +8,12 @@
  * 2. 破坏性/长耗时二次确认：自选轮次导出（Markdown / ZIP）必须弹窗由用户显式选择“保存到文件”或“系统分享”（Markdown 模式先经宿主弹出“Markdown 导出选项”对话框），编辑记忆摘要须非空才允许保存。
  */
 import { NativeImageMemoryPanel } from './NativeImageMemoryPanel';
+import { NativeFixedMemoryPanel } from './NativeFixedMemoryPanel';
+import { nativePinSelectionMenu } from './NativeMessageSelection';
+import { NativeFixedAction, NativeFixedHandler, NativeFixedMemory } from './NativeFixedMemory';
 import { NativeImageRow, NativeImageVisibility } from './NativeImageMemory';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { LengthMetrics } from '@kit.ArkUI';
 import {
   assistantContextText,
   DISPLAY_CONTEXT_WINDOW_TOKENS,
@@ -36,6 +40,15 @@ import { NativeLocale } from './NativeLocation';
 export struct NativeCompactionTimelineCard {
   @Prop spanTitle: string = '';
   @Prop coveredRounds: number = 0;
+  onPin: () => void = () => {};
+
+  @Builder
+  private pinMenu() {
+    Menu() {
+      MenuItem({ content: this.label('必须记住', 'Pin to fixed memories') })
+        .onClick((): void => { this.onPin(); })
+    }
+  }
   @Prop locale: NativeLocale = 'zh-CN';
   @Prop fontScale: number = 1;
   onTap: () => void = () => {};
@@ -61,6 +74,7 @@ export struct NativeCompactionTimelineCard {
             .flexShrink(1)
         }
       }
+      .bindContextMenu(this.pinMenu(), ResponseType.LongPress)
       .constraintSize({ maxWidth: '86%' })
       .height(28)
       .padding({ left: 10, right: 10 })
@@ -153,6 +167,14 @@ export struct NativeContextMemorySheet {
   @Prop compact: boolean = false;
   @Prop imageRevision: number = 0;
   @Prop automaticPhotos: boolean = false;
+  @Prop fixedItems: NativeFixedMemory[] = [];
+  @Prop fixedAutomatic: boolean = false;
+  @Prop fixedExtracting: boolean = false;
+  onFixedCommit: NativeFixedHandler =
+    (_sid: string, _action: NativeFixedAction, _item?: NativeFixedMemory, _text?: string): boolean => false;
+  onFixedAuto: (enabled: boolean) => Promise<void> = async (_enabled: boolean): Promise<void> => {};
+  onFixedExtract: (sid: string) => void = (_sid: string): void => {};
+  onFixedSummary: (sid: string, spanId: string) => void = (_sid: string, _spanId: string): void => {};
   loadPhotoRows: () => Promise<NativeImageRow[]> = async (): Promise<NativeImageRow[]> => [];
   savePhoto: (row: NativeImageRow, alias: string, mode: NativeImageVisibility) => Promise<boolean> =
     async (_row: NativeImageRow, _alias: string, _mode: NativeImageVisibility): Promise<boolean> => false;
@@ -178,7 +200,7 @@ export struct NativeContextMemorySheet {
   onDisableSpan: (spanId: string) => void = (_id: string) => {};
   onUndoDisableSpans: () => void = () => {};
 
-  @State private subPage: 'main' | 'rounds' | 'photos' = 'main';
+  @State private subPage: 'main' | 'rounds' | 'photos' | 'fixed' = 'main';
   @State private selectedRoundIndices: number[] = [];
   @State private expandedSpanIds: string[] = [];
   @State private editingSpanId: string = '';
@@ -287,6 +309,7 @@ export struct NativeContextMemorySheet {
 
       Text(this.subPage === 'rounds'
         ? this.label('自选轮次导出', 'Export Selected Rounds')
+        : this.subPage === 'fixed' ? this.label('固定记忆', 'Fixed memories')
         : this.subPage === 'photos' ? this.label('图片记忆', 'Image memory') : this.label('会话设置', 'Chat Settings'))
         .layoutWeight(1)
         .textAlign(TextAlign.Center)
@@ -598,6 +621,14 @@ export struct NativeContextMemorySheet {
   }
 
   @Builder
+  private fixedSummaryMenu(spanId: string) {
+    Menu() {
+      MenuItem({ content: this.label('必须记住', 'Pin to fixed memories') })
+        .onClick((): void => { this.onFixedSummary(this.session?.id ?? '', spanId); })
+    }
+  }
+
+  @Builder
   private memoryBlocksSection() {
     if (this.stats.activeCompactions.length > 0) {
       Column({ space: 8 }) {
@@ -637,6 +668,7 @@ export struct NativeContextMemorySheet {
                 .fontColor($r('app.color.native_chat_blue_text'))
             }
             .width('100%')
+            .bindContextMenu(this.fixedSummaryMenu(item.span.id), ResponseType.LongPress)
             .onClick(() => {
               triggerNativeHaptic('selection');
               this.toggleSpanExpanded(item.span.id);
@@ -692,8 +724,15 @@ export struct NativeContextMemorySheet {
                   .padding(10)
                   .borderRadius(12)
                   .backgroundColor($r('app.color.native_chat_field'))
+                  .editMenuOptions(nativePinSelectionMenu(this.label('必须记住', 'Pin summary'),
+                    (): void => { this.onFixedSummary(this.session?.id ?? '', item.span.id); }))
+                  .bindContextMenu(this.fixedSummaryMenu(item.span.id), ResponseType.LongPress)
 
-                Row({ space: 8 }) {
+                Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+                  Button(this.label('必须记住', 'Pin'), { type: ButtonType.Capsule })
+                    .height(30).padding({ left: 12, right: 12 }).fontSize(this.scaled(12))
+                    .fontColor($r('app.color.native_chat_blue_text')).backgroundColor($r('app.color.native_chat_selected'))
+                    .onClick((): void => { this.onFixedSummary(this.session?.id ?? '', item.span.id); })
                   Button(this.label('编辑记忆', 'Edit'), { type: ButtonType.Capsule })
                     .height(30)
                     .padding({ left: 12, right: 12 })
@@ -924,6 +963,12 @@ export struct NativeContextMemorySheet {
       this.headerBar()
       if (this.subPage === 'rounds') {
         this.selectiveRoundsPage()
+      } else if (this.subPage === 'fixed') {
+        NativeFixedMemoryPanel({
+          sessionId: this.session?.id ?? '', locale: this.locale, fontScale: this.fontScale,
+          items: this.fixedItems, automatic: this.fixedAutomatic, extracting: this.fixedExtracting,
+          onCommit: this.onFixedCommit, onAuto: this.onFixedAuto, onExtract: this.onFixedExtract,
+        })
       } else if (this.subPage === 'photos') {
         NativeImageMemoryPanel({
           locale: this.locale, fontScale: this.fontScale, revision: this.imageRevision, automatic: this.automaticPhotos,
@@ -933,6 +978,20 @@ export struct NativeContextMemorySheet {
       } else {
         Scroll() {
           Column({ space: 10 }) {
+            Row({ space: 12 }) {
+              Image($r('app.media.native_pin')).width(22).height(22).margin({ left: 6, right: 6 })
+                .fillColor($r('app.color.native_chat_blue_text'))
+              Column({ space: 4 }) {
+                Text(this.label('固定记忆', 'Fixed memories') + ' · ' + this.fixedItems.length)
+                  .fontSize(this.scaled(15)).fontWeight(FontWeight.Medium).fontColor($r('app.color.native_chat_primary'))
+                Text(this.fixedExtracting ? this.label('正在提炼规则…', 'Extracting rules…') :
+                  this.label('每轮带入 · 添加、编辑或提炼附件规则', 'Apply every turn · Add, edit or extract rules'))
+                  .fontSize(this.scaled(12)).fontColor($r('app.color.native_chat_secondary'))
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Image($r('app.media.native_chevron_right')).width(16).height(16).opacity(0.65)
+            }.id('nuwa-fixed-memories').width('100%').padding(14)
+              .backgroundColor($r('app.color.native_chat_surface')).borderRadius(16)
+              .onClick((): void => { this.subPage = 'fixed'; })
             this.contextPressureCard()
             Row({ space: 12 }) {
               Image($r('app.media.native_attachment_image')).width(34).height(34).borderRadius(10)

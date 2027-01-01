@@ -163,7 +163,8 @@ class ImageRecallRankerTest {
     }
 
     @Test fun explicitRefusalOfOldPicturesIsSeparateFromRoutineAcknowledgements() {
-        for (q in listOf("这次不要看以前的图片", "不用再引用之前的照片", "Don't use previous photos.")) {
+        for (q in listOf("这次不要看以前的图片", "不用再引用之前的照片", "这次不要查看任何历史图片，请只回答 NA。",
+            "请勿回看那张照片", "不要附带旧相片", "Do not upload prior pictures.", "Don't use previous photos.")) {
             assertTrue(q, ImageRecallRanker.declinesHistoryImages(q))
             assertEquals(none, find(q))
         }

@@ -15,6 +15,7 @@ import { NativeConversation, NativeConversationMessage, visibleMessages } from '
 import { nativeArchivedReplyTemplate } from './NativeChatBackup';
 import { MAX_CARRIED_COMPACTION_IMAGES, RULE_ATTACHMENT_SIGNAL_REGEX, usableNativeContextReply } from './NativeContextCompaction';
 import { nativeBatchImageLabels, nativeHasImageCue, nativePhotoRecall, NativePhotoIndex } from './NativeImageRecall';
+import { nativeDocumentOptOut } from './NativeDocumentRecall';
 
 export type NativeImageVisibility = 'session' | 'character' | 'user' | 'off';
 
@@ -44,6 +45,9 @@ export interface NativeImageRow extends NativePhotoIndex {
 
 export interface NativeImagePlan {
   hidden: Set<string>;
+  trimmed?: Set<string>;
+  /** Selected, permitted carries omitted solely because the current question has no visual cue. */
+  unrelated?: Set<string>;
   hits: NativeImageRow[];
   ambiguous: boolean;
   missing: boolean;
@@ -75,6 +79,10 @@ export function nativeImageOwner(mode: NativeAuthMode, config: NativeChatConfig,
   if (!id || !config.model.trim()) return '';
   return fingerprint(['image-memory-1', mode, config.protocol ?? 'openai',
     config.baseUrl.trim().replace(/\/+$/, ''), id]);
+}
+
+export function nativeFixedRuleScope(owner: string, model: string, binding: string): string {
+  return owner && model.trim() && binding ? fingerprint(['fixed-rules-1', owner, model.trim(), binding]) : '';
 }
 
 export function nativeImageDescriptionScope(owner: string, model: string): string {
@@ -118,6 +126,7 @@ export function nativeImageRows(session: NativeConversation, path: NativeConvers
     if (complete) round++;
     const photos = (question.files ?? []).filter((file: NativeAttachment): boolean => file.isImage);
     if (!photos.length) continue;
+    const turnOnly = nativeDocumentOptOut(question.content);
     const labels = nativeBatchImageLabels(question.content, photos.length);
     for (let slot = 0; slot < photos.length; slot++) {
       const file = photos[slot];
@@ -133,7 +142,7 @@ export function nativeImageRows(session: NativeConversation, path: NativeConvers
         alias: !off ? note?.alias ?? '' : '', caption: off ? '' : question.content.slice(0, 512),
         description: off ? '' : note?.description ?? '', inferredLabel: off ? '' : labels[slot] ?? '', visualHint: visual,
         round: complete ? round : 0, slot: slot + 1, ordinal, visibility, external: false,
-        excluded: file.excludeFromMemory === true, available: file.local, preview: '',
+        excluded: turnOnly || file.excludeFromMemory === true, available: file.local, preview: '',
       });
     }
   }
@@ -166,11 +175,18 @@ function imageIndex(row: NativeImageRow): NativePhotoIndex {
 
 /** Recreate only the ephemeral request view. The source transcript and compaction spans stay intact. */
 export function nativeImagePlan(path: NativeConversationMessage[], question: NativeConversationMessage,
-  rows: NativeImageRow[], revision: number, continuing: boolean = false, carriedIds: string[] = []): NativeImagePlan {
+  rows: NativeImageRow[], revision: number, continuing: boolean = false, carriedIds: string[] = [],
+  openingOrigins?: Map<string, string>): NativeImagePlan {
   const hidden = new Set<string>();
   const local = new Set<string>();
   const current = new Set<string>();
-  for (const file of question.files ?? []) if (file.isImage) current.add(file.id);
+  const currentNames = new Set<string>();
+  const compare = /对比|比较|区别|不同|差别|异同|\b(?:compare|contrast|differences?|versus|vs)\b/i.test(question.content);
+  for (const file of question.files ?? []) {
+    if (!file.isImage) continue;
+    current.add(file.id);
+    if (!compare && file.name.trim()) currentNames.add(file.name.trim().toLowerCase());
+  }
   for (const row of rows) {
     if (!row.external && !row.excluded && row.visibility !== 'off') local.add(row.key);
     if (row.excluded || row.visibility === 'off') hidden.add(row.file.id);
@@ -189,8 +205,16 @@ export function nativeImagePlan(path: NativeConversationMessage[], question: Nat
       if (!file.isImage) continue;
       if (rule || RULE_ATTACHMENT_SIGNAL_REGEX.test(file.name)) protectedIds.add(file.id);
       if (turn <= 3) opening.add(file.id);
-      if (!allowed.has(file.id) || file.excludeFromMemory || current.has(file.id)) hidden.add(file.id);
+      if (!allowed.has(file.id) || file.excludeFromMemory || current.has(file.id) ||
+        currentNames.has(file.name.trim().toLowerCase())) hidden.add(file.id);
     }
+  }
+  // A neutral resend of an opening rule can share its protection, never its permission.
+  for (const id of carriedIds) {
+    const source = openingOrigins?.get(id);
+    if (!source || hidden.has(source) || hidden.has(id)) continue;
+    opening.add(id);
+    if (protectedIds.has(source)) protectedIds.add(id);
   }
   const candidates = rows.filter((row: NativeImageRow): boolean => !row.excluded && row.visibility !== 'off' &&
     !hidden.has(row.file.id) && !current.has(row.file.id));
@@ -212,16 +236,25 @@ export function nativeImagePlan(path: NativeConversationMessage[], question: Nat
   // A compressed carry is a convenience, not a new request for the old photo. A requested
   // original displaces a generic carry. Explicit opt-outs always override pinned rules.
   const trim = !continuing && !nativeHasImageCue(question.content);
-  const priority = (id: string): number => protectedIds.has(id) ? 2 : opening.has(id) ? 1 : 0;
+  const priority = (id: string): number => protectedIds.has(id) ? (opening.has(id) ? 3 : 2) : opening.has(id) ? 1 : 0;
   const carried = Array.from(new Set<string>(carriedIds)).reverse()
     .sort((a: string, b: string): number => priority(b) - priority(a));
   let slots = Math.max(0, MAX_CARRIED_COMPACTION_IMAGES - hits.length);
+  const trimmed = new Set<string>();
+  const unrelated = new Set<string>();
   for (const id of carried) {
     if (hidden.has(id)) continue;
-    if (slots === 0 || (trim && !protectedIds.has(id))) hidden.add(id);
+    if (slots === 0 || (trim && !protectedIds.has(id))) {
+      hidden.add(id);
+      trimmed.add(id);
+      // Protected carries sort first. Never offer a blocked, focused or over-budget
+      // photo for a later whole-batch confirmation check.
+      if (trim && !match.focused && !match.declined && !match.ambiguous && !hits.length &&
+        !question.files?.length && unrelated.size < slots) unrelated.add(id);
+    }
     else slots--;
   }
-  return { hidden, hits, ambiguous: match.ambiguous, missing: false, revision };
+  return { hidden, trimmed, unrelated, hits, ambiguous: match.ambiguous, missing: false, revision };
 }
 
 export function nativePhotoPrompt(row: NativeImageRow): string {
@@ -318,6 +351,17 @@ export class NativeImageMemory {
       }
       if (next.size !== this.notes.size) await this.commit(context, next, current, false);
     });
+  }
+
+  async loadPermissions(context: common.UIAbilityContext): Promise<void> {
+    await this.enqueue((): Promise<void> => this.read(context));
+  }
+
+  // Unlike the temporary quota mask, ownership and the image's Off switch also apply to derived rules.
+  permitsFixedImage(sessionId: string, messageId: string, file: NativeAttachment, owner: string): boolean {
+    if (!this.loaded || file.excludeFromMemory) return false;
+    const note = this.notes.get(nativeImageKey(sessionId, messageId, file));
+    return !note || (note.owner === owner && note.visibility !== 'off');
   }
 
   /** Record first ownership at dispatch. A retry cannot take over another account's occurrence. */

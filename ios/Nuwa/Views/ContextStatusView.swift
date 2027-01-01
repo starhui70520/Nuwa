@@ -89,7 +89,7 @@ struct ContextStatusTriggerButton: View {
         }
         .buttonStyle(NuwaTactileButtonStyle(pressedScale: 0.88))
         .accessibilityIdentifier("nuwa.header.contextButton")
-        .accessibilityLabel(locale == .enUS ? "Chat settings and image memory" : "会话设置与图片记忆")
+        .accessibilityLabel(locale == .enUS ? "Chat settings and memory" : "会话设置与记忆")
         .accessibilityValue(Text(verbatim: locale == .enUS
             ? (stats.totalRounds == 1 ? "1 turn" : "\(stats.totalRounds) turns")
             : "\(stats.totalRounds) 轮"))
@@ -122,6 +122,7 @@ struct ContextMemorySheetView: View {
     @Environment(\.nuwaFontScale) private var fontScale
     @State private var activeConfirmAlert: SheetConfirmAlert? = nil
     @State private var showSelectiveExportSheet = false
+    @State private var fixedMemoryTarget: FixedMemoryDraft?
     @State private var pendingManual: (session: UUID, provider: UUID, purge: Bool, retry: Bool)?
     @State private var autoProvider: UUID?
     @State private var showDetails = false
@@ -231,6 +232,9 @@ struct ContextMemorySheetView: View {
         }
         .environment(\.nuwaFontScale, fontScale)
         .nuwaPresentationDragIndicatorVisible()
+        .sheet(item: $fixedMemoryTarget) { target in
+            FixedMemoryEditor(target: target, store: chatStore, settings: settings)
+        }
         .alert(
             confirmAlertTitle,
             isPresented: Binding(
@@ -435,6 +439,8 @@ struct ContextMemorySheetView: View {
                 .accessibilityIdentifier("nuwa.contextSheet.permissions")
             }
             Divider().padding(.horizontal, 16)
+            FixedMemorySection(store: chatStore, settings: settings, controller: chatStore.fixedRules, session: resolvedSessionId)
+            Divider().padding(.horizontal, 16)
             ImageMemorySection(store: chatStore, settings: settings, controller: chatStore.imageMemory, session: resolvedSessionId)
         }
         .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -627,6 +633,13 @@ struct ContextMemorySheetView: View {
                             chatStore.showToast(L10n.t("compactMemoryRestoredToast", locale: loc))
                         }
                     )
+                    .contextMenu {
+                        if let sid = resolvedSessionId {
+                            let draft = FixedMemoryDraft(session: sid, entry: .summary(item.span),
+                                existing: session?.fixedMemories ?? [])
+                            FixedMemoryAction(locale: loc, saved: draft.original != nil) { fixedMemoryTarget = draft }
+                        }
+                    }
                 }
             }
         }

@@ -9,7 +9,9 @@
  * 3. 时间分组效率：`groupConversations` 基于本地日历零点边界对已排序列表单遍扫描，仅在跨自然月时才实例化 `Date` 对象。
  */
 import { util } from '@kit.ArkTS';
+import { copyNativeFixedMemories, NativeFixedMemory, remapNativeFixedMemories } from './NativeFixedMemory';
 import { NativeChatSource, NativeChatCitation } from './NativeChatSources';
+import type { NativeExternalProvider } from './NativeSearchTools';
 import type { NativeAttachment } from './NativeChatAttachments';
 import type { NativeMessageUsage } from './NativeRequestUsage';
 import { NativeReplyFailure } from './NativeReplyNotice';
@@ -50,9 +52,39 @@ export interface NativeStoredMessage {
   reasoning: string;
 }
 
+// Public archives retain attribution but intentionally omit the first, private draft.
+export interface NativeReplyEdit {
+  edited_at: number;
+  original?: string;
+}
+
+export const NATIVE_REPLY_EDIT_LIMIT: number = 32768;
+export const NATIVE_REPLY_EDIT_LAST_MS: number = 253402300799999;
+
+// Restored originals are literal text, including technical examples of reasoning tags.
+export function validNativeReplyOriginal(text: string): boolean {
+  return typeof text === 'string' && text.length <= NATIVE_REPLY_EDIT_LIMIT && !!text.trim() &&
+    !text.includes('\u0000');
+}
+
+export function validNativeReplyBody(text: string): boolean {
+  return validNativeReplyOriginal(text) &&
+    !/<\/?(?:think|thinking|reasoning|analysis)(?:\s|>)/i.test(text);
+}
+
+export function readNativeReplyEdit(value?: NativeReplyEdit, includeOriginal: boolean = true): NativeReplyEdit | undefined {
+  if (!value || !Number.isSafeInteger(value.edited_at) || value.edited_at <= 0 ||
+    value.edited_at > NATIVE_REPLY_EDIT_LAST_MS) return undefined;
+  const edit: NativeReplyEdit = { edited_at: value.edited_at };
+  if (includeOriginal && value.original && validNativeReplyOriginal(value.original)) edit.original = value.original;
+  return edit;
+}
+
 /** 多分支会话树中的完整消息节点模型（包含父子指针、流式状态、工具时间线、引用角标、附件、Token 用量等）。 */
 export interface NativeConversationMessage extends NativeStoredMessage {
   id: string;
+  replyEdit?: NativeReplyEdit;
+  archiveStructuredReply?: boolean;
   createdAt: number;
   parentId: string | null;
   selectedChildId?: string;
@@ -66,6 +98,7 @@ export interface NativeConversationMessage extends NativeStoredMessage {
   prefillBlocks?: NativePrefillBlock[];
   thinking?: boolean;
   search?: boolean;
+  searchProvider?: NativeExternalProvider;
   thinkingSignature?: string;
   latestReminder?: string;
   sources?: NativeChatSource[];
@@ -74,6 +107,8 @@ export interface NativeConversationMessage extends NativeStoredMessage {
   citations?: NativeChatCitation[];
   files?: NativeAttachment[];
   usage?: NativeMessageUsage;
+  /** The bill is still accurate but its input no longer describes this branch after an edit. */
+  contextMeasurementStale?: boolean;
   recalledMemory?: NativeRecalledMemory;
 }
 
@@ -96,6 +131,8 @@ export interface NativeConversation extends NativeConversationSummary {
   // Non-destructive chunked context compaction spans and per-session auto-compact toggle.
   compactions?: NativeCompactionSpan[];
   compactionsUpdatedAt?: number;
+  fixedMemories?: NativeFixedMemory[];
+  fixedMemoriesUpdatedAt?: number;
   autoCompact?: boolean;
   // Imported fragments and original image bytes are retained for portable exports.
   archiveJson?: string;
@@ -216,6 +253,8 @@ function copyConversation(session: NativeConversation): NativeConversation {
     messages: session.messages,
     compactions: copyCompactionSpans(session.compactions),
     compactionsUpdatedAt: session.compactionsUpdatedAt,
+    fixedMemories: copyNativeFixedMemories(session.fixedMemories),
+    fixedMemoriesUpdatedAt: session.fixedMemoriesUpdatedAt,
     autoCompact: session.autoCompact,
     archiveJson: session.archiveJson,
     archiveSessionId: session.archiveSessionId,
@@ -227,6 +266,9 @@ function copyConversation(session: NativeConversation): NativeConversation {
 export function copyMessage(message: NativeConversationMessage): NativeConversationMessage {
   return {
     id: message.id,
+    replyEdit: readNativeReplyEdit(message.replyEdit),
+    archiveStructuredReply: message.archiveStructuredReply,
+    contextMeasurementStale: message.contextMeasurementStale,
     role: message.role,
     content: message.content,
     reasoning: message.reasoning,
@@ -243,6 +285,7 @@ export function copyMessage(message: NativeConversationMessage): NativeConversat
     prefillBlocks: copyNativePrefillBlocks(message.prefillBlocks),
     thinking: message.thinking,
     search: message.search,
+    searchProvider: message.searchProvider,
     thinkingSignature: message.thinkingSignature,
     latestReminder: message.latestReminder,
     sources: message.sources,
@@ -460,6 +503,14 @@ function removeConversationSubtrees(
       next.compactionsUpdatedAt = now;
     }
   }
+  if (next.fixedMemories?.length) {
+    const kept = next.fixedMemories.filter((item: NativeFixedMemory): boolean =>
+      !item.sourceMessageIds.some((id: string): boolean => removedIds.has(id)));
+    if (kept.length !== next.fixedMemories.length) {
+      next.fixedMemories = kept;
+      next.fixedMemoriesUpdatedAt = Math.max(now, (session.fixedMemoriesUpdatedAt ?? 0) + 1);
+    }
+  }
   const orphanedLocalIds: string[] = [];
   removedLocalIds.forEach((id: string): void => {
     if (!survivingLocalIds.has(id)) orphanedLocalIds.push(id);
@@ -523,6 +574,8 @@ export function updateConversationMessage(session: NativeConversation, message: 
   const previous = session.messages[index];
   const updated = copyMessage(previous);
   updated.content = message.content;
+  updated.replyEdit = readNativeReplyEdit(message.replyEdit);
+  updated.archiveStructuredReply = message.archiveStructuredReply;
   updated.reasoning = message.reasoning;
   updated.status = message.status;
   updated.failure = message.failure;
@@ -534,6 +587,7 @@ export function updateConversationMessage(session: NativeConversation, message: 
   updated.prefillBlocks = copyNativePrefillBlocks(message.prefillBlocks);
   updated.thinking = message.thinking;
   updated.search = message.search;
+  updated.searchProvider = message.searchProvider;
   updated.thinkingSignature = message.thinkingSignature;
   updated.latestReminder = message.latestReminder;
   updated.sources = message.sources;
@@ -542,6 +596,7 @@ export function updateConversationMessage(session: NativeConversation, message: 
   updated.citations = message.citations;
   updated.files = message.files ?? previous.files;
   updated.usage = message.usage ?? previous.usage;
+  updated.contextMeasurementStale = message.usage ? message.contextMeasurementStale : previous.contextMeasurementStale;
   updated.recalledMemory = message.recalledMemory ?? previous.recalledMemory;
   const next = copyConversation(session);
   next.updatedAt = updatedAt;
@@ -570,6 +625,16 @@ export function updateConversationCompactions(session: NativeConversation,
   const next = copyConversation(session);
   next.compactions = copyCompactionSpans(compactions);
   next.compactionsUpdatedAt = Math.max(compactionsUpdatedAt, (session.compactionsUpdatedAt ?? 0) + 1);
+  return next;
+}
+
+/** Keep even an empty collection and revision, so an older import cannot resurrect removed pins. */
+export function setConversationFixedMemories(session: NativeConversation, items: NativeFixedMemory[],
+  now: number = Date.now()): NativeConversation {
+  const next = copyConversation(session);
+  next.fixedMemories = copyNativeFixedMemories(items);
+  next.fixedMemoriesUpdatedAt = Math.max(now, (session.fixedMemoriesUpdatedAt ?? 0) + 1);
+  next.updatedAt = Math.max(session.updatedAt, now);
   return next;
 }
 
@@ -633,6 +698,11 @@ export function editNativePhotoOccurrence(session: NativeConversation, messageId
     item.id === source.id ? replacement : item);
   next.updatedAt = Date.now();
   next.compactionsUpdatedAt = next.updatedAt;
+  if (remove && next.fixedMemories?.length) {
+    const kept = next.fixedMemories.filter((item: NativeFixedMemory): boolean =>
+      !item.sourceMessageIds.includes(messageId) || !item.sourceFileIds.includes(file.archiveId ?? file.id));
+    if (kept.length !== next.fixedMemories.length) return setConversationFixedMemories(next, kept);
+  }
   return next;
 }
 
@@ -749,6 +819,7 @@ export function branchConversation(source: NativeConversation, existingTitles: S
     return next;
   });
   const rootMessageId = source.rootMessageId !== null ? (idMap.get(source.rootMessageId) ?? null) : null;
+  const spanMap = new Map<string, string>();
   let branchedCompactions: NativeCompactionSpan[] | undefined = undefined;
   if (source.compactions && source.compactions.length > 0) {
     const mapped: NativeCompactionSpan[] = [];
@@ -758,6 +829,7 @@ export function branchConversation(source: NativeConversation, existingTitles: S
       if (startId && endId) {
         const cloned = copyCompactionSpan(span);
         cloned.id = util.generateRandomUUID(true);
+        spanMap.set(span.id, cloned.id);
         cloned.startMessageId = startId;
         cloned.endMessageId = endId;
         mapped.push(cloned);
@@ -777,6 +849,8 @@ export function branchConversation(source: NativeConversation, existingTitles: S
     messages: messages,
     compactions: branchedCompactions,
     compactionsUpdatedAt: branchedCompactions ? source.compactionsUpdatedAt : undefined,
+    fixedMemories: remapNativeFixedMemories(source.fixedMemories, idMap, spanMap),
+    fixedMemoriesUpdatedAt: source.fixedMemoriesUpdatedAt,
     autoCompact: source.autoCompact,
     // 归档原图/片段为只读共享记录；分支必须继续引用，否则备份会丢掉其消息仍在引用的图片字节。
     archiveJson: source.archiveJson,

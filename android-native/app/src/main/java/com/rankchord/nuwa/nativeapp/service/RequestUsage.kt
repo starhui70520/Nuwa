@@ -17,6 +17,7 @@ internal class RequestUsage(session: ChatSession?, private val previous: Message
     companion object {
         /** 计算会话当前压缩记忆集合的单调版本时间戳（未启用压缩时为 0）。 */
         fun contextVersion(session: ChatSession?): Long = maxOf(
+            session?.fixedMemoriesUpdatedAt ?: 0L,
             session?.compactionsUpdatedAt ?: 0L,
             session?.compactions?.maxOfOrNull { it.updatedAt } ?: 0L,
         )

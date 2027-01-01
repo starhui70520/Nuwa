@@ -45,6 +45,16 @@ data class StreamChatParams(
     val sponsoredByteLimitExclusive: Long? = null,
     val onAttachmentsBuilt: ((RequestAttachments) -> Unit)? = null,
     val imageMemory: ImageMemoryPlan? = null,
+    /** Raw user turn, before appending memories or role instructions. */
+    val documentQuery: String = question.content,
+    /** Ephemeral user-level text. Never used for routing, recall, indexing or storage. */
+    val fixedMemoryText: String = "",
+    /** Already fetched for this turn. Excluded from history, recall and native tool selection. */
+    val independentSearchText: String = "",
+    /** Keep automatic link reading restricted to the current channel in non-private chats. */
+    val allowNativeLinkReading: Boolean = true,
+    /** Only compacted originals fully covered by an exact conditional rule this turn. */
+    val focusedRuleSources: Set<String> = emptySet(),
 ) {
     /** 创建当次请求附件位置与去重追踪构建器。 */
     internal fun attachmentTrace() = RequestAttachments.Builder(question.files, allowedHistoryImages, onAttachmentsBuilt)

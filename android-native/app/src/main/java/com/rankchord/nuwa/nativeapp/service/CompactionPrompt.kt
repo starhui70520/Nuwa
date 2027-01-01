@@ -24,6 +24,7 @@ internal object CompactionPrompt {
      */
     private fun excerpts(
         rounds: List<ContextRound>,
+        repeatedRules: Set<String>,
         read: ((FileAttachment) -> String?)?,
     ): ExcerptPlan {
         if (read == null) return ExcerptPlan(emptyMap(), emptyList())
@@ -31,7 +32,7 @@ internal object CompactionPrompt {
         for ((roundIndex, round) in rounds.withIndex()) {
             val rules = CompactionAttachmentPolicy.hasRuleSignal(round.question.content)
             for ((fileIndex, file) in round.question.files.withIndex()) {
-                if (file.isImage || file.excludeFromMemory) continue
+                if (file.isImage || file.excludeFromMemory || file.id in repeatedRules) continue
                 val namedRule = CompactionAttachmentPolicy.hasRuleSignal(file.name)
                 val priority = when {
                     (rules || namedRule) && CompactionAttachmentPolicy.isOversizedRuleText(file, file.size) -> 3
@@ -117,7 +118,7 @@ internal object CompactionPrompt {
         val start1 = target.startRoundIndex + 1
         val end1 = target.endRoundIndex + 1
         val isOpeningBlock = start1 == 1
-        val plan = excerpts(target.rounds, attachmentTextResolver)
+        val plan = excerpts(target.rounds, target.repeatedRuleIds, attachmentTextResolver)
         val excerpts = plan.texts
         val transcript = target.rounds.mapIndexed { idx, r ->
             val rawUserText = r.question.content.trim()
@@ -125,7 +126,9 @@ internal object CompactionPrompt {
                 for ((fileIndex, f) in r.question.files.withIndex()) {
                     if (f.excludeFromMemory) continue
                     val excerpt = excerpts[idx to fileIndex]
-                    if (excerpt != null) {
+                    if (!f.isImage && f.id in target.repeatedRuleIds) {
+                        add("【《${f.name}》为相同规则原件的补发，原文已另行保留】")
+                    } else if (excerpt != null) {
                         add("【附带文档：《${f.name}》内容】\n$excerpt")
                     } else if (f.isImage) {
                         add("【附带图片：《${f.name}》（仅依据对话文字记录已提及的要点，不猜测图片内容）】")
@@ -225,6 +228,9 @@ internal object CompactionPrompt {
             """.trimIndent()
         }
         sections.add(instructions)
+        if (target.repeatedRuleIds.isNotEmpty()) {
+            sections.add("相同规则原件的补发不算新增约定，不重抄旧规则或原表。保留本段实际发生的事、用户新加、修改、暂停或撤销的要求及其适用范围。若无变化，在需要的规则账本下简写本段无新增硬性约束。")
+        }
         return sections.joinToString("\n\n")
     }
 }

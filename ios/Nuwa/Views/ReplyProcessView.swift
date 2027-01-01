@@ -441,6 +441,9 @@ enum NuwaFaviconDecoder {
 
     /// 为单条搜索结果按优先级生成去重后的全 HTTPS Favicon 候选下载地址列表。
     static func candidateURLs(for item: WebSearchResultItem) -> [URL] {
+        // Independent results are untrusted. Do not contact those hosts or a favicon
+        // proxy merely because a card scrolled into view.
+        guard item.searchProvider == nil else { return [] }
         var out: [URL] = []
         var seen = Set<String>()
         func add(_ raw: String) {
@@ -731,6 +734,9 @@ struct SearchSourcesButton: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 SourceThumbnails(items: items)
+                if let provider = items.first?.searchProvider {
+                    Text(provider.label(english: locale == .enUS) + " ·")
+                }
                 Text(L10n.count(items.count, singular: "messageSearchSummary", plural: "messageSearchSummaries", locale: locale))
             }
             .font(NuwaFont.caption(fontScale))

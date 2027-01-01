@@ -53,6 +53,31 @@ final class BackupIntegrityTests: XCTestCase {
         return session
     }
 
+    func testOnlyPrivateBackupsRestoreFixedMemoriesAndSourceAnchors() throws {
+        let file = try attachment("notes.txt", bytes: Data(UUID().uuidString.utf8), image: false, excluded: false)
+        var session = chat([file])
+        let source = session.messages[0].id
+        try session.saveFixedMemory(FixedMemory(kind: .rule, text: "Write in past tense.",
+            sourceMessageIds: [source], sourceFileIds: [file.id]))
+        try session.saveFixedMemory(FixedMemory(kind: .manual, text: "Private note"))
+        try session.saveFixedMemory(.summary(try XCTUnwrap(session.compactions?.first)))
+        let shared = try DeepSeekZipExporter.exportSessionsToZip([session])
+        let standard = try XCTUnwrap(DeepSeekZipImporter.parseZipData(shared).first)
+        XCTAssertNil(standard.fixedMemories)
+        XCTAssertNil(standard.fixedMemoriesUpdatedAt)
+        let backup = try DeepSeekZipExporter.exportSessionsToZip([session], includePrivateData: true)
+        let restored = try XCTUnwrap(DeepSeekZipImporter.parseZipData(backup).first)
+        if let local = restored.messages[0].files.first.flatMap({ AttachmentStore.localURL(for: $0) }) { temporary.append(local) }
+        let rows = try XCTUnwrap(restored.fixedMemories)
+        XCTAssertEqual(rows.map(\.id), session.fixedMemories?.map(\.id))
+        XCTAssertEqual(rows.map(\.text), session.fixedMemories?.map(\.text))
+        XCTAssertEqual(rows[0].sourceMessageIds, [restored.messages[0].id])
+        XCTAssertEqual(rows[0].sourceFileIds, [file.id])
+        XCTAssertEqual(rows[2].sourceMessageIds, [restored.messages[0].id, restored.messages[3].id])
+        XCTAssertEqual(rows[2].sourceSpanId, restored.compactions?.first?.archiveID)
+        XCTAssertEqual(restored.fixedMemoriesUpdatedAt, session.fixedMemoriesUpdatedAt)
+    }
+
     /// 验证标准分享包不泄露文档原件与私有压缩摘要，而完整备份可还原文档、图片、记忆排除项与摘要跨度，且能无损升级仅含元数据的本地树并保持重放幂等。
     func testCompleteBackupRestoresDocumentsImagesExclusionsAndSpansWithoutBroadeningShare() throws {
         let a = Data("a-\(UUID().uuidString)".utf8), b = Data("b-\(UUID().uuidString)".utf8)

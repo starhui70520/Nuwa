@@ -20,7 +20,8 @@ enum ImageRecallRanker {
         var ambiguous = false
     }
 
-    private struct Pattern {
+    // Shared with document recall so full-width digits and Chinese ordinals agree.
+    struct Pattern {
         let regex: NSRegularExpression
         init(_ expression: String) {
             // Compile the static, bounded patterns once. ICU works on iOS 15.
@@ -71,7 +72,7 @@ enum ImageRecallRanker {
     private static let orderedNames = Pattern(##"(?:分别|依次|按顺序)(?:命名为?|名为|名叫|叫做?|是|取名为?)\s*[:：]?\s*|\b(?:named|called|labelled|labeled) in order\s*[:：]?\s*"##)
     private static let nameSeparator = Pattern(##"\s*(?:、|,|，|和|与|及|以及|\band\b)\s*"##)
     private static let orderedSlots = Pattern(##"第\s*(\##(numberPattern))\s*[张幅](?:图片|图|照片)?(?:叫做?|是|名为|命名为?)\s*["“「『《【]?([^"”」』》】,，、。\n；;]{1,64})"##)
-    private static let refuseHistory = Pattern(##"(?:不要|别|无需|不用)(?:再)?(?:看|调取|检索|引用|使用|读取|回忆|回顾|找).{0,10}(?:图|照片)|\b(?:do not|don't|never) (?:use|refer to|include|look at) .{0,24}\##(photoPattern)\b"##)
+    private static let refuseHistory = AttachmentHistoryIntent.noImages
     private static let previousMention = Pattern(##"之前|以前|先前|上次|刚才|老图|旧图|那张|和.{1,15}(?:图|照)|\b(?:prior|previous|earlier|old|before)\b"##)
     private static let newPicture = Pattern(##"现在发|新发|刚上传|这次发|最新上传|这张|这幅|新图|当前图片|\b(?:this|current|new|just uploaded) \##(photoPattern)\b"##)
     private static let numberPattern = ##"(?:[0-9]{1,9}|[零〇一二两三四五六七八九十百千]{1,8})"##

@@ -61,6 +61,7 @@ final class SponsoredCompactionWorkerTests: XCTestCase {
     /// 通过绑定 `ScriptedStream` 的隔离 `URLSession` 运行单个压缩任务项，并校验实际发出的 POST 次数与观测记录数。
     private func execute(
         _ item: Item, status: Int = 200, response: String? = nil, expectedPosts: Int = 1,
+        visible: [ChatMessage] = [], compactions: [CompactionSpan]? = nil,
         allowed: @escaping @Sendable () async -> Bool = { true }
     ) async throws -> Attempt {
         let config = URLSessionConfiguration.ephemeral
@@ -86,7 +87,9 @@ final class SponsoredCompactionWorkerTests: XCTestCase {
                 )
             }
         )
-        let result = await AIClient.$streamSession.withValue(session) { await worker.run(item) }
+        let result = await AIClient.$streamSession.withValue(session) {
+            await worker.run(item, visible: visible, compactions: compactions)
+        }
         let recorded = try XCTUnwrap(ScriptedStream.replies.withLock { $0[host] })
         XCTAssertEqual(recorded.calls, expectedPosts)
         XCTAssertEqual(recorded.observations.count, expectedPosts)
@@ -104,6 +107,160 @@ final class SponsoredCompactionWorkerTests: XCTestCase {
     }
 
     private enum FixtureError: Error { case unexpectedResult }
+
+    private func priorRule(_ round: Round, file: FileAttachment,
+                           kind: String = "rule_or_persona") -> CompactionSpan {
+        CompactionSpan(id: UUID(), startMessageId: round.question.id, endMessageId: round.reply.id,
+            title: "开局", summary: "此前约定格式", source: .auto, coveredRounds: 1,
+            originalTokensEstimate: 800, summaryTokensEstimate: 12, model: nil, createdAt: Date(),
+            updatedAt: Date(), docTypes: [file.id: kind])
+    }
+
+    func testRepeatedStandingRuleShrinksWorkerRequestAndLeavesOneOriginalAfterCompaction() async throws {
+        let body = "ORIGINAL_RULE_" + String(repeating: "正文", count: 2_200)
+        let original = try document(body)
+        let copy = try document(body)
+        var rows = rounds(12)
+        rows[0].question.content = "今后每轮都要遵守这份文档里的规则。"
+        rows[0].question.files = [original]
+        rows[9].question.content = "补发原规则，请继续遵守。QUESTION_MARKER"
+        rows[9].question.files = [copy]
+        rows[9].reply.content = "REPLY_MARKER"
+        rows[10].question.content = "新增要求_NEW_MARKER，撤销上一轮的称呼。"
+        let prior = priorRule(rows[0], file: original)
+        // A stripped prompt or a distant opening span might not appear in previousSummaries.
+        let work = item(Array(rows[8...]), offset: 8)
+        let visible = rows.flatMap { [$0.question, $0.reply] }
+        let reduced = try await execute(work, visible: visible, compactions: [prior])
+        let full = try await execute(work)
+        XCTAssertLessThan(try XCTUnwrap(reduced.byteCount) + 5_000, try XCTUnwrap(full.byteCount))
+        guard case .success(let span) = reduced.result else { return XCTFail("Incremental summary failed") }
+        let proof = ContextCompaction.repeatedRuleOriginals(for: work.target, visible: visible, compactions: [prior])
+        let prompt = ContextCompaction.formatTranscriptForCompaction(work.target, repeatedRules: proof) { _ in
+            XCTFail("The duplicate must not be extracted again")
+            return nil
+        }
+        XCTAssertTrue(prompt.contains("规则原文同文重传《\(copy.name)》"))
+        XCTAssertFalse(prompt.contains(copy.id))
+        XCTAssertFalse(prompt.contains("ORIGINAL_RULE_"))
+        for text in [rows[9].question.content, rows[9].reply.content, rows[10].question.content] {
+            XCTAssertTrue(prompt.contains(text))
+        }
+        XCTAssertNil(span.docTypes?[copy.id])
+        let projected = ContextCompaction.projectContextItems(
+            history: visible, compactions: [prior, span],
+            readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) })
+        var originals = 0
+        for entry in projected {
+            switch entry {
+            case .compaction(let memory, let carried):
+                originals += memory.summary.components(separatedBy: body).count - 1
+                XCTAssertTrue(carried.isEmpty)
+            case .round(let question, _): XCTAssertTrue(question.files.isEmpty)
+            }
+        }
+        XCTAssertEqual(originals, 1)
+        XCTAssertThrowsError(try ContextCompaction.validateSummary(
+            String(repeating: "字", count: 30_000), target: work.target, source: .manual, model: "fixture"
+        )) { XCTAssertEqual($0 as? CompactionRejection, .noSavings) }
+    }
+
+    func testRepeatedRuleRequiresContinuousGrantAndIndependentCompleteAnchor() async throws {
+        let body = String(repeating: "A", count: 350)
+        let original = try document(body)
+        let copy = try document(body)
+        var rows = rounds(6)
+        rows[0].question.content = "今后每轮都请遵守文档里的规则。"
+        rows[0].question.files = [original]
+        rows[4].question.content = "原文件再发一次。"
+        rows[4].question.files = [copy]
+        let prior = priorRule(rows[0], file: original)
+        func proof(_ sample: [Round], spans: [CompactionSpan]) -> ContextCompaction.RepeatedRuleOriginals {
+            ContextCompaction.repeatedRuleOriginals(for: item(Array(sample[3...]), offset: 3).target,
+                visible: sample.flatMap { [$0.question, $0.reply] }, compactions: spans)
+        }
+        // Digest reads are intentionally disabled on the main thread.
+        _ = await Task.detached { AttachmentContentIndex(files: [original, copy]) }.value
+        XCTAssertEqual(proof(rows, spans: [prior])[rows[4].question.id], Set([0]))
+        XCTAssertTrue(proof(rows, spans: []).isEmpty)
+        XCTAssertTrue(proof(rows, spans: [priorRule(rows[0], file: original, kind: "reference")]).isEmpty)
+        var disabled = prior
+        disabled.disabled = true
+        XCTAssertTrue(proof(rows, spans: [disabled]).isEmpty)
+        var changed = rows
+        changed[0].question.files[0].localFileName = UUID().uuidString + ".txt"
+        XCTAssertTrue(proof(changed, spans: [prior]).isEmpty)
+        changed = rows
+        changed[0].question.files[0].excludeFromMemory = true
+        XCTAssertTrue(proof(changed, spans: [prior]).isEmpty)
+        changed = rows
+        changed[0].question.content = "仅供本次参考。"
+        changed[4].question.content = "从今后开始长期遵守文档中的规则。"
+        XCTAssertTrue(proof(changed, spans: [prior]).isEmpty)
+        for index in [2, 5] {
+            changed = rows
+            changed[index].question.content = "以后不再遵守这份文档中的规则。"
+            XCTAssertTrue(proof(changed, spans: [prior]).isEmpty)
+        }
+        for update in ["用这份文档替换此前的规则。", "新增一条规则。", "仅本轮暂停这些规则。"] {
+            changed = rows
+            changed[4].question.content = update
+            XCTAssertTrue(proof(changed, spans: [prior]).isEmpty)
+        }
+        let revised = try document(String(repeating: "A", count: 174) + "B" + String(repeating: "A", count: 175))
+        changed = rows
+        var differentType = copy
+        differentType.mimeType = "text/markdown"
+        changed[4].question.files = [copy, differentType, FileAttachment(
+            name: original.name, size: revised.size, isImage: false, mimeType: "text/plain",
+            localFileName: revised.localFileName)]
+        XCTAssertEqual(proof(changed, spans: [prior])[rows[4].question.id], Set([0]))
+        let incomplete = try document(body + "...[已截断，原文超出上限]...")
+        changed = rows
+        changed[0].question.files = [incomplete]
+        changed[4].question.files = [incomplete]
+        let partial = priorRule(changed[0], file: incomplete)
+        XCTAssertTrue(proof(changed, spans: [partial]).isEmpty)
+    }
+
+    func testOnlyActiveReplacementCanBeOmittedAndTheReplacementDirectiveIsNotCopied() async throws {
+        let oldBody = "OLD_" + String(repeating: "A", count: 350)
+        let newBody = "NEW_" + String(repeating: "B", count: 350)
+        let old = try document(oldBody)
+        let new = try document(newBody)
+        let oldCopy = try document(oldBody)
+        let newCopy = try document(newBody)
+        var rows = rounds(6)
+        rows[0].question.content = "今后每轮都请遵守文档里的规则。"
+        rows[0].question.files = [old]
+        rows[1].question.content = "用这份文档替换旧规则，今后每轮都请遵守新规则。"
+        rows[1].question.files = [new]
+        rows[4].question.content = "再次上传上面的两份文档。"
+        rows[4].question.files = [oldCopy, newCopy]
+        let prior = priorRule(rows[0], file: old)
+        let replacement = priorRule(rows[1], file: new, kind: "rule_replace:\(old.id)")
+        let work = item(Array(rows[3...]), offset: 3)
+        let visible = rows.flatMap { [$0.question, $0.reply] }
+        let target = work.target
+        let pending = await Task.detached {
+            ContextCompaction.repeatedRuleOriginals(for: target, visible: visible, compactions: [prior])
+        }.value
+        XCTAssertTrue(pending.isEmpty)
+        let proof = await Task.detached {
+            ContextCompaction.repeatedRuleOriginals(for: target, visible: visible, compactions: [prior, replacement])
+        }.value
+        XCTAssertEqual(proof[rows[4].question.id], Set([1]))
+        let prompt = ContextCompaction.formatTranscriptForCompaction(target, repeatedRules: proof) {
+            XCTAssertEqual($0.id, oldCopy.id)
+            return AttachmentStore.readCompleteRuleOriginal(for: $0)
+        }
+        XCTAssertTrue(prompt.contains(oldBody))
+        XCTAssertTrue(prompt.contains(oldCopy.id))
+        XCTAssertFalse(prompt.contains(newBody))
+        XCTAssertFalse(prompt.contains(newCopy.id))
+        XCTAssertFalse(prompt.contains("rule_replace:\(old.id)"))
+        XCTAssertTrue(prompt.contains("规则原文同文重传《\(newCopy.name)》"))
+    }
 
     /// 断言未缩减体积的替代请求在发往网络前即被 `requestNotSmaller` 拦截且不暂停后续队列。
     private func assertBlocked(_ attempt: Attempt) {

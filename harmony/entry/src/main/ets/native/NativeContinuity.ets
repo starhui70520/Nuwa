@@ -12,7 +12,7 @@ import { AbilityConstant, common, Want, wantConstant } from '@kit.AbilityKit';
 import { distributedDataObject } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { NativeAttachment } from './NativeChatAttachments';
-import { NativeConversation, NativeConversationMessage } from './NativeConversation';
+import { NativeConversation, NativeConversationMessage, readNativeReplyEdit } from './NativeConversation';
 
 /** `AppStorage` 中用于通知 UI 层消费新到达跨端接续数据的单调递增序列号键名。 */
 export const NUWA_CONTINUATION_SEQ_KEY: string = 'nuwa_continuation_seq';
@@ -119,7 +119,8 @@ function sanitizeMessageForTransfer(message: NativeConversationMessage): NativeC
     id: message.id,
     role: message.role,
     content: message.content,
-    reasoning: message.reasoning,
+    replyEdit: readNativeReplyEdit(message.replyEdit, false),
+    reasoning: message.replyEdit ? '' : message.reasoning,
     createdAt: message.createdAt,
     parentId: message.parentId,
     selectedChildId: message.selectedChildId,
@@ -129,13 +130,14 @@ function sanitizeMessageForTransfer(message: NativeConversationMessage): NativeC
     model: message.model,
     stopReason: message.stopReason,
     canPrefill: message.canPrefill,
-    prefillBlocks: message.prefillBlocks,
+    prefillBlocks: message.replyEdit ? undefined : message.prefillBlocks,
     thinking: message.thinking,
     search: message.search,
-    thinkingSignature: message.thinkingSignature,
+    searchProvider: message.searchProvider,
+    thinkingSignature: message.replyEdit ? undefined : message.thinkingSignature,
     latestReminder: message.latestReminder,
     sources: message.sources,
-    toolTimeline: message.toolTimeline,
+    toolTimeline: message.replyEdit ? undefined : message.toolTimeline,
     readLinks: message.readLinks,
     citations: message.citations,
     files: message.files?.map<NativeAttachment>((file: NativeAttachment): NativeAttachment =>
@@ -153,8 +155,6 @@ function sanitizeSessionForTransfer(session: NativeConversation): NativeConversa
     rootMessageId: session.rootMessageId,
     messages: session.messages.map<NativeConversationMessage>((msg: NativeConversationMessage): NativeConversationMessage =>
       sanitizeMessageForTransfer(msg)),
-    compactions: session.compactions?.slice(),
-    compactionsUpdatedAt: session.compactionsUpdatedAt,
   };
 }
 

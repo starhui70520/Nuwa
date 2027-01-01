@@ -410,6 +410,8 @@ data class ChatMessage(
     val billingSource: String? = null, // "rankai" | "deepseek" | null
     val createdAt: Long = System.currentTimeMillis(),
     val errorMessage: String? = null,
+    /** Local correction metadata. The active body is always in content/blocks. */
+    val replyEdit: ReplyEdit? = null,
 ) {
     val isStreaming: Boolean get() = status.isLive
 
@@ -460,6 +462,9 @@ data class ChatMessage(
             return reasoning
         }
 
+    /** Thinking can repeat a superseded answer. Keep it inspectable, out of corrected search results. */
+    val searchableThinking: String get() = if (replyEdit == null) fullThinkingContent else ""
+
     val allSearchResults: List<WebSearchResultItem>
         get() {
             val seen = LinkedHashSet<String>()
@@ -495,7 +500,7 @@ data class ChatMessage(
     val hasTemplateBlock: Boolean
         get() = blocks.any { it is ReplyBlock.Text && it.isTemplate }
 
-    /** 判断该助手回复是否满足前缀续写（Continue Generation）条件：须支持前缀、非拒答/工具中断且不含工具或模板块。 */
+    /** Native calls cannot be replayed. A completed independent lookup can reuse its saved sources. */
     val canContinueReply: Boolean
         get() {
             if (role != "assistant" || !prefixEnabled) return false
@@ -506,7 +511,8 @@ data class ChatMessage(
                     it is ReplyBlock.WebFetchResult ||
                     (it is ReplyBlock.Text && it.isTemplate)
             }
-            if (hasToolsOrTemplate) return false
+            if (hasToolsOrTemplate && com.rankchord.nuwa.nativeapp.service.IndependentSearch.forContinuation(this) == null)
+                return false
             return status == ReplyStatus.STOPPED ||
                 (status == ReplyStatus.DONE && stopReason == "max_tokens") ||
                 (status == ReplyStatus.ERROR && content.isNotBlank())
@@ -573,6 +579,8 @@ data class ChatSession(
     val hasLoadedMessages: Boolean = true,
     // In-memory only. Until a character retry finishes, every durable snapshot keeps the old answer.
     val retryOriginal: ChatMessage? = null,
+    val fixedMemories: List<FixedMemory> = emptyList(),
+    val fixedMemoriesUpdatedAt: Long? = null,
 ) {
     /** 开启角色回复原地重试：将旧回复暂存至内存态 [retryOriginal]，确保重试完成前任何落盘均保留原回复。 */
     fun beginCharacterRetry(target: ChatMessage, draft: ChatMessage): ChatSession {
@@ -621,6 +629,8 @@ data class ChatSession(
     fun metadataOnly(): ChatSession = copy(
         messages = emptyList(),
         retryOriginal = null,
+        fixedMemories = emptyList(),
+        fixedMemoriesUpdatedAt = null,
         compactions = null,
         compactionsUpdatedAt = null,
         hasLoadedMessages = false,
@@ -842,9 +852,13 @@ data class ChatSession(
             ?.filterNot { it.startMessageId in removedIds || it.endMessageId in removedIds }
             ?.takeIf { it.isNotEmpty() }
         val compactionsChanged = nextCompactions != norm.compactions
+        val retainedPins = norm.fixedMemories.filterNot { item -> item.sourceMessageIds.any(removedIds::contains) }
         val updatedSession = norm.copy(
             rootMessageId = nextRoot,
             messages = surviving,
+            fixedMemories = retainedPins,
+            fixedMemoriesUpdatedAt = if (retainedPins.size == norm.fixedMemories.size) norm.fixedMemoriesUpdatedAt
+                else maxOf(System.currentTimeMillis(), (norm.fixedMemoriesUpdatedAt ?: 0L) + 1),
             compactions = nextCompactions,
             compactionsUpdatedAt = if (compactionsChanged) System.currentTimeMillis() else norm.compactionsUpdatedAt,
         )
@@ -871,11 +885,12 @@ data class ChatSession(
                 status = if (m.status.isLive) ReplyStatus.STOPPED else m.status,
             )
         }
+        val spanIds = mutableMapOf<String, String>()
         val clonedCompactions = norm.compactions?.mapNotNull { span ->
             val sId = idMap[span.startMessageId] ?: return@mapNotNull null
             val eId = idMap[span.endMessageId] ?: return@mapNotNull null
             span.copy(
-                id = UUID.randomUUID().toString(),
+                id = UUID.randomUUID().toString().also { spanIds[span.id] = it },
                 startMessageId = sId,
                 endMessageId = eId,
             )
@@ -886,6 +901,8 @@ data class ChatSession(
             rootMessageId = norm.rootMessageId?.let { idMap[it] },
             messages = clonedMsgs,
             compactions = clonedCompactions,
+            fixedMemories = norm.fixedMemories.mapNotNull { it.remap(idMap, spanIds) },
+            fixedMemoriesUpdatedAt = norm.fixedMemoriesUpdatedAt,
             compactionsUpdatedAt = norm.compactionsUpdatedAt,
             autoCompact = norm.autoCompact,
             createdAt = now,

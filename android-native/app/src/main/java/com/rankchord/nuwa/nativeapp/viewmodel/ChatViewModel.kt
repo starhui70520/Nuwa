@@ -32,6 +32,7 @@ import com.rankchord.nuwa.nativeapp.data.LocationCatalog
 import com.rankchord.nuwa.nativeapp.data.SearchHit
 import com.rankchord.nuwa.nativeapp.data.SearchIndexDatabase
 import com.rankchord.nuwa.nativeapp.data.SettingsPrefs
+import com.rankchord.nuwa.nativeapp.data.WebSearchStore
 import com.rankchord.nuwa.nativeapp.i18n.L10n
 import com.rankchord.nuwa.nativeapp.model.ApiProtocol
 import com.rankchord.nuwa.nativeapp.model.AppLocale
@@ -79,6 +80,7 @@ import com.rankchord.nuwa.nativeapp.model.UiStyle
 import com.rankchord.nuwa.nativeapp.model.WorldbookEntry
 import com.rankchord.nuwa.nativeapp.network.AiFailureKind
 import com.rankchord.nuwa.nativeapp.network.AiStreamClient
+import com.rankchord.nuwa.nativeapp.network.WebSearchClient
 import com.rankchord.nuwa.nativeapp.network.canReferenceFrom
 import com.rankchord.nuwa.nativeapp.network.AiStreamException
 import com.rankchord.nuwa.nativeapp.network.AppUpdateInfo
@@ -97,6 +99,9 @@ import com.rankchord.nuwa.nativeapp.service.LiveReplyDelivery
 import com.rankchord.nuwa.nativeapp.service.MemoryAttachments
 import com.rankchord.nuwa.nativeapp.service.ContextDiagnostics
 import com.rankchord.nuwa.nativeapp.service.GeneratedTurnGuard
+import com.rankchord.nuwa.nativeapp.service.FixedMemories
+import com.rankchord.nuwa.nativeapp.service.FixedRuleFocus
+import com.rankchord.nuwa.nativeapp.service.RequestUsage
 import com.rankchord.nuwa.nativeapp.data.ClientDiagnostics
 import com.rankchord.nuwa.nativeapp.service.CharacterAvatarStore
 import com.rankchord.nuwa.nativeapp.service.DraftAttachmentCheck
@@ -113,6 +118,7 @@ import com.rankchord.nuwa.nativeapp.service.StudioInput
 import com.rankchord.nuwa.nativeapp.service.StudioPackageCodec
 import com.rankchord.nuwa.nativeapp.service.CompactionProgress
 import com.rankchord.nuwa.nativeapp.service.ContextCompaction
+import com.rankchord.nuwa.nativeapp.service.ContextTransmission
 import com.rankchord.nuwa.nativeapp.service.ContextRound
 import com.rankchord.nuwa.nativeapp.service.ContextStats
 import com.rankchord.nuwa.nativeapp.service.ContextRouting
@@ -126,6 +132,11 @@ import com.rankchord.nuwa.nativeapp.service.MemorySlotPolicy
 import com.rankchord.nuwa.nativeapp.service.ProjectedContextItem
 import com.rankchord.nuwa.nativeapp.service.RecentPhotoItem
 import com.rankchord.nuwa.nativeapp.service.ReplyBilling
+import com.rankchord.nuwa.nativeapp.service.ReplyEdits
+import com.rankchord.nuwa.nativeapp.service.IndependentSearch
+import com.rankchord.nuwa.nativeapp.service.SearchToolClient
+import com.rankchord.nuwa.nativeapp.service.WebSearchProvider
+import com.rankchord.nuwa.nativeapp.service.WebSearchException
 import com.rankchord.nuwa.nativeapp.service.SpeechService
 import com.rankchord.nuwa.nativeapp.service.SpeechUiState
 import kotlinx.coroutines.CancellationException
@@ -250,7 +261,8 @@ internal fun canApplyTimelineProjection(state: ChatUiState, session: ChatSession
         active.rootMessageId == session.rootMessageId &&
         active.messages === session.messages &&
         active.compactions === session.compactions &&
-        active.compactionsUpdatedAt == session.compactionsUpdatedAt
+        active.compactionsUpdatedAt == session.compactionsUpdatedAt &&
+        active.fixedMemoriesUpdatedAt == session.fixedMemoriesUpdatedAt
 }
 
 /**
@@ -259,6 +271,8 @@ internal fun canApplyTimelineProjection(state: ChatUiState, session: ChatSession
 class ChatViewModel @JvmOverloads internal constructor(
     application: Application,
     private val timelineProjection: TimelineProjection = TimelineProjection(),
+    chatClient: AiStreamClient? = null,
+    private val searchClient: SearchToolClient<WebSearchProvider>? = null,
 ) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val storage = HistoryStorage.get(application)
@@ -266,11 +280,22 @@ class ChatViewModel @JvmOverloads internal constructor(
     val searchIndex = storage.searchIndex
     val knowledgeDb = storage.knowledgeDb
     val prefs = SettingsPrefs(appContext)
+    val webSearchStore = WebSearchStore(appContext)
+    // Authorization for an independent destination or a private conversation lives only
+    // in this open chat. A new grant is a different object even for the same provider.
+    internal class SearchGrant(val draft: String, val destination: WebSearchStore.Selection)
+    private val _searchGrant = MutableStateFlow<SearchGrant?>(null)
+    internal val searchGrant = _searchGrant.asStateFlow()
+    private data class SearchPlan(
+        val target: WebSearchStore.Selection,
+        val grant: SearchGrant?,
+        val enabled: Boolean,
+    )
     val logStore = storage.logStore
     private val contextDiagnostics = ContextDiagnostics()
     val attachmentStore = storage.attachments
     private val characterAvatars = storage.portraits
-    val aiClient = AiStreamClient(attachmentStore)
+    val aiClient = chatClient ?: AiStreamClient(attachmentStore)
     val accountService = RankChordAccountService()
     val balanceService = RankAIBalanceService()
     val updateService = AppUpdateService(appContext)
@@ -674,9 +699,42 @@ class ChatViewModel @JvmOverloads internal constructor(
     val automaticImageDescriptions get() = pictureMemory.automatic
     suspend fun imageMemoryRows(sessionId: String) = pictureMemory.rows(sessionId)
     fun setAutomaticImageDescriptions(enabled: Boolean) = pictureMemory.setEnabled(enabled)
-    fun saveImageMemory(row: ImageMemoryRow, alias: String, visibility: ImageVisibility) =
+    fun saveImageMemory(row: ImageMemoryRow, alias: String, visibility: ImageVisibility) {
+        if (visibility == ImageVisibility.OFF) fixedNotes.forget(setOf(row.sessionId))
         pictureMemory.save(row,alias,visibility)
+    }
     fun describeImageMemory(row: ImageMemoryRow) = pictureMemory.describe(row)
+
+    private val fixedNotes by lazy {
+        FixedMemoryController(
+            this, load = ::loadedSessionById, pin = backgroundSessions::pin,
+            commit = {
+                if (historyMutationBusy()) false else {
+                    commitSessionUpdate(it)
+                    true
+                }
+            },
+            authorize = { request -> managedAccess.chatSettings(request.settings, request.rank) },
+            upload = { file, settings -> uploadDraftFile(checkNotNull(attachmentStore.localFile(file)), file, settings) },
+            release = { ids, settings -> pictureMemory.release(ids, settings) },
+        )
+    }
+    val automaticFixedRules get() = fixedNotes.automatic
+    val fixedRuleProgress get() = fixedNotes.progress
+    fun setAutomaticFixedRules(enabled: Boolean) = fixedNotes.setEnabled(enabled)
+    suspend fun fixedRuleSources(sessionId: String) = fixedNotes.options(sessionId)
+    fun clearFixedRuleSources(sessionId: String) = fixedNotes.clearOptions(sessionId)
+    fun extractFixedRules(sessionId: String, messageId: String? = null) {
+        if (!historyMutationBusy()) fixedNotes.manual(sessionId, messageId)
+    }
+    fun saveFixedMemory(sessionId: String, text: String, memoryId: String? = null,
+                        messageId: String? = null, spanId: String? = null): Boolean =
+        !historyMutationBusy() && fixedNotes.save(sessionId, text, memoryId, messageId, spanId)
+    fun setFixedMemoryEnabled(sessionId: String, memoryId: String, enabled: Boolean): Boolean =
+        !historyMutationBusy() && fixedNotes.toggle(sessionId, memoryId, enabled)
+    fun removeFixedMemory(sessionId: String, memoryId: String) {
+        if (!historyMutationBusy()) fixedNotes.remove(sessionId, memoryId)
+    }
 
     private val mediaCleanup by lazy {
         MediaCleanupQueue(
@@ -1001,6 +1059,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             }
             return
         }
+        _searchGrant.value = null
         saveCurrentDraftToMemory()
         // Keep any actively streaming session running in background (1:1 parity with legacy WebView & HarmonyOS!)
         // instead of aborting a novel chapter mid-token when the user checks another chat.
@@ -1127,6 +1186,7 @@ class ChatViewModel @JvmOverloads internal constructor(
     fun newChat(silentIfAlreadyNew: Boolean = false) {
         cancelCharacterOpen()
         if (historyMutationBusy()) return
+        _searchGrant.value = null
         // 新建对话立即取消在途录音/转写，避免迟到语音写入新对话或自动发送（FL-22）。
         speechService.cancelRecording()
         saveCurrentDraftToMemory()
@@ -1481,7 +1541,8 @@ class ChatViewModel @JvmOverloads internal constructor(
             showToast("正在读取所选文件，请稍后发送")
             return
         }
-        if (draft.attachments.isEmpty()) return submitCheckedDraft()
+        val plan = searchPlan(state)
+        if (draft.attachments.isEmpty()) return submitCheckedDraft(plan)
         if (draft.attachments.any { it.status == DraftAttachmentStatus.FAILED }) {
             showToast("有附件上传失败，请重试或移除后再发送")
             return
@@ -1493,11 +1554,12 @@ class ChatViewModel @JvmOverloads internal constructor(
                 withContext(Dispatchers.IO) {
                     DraftAttachmentCheck(attachmentStore, aiClient).checkFiles(draft.attachments.map { it.file }, state.settings)
                 }
-                if (key != currentDraftKey() || draft != _composerDraft.value || _uiState.value.settings != state.settings) {
+                if (key != currentDraftKey() || draft != _composerDraft.value ||
+                    _uiState.value.settings != state.settings || plan != searchPlan(_uiState.value)) {
                     showToast("草稿或渠道已变化，请确认后重新发送")
                     return@launch
                 }
-                if (!historyMutationBusy()) submitCheckedDraft()
+                if (!historyMutationBusy()) submitCheckedDraft(plan)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1523,7 +1585,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         return false
     }
 
-    private fun submitCheckedDraft() {
+    private fun submitCheckedDraft(plan: SearchPlan) {
         val st = _uiState.value
         if (!canSubmitToSelection(st)) return
         if ((st.activeSessionId != null || _creationStudioState.value.pendingNewSessionBinding != null) &&
@@ -1538,6 +1600,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val text = draftNow.text.trim()
         val files = draftNow.attachments.filter { it.status == DraftAttachmentStatus.READY }.map { it.file }
         if (text.isEmpty() && files.isEmpty()) return
+        if (!validateSearch(st, plan, text)) return
 
         speechService.stopSpeaking()
         val draftKey = currentDraftKey()
@@ -1577,7 +1640,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             }
         }
         val visible = session.visibleMessages()
-        val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
+        val settings = settingsForTurn(st.settings, session.id, plan)
         val reminder = if (settings.includeTimeContext) {
             LocationCatalog.createLatestReminder(settings.locale, settings.location)
         } else null
@@ -1631,7 +1694,11 @@ class ChatViewModel @JvmOverloads internal constructor(
             .copy(updatedAt = nowMs + 1)
 
         commitSessionUpdate(updatedSession, insertIfNew = isBrandNew, makeActive = true)
+        if (isBrandNew && plan.grant != null && _searchGrant.value === plan.grant) {
+            _searchGrant.value = SearchGrant(updatedSession.id, plan.target)
+        }
         launchStreamReply(
+            plan = plan,
             sessionId = updatedSession.id,
             assistantId = assistantMsg.id,
             history = effectiveHistory,
@@ -1642,6 +1709,47 @@ class ChatViewModel @JvmOverloads internal constructor(
             submittedDraft = draftNow,
         )
     }
+
+    internal fun supportsReplyEdit(sessionId: String, messageId: String): Boolean {
+        val studio = _creationStudioState.value
+        return studioBindingsReady && studio.activeBinding(sessionId)?.mode != SessionRoleMode.CREATION_SESSION &&
+            studio.invocationsByMessageId[messageId].isNullOrEmpty()
+    }
+
+    private inline fun <T> withEditableReply(sessionId: String, messageId: String, action: (ChatSession) -> T): T? {
+        if (historyMutationBusy() || memoryWriteBusy(sessionId) || !requireStudioBindings()) return null
+        val state = _uiState.value
+        val english = state.settings.locale == AppLocale.EN_US
+        return try {
+            if (!supportsReplyEdit(sessionId, messageId)) throw ReplyEdits.Blocked(ReplyEdits.Problem.UNAVAILABLE)
+            val session = state.activeSession?.takeIf { it.id == sessionId && state.activeSessionId == sessionId }
+                ?: throw ReplyEdits.Blocked(ReplyEdits.Problem.CHANGED)
+            action(session)
+        } catch (blocked: ReplyEdits.Blocked) {
+            showToast(when (blocked.problem) {
+                ReplyEdits.Problem.SUMMARIZED -> if (english) "Restore the summary covering this reply before editing."
+                    else "这条回复已整理进摘要，请先还原对应摘要再编辑。"
+                ReplyEdits.Problem.TOO_LONG -> if (english) "This reply is too long to edit." else "这条回复过长，暂时无法编辑。"
+                ReplyEdits.Problem.CHANGED -> if (english) "The conversation changed. Reopen this reply to edit it."
+                    else "对话有变动，请重新打开这条回复。"
+                ReplyEdits.Problem.UNAVAILABLE -> if (english) "This reply can't be edited." else "这条回复暂时无法编辑。"
+            })
+            null
+        }
+    }
+
+    internal fun beginReplyEdit(sessionId: String, message: ChatMessage) =
+        withEditableReply(sessionId, message.id) { ReplyEdits.begin(it, message) }
+
+    internal fun saveReplyEdit(draft: ReplyEdits.Draft, value: String?): Boolean =
+        withEditableReply(draft.sessionId, draft.message.id) { session ->
+            val changed = ReplyEdits.apply(session, draft, value)
+            if (changed !== session) {
+                speechService.stopSpeaking()
+                commitSessionUpdate(changed)
+            }
+            true
+        } ?: false
 
     /**
      * 编辑历史用户消息并从其父节点分叉创建新对话分支（角色单聊模式严格单线叙事，禁止编辑分叉）。
@@ -1659,9 +1767,11 @@ class ChatViewModel @JvmOverloads internal constructor(
         val original = path[idx]
         val trimmed = newContent.trim()
         if (trimmed.isEmpty() && original.files.isEmpty()) return
+        val plan = searchPlan(st)
+        if (!validateSearch(st, plan, trimmed)) return
 
         speechService.stopSpeaking()
-        val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
+        val settings = settingsForTurn(st.settings, session.id, plan)
         val reminder = if (settings.includeTimeContext) {
             LocationCatalog.createLatestReminder(settings.locale, settings.location)
         } else null
@@ -1691,6 +1801,7 @@ class ChatViewModel @JvmOverloads internal constructor(
 
         commitSessionUpdate(updatedSession)
         launchStreamReply(
+            plan = plan,
             sessionId = updatedSession.id,
             assistantId = assistantMsg.id,
             history = history,
@@ -1721,10 +1832,12 @@ class ChatViewModel @JvmOverloads internal constructor(
         if (isCharSession && targetIdx != path.lastIndex) return
         val question = path[targetIdx - 1]
         if (question.role != "user") return
+        val plan = searchPlan(st)
+        if (!validateSearch(st, plan, question.content)) return
         val history = path.subList(0, targetIdx - 1)
 
         speechService.stopSpeaking()
-        val settings = CharacterTurnPolicy.settings(st.settings, isCharacterSession(session.id))
+        val settings = settingsForTurn(st.settings, session.id, plan)
         val reminder = if (settings.includeTimeContext) {
             LocationCatalog.createLatestReminder(settings.locale, settings.location)
         } else null
@@ -1751,6 +1864,7 @@ class ChatViewModel @JvmOverloads internal constructor(
 
         commitSessionUpdate(updatedSession)
         launchStreamReply(
+            plan = plan,
             sessionId = updatedSession.id,
             assistantId = updatedSession.retryOriginal?.id ?: assistantMsg.id,
             history = history,
@@ -1772,6 +1886,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         if (idx <= 0 || idx != path.lastIndex) return
         val target = path[idx]
         if (!target.canContinueReply) return
+        val plan = searchPlan(st)
         // 续写将改写末尾回复正文，先停止正在朗读的旧正文，避免隐藏/过期音频继续播放（FL-50）。
         speechService.stopSpeaking()
         val question = path[idx - 1]
@@ -1785,6 +1900,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val updatedSession = session.copy(messages = updatedMsgs, updatedAt = System.currentTimeMillis())
         commitSessionUpdate(updatedSession)
         launchStreamReply(
+            plan = plan,
             sessionId = updatedSession.id,
             assistantId = assistantMessageId,
             history = history,
@@ -1906,6 +2022,7 @@ class ChatViewModel @JvmOverloads internal constructor(
      * 5. 分流角色单聊知识检索、导演多智能体编排（`executeCreationDirectorTurn`）或标准单流推理（含 32K -> 1M 长上下文动态路由）。
      */
     private fun launchStreamReply(
+        plan: SearchPlan,
         sessionId: String,
         assistantId: String,
         history: List<ChatMessage>,
@@ -1917,6 +2034,8 @@ class ChatViewModel @JvmOverloads internal constructor(
     ) {
         // A settings change while auto-compacting must not redirect a pending request or its files.
         val request = accounts.beginChatRequest()
+        val searchProvider = plan.target.provider
+        val searchEnabled = plan.enabled
         val generation = activeStreamGeneration.advance()
         streamJob?.cancel()
         streamingSessionId = sessionId
@@ -1953,10 +2072,11 @@ class ChatViewModel @JvmOverloads internal constructor(
                 ?: loadedSessionById(sessionId)?.messages?.firstOrNull { it.id == assistantId }
                 ?: ChatMessage(id = assistantId, role = "assistant", status = ReplyStatus.STREAMING)
             var draft = initialDraft
+            var evidence: IndependentSearch? = null
 
             suspend fun sendAttempt(quota: ChatQuotaAttempt, settings: AppSettings, temporaryImages: MutableSet<String>) {
                 if (activeStreamGeneration.get() != generation) return
-                draft = initialDraft
+                draft = evidence?.attach(initialDraft) ?: initialDraft
                 if (!settings.hasActiveCredential) throw AiStreamException("请先登录账号或配置 API Key")
                 val isCharSess = isCharacterSession(sessionId)
                 val firstUserForTitle = currentHistory.firstOrNull { it.role == "user" } ?: currentQuestion
@@ -1980,7 +2100,8 @@ class ChatViewModel @JvmOverloads internal constructor(
                 if (prefixReply == null && curSession != null && autoCompactActive) {
                     val stats = withContext(Dispatchers.IO) {
                         ContextCompaction.inspectContextStats(
-                            currentHistory, curSession.compactions, curSession.compactionsUpdatedAt,
+                            currentHistory, curSession.compactions, RequestUsage.contextVersion(curSession),
+                            fixedMemories = curSession.fixedMemories,
                             readRuleText = { file -> attachmentStore.readTextForCompaction(file, 16_000) },
                         )
                     }
@@ -2149,6 +2270,8 @@ class ChatViewModel @JvmOverloads internal constructor(
                                         sessionId = sessionId,
                                         assistantId = assistantId,
                                         initialDraft = draft,
+                                        independentSearchText = evidence?.references.orEmpty(),
+                                        allowNativeLinkReading = !searchProvider.isIndependent && evidence == null,
                                         imagePlan = imagePlan,
                                         currentHistory = currentHistory,
                                         currentQuestion = currentQuestion,
@@ -2158,6 +2281,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                                         group = boundGroup,
                                         cast = cast,
                                         groupLore = groupLore,
+                                        submittedSettings = if (submittedDraft != null) request.settings else null,
                                         recoverDraft = ::recoverRejectedDraft,
                                     )
                                     return
@@ -2204,6 +2328,11 @@ class ChatViewModel @JvmOverloads internal constructor(
 
                 val requestSession = loadedSessionById(sessionId)
                 val reply = LiveReply(attemptDraft, requestSession, prefixReply?.usage)
+                val fixed = withContext(Dispatchers.Default) {
+                    FixedMemories.project(requestSession?.fixedMemories.orEmpty(), currentHistory,
+                        currentQuestion.content, imagePlan?.blocked.orEmpty(),
+                        allowFocus = currentQuestion.files.isEmpty() && imagePlan?.hits.isNullOrEmpty())
+                }
                 val params = StreamChatParams(
                     protocol = protocol,
                     baseUrl = baseUrl,
@@ -2215,6 +2344,11 @@ class ChatViewModel @JvmOverloads internal constructor(
                     compactions = requestSession?.compactions,
                     imageMemory = imagePlan,
                     question = qWithRecall,
+                    documentQuery = currentQuestion.content,
+                    fixedMemoryText = fixed.text,
+                    independentSearchText = evidence?.references.orEmpty(),
+                    allowNativeLinkReading = !isCharSess && !searchProvider.isIndependent && evidence == null,
+                    focusedRuleSources = fixed.coveredSources,
                     prefixReply = prefixReply,
                     thinkingEnabled = settings.thinkingEnabled,
                     searchEnabled = settings.searchEnabled,
@@ -2256,7 +2390,10 @@ class ChatViewModel @JvmOverloads internal constructor(
                     draft = reply.complete(localDraft, continuing = prefixReply != null)
                     _liveReply.value = null
                     if (!commitLiveReply(sessionId, draft, title = finalTitle)) return
-                    if (!quota.backup && submittedDraft != null) pictureMemory.afterReply(sessionId, currentQuestion, draft)
+                    if (!quota.backup && submittedDraft != null) {
+                        pictureMemory.afterReply(sessionId, currentQuestion, draft)
+                        fixedNotes.afterReply(sessionId, currentQuestion, draft, request.settings)
+                    }
                     if (requestAiTitle && !parallelTitleLaunched && reply.title.isNullOrBlank() &&
                         draft.stopReason != "refusal" && questionForTitle.isNotBlank()
                     ) {
@@ -2324,10 +2461,19 @@ class ChatViewModel @JvmOverloads internal constructor(
 
             try {
                 request.bind(protectBackup = true)
+                if (!request.settings.hasActiveCredential) throw AiStreamException("请先登录账号或配置 API Key")
+                val lookup = searchClient ?: WebSearchClient(webSearchStore, plan.target)
+                evidence = IndependentSearch.run(lookup, searchProvider, searchEnabled, question.content, prefixReply) { tool ->
+                    _liveReply.value = initialDraft.copy(blocks = listOf(tool), status = ReplyStatus.STREAMING)
+                }
+                if (activeStreamGeneration.get() != generation) return@launch
+                evidence?.let { _liveReply.value = it.attach(initialDraft).copy(status = ReplyStatus.STREAMING) }
                 withChatQuotas(request.settings, ::showToast) { quota ->
                     request.bind()
                     val selected = CharacterTurnPolicy.settings(quota.settings, isCharacterSession(sessionId))
-                    val settings = managedAccess.chatSettings(selected, request.rank)
+                    val nativeSearch = searchEnabled && !searchProvider.isIndependent && evidence == null &&
+                        (prefixReply == null || prefixReply.searchEnabled)
+                    val settings = managedAccess.chatSettings(selected.copy(searchEnabled = nativeSearch), request.rank)
                     request.bind()
                     val temporaryImages = mutableSetOf<String>()
                     try {
@@ -2335,6 +2481,15 @@ class ChatViewModel @JvmOverloads internal constructor(
                     } finally {
                         if (temporaryImages.isNotEmpty()) pictureMemory.release(temporaryImages, settings)
                     }
+                }
+            } catch (problem: WebSearchException) {
+                if (activeStreamGeneration.get() == generation) {
+                    val detail = problem.userMessage(request.settings.locale)
+                    val retry = loadedSessionById(sessionId)?.retryOriginal != null
+                    _liveReply.value = null
+                    commitLiveReply(sessionId, initialDraft.copy(status = ReplyStatus.ERROR, errorMessage = detail), title = null)
+                    // An unsuccessful character retry restores the last good response, including its edit mark.
+                    if (retry || isCharacterSession(sessionId)) showToast(detail)
                 }
             } catch (_: CancellationException) {
                 // Account revocation also cancels this job. Settle the same draft as a user stop.
@@ -2392,15 +2547,26 @@ class ChatViewModel @JvmOverloads internal constructor(
 
         // Inspect uncompacted active context turns + carried rule attachments in compacted spans + current question
         val activeFileGroups = ArrayList<List<FileAttachment>>()
+        val fixedItems = loadedSessionById(sessionId)?.fixedMemories.orEmpty()
         val projected = withContext(Dispatchers.IO) {
+            val sources = FixedMemories.project(fixedItems, history, question.content, imagePlan?.blocked.orEmpty(),
+                allowFocus = question.files.isEmpty() && imagePlan?.hits.isNullOrEmpty()).coveredSources
+            val forWire = FixedRuleFocus.history(history, compactions, sources)
             val base = ContextCompaction.projectContextItems(
-                history,
+                forWire,
                 compactions,
+                documentQuery = question.content,
+                currentFiles = question.files,
+                canSendImage = { file -> file.canReferenceFrom(currentScope) || attachmentStore.localFile(file) != null },
                 readRuleText = { file -> attachmentStore.readTextForCompaction(file, 16_000) },
             ) { file ->
                 attachmentStore.localFile(file)?.length()
             }
-            imagePlan?.project(base,history,question.files) ?: base
+            val available: (FileAttachment) -> Boolean = { file ->
+                file.canReferenceFrom(currentScope) || attachmentStore.localFile(file) != null
+            }
+            val selected = imagePlan?.project(base, forWire, question.files, question.content, available) ?: base
+            ContextTransmission.distinctUploads(selected, question.files, available)
         }
         for (item in projected) {
             when (item) {
@@ -2717,7 +2883,8 @@ class ChatViewModel @JvmOverloads internal constructor(
         val existingCompactions = if (purgeDisabled) session.compactions?.filterNot { it.disabled == true } else session.compactions
         val ruleTextCache = CompactionRuleTextCache.forAttachmentStore(attachmentStore)
         val targets = withContext(Dispatchers.IO) {
-            ContextCompaction.selectBatchCompactionTargets(visible, existingCompactions, isAuto, session.compactionsUpdatedAt) { file ->
+            ContextCompaction.selectBatchCompactionTargets(visible, existingCompactions, isAuto,
+                RequestUsage.contextVersion(session), session.fixedMemories) { file ->
                 ruleTextCache.readOrLoad(file, ContextCompaction.MAX_COMPACTION_CLASSIFICATION_CHARS)
             }
         }
@@ -2787,6 +2954,10 @@ class ChatViewModel @JvmOverloads internal constructor(
             if (!stored) {
                 showToast(if (locale == AppLocale.EN_US) "Summary not saved yet. Retrying local storage."
                     else "摘要尚未保存，正在重试写入。请检查设备存储空间")
+            } else if (!batch.paused && ok == 0 && batch.onlyNoSavings) {
+                // A short block may already be cheaper than the summary and its envelope.
+                // Keep the original, don't claim a successful merge or report a service failure.
+                if (!isAuto) showToast(L10n.t("compactMemoryNoSavings", locale))
             } else if (batch.paused || isAuto && !complete) {
                 val reason = batch.lastError?.takeIf { it.startsWith("HTTP ") }
                 val cause = reason?.let { " ($it)" }.orEmpty()
@@ -2835,13 +3006,13 @@ class ChatViewModel @JvmOverloads internal constructor(
         history: List<ChatMessage>,
         question: ChatMessage,
         search: Boolean,
+        documentQuery: String = question.content,
     ): ContextRouting.Selection {
         val session = loadedSessionById(sessionId)
         val previouslyLong = sessionId in sessionsRequiring1M
         val selection = withContext(Dispatchers.IO) {
-            ContextRouting.selectWithRuleText(history, session, question, previouslyLong, search, ::attachmentBytes) { file ->
-                attachmentStore.readTextForCompaction(file, 16_000)
-            }
+            ContextRouting.selectWithRuleText(history, session, question, previouslyLong, search, ::attachmentBytes,
+                documentQuery = documentQuery, readRuleText = { file -> attachmentStore.readTextForCompaction(file, 16_000) })
         }
         if (selection.keepLongContext) sessionsRequiring1M.add(sessionId)
         else sessionsRequiring1M.remove(sessionId)
@@ -2853,7 +3024,8 @@ class ChatViewModel @JvmOverloads internal constructor(
         ruleTextCache: CompactionRuleTextCache? = null,
     ): ContextStats = withContext(Dispatchers.IO) {
         ContextCompaction.inspectContextStats(
-            session.visibleMessages(), session.compactions, session.compactionsUpdatedAt, ::attachmentBytes,
+            session.visibleMessages(), session.compactions, RequestUsage.contextVersion(session), ::attachmentBytes,
+            fixedMemories = session.fixedMemories,
             readRuleText = { file ->
                 ruleTextCache?.readOrLoad(file, ContextCompaction.MAX_COMPACTION_CLASSIFICATION_CHARS)
                     ?: attachmentStore.readTextForCompaction(file, ContextCompaction.MAX_COMPACTION_CLASSIFICATION_CHARS)
@@ -2874,6 +3046,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         }
         val session = _uiState.value.activeSession?.takeIf { it.id == sessionId && it.hasLoadedMessages } ?: return
         val next = MemoryAttachments.setExcluded(session, key, excluded, System.currentTimeMillis())
+        if (next !== session && excluded) fixedNotes.forget(setOf(sessionId))
         if (next !== session) commitSessionUpdate(next)
     }
 
@@ -3603,6 +3776,7 @@ class ChatViewModel @JvmOverloads internal constructor(
                 val retiredAvatars = _creationStudioState.value.characters
                     .firstOrNull { it.id == characterId }?.avatarUri?.let { setOf(File(it).name) }.orEmpty()
                 contextDiagnostics.forget(if (clearAll) null else ids)
+                fixedNotes.forget(if (clearAll) null else ids)
                 // The catalog reflects the committed primary transaction, even when a
                 // secondary store still needs recovery. Never acknowledge a failed DELETE.
                 if (clearAll) {
@@ -3966,6 +4140,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         val changed = merge.summaries
         // 合并导入原地扩展数据库记录后，必须立即取消受影响会话的在途记忆提炼并驱逐其固定的旧快照，
         // 避免切回该会话时命中陈旧 backgroundSessions 副本并在后续发消息时整树覆盖新增轮次。
+        fixedNotes.forget(merge.changedIds)
         if (invalidateBackgroundAfterImport(
                 changedIds = merge.changedIds,
                 autoExtractionJobs = autoExtractionJobs,
@@ -4409,7 +4584,12 @@ class ChatViewModel @JvmOverloads internal constructor(
             )
         }
         if (!saved) return
+        _searchGrant.value = null
         viewModelScope.launch {
+            if (!withContext(Dispatchers.IO) { webSearchStore.clearAll() }) {
+                showToast(if (s.locale == AppLocale.EN_US) "Couldn’t clear search credentials. Check Search & tools."
+                    else "搜索密钥清除失败，请在「搜索与工具」中检查。")
+            }
             accountService.logout(s.rcAccessToken, s.rcRefreshToken, s.rcRankaiApiKey)
             accountService.logoutDeepSeekPlatform(s.dshToken)
         }
@@ -4554,6 +4734,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         ) DeepSeekWebSession.signedOut()
         _uiState.update { it.copy(settings = saved) }
         if (routeChanged) pictureMemory.changedSettings(prev,saved)
+        if (routeChanged) fixedNotes.routeChanged()
         if (routeChanged || summaryChanged || extractionChanged) viewModelScope.launch {
             memoryApproval.reset()
             if (routeChanged) {
@@ -4582,7 +4763,40 @@ class ChatViewModel @JvmOverloads internal constructor(
     }
 
     fun toggleThinking() = updateSettings { it.copy(thinkingEnabled = !it.thinkingEnabled) }
-    fun toggleSearch() = updateSettings { it.copy(searchEnabled = !it.searchEnabled) }
+    private fun settingsForTurn(settings: AppSettings, sessionId: String?, plan: SearchPlan): AppSettings =
+        CharacterTurnPolicy.settings(settings, isCharacterSession(sessionId)).copy(searchEnabled = plan.enabled)
+
+    internal fun hasSearchGrant(target: WebSearchStore.Selection, grant: SearchGrant?): Boolean =
+        grant != null && grant.destination === target && grant.draft == currentDraftKey()
+
+    private fun searchPlan(state: ChatUiState): SearchPlan {
+        val target = webSearchStore.selection.value
+        if (!target.provider.isIndependent && !isCharacterSession(state.activeSessionId))
+            return SearchPlan(target, null, state.settings.searchEnabled)
+        val permission = _searchGrant.value?.takeIf { hasSearchGrant(target, it) }
+        return SearchPlan(target, permission, permission != null)
+    }
+
+    private fun validateSearch(state: ChatUiState, plan: SearchPlan, text: String): Boolean {
+        if (plan != searchPlan(state)) {
+            showToast(if (state.settings.locale == AppLocale.EN_US) "Search settings changed. Send again to confirm."
+                else "搜索设置已变化，请确认后重新发送。")
+            return false
+        }
+        val provider = plan.target.provider
+        if (!provider.isIndependent || !plan.enabled) return true
+        val problem = IndependentSearch.validate(text, webSearchStore.isConfigured(provider)) ?: return true
+        showToast(WebSearchException(problem).userMessage(state.settings.locale))
+        return false
+    }
+
+    fun toggleSearch() {
+        val state = _uiState.value
+        val plan = searchPlan(state)
+        if (plan.target.provider.isIndependent || isCharacterSession(state.activeSessionId)) {
+            _searchGrant.value = if (plan.enabled) null else SearchGrant(currentDraftKey(), plan.target)
+        } else updateSettings { it.copy(searchEnabled = !it.searchEnabled) }
+    }
 
     fun toggleTtsMuted() {
         if (speechService.state.value.speakingMessageId != null) {
@@ -5560,6 +5774,8 @@ class ChatViewModel @JvmOverloads internal constructor(
         sessionId: String,
         assistantId: String,
         initialDraft: ChatMessage,
+        independentSearchText: String,
+        allowNativeLinkReading: Boolean,
         imagePlan: ImageMemoryPlan?,
         currentHistory: List<ChatMessage>,
         currentQuestion: ChatMessage,
@@ -5569,6 +5785,7 @@ class ChatViewModel @JvmOverloads internal constructor(
         group: CreationGroup,
         cast: List<CharacterCard>,
         groupLore: List<WorldbookEntry>,
+        submittedSettings: AppSettings?,
         recoverDraft: () -> Unit,
     ) {
         val protocol = settings.effectiveProtocol
@@ -5607,11 +5824,20 @@ class ChatViewModel @JvmOverloads internal constructor(
         } else qBase
 
         val refreshedFor1M = loadedSessionById(sessionId)
-        val route = contextRoute(sessionId, currentHistory, qPass1, settings.searchEnabled)
+        val route = contextRoute(sessionId, currentHistory, qPass1, settings.searchEnabled, currentQuestion.content)
         val statsDirector1M = route.stats
         val reply = DirectorReply(initialDraft, refreshedFor1M)
         val requestAiTitle = wantsTitle && !quota.backup && settings.effectiveAutoGenerateTitle
+        val fixed = withContext(Dispatchers.Default) {
+            FixedMemories.project(refreshedFor1M?.fixedMemories.orEmpty(), currentHistory,
+                currentQuestion.content, imagePlan?.blocked.orEmpty(),
+                allowFocus = currentQuestion.files.isEmpty() && imagePlan?.hits.isNullOrEmpty())
+        }
         val pass1Params = StreamChatParams(
+            fixedMemoryText = fixed.text,
+            independentSearchText = independentSearchText,
+            allowNativeLinkReading = allowNativeLinkReading,
+            focusedRuleSources = fixed.coveredSources,
             protocol = protocol,
             baseUrl = baseUrl,
             secret = secret,
@@ -5622,6 +5848,7 @@ class ChatViewModel @JvmOverloads internal constructor(
             compactions = refreshedFor1M?.compactions,
             imageMemory = imagePlan,
             question = qPass1,
+            documentQuery = currentQuestion.content,
             prefixReply = null,
             thinkingEnabled = settings.thinkingEnabled,
             searchEnabled = settings.searchEnabled,
@@ -5679,6 +5906,8 @@ class ChatViewModel @JvmOverloads internal constructor(
             activeStreamGeneration.publish(generation) { _liveReply.value = null }
             if (!commitLiveReply(sessionId, done, title = finalTitle)) return
             if (!quota.backup) pictureMemory.afterReply(sessionId, currentQuestion, done)
+            if (!quota.backup && submittedSettings != null)
+                fixedNotes.afterReply(sessionId, currentQuestion, done, submittedSettings)
             if (requestAiTitle && settings.isUsingDeepSeekAccount && reply.title.isNullOrBlank() &&
                 done.stopReason != "refusal" && questionForTitle.isNotBlank()
             ) {

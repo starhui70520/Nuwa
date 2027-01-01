@@ -38,9 +38,36 @@ enum TurnContext {
     }
 
     /// 根据流式请求参数、是否已有问答轮次及是否允许携带环境提示生成本轮最终发送的瞬态用户消息。
-    static func current(_ params: AIClient.StreamParams, hasRounds: Bool, includeReminder: Bool) -> ChatMessage {
-        question(params.question, opening: hasRounds ? nil : opening(in: params.history),
-                 reminder: includeReminder ? params.latestReminder : nil)
+    static func current(_ params: AIClient.StreamParams, hasRounds: Bool, includeReminder: Bool,
+                        documentUnavailable: Bool = false, hasLongTermRules: Bool = false,
+                        fixedMemory: FixedMemory.Projection? = nil) -> ChatMessage {
+        var current = question(params.question, opening: hasRounds ? nil : opening(in: params.history),
+                               reminder: includeReminder ? params.latestReminder : nil)
+        if documentUnavailable {
+            let notice = "【历史文档未提供】本次未能唯一定位或读取用户指定的原件。请告知用户并请其确认轮次、文件名或重新上传，勿依据其他同名资料猜测。"
+            current.content = notice + "\n\n" + current.content
+        }
+        if hasLongTermRules {
+            let reminder = "【历史规则提醒】请核对本次可见材料中用户明确要求长期遵守的规则，仅沿用仍适用的部分，以用户后续修改及本轮要求为准。"
+            current.content = reminder + "\n\n" + current.content
+        }
+        let query = params.originalDocumentQuery ?? params.question.content
+        let pins = fixedMemory ?? FixedMemory.projection(params.fixedMemories, history: params.history,
+            query: query, allowFocus: !documentUnavailable && params.question.files.isEmpty)
+        if let memory = pins.prompt {
+            // Insert *after* transient recall and role knowledge, next to the actual
+            // instruction. Never mutate the transcript, system prompt or lookup query.
+            if !query.isEmpty, current.content.hasSuffix(query) {
+                let prefix = current.content.dropLast(query.count)
+                current.content = String(prefix) + memory + "\n" + query
+            } else {
+                current.content = memory + "\n" + current.content
+            }
+        }
+        if let reference = params.searchReference {
+            current.content += "\n\n" + reference.prompt
+        }
+        return current
     }
 
     /// 检测 HTTP 400/422 错误响应体是否表明兼容网关不支持 OpenAI `stream_options` / `include_usage` 扩展字段。

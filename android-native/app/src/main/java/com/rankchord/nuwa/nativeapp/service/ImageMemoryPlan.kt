@@ -10,7 +10,7 @@ import com.rankchord.nuwa.nativeapp.network.AiStreamClient
  */
 class ImageMemoryPlan internal constructor(
     internal val hits: List<ImageHit>,
-    private val blocked: Set<String>,
+    internal val blocked: Set<String>,
     private val trimUnrelated: Boolean,
     private val uncertain: Boolean,
     private val focused: Boolean = false,
@@ -22,6 +22,8 @@ class ImageMemoryPlan internal constructor(
 
     internal fun project(
         items: List<ProjectedContextItem>, history: List<ChatMessage>, current: List<FileAttachment>,
+        query: String = "",
+        available: (FileAttachment) -> Boolean = { true },
     ): List<ProjectedContextItem> {
         fun key(file: FileAttachment) = ContextCompaction.attachmentDedupKey(file)
         val active = items.filterIsInstance<ProjectedContextItem.Round>().map { it.round.question.id }
@@ -44,6 +46,14 @@ class ImageMemoryPlan internal constructor(
                 if (rule || CompactionAttachmentPolicy.hasRuleSignal(f.name)) protected.add(key(f))
                 if (userIndex <= 3) opening.add(key(f))
             }
+        }
+        // A user may confirm an entire batch only after uploading its pictures and documents.
+        // Protect only candidates already selected by compaction, never a focused lookup.
+        if (trimUnrelated && !uncertain && !focused && hits.isEmpty() && current.isEmpty() &&
+            items.any { it is ProjectedContextItem.Compaction && it.carriedFiles.any { f ->
+                f.isImage && key(f) !in blocked && key(f) !in protected
+            } }) {
+            protected += ContextTransmission.confirmedImageKeys(history, items, query, blocked, available)
         }
         // Preserve the six-picture ceiling. An exact requested source can replace a lower-priority
         // carry, even when the generic compaction picker had omitted it.

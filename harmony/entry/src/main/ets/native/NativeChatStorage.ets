@@ -16,6 +16,7 @@ import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { NativeChatSource, NativeChatCitation } from './NativeChatSources';
+import { nativeExternalProvider } from './NativeSearchTools';
 import { fileIo } from '@kit.CoreFileKit';
 import { NativeAttachment, nativeLocalDocumentSize } from './NativeChatAttachments';
 import type { NativeMessageUsage } from './NativeRequestUsage';
@@ -23,6 +24,7 @@ import { ensureNativeDirectory, NativeHistoryPublishedError, syncNativeDirectory
 import { historyFileExists, NativeRestoreJournal } from './NativeRestoreJournal';
 import { NATIVE_FAILURE_DETAIL_MAX_CHARS, NativeFailedUpload, NativeReplyFailure } from './NativeReplyNotice';
 import { validNativeReadLinks } from './NativeReadLinks';
+import { validNativeFixedMemories } from './NativeFixedMemory';
 import { validNativePrefillBlocks } from './NativeReplyPrefill';
 import { isValidNativeToolTimeline, settleInterruptedNativeToolTimeline } from './NativeToolTimeline';
 import { backupImageIds, checkedBackupImageIds, pruneBackupImages, removeBackupImage } from './NativeBackupFiles';
@@ -35,6 +37,7 @@ import {
   NativeConversationSummary,
   NativeRecalledMemory,
   NativeStoredMessage,
+  readNativeReplyEdit,
   appendBranch,
   createConversation,
   createConversationMessage,
@@ -360,6 +363,8 @@ function validateConversation(session: NativeConversation): boolean {
     (session.archiveJson !== undefined && typeof session.archiveJson !== 'string') ||
     (session.pinnedAt !== undefined && !isTimestamp(session.pinnedAt)) ||
     (session.compactionsUpdatedAt !== undefined && !isTimestamp(session.compactionsUpdatedAt)) ||
+    (session.fixedMemoriesUpdatedAt !== undefined && !isTimestamp(session.fixedMemoriesUpdatedAt)) ||
+    (session.fixedMemories !== undefined && !validNativeFixedMemories(session.fixedMemories)) ||
     (session.autoCompact !== undefined && typeof session.autoCompact !== 'boolean') ||
     (session.compactions !== undefined && (!Array.isArray(session.compactions) ||
       !session.compactions.every(validCompactionSpan))) ||
@@ -371,6 +376,11 @@ function validateConversation(session: NativeConversation): boolean {
     if (!isStoredMessage(message) || typeof message.id !== 'string' || !message.id || byId.has(message.id) ||
       !isTimestamp(message.createdAt) || (message.parentId !== null && !byId.has(message.parentId)) ||
       (message.status !== undefined && typeof message.status !== 'string') ||
+      (message.searchProvider !== undefined && (message.role !== 'assistant' ||
+        !nativeExternalProvider(message.searchProvider))) ||
+      (message.replyEdit !== undefined && (message.role !== 'assistant' || !readNativeReplyEdit(message.replyEdit) ||
+        readNativeReplyEdit(message.replyEdit)?.original !== message.replyEdit.original)) ||
+      (message.archiveStructuredReply !== undefined && typeof message.archiveStructuredReply !== 'boolean') ||
       (message.failure !== undefined && !validReplyFailure(message.failure)) ||
       (message.readLinks !== undefined && !validNativeReadLinks(message.readLinks, message.content.length)) ||
       (message.toolTimeline !== undefined && !isValidNativeToolTimeline(message.toolTimeline)) ||
@@ -390,6 +400,7 @@ function validateConversation(session: NativeConversation): boolean {
       (message.citations !== undefined && (!Array.isArray(message.citations) || !message.citations.every(validCitation))) ||
       (message.files !== undefined && (!Array.isArray(message.files) || !message.files.every(validAttachment))) ||
       (message.usage !== undefined && !validMessageUsage(message.usage)) ||
+      (message.contextMeasurementStale !== undefined && typeof message.contextMeasurementStale !== 'boolean') ||
       (message.recalledMemory !== undefined && !validRecalledMemory(message.recalledMemory))) {
       return false;
     }
@@ -509,7 +520,7 @@ function captureSelection(state: NativeConversationState, previous?: SessionInde
     if (session.id === state.activeId) validActive = true;
     if (session.unloaded || session.unreadable) {
       if (session.rootMessageId !== null || session.messages.length !== 0 ||
-        session.archiveJson !== undefined || session.compactions !== undefined) return undefined;
+        session.archiveJson !== undefined || session.compactions !== undefined || session.fixedMemories !== undefined) return undefined;
     } else if (metadata.rootMessageId !== session.rootMessageId || metadata.messageCount !== session.messages.length) {
       return undefined;
     } else if (searchSnapshotDigests.get(session) !== entries[i].digest) {
@@ -537,7 +548,7 @@ function captureHistory(state: NativeConversationState, dirtySessionIds?: string
     const metadata = sessionMetadata(session);
     if (session.unloaded || session.unreadable) {
       if (metadata.rootMessageId !== null || metadata.messageCount !== 0 || session.archiveJson !== undefined ||
-        session.compactions !== undefined) {
+        session.compactions !== undefined || session.fixedMemories !== undefined) {
         throw new Error('Native conversation reference cannot be modified without loading its messages');
       }
       return { metadata, retainsSnapshot: true };

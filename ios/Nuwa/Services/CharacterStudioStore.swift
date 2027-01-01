@@ -518,6 +518,10 @@ final class CharacterStudioStore: ObservableObject {
     private var automaticMemoryTasks: [String: Task<Void, Never>] = [:]
     private var memoryGeneration = UUID()
 
+    func cancelAutomaticMemoryExtraction(for session: UUID) {
+        automaticMemoryTasks.removeValue(forKey: session.uuidString)?.cancel()
+    }
+
     func cancelAutomaticMemoryExtraction() {
         for task in automaticMemoryTasks.values { task.cancel() }
         automaticMemoryTasks.removeAll()

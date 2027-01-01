@@ -21,7 +21,7 @@ import XCTest
 
 /// 任务级内存态 SSE 协议拦截器：通过虚拟子域名（`<mode>.<api>.test.invalid`）驱动三种协议下的正常回显、
 /// 截断、安全拦截、流中断、迟到错误、过期 `file_id`（HTTP 410）及 `stream_options` 兼容性错误（HTTP 400），无需真实网络与凭据。
-private final class FixtureSSE: URLProtocol {
+final class FixtureSSE: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}

@@ -14,10 +14,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -74,6 +76,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -93,6 +96,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -1381,6 +1386,7 @@ fun SourceBadgesOverlap(items: List<WebSearchResultItem>) {
 fun SearchSourcesSummaryButton(
     results: List<WebSearchResultItem>,
     locale: AppLocale,
+    providerTitle: String? = null,
     onClick: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
@@ -1410,7 +1416,10 @@ fun SearchSourcesSummaryButton(
     ) {
         SourceBadgesOverlap(results.take(4))
         Text(
-            text = L10n.count(results.size, "messageSearchSummary", "messageSearchSummaries", locale),
+            text = providerTitle?.let { "$it · " }.orEmpty() +
+                L10n.count(results.size, "messageSearchSummary", "messageSearchSummaries", locale),
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             style = nuwaCenteredSingleLineStyle(fontSizeSp = if (classicUi) 14f else 13f),
             color = if (classicUi) palette.labelPrimary else palette.labelSecondary,
         )
@@ -1759,7 +1768,22 @@ fun BranchSwitcherPill(
 
 // MARK: - Inline Compaction Divider Card
 
+/** Keep ordinary taps on the summary body inert and leave vertical dragging to its parent. */
+@Composable
+internal fun Modifier.summaryLongPress(label: String, action: () -> Unit): Modifier {
+    val currentAction by rememberUpdatedState(action)
+    return semantics {
+        onLongClick(label) {
+            currentAction()
+            true
+        }
+    }.pointerInput(Unit) {
+        detectTapGestures(onLongPress = { currentAction() })
+    }
+}
+
 /** 时间线内嵌的上下文压缩摘要分隔卡片：支持展开查看摘要全文、在线编辑保存摘要以及一键停用压缩还原原始对话（角色单聊隐藏还原入口）。 */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CompactionDividerCard(
     span: CompactionSpan,
@@ -1769,6 +1793,8 @@ fun CompactionDividerCard(
     onToggleExpanded: () -> Unit,
     onSaveSummary: (String) -> Unit,
     onRestore: () -> Unit,
+    memoryLabel: String,
+    onRemember: () -> Unit,
 ) {
     val palette = LocalNuwaPalette.current
     var editing by remember(span.id) { mutableStateOf(false) }
@@ -1789,7 +1815,11 @@ fun CompactionDividerCard(
             Row(
                 modifier = Modifier
                     .nuwaPillSurface(palette)
-                    .clickable(onClick = onToggleExpanded)
+                    .combinedClickable(
+                        onClick = onToggleExpanded,
+                        onLongClickLabel = memoryLabel,
+                        onLongClick = if (editing) null else onRemember,
+                    )
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1875,6 +1905,7 @@ fun CompactionDividerCard(
                 } else {
                     Text(
                         text = span.summary,
+                        modifier = Modifier.fillMaxWidth().summaryLongPress(memoryLabel, onRemember),
                         fontSize = 13.sp,
                         lineHeight = 20.sp,
                         color = palette.labelSecondary,

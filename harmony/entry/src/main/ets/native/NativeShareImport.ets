@@ -10,7 +10,8 @@ import { common } from '@kit.AbilityKit';
 import { url, util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
-import { NativeConversation, NativeConversationMessage } from './NativeConversation';
+import { NativeConversation, NativeConversationMessage, NativeReplyEdit, readNativeReplyEdit } from './NativeConversation';
+import { nativeExternalProvider } from './NativeSearchTools';
 import { NativeAttachment } from './NativeChatAttachments';
 import { safeNativeSourceUrl } from './NativeChatSources';
 import { NativeReadLink } from './NativeReadLinks';
@@ -47,6 +48,7 @@ interface ShareFileEntry {
 }
 
 interface ShareFragment {
+  nuwa_search_provider?: string;
   type?: string;
   content?: string;
   elapsed_secs?: number | null;
@@ -60,6 +62,7 @@ interface ShareFragment {
 }
 
 interface ShareRow {
+  nuwa_reply_edit?: NativeReplyEdit;
   message_id?: number;
   id?: number;
   parent_id?: number | null;
@@ -443,6 +446,10 @@ function normalizedNode(row: ShareRow, role: string, now: number): ShareNode {
     reasoning: thoughts.join('\n'),
     createdAt: time,
     status: role === 'ASSISTANT' ? (error ? 'error' : 'done') : undefined,
+    replyEdit: role === 'ASSISTANT' && !error ? readNativeReplyEdit(row.nuwa_reply_edit, false) : undefined,
+    archiveStructuredReply: role === 'ASSISTANT' && ((!!row.status && row.status !== 'FINISHED') ||
+      raw.some((fragment: ShareFragment): boolean => fragment?.type !== 'RESPONSE' && fragment?.type !== 'THINK')) ?
+      true : undefined,
     files: role === 'USER' && sharedFiles.length > 0 ? sharedFiles : undefined,
     readLinks: readLinks.length > 0 ? readLinks : undefined,
     prefillBlocks: role === 'ASSISTANT' &&
@@ -451,6 +458,8 @@ function normalizedNode(row: ShareRow, role: string, now: number): ShareNode {
   if (role === 'ASSISTANT') {
     message.thinking = row.thinking_enabled === true;
     message.search = row.search_enabled === true;
+    message.searchProvider = nativeExternalProvider(raw.find((part: ShareFragment): boolean =>
+      part?.type === 'TOOL_SEARCH' && !!nativeExternalProvider(part.nuwa_search_provider))?.nuwa_search_provider);
     const view = buildArchivedNativeTimeline(fragments, message.id);
     if (view.steps.length) {
       message.toolTimeline = { steps: view.steps, answer: '', answerOffset: view.answerOffset,

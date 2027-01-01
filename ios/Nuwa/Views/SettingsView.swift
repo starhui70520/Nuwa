@@ -81,6 +81,7 @@ enum SettingsSubpage {
     case feedback
     case apiEditor
     case chat
+    case searchTools
     case interface
     case voice
     case about
@@ -111,10 +112,13 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var page: SettingsSubpage
+    private let initialSearchProvider: WebSearchProvider?
 
-    init(settings: SettingsStore, chatStore: ChatStore, initialPage: SettingsSubpage = .root) {
+    init(settings: SettingsStore, chatStore: ChatStore, initialPage: SettingsSubpage = .root,
+         initialSearchProvider: WebSearchProvider? = nil) {
         self.settings = settings
         self.chatStore = chatStore
+        self.initialSearchProvider = initialSearchProvider
         _page = State(initialValue: initialPage)
     }
     @State private var showApiKey = false
@@ -204,6 +208,7 @@ struct SettingsView: View {
         case .account: return loc == .enUS ? "Account & API" : "账号与 API"
         case .apiEditor: return loc == .enUS ? "API settings" : "API 设置"
         case .chat: return loc == .enUS ? "Chat & memory" : "对话与记忆"
+        case .searchTools: return loc == .enUS ? "Search & tools" : "搜索与工具"
         case .interface: return loc == .enUS ? "Interface & gestures" : "界面与交互"
         case .voice: return loc == .enUS ? "Speech & voice" : "语音与朗读"
         case .about: return loc == .enUS ? "About Nuwa" : "关于 Nuwa"
@@ -271,6 +276,9 @@ struct SettingsView: View {
                                 case .account: accountPage
                                 case .apiEditor: apiEditor
                                 case .chat: chatPage
+                                case .searchTools:
+                                    SearchToolsSettings(settings: settings, initialProvider: initialSearchProvider,
+                                                        card: cardBg, field: sheetBg)
                                 case .interface: interfacePage
                                 case .voice: voicePage
                                 case .about: aboutPage
@@ -376,8 +384,8 @@ struct SettingsView: View {
             ExportActionSheetView(
                 title: L10n.t("exportHistory", locale: settings.locale),
                 subtitle: settings.locale == .enUS
-                    ? "Standard ZIP (\(chatStore.sessions.count) chats). Only complete backups include original documents and summaries."
-                    : "共 \(chatStore.sessions.count) 条对话。仅完整备份包含文档原件和摘要。",
+                    ? "\(chatStore.sessions.count) chats. Only complete backups include documents, summaries and the original text of edited replies."
+                    : "共 \(chatStore.sessions.count) 条对话。仅完整备份包含文档原件、摘要和已编辑回复的原文。",
                 locale: settings.locale,
                 busyMode: exportBusyMode,
                 onSelect: { destination in exportHistory(destination, includePrivateData: false) },
@@ -520,7 +528,7 @@ struct SettingsView: View {
                 dismiss()
             }
         } message: {
-            Text("将清除本地保存的 RankChord 账号、DeepSeek 账号与 API Key 凭据，历史对话仍保留在设备上。")
+            Text("将清除本地保存的 RankChord 账号、DeepSeek 账号、聊天和搜索 API Key，历史对话仍保留在设备上。")
         }
         .alert("版本检查", isPresented: $updateAlertPresented) {
             if let url = updateResult?.storeUrl, updateResult?.hasUpdate == true {
@@ -561,6 +569,10 @@ struct SettingsView: View {
         groupCard {
             navRow(icon: "bubble.left.and.bubble.right", label: en ? "Chat & memory" : "对话与记忆", value: nil) { navigate(.chat) }
                 .accessibilityIdentifier("nuwa.settings.row.chat")
+            rowDivider
+            navRow(icon: "globe", label: en ? "Search & tools" : "搜索与工具",
+                   value: settings.searchProvider.label(english: en)) { navigate(.searchTools) }
+                .accessibilityIdentifier("nuwa.settings.row.searchTools")
             rowDivider
             navRow(icon: "paintbrush", label: en ? "Interface & gestures" : "界面与交互", value: nil) { navigate(.interface) }
                 .accessibilityIdentifier("nuwa.settings.row.interface")
@@ -742,6 +754,9 @@ struct SettingsView: View {
             }
         }
         groupTitle(loc == .enUS ? "Memory" : "记忆")
+        FixedMemorySection(store: chatStore, settings: settings, controller: chatStore.fixedRules,
+                           session: chatStore.activeSessionId)
+            .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         ImageMemorySection(store: chatStore, settings: settings, controller: chatStore.imageMemory,
                            session: chatStore.activeSessionId)
             .background(cardBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))

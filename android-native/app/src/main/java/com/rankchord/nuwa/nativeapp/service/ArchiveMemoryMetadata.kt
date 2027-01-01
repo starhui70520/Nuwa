@@ -4,6 +4,7 @@ import com.rankchord.nuwa.nativeapp.model.ChatMessage
 import com.rankchord.nuwa.nativeapp.model.ChatSession
 import com.rankchord.nuwa.nativeapp.model.CompactionSource
 import com.rankchord.nuwa.nativeapp.model.CompactionSpan
+import com.rankchord.nuwa.nativeapp.model.FixedMemoryJson
 import java.util.ArrayDeque
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,6 +25,11 @@ internal object ArchiveMemoryMetadata {
      * 将会话的压缩摘要区间与 `autoCompact` 配置按导出消息序号表 [number] 写入 v3 会话 JSON 对象。
      */
     fun write(into: JSONObject, session: ChatSession, number: Map<String, Int>) {
+        val revision = session.fixedMemoriesUpdatedAt ?: session.fixedMemories.maxOfOrNull { it.updatedAt }
+        if (revision != null) {
+            into.put("nuwa_fixed_memories", FixedMemoryJson.archive(session.fixedMemories, number))
+            into.put("nuwa_fixed_memories_updated_at", revision)
+        }
         val items = JSONArray()
         for (span in session.compactions.orEmpty()) {
             val start = number[span.startMessageId] ?: continue
@@ -65,7 +71,13 @@ internal object ArchiveMemoryMetadata {
      */
     fun restore(obj: JSONObject, session: ChatSession, ids: Map<String, String>): ChatSession {
         val auto = obj.opt("nuwa_auto_compact") as? Boolean
-        val result = if (auto == null) session else session.copy(autoCompact = auto)
+        val base = if (auto == null) session else session.copy(autoCompact = auto)
+        val pins = obj.optJSONArray("nuwa_fixed_memories")?.let { FixedMemoryJson.decode(it, session.messages, ids) }
+        val revision = FixedMemoryJson.timestamp(obj.opt("nuwa_fixed_memories_updated_at"))
+            ?: pins?.maxOfOrNull { it.updatedAt }
+        val result = if (pins == null || revision == null) base else base.copy(
+            fixedMemories = pins, fixedMemoriesUpdatedAt = revision,
+        )
         val items = obj.optJSONArray("nuwa_compactions") ?: return result
         if (items.length() == 0) return result
         val tree = Branches(session.messages)
@@ -171,10 +183,20 @@ internal object ArchiveMemoryMetadata {
             if (!ids.add(it.id) || !anchors.add(start to end)) null
             else it.copy(startMessageId = start, endMessageId = end)
         }
-        if (extra.isEmpty()) return local
-        return local.copy(
+        val result = if (extra.isEmpty()) local else local.copy(
             compactions = current + extra,
             compactionsUpdatedAt = maxOf(local.compactionsUpdatedAt ?: 0L, other.compactionsUpdatedAt ?: 0L),
         )
+        // Older archives have no revision. Only a newer, fully remappable snapshot (including
+        // an explicit clear) can replace the current collection. Never import a detached note.
+        val incoming = other.fixedMemoriesUpdatedAt ?: other.fixedMemories.maxOfOrNull { it.updatedAt } ?: return result
+        val previous = local.fixedMemoriesUpdatedAt ?: local.fixedMemories.maxOfOrNull { it.updatedAt } ?: 0L
+        if (incoming <= previous) return result
+        val pins = other.fixedMemories.map { it.remap(remap) ?: return result }
+        if (pins.isNotEmpty()) {
+            val index = result.messages.associateBy { it.id }
+            if (pins.any { !it.validSource(index) }) return result
+        }
+        return result.copy(fixedMemories = pins, fixedMemoriesUpdatedAt = incoming)
     }
 }

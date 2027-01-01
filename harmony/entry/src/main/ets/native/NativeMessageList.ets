@@ -84,7 +84,12 @@ export class NativeMessageList implements IDataSource {
         ((isGeneratingReply(prior.message) && isSettledReply(message)) ||
           (isSettledReply(prior.message) && isGeneratingReply(message)));
       let row: NativeMessageRow;
-      if (prior) {
+      // Settled controls capture their message when mounted. Rebuild just this row
+      // across edit / restore so its copy, read, retry and attribution all agree.
+      const revisionChanged = prior && (prior.message.replyEdit?.edited_at !== message.replyEdit?.edited_at ||
+        (!!message.replyEdit && (prior.message.content !== message.content ||
+          prior.message.replyEdit?.original !== message.replyEdit.original)));
+      if (prior && !revisionChanged) {
         row = prior;
         row.index = index;
         // Reuse by stable message id even when the storage layer materializes a

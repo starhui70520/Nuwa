@@ -96,8 +96,9 @@ internal object ImageRecallRanker {
         """第\s*($NUMBER)\s*[张幅](?:图片|图|照片)?(?:叫做?|是|名为|命名为?)\s*["“「『《【]?([^"”」』》】,，、。\n；;]{1,64})""",
     )
     private val refuseHistory = Regex(
-        """(?:不要|别|无需|不用)(?:再)?(?:看|调取|检索|引用|使用|读取|回忆|回顾|找).{0,10}(?:图|照片)|""" +
-            """\b(?:do not|don't|never) (?:use|refer to|include|look at) .{0,24}$PHOTO\b"""
+        """(?:不要|别|无需|不用|请勿|禁止|不需要)(?:再)?(?:查看|看|回看|调取|检索|引用|用|使用|读取|回忆|回顾|找|附带|附上|加载|发送|上传|传送|带上|调用|访问|查阅).{0,16}(?:图|照片|相片|附件)|""" +
+            """\b(?:do not|don't|never) (?:use|refer to|include|look at|retrieve|send|upload|attach|load|view) .{0,24}(?:$PHOTO|attachments?)\b""",
+        RegexOption.IGNORE_CASE,
     )
 
     /** Infer an order only when the author explicitly paired every position with a name. */
@@ -122,7 +123,7 @@ internal object ImageRecallRanker {
         return pairs.sortedBy { it.first }.map { it.second }.takeIf { it.distinct().size == count }.orEmpty()
     }
 
-    fun declinesHistoryImages(query: String): Boolean = refuseHistory.containsMatchIn(normalize(query, 1_536))
+    fun declinesHistoryImages(query: String): Boolean = refuseHistory.containsMatchIn(query)
 
     fun requestsInventory(query: String): Boolean = inventory.containsMatchIn(normalize(query, 1_536))
 
@@ -139,7 +140,7 @@ internal object ImageRecallRanker {
     /** 上下文装配器也用这个判断保留默认图片。仅凭“记得”之类的对话词不触发。 */
     internal fun hasImageCue(query: String): Boolean {
         val q = normalize(query, 1_536)
-        return !noRecall.containsMatchIn(q) && !refuseHistory.containsMatchIn(q) && (imageCue.containsMatchIn(q) || appearance.containsMatchIn(q))
+        return !noRecall.containsMatchIn(q) && !declinesHistoryImages(query) && (imageCue.containsMatchIn(q) || appearance.containsMatchIn(q))
     }
 
     private val newPicture = Regex(
@@ -152,7 +153,7 @@ internal object ImageRecallRanker {
     ): Result {
         if (limit <= 0 || entries.isEmpty()) return none
         val q = normalize(query, 1_536)
-        if (q.isEmpty() || noRecall.containsMatchIn(q) || refuseHistory.containsMatchIn(q)) return none
+        if (q.isEmpty() || noRecall.containsMatchIn(q) || declinesHistoryImages(query)) return none
         if (inventory.containsMatchIn(q) && terms(inventory.replace(q, " ")).isEmpty()) return none
         val round = roundNumber.find(q)
         if (round?.number() == 0) return none
@@ -332,7 +333,7 @@ internal object ImageRecallRanker {
     }
 
     private fun MatchResult.number() = number(groupValues.drop(1).first { it.isNotEmpty() })
-    private fun number(text: String): Int {
+    internal fun number(text: String): Int {
         text.takeWhile { it.isDigit() }.toIntOrNull()?.let { return it }
         if (text in englishNumbers) return englishNumbers.indexOf(text)
         if (text in englishOrdinals) return englishOrdinals.indexOf(text)

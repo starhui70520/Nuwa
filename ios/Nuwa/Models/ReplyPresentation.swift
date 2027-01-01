@@ -78,7 +78,8 @@ struct ReplyPresentation {
                     snippet: prev.snippet ?? item.snippet,
                     siteName: prev.siteName ?? item.siteName,
                     siteIcon: prev.siteIcon ?? item.siteIcon,
-                    pageAge: prev.pageAge ?? item.pageAge
+                    pageAge: prev.pageAge ?? item.pageAge,
+                    searchProvider: prev.searchProvider ?? item.searchProvider
                 )
                 return idx + 1
             }
@@ -88,7 +89,8 @@ struct ReplyPresentation {
                 snippet: item.snippet,
                 siteName: item.siteName,
                 siteIcon: item.siteIcon,
-                pageAge: item.pageAge
+                pageAge: item.pageAge,
+                searchProvider: item.searchProvider
             )
             list.append(normalized)
             indexByUrl[trimmedUrl] = list.count - 1

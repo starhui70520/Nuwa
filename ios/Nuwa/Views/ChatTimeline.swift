@@ -32,6 +32,7 @@ struct ChatTimelineAppearance: Equatable {
     var characterModeKey: String? = nil
     var extractingMemoryCharacterId: String? = nil
     var invocations: [String: [CharacterInvocationRecord]] = [:]
+    var pinnedMemoryAnchors: Set<UUID> = []
 }
 
 /// 聊天消息时间线顶层 SwiftUI 容器：组合底层 `UICollectionView`、底部阻尼上滑新建对话胶囊提示与悬浮“回到底部”玻璃按钮。
@@ -585,6 +586,7 @@ private struct TimelineCollection<Row: View>: UIViewRepresentable {
                 disclosureExpanded: appearance.disclosureOverrides[id],
                 compactionSpan: compactionSpan,
                 compactionExpanded: compactionSpan.map { appearance.compactionExpandedIDs.contains($0.id) } ?? false,
+                memoryPinned: appearance.pinnedMemoryAnchors.contains(id),
                 compactingProgress: (isLast && appearance.isGenerating) ? appearance.compactingProgress : nil,
                 searchBlinkToken: appearance.searchBlinkMessageID == id ? appearance.searchBlinkToken : 0,
                 colorScheme: input.colorScheme,
@@ -772,6 +774,7 @@ private struct TimelineCellKey: Equatable {
     let disclosureExpanded: Bool?
     let compactionSpan: CompactionSpan?
     let compactionExpanded: Bool
+    let memoryPinned: Bool
     let compactingProgress: CompactionProgress?
     let searchBlinkToken: Int
     let colorScheme: ColorScheme

@@ -303,4 +303,18 @@ class CompactionBatchTest {
             assertTrue(batch.inputCount >= 0 && batch.outputCount >= 0)
         }
     }
+
+    @Test fun aLongerSummaryIsDistinguishedFromAServiceFailure() = runBlocking {
+        val small = targets.first().copy(endRoundIndex = 0, rounds = targets.first().rounds.take(1))
+        val flat = runner(listOf(small)) { response("较长的摘要内容".repeat(100)) }
+        flat.run()
+        assertTrue(flat.onlyNoSavings)
+        assertEquals(0, flat.accepted)
+        assertNull(pins[source.id]!!.compactions)
+        val down = runner(listOf(small)) { throw AiStreamException("test", 503) }
+        down.run()
+        assertFalse(down.onlyNoSavings)
+        assertTrue(down.paused)
+        release()
+    }
 }

@@ -519,6 +519,8 @@ final class StressTests: XCTestCase {
         XCTAssertTrue(waitForVisibleButton(closeContext))
         let memory = app.buttons["nuwa.imageMemory.expand"]
         XCTAssertTrue(memory.waitForExistence(timeout: 5), "Missing image memory control in character session")
+        XCTAssertTrue(app.buttons["nuwa.fixedMemory.expand"].waitForExistence(timeout: 5),
+                      "Missing fixed memory control in character session")
         closeContext.tap()
         assertDismissed(closeContext, "Character settings did not dismiss")
 

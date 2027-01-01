@@ -26,6 +26,7 @@ final class ScriptedStream: URLProtocol {
         let hasUsage: Bool
         let hasThinking: Bool
         let hasSearch: Bool
+        let hasExternalFixture: Bool
 
         /// 从 `httpBody` 或 `httpBodyStream` 读取 JSON 请求体，提取附件传递形态与扩展开关特征。
         init(_ request: URLRequest) throws {
@@ -72,6 +73,7 @@ final class ScriptedStream: URLProtocol {
             hasUsage = body["stream_options"] != nil
             hasThinking = body["thinking"] != nil || body["generationConfig"] != nil
             hasSearch = body["tools"] != nil || body["web_search_options"] != nil
+            hasExternalFixture = String(decoding: data, as: UTF8.self).contains("fixture-external.test.invalid")
         }
     }
 

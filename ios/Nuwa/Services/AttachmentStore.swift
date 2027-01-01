@@ -191,11 +191,16 @@ enum AttachmentStore {
     }
 
     /// 安全解析附件在本地 `filesDirectory` 下的文件 URL（剥离目录前缀并拒绝 `.` / `..` 防路径穿越）。
-    static func localURL(for attachment: FileAttachment) -> URL? {
+    static func localFileComponent(for attachment: FileAttachment) -> String? {
         guard let rawName = attachment.localFileName else { return nil }
         let fileName = (rawName as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !fileName.isEmpty, fileName != ".", fileName != ".." else { return nil }
-        return filesDirectory.appendingPathComponent(fileName)
+        return fileName
+    }
+
+    static func localURL(for attachment: FileAttachment) -> URL? {
+        guard let fileName = localFileComponent(for: attachment) else { return nil }
+        return filesDirectory.appendingPathComponent(fileName, isDirectory: false)
     }
 
     static func cachedThumbnail(for attachment: FileAttachment, maxPixels: Int) -> UIImage? {
@@ -1014,118 +1019,104 @@ enum AttachmentStore {
         maxChars: Int = maxRuleOriginalChars
     ) -> ExtractedDocumentText? {
         guard !xml.isEmpty, maxChars > 0 else { return nil }
-        let scalars = Array(xml.unicodeScalars)
-        let n = scalars.count
-        var out = ""
-        out.reserveCapacity(min(maxChars + 16, 4096))
-        var outChars = 0
-        var consecutiveNewlines = 0
+        // XML delimiters are ASCII and never occur inside a UTF-8 continuation byte. Compact
+        // the bounded input in place, without allocating a second UnicodeScalar array or
+        // appending one Character at a time. Each replacement is shorter than its source.
+        var bytes = Array(xml.utf8)
+        let count = bytes.withUnsafeMutableBufferPointer { data -> Int in
+            let n = data.count
+            var i = 0, written = 0
 
-        @inline(__always)
-        func appendNewline() {
-            if outChars == 0 || consecutiveNewlines >= 2 { return }
-            out.append("\n")
-            outChars += 1
-            consecutiveNewlines += 1
-        }
-
-        @inline(__always)
-        func appendScalar(_ s: UnicodeScalar) {
-            if s == "\r" { return }
-            if s == "\n" {
-                appendNewline()
-                return
+            @inline(__always)
+            func newline() {
+                guard written > 0, written == 1 || data[written-1] != 10 || data[written-2] != 10 else { return }
+                data[written] = 10
+                written += 1
             }
-            out.unicodeScalars.append(s)
-            outChars += 1
-            consecutiveNewlines = 0
-        }
 
-        func matchesASCII(_ idx: Int, _ pattern: [UInt32]) -> Bool {
-            guard idx + pattern.count <= n else { return false }
-            for k in 0..<pattern.count {
-                var v = scalars[idx + k].value
-                if v >= 65 && v <= 90 { v += 32 } // ASCII lowercase
-                if v != pattern[k] { return false }
+            @inline(__always)
+            func emit(_ b: UInt8) {
+                if b == 10 { newline() }
+                else if b != 13 { data[written] = b; written += 1 }
             }
-            return true
-        }
 
-        let patWP: [UInt32] = [119, 58, 112]             // "w:p"
-        let patWTr: [UInt32] = [119, 58, 116, 114]       // "w:tr"
-        let patWBr: [UInt32] = [119, 58, 98, 114]        // "w:br"
-        let patWCr: [UInt32] = [119, 58, 99, 114]        // "w:cr"
-        let patWTab: [UInt32] = [119, 58, 116, 97, 98]   // "w:tab"
-
-        var i = 0
-        while i < n {
-            let sc = scalars[i]
-            if sc == "<" {
-                var closeIdx = i + 1
-                while closeIdx < n && scalars[closeIdx] != ">" { closeIdx += 1 }
-                if closeIdx >= n { break }
-                let tagStart = i + 1
-                let tagLen = closeIdx - tagStart
-                if tagLen >= 3 {
-                    let c0 = scalars[tagStart].value
-                    if c0 == 47 { // '/'
-                        if (tagLen >= 4 && matchesASCII(tagStart + 1, patWP) &&
-                            (tagLen == 4 || scalars[tagStart + 4] == " " || scalars[tagStart + 4] == "\t")) ||
-                           (tagLen >= 5 && matchesASCII(tagStart + 1, patWTr) &&
-                            (tagLen == 5 || scalars[tagStart + 5] == " " || scalars[tagStart + 5] == "\t")) {
-                            appendNewline()
+            while i < n {
+                let byte = data[i]
+                if byte == 60 { // <
+                    var end = i + 1
+                    while end < n && data[end] != 62 { end += 1 }
+                    if end == n { break }
+                    let closing = i+1 < end && data[i+1] == 47
+                    let start = i + (closing ? 2 : 1)
+                    if end - start >= 3, (data[start] | 32) == 119, data[start+1] == 58 { // w:
+                        let name = start + 2
+                        var stop = name
+                        while stop < end && stop - name < 4 {
+                            let b = data[stop]
+                            if b == 32 || b == 9 || (!closing && b == 47) { break }
+                            stop += 1
                         }
-                    } else if c0 == 119 || c0 == 87 { // 'w' / 'W'
-                        if tagLen >= 4 && (matchesASCII(tagStart, patWBr) || matchesASCII(tagStart, patWCr)) &&
-                            (tagLen == 4 || scalars[tagStart + 4] == " " || scalars[tagStart + 4] == "/" || scalars[tagStart + 4] == "\t") {
-                            appendNewline()
-                        } else if tagLen >= 5 && matchesASCII(tagStart, patWTab) &&
-                            (tagLen == 5 || scalars[tagStart + 5] == " " || scalars[tagStart + 5] == "/" || scalars[tagStart + 5] == "\t") {
-                            appendScalar("\t")
+                        let first = data[name] | 32
+                        switch stop - name {
+                        case 1 where closing && first == 112: newline() // </w:p>
+                        case 2 where (data[name+1] | 32) == 114:
+                            if closing ? first == 116 : (first == 98 || first == 99) { newline() } // tr, br, cr
+                        case 3 where !closing && first == 116 && (data[name+1] | 32) == 97 &&
+                            (data[name+2] | 32) == 98: emit(9) // w:tab
+                        default: break
                         }
                     }
-                }
-                i = closeIdx + 1
-            } else if sc == "&" {
-                var semi = i + 1
-                let limit = min(n, i + 13)
-                while semi < limit && scalars[semi] != ";" { semi += 1 }
-                if semi < limit && semi > i + 1 {
-                    let ent = String(String.UnicodeScalarView(scalars[(i + 1)..<semi]))
-                    switch ent {
-                    case "amp": appendScalar("&")
-                    case "lt": appendScalar("<")
-                    case "gt": appendScalar(">")
-                    case "quot": appendScalar("\"")
-                    case "apos": appendScalar("'")
+                    i = end + 1
+                } else if byte == 38 { // &
+                    let start = i + 1
+                    var semi = start
+                    let end = min(n, start + 12)
+                    while semi < end && data[semi] != 59 { semi += 1 }
+                    guard semi < end, semi > start else { emit(byte); i += 1; continue }
+                    let entity = String(decoding: data[start..<semi], as: UTF8.self)
+                    switch entity {
+                    case "amp": emit(38)
+                    case "lt": emit(60)
+                    case "gt": emit(62)
+                    case "quot": emit(34)
+                    case "apos": emit(39)
                     default:
-                        var cp: UInt32? = nil
-                        if ent.hasPrefix("#x") || ent.hasPrefix("#X") {
-                            cp = UInt32(ent.dropFirst(2), radix: 16)
-                        } else if ent.hasPrefix("#") {
-                            cp = UInt32(ent.dropFirst(1), radix: 10)
+                        var value: UInt32?
+                        if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
+                            value = UInt32(entity.dropFirst(2), radix: 16)
+                        } else if entity.hasPrefix("#") {
+                            value = UInt32(entity.dropFirst(1), radix: 10)
                         }
-                        if let cp, let decoded = UnicodeScalar(cp) {
-                            appendScalar(decoded)
-                        } else {
-                            appendScalar("&")
-                            i += 1
-                            continue
+                        guard let value, let scalar = UnicodeScalar(value) else {
+                            emit(byte); i += 1; continue
                         }
+                        for b in scalar.utf8 { emit(b) }
                     }
                     i = semi + 1
-                } else {
-                    appendScalar(sc)
+                } else if byte == 10 || byte == 13 {
+                    emit(byte)
                     i += 1
+                } else {
+                    // Copy the complete UTF-8 run between tags, entities and line breaks.
+                    // Source and destination may overlap since the tags were removed.
+                    let start = i
+                    repeat {
+                        i += 1
+                    } while i < n && data[i] != 60 && data[i] != 38 && data[i] != 13 && data[i] != 10
+                    if written < start, let base = data.baseAddress {
+                        memmove(base + written, base + start, i - start)
+                    }
+                    written += i - start
                 }
-            } else {
-                appendScalar(sc)
-                i += 1
             }
+            return written
         }
-        let cleaned = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = String(decoding: bytes.prefix(count), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
-        let complete = cleaned.count <= maxChars
+        // Counting graphemes in the full document costs another complete scan. A bounded
+        // advance is sufficient, including for emoji and mixed combining sequences.
+        let boundary = cleaned.index(cleaned.startIndex, offsetBy: maxChars, limitedBy: cleaned.endIndex)
+        let complete = boundary == nil || boundary == cleaned.endIndex
         let text = complete ? cleaned : CompactionRules.excerpt(cleaned, limit: maxChars)
         return ExtractedDocumentText(text: text, complete: complete)
     }

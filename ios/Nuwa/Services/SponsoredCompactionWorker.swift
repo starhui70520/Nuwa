@@ -80,11 +80,13 @@ struct SponsoredCompactionWorker: Sendable {
     let makeRequest: @Sendable (String, String, CompactionRequestLimit) -> AIClient.StreamParams
 
     /// 执行单个分段的转写组装、代付流式请求、摘要结构校验与失败恢复策略分类。
-    func run(_ item: Item) async -> Result {
+    func run(_ item: Item, visible: [ChatMessage] = [], compactions: [CompactionSpan]? = nil) async -> Result {
         guard !Task.isCancelled, await isAllowed() else { return .cancelled }
         let target = item.target
+        let repeated = ContextCompaction.repeatedRuleOriginals(for: target, visible: visible, compactions: compactions)
+        guard !Task.isCancelled else { return .cancelled }
         let prompt = ContextCompaction.formatTranscriptForCompaction(
-            target, includeImageText: includeImageText
+            target, includeImageText: includeImageText, repeatedRules: repeated
         ) { file in
             if file.isImage {
                 return CompactionRules.imageText(file, approved: self.includeImageText)
@@ -100,7 +102,8 @@ struct SponsoredCompactionWorker: Sendable {
         }
         guard !Task.isCancelled, await isAllowed() else { return .cancelled }
         let limit = CompactionRequestLimit(parentBytes: item.parentBytes)
-        let request = makeRequest(prompt, ContextCompaction.systemPrompt(for: target.scene), limit)
+        let system = ContextCompaction.systemPrompt(for: target.scene, hasRepeatedRules: !repeated.isEmpty)
+        let request = makeRequest(prompt, system, limit)
         do {
             try Task.checkCancellation()
             guard request.compactionLimit === limit, request.requiresSummaryFinish,

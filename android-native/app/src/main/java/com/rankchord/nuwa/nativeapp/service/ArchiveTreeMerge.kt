@@ -403,11 +403,13 @@ internal object ArchiveTreeMerge {
             val id = retained[node.id]?.id ?: if (reserved.add(node.id)) node.id else UUID.randomUUID().toString()
             node.id to id
         }
+        val safeRevisions = ArchiveSupplement.uniqueRevisionPaths(incoming, localKeys, incomingKeys)
         val messages = incoming.messages.map { node ->
             val old = retained[node.id]
             val parent = node.parentId?.let { remap[it] ?: return null }
             if (old != null && old.parentId != parent) return null
-            val source = old ?: node
+            val source = if (old != null && node.id in safeRevisions)
+                ArchiveSupplement.recoverOriginal(old, node) ?: old else old ?: node
             val files = if (old == null) node.files else old.files.mapIndexed { index, file ->
                 // 同 ID 附件优先匹配；兼容旧归档按顺序对应。无论本地原件是否已存在，都同步 excludeFromMemory 标记（FL-27）。
                 val restored = node.files.firstOrNull { it.id == file.id }

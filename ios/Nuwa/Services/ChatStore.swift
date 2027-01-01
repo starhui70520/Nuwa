@@ -327,7 +327,9 @@ final class ChatStore: ObservableObject {
     var isActiveSessionGenerating: Bool {
         isGenerating && streamingSessionId != nil && streamingSessionId == activeSessionId
     }
-    @Published private(set) var importingHistory = false
+    @Published private(set) var importingHistory = false {
+        didSet { if importingHistory { fixedRules.cancel() } }
+    }
     @Published private(set) var importProgress: ImportProgress?
     @Published var toastMessage: String?
     @Published var pendingIncomingFile: IncomingFileRequest?
@@ -353,6 +355,7 @@ final class ChatStore: ObservableObject {
     let liveReply = LiveReplyStore()
     let studioStore = CharacterStudioStore()
     let imageMemory = ImageMemoryController()
+    let fixedRules = FixedRuleController()
     private(set) var pendingBranchImages = [UUID: [ImageMemoryNote]]()
 
     private var activeTask: Task<Void, Never>?
@@ -678,7 +681,7 @@ final class ChatStore: ObservableObject {
         guard !NuwaUITestMode.isStressTestEnabled else { return }
         guard !loadedSessionIds.isEmpty else { return }
         var toEvict: [(Int, UUID)] = []
-        for id in loadedSessionIds where id != activeSessionId && id != streamingSessionId {
+        for id in loadedSessionIds where id != activeSessionId && id != streamingSessionId && !fixedRules.running.contains(id) {
             let curRev = sessionRevisions[id] ?? 0
             if curRev > 0 && persistedRevisions[id] == curRev,
                let idx = sessionIndex(for: id),
@@ -802,9 +805,7 @@ final class ChatStore: ObservableObject {
                         msgRounds.append((m, max(1, currentRound)))
                     }
                     for (m, round) in msgRounds.reversed() {
-                        let combined = m.reasoning.isEmpty
-                            ? m.content
-                            : (m.content.isEmpty ? m.reasoning : "\(m.content)\n\(m.reasoning)")
+                        let combined = m.historySearchText
                         if SearchTokenizer.matchesAllClauses(combined, clauses: parsed.clauses) {
                             matchedMsg = (m.id, round, combined)
                             break
@@ -1232,6 +1233,20 @@ final class ChatStore: ObservableObject {
         return true
     }
 
+    var activeSearchScope: WebSearchScope {
+        let pending = activeSessionId == pendingSettingsSessionId && activeSession?.messages.isEmpty == true
+            ? studioStore.pendingNewSessionBinding : nil
+        return WebSearchScope(session: activeSessionId, binding: pending ?? studioStore.activeBinding(for: activeSessionId))
+    }
+
+    private func searchPlan(_ text: String, settings: SettingsStore) -> TurnSearchPlan? {
+        do { return try settings.turnSearch(in: activeSearchScope, text: text) }
+        catch {
+            showToast(((error as? WebSearchError) ?? .configuration).message(english: settings.locale == .enUS))
+            return nil
+        }
+    }
+
     private func requireResolvedRole(_ id: UUID?) -> Bool {
         guard studioStore.canResolveRole(for: id) else {
             studioStore.loadAsync()
@@ -1249,6 +1264,9 @@ final class ChatStore: ObservableObject {
         guard draftStore.canSend(for: targetId, isBusy: importingHistory || isGenerating) else { return }
         guard requireResolvedRole(targetId) else { return }
         let original = draftStore.draft(for: targetId)
+        let searchScope = activeSearchScope
+        let searchGeneration = settings.searchGeneration
+        guard let search = searchPlan(original.text, settings: settings) else { return }
         let newConversation = targetId == nil || (targetId == pendingSettingsSessionId && activeSession?.messages.isEmpty == true)
         if newConversation && !requireResolvedRole(nil) { return }
         let pending = newConversation ? studioStore.pendingNewSessionBinding : nil
@@ -1282,6 +1300,7 @@ final class ChatStore: ObservableObject {
                         && !draftStore.hasPendingFiles(for: targetId)
                         && draftStore.draft(for: targetId) == original
                         && AttachmentRequestContext(settings: settings) == context
+                        && settings.searchGeneration == searchGeneration
                         && studioStore.canResolveRole(for: targetId)
                         && studioStore.activeBinding(for: targetId) == originalBinding
                         && (!newConversation || (studioStore.pendingNewSessionBinding == pending && studioStore.canResolveRole(for: nil)))
@@ -1314,7 +1333,8 @@ final class ChatStore: ObservableObject {
                 try Task.checkCancellation()
                 guard prepareDraftTicket == ticket else { return }
                 _ = draftStore.consumeDraft(for: targetId)
-                appendPreparedDraft(prepared, sessionId: sid, index: index, settings: settings)
+                settings.moveSearchScope(from: searchScope, to: activeSearchScope)
+                appendPreparedDraft(prepared, sessionId: sid, index: index, settings: settings, search: search)
             } catch is CancellationError {
                 return
             } catch {
@@ -1326,7 +1346,8 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func appendPreparedDraft(_ draft: DraftEntry, sessionId: UUID, index sIdx: Int, settings: SettingsStore) {
+    private func appendPreparedDraft(_ draft: DraftEntry, sessionId: UUID, index sIdx: Int, settings: SettingsStore,
+                                     search: TurnSearchPlan) {
         let trimmed = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = draft.attachments.map(\.file)
         let visible = currentVisibleMessages(for: sIdx)
@@ -1352,7 +1373,7 @@ final class ChatStore: ObservableObject {
             content: "",
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
-            searchEnabled: settings.searchEnabled,
+            searchEnabled: search.enabled,
             latestReminder: settings.includeTimeContext
                 ? LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
                 : nil,
@@ -1378,6 +1399,7 @@ final class ChatStore: ObservableObject {
             prefixReply: nil,
             latestReminder: assistantMsg.latestReminder,
             settings: settings,
+            search: search,
             sourceDraft: draft
         )
     }
@@ -1395,6 +1417,7 @@ final class ChatStore: ObservableObject {
         guard let idx = path.firstIndex(where: { $0.id == messageId && $0.role == .user }) else { return }
         let original = path[idx]
         guard !trimmed.isEmpty || !original.files.isEmpty else { return }
+        guard let search = searchPlan(trimmed, settings: settings) else { return }
         let history = Array(path.prefix(idx))
 
         let editedUser = ChatMessage(role: .user, content: trimmed, files: original.files)
@@ -1403,7 +1426,7 @@ final class ChatStore: ObservableObject {
             content: "",
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
-            searchEnabled: settings.searchEnabled,
+            searchEnabled: search.enabled,
             latestReminder: settings.includeTimeContext
                 ? LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
                 : nil,
@@ -1425,8 +1448,35 @@ final class ChatStore: ObservableObject {
             question: editedUser,
             prefixReply: nil,
             latestReminder: assistantMsg.latestReminder,
-            settings: settings
+            settings: settings, search: search
         )
+    }
+
+    private func replyEditIndex(session: UUID, message: UUID) throws -> Int {
+        guard session == activeSessionId, let index = activeSessionIndex, sessions[index].hasLoadedMessages,
+              studioStore.canResolveRole(for: session), studioStore.activeBinding(for: session)?.mode != .creationSession,
+              studioStore.invocationsByMessageId[message.uuidString]?.isEmpty != false else { throw ReplyEditError.changed }
+        guard !importingHistory, !committingImport, !isActiveSessionGenerating, !draftStore.preparingSend,
+              compactionTasks[session] == nil, !deletingHistory,
+              !studioStore.isCharacterSession(session) || studioStore.extractingMemoryCharacterId == nil
+        else { throw ReplyEditError.busy }
+        return index
+    }
+
+    func replyEditDraft(session: UUID, message: UUID) throws -> ReplyEditDraft {
+        let index = try replyEditIndex(session: session, message: message)
+        return try sessions[index].replyEditDraft(message, character: studioStore.isCharacterSession(session))
+    }
+
+    func saveReplyEdit(_ draft: ReplyEditDraft, replacement: String?) throws {
+        let index = try replyEditIndex(session: draft.session, message: draft.id)
+        guard draft.character == studioStore.isCharacterSession(draft.session) else { throw ReplyEditError.changed }
+        try sessions[index].saveReplyEdit(draft, replacement: replacement)
+        studioStore.cancelAutomaticMemoryExtraction(for: draft.session)
+        fixedRules.cancel(draft.session)
+        bumpSessionRevision(draft.session)
+        listStore.sync(from: sessions)
+        scheduleSave(immediate: true)
     }
 
     /// 针对同一条用户提问重新生成回答。普通会话挂兄弟分支；角色单聊的末条回复原地替换，失败前保留原文。
@@ -1451,13 +1501,14 @@ final class ChatStore: ObservableObject {
         else { return }
 
         let question = path[targetIdx - 1]
+        guard let search = searchPlan(question.content, settings: settings) else { return }
         let history = Array(path.prefix(targetIdx - 1))
         let assistantMsg = ChatMessage(
             role: .assistant,
             content: "",
             status: .pending,
             thinkingEnabled: settings.thinkingEnabled,
-            searchEnabled: settings.searchEnabled,
+            searchEnabled: search.enabled,
             latestReminder: settings.includeTimeContext
                 ? LocationCatalog.createLatestReminder(locale: settings.locale, location: settings.location)
                 : nil,
@@ -1490,7 +1541,7 @@ final class ChatStore: ObservableObject {
                 question: question,
                 prefixReply: nil,
                 latestReminder: draft.latestReminder,
-                settings: settings
+                settings: settings, search: search
             )
             return
         }
@@ -1508,7 +1559,7 @@ final class ChatStore: ObservableObject {
             question: question,
             prefixReply: nil,
             latestReminder: assistantMsg.latestReminder,
-            settings: settings
+            settings: settings, search: search
         )
     }
 
@@ -1529,6 +1580,12 @@ final class ChatStore: ObservableObject {
         else { return }
 
         let prefixSnapshot = path[idx]
+        let search: TurnSearchPlan
+        if let previous = prefixSnapshot.existingSearchReference { search = .reuse(previous) }
+        else {
+            search = prefixSnapshot.searchEnabled && settings.searchProvider == .native
+                && settings.searchIsOn(in: activeSearchScope) ? .native : .off
+        }
         let question = path[idx - 1]
         let history = Array(path.prefix(idx - 1))
 
@@ -1547,7 +1604,7 @@ final class ChatStore: ObservableObject {
             question: question,
             prefixReply: prefixSnapshot,
             latestReminder: settings.includeTimeContext ? prefixSnapshot.latestReminder : nil,
-            settings: settings
+            settings: settings, search: search
         )
     }
 
@@ -1557,6 +1614,7 @@ final class ChatStore: ObservableObject {
               let sessionId = activeSessionId,
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
+        fixedRules.cancel(sessionId)
         sessions[sIdx].selectVersion(messageId: messageId)
         bumpSessionRevision(sessionId)
         scheduleSave()
@@ -1570,6 +1628,7 @@ final class ChatStore: ObservableObject {
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
         let beforeCount = sessions[sIdx].messages.count
+        fixedRules.cancel(sessionId)
         let orphans = sessions[sIdx].deleteBranch(targetMessageId: messageId)
         guard sessions[sIdx].messages.count < beforeCount else { return }
         sessions[sIdx].updatedAt = Date()
@@ -1591,6 +1650,7 @@ final class ChatStore: ObservableObject {
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId })
         else { return }
         let beforeCount = sessions[sIdx].messages.count
+        fixedRules.cancel(sessionId)
         let orphans = sessions[sIdx].pruneOtherBranches(keeping: messageId)
         guard sessions[sIdx].messages.count < beforeCount else { return }
         sessions[sIdx].updatedAt = Date()
@@ -1707,15 +1767,18 @@ final class ChatStore: ObservableObject {
         }
 
         let latestCap = isOpenAIMode ? AIClient.openAIFileCapability(for: baseUrl) : .deepseekFlat
-        if !isOpenAIMode || latestCap == .deepseekFlat || latestCap == .openaiNested {
-            let activeCompactions = sessions.first(where: { $0.id == sessionId })?.compactions
-            let originalProjection = ContextCompaction.projectContextItems(
+        let activeCompactions = sessions.first(where: { $0.id == sessionId })?.compactions
+        let namedOnly = isOpenAIMode && latestCap == .unknown
+        if latestCap != .unsupported && (!namedOnly || liveHistory.contains(where: { !$0.files.isEmpty })) {
+            let (projectedHistory, requestedDocument) = await ContextCompaction.deliveryProjection(
                 history: liveHistory,
                 compactions: activeCompactions,
-                readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
+                request: DocumentRecall(query: liveQuestion.content, context: context,
+                                        preparingUpload: true, currentFiles: liveQuestion.files),
+                imageMemory: imageMemory, fixedMemories: session(withId: sessionId)?.fixedMemories ?? []
             )
-            let projectedHistory = imageMemory?.project(originalProjection, history: liveHistory,
-                current: liveQuestion.files, imageCap: AIClient.maxRequestImages) ?? originalProjection
+            try Task.checkCancellation()
+            try verifyRoute()
             var imageBudget = max(0, AIClient.maxRequestImages - liveQuestion.files.filter(\.isImage).count)
             var anthropicProxyFilesUnsupported = false
             for item in projectedHistory.reversed() {
@@ -1727,6 +1790,11 @@ final class ChatStore: ObservableObject {
                     itemFiles = carriedFiles
                 }
                 for file in itemFiles.reversed() {
+                    // Unknown OpenAI-compatible routes only probe a specifically requested
+                    // non-inline document, never unrelated history or photos.
+                    if namedOnly && (requestedDocument != file || AIClient.readInlineTextFile(for: file) != nil) {
+                        continue
+                    }
                     if isOpenAIMode && AIClient.openAIFileCapability(for: baseUrl) == .unsupported {
                         break
                     }
@@ -1779,16 +1847,18 @@ final class ChatStore: ObservableObject {
     private func refreshSentFiles(
         _ targetIDs: Set<String>, in prepared: (history: [ChatMessage], question: ChatMessage),
         sessionId: UUID, context: AttachmentRequestContext, secret: String, settings: SettingsStore,
-        route: ChatQuotaRoute, imageMemory: ImageMemoryPlan?
+        route: ChatQuotaRoute, imageMemory: ImageMemoryPlan?, originalDocumentQuery: String? = nil
     ) async throws -> (history: [ChatMessage], question: ChatMessage)? {
         guard let idx = sessionIndex(for: sessionId) else { return nil }
-        let standard = ContextCompaction.projectContextItems(
+        let (projected, _) = await ContextCompaction.deliveryProjection(
             history: prepared.history,
             compactions: sessions[idx].compactions,
-            readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
+            request: DocumentRecall(query: originalDocumentQuery ?? prepared.question.content,
+                                    context: context, currentFiles: prepared.question.files),
+            imageMemory: imageMemory, fixedMemories: sessions[idx].fixedMemories ?? []
         )
-        let projected = imageMemory?.project(standard, history: prepared.history, current: prepared.question.files,
-                                             imageCap: AIClient.maxRequestImages) ?? standard
+        try Task.checkCancellation()
+        guard route.current(settings), sessionIndex(for: sessionId) != nil else { return nil }
         // External references belong to a temporary upload, never rewrite them in either transcript.
         if imageMemory?.hits.contains(where: { $0.row.external && targetIDs.contains($0.file.serverId ?? "") }) == true {
             return nil
@@ -1849,6 +1919,7 @@ final class ChatStore: ObservableObject {
         prefixReply: ChatMessage?,
         latestReminder: String?,
         settings: SettingsStore,
+        search: TurnSearchPlan,
         sourceDraft: DraftEntry? = nil
     ) {
         let generation = UUID()
@@ -1864,7 +1935,9 @@ final class ChatStore: ObservableObject {
         let expectedRole = studioStore.activeBinding(for: sessionId)
         let customSystemPrompt = settings.systemPrompt
         let thinkingEnabled = prefixReply?.thinkingEnabled ?? settings.thinkingEnabled
-        let searchEnabled = prefixReply?.searchEnabled ?? settings.searchEnabled
+        let searchEnabled = search.nativeEnabled
+        let searchGeneration = settings.searchGeneration
+        let allowAutomaticLinkReading = expectedRole == nil && settings.searchProvider == .native
         let firstUserForTitle: ChatMessage = sessions.first(where: { $0.id == sessionId })?.messages.first(where: { $0.role == .user }) ?? question
         let questionForTitle = ChatTitleGenerator.questionSummary(firstUserForTitle)
         let provisionalTitle = ChatTitleGenerator.provisionalTitle(questionForTitle, fallback: "新对话")
@@ -1884,7 +1957,8 @@ final class ChatStore: ObservableObject {
             return
         }
 
-        let parallelTitleLaunched = routes.count == 1 && initialRequestAiTitle && !useAccount && !questionForTitle.isEmpty
+        let parallelTitleLaunched = search.independentProvider == nil && routes.count == 1
+            && initialRequestAiTitle && !useAccount && !questionForTitle.isEmpty
         if parallelTitleLaunched {
             scheduleParallelTitleGeneration(
                 sessionId: sessionId,
@@ -1905,6 +1979,43 @@ final class ChatStore: ObservableObject {
         activeTask = Task {
             beginNetworkKeepAlive()
             defer { endNetworkKeepAlive() }
+            // Resolve once, before entering the model retry loop. A failure here must
+            // never be interpreted as a model quota or capability failure.
+            let searchReference: SearchReference?
+            do {
+                if case .independent(let profile, let query) = search {
+                    guard generationID == generation, !Task.isCancelled,
+                          settings.searchGeneration == searchGeneration,
+                          routes.first?.current(settings) == true, settings.hasChatCredential,
+                          studioStore.activeBinding(for: sessionId) == expectedRole,
+                          var pending = session(withId: sessionId)?.messages.first(where: { $0.id == assistantId })
+                    else { throw WebSearchError.changed }
+                    pending.blocks = [SearchReference.pending(provider: profile.provider, query: query)]
+                    liveReply.revision &+= 1
+                    liveReply.message = pending
+                }
+                searchReference = try await search.resolve()
+                guard generationID == generation, !Task.isCancelled else { return }
+                if let searchReference, prefixReply == nil {
+                    guard settings.searchGeneration == searchGeneration, let s = sessionIndex(for: sessionId),
+                          let m = sessions[s].messages.firstIndex(where: { $0.id == assistantId }) else {
+                        throw WebSearchError.changed
+                    }
+                    sessions[s].messages[m].blocks = searchReference.blocks
+                    liveReply.revision &+= 1
+                    liveReply.message = sessions[s].messages[m]
+                    bumpSessionRevision(sessionId)
+                }
+            } catch {
+                guard generationID == generation else { return }
+                let en = settings.locale == .enUS
+                let service = search.independentProvider?.label(english: en) ?? (en ? "Search" : "搜索")
+                let reason = ((error as? WebSearchError) ?? .failed).message(english: en)
+                let hint = en ? "Turn off Search to retry without web results." : "本轮已停止，可关闭智能搜索后重试。"
+                setStreamError(sessionId: sessionId, assistantId: assistantId, message: "\(service) · \(reason) \(hint)")
+                finishStream()
+                return
+            }
             let supportsReplyHaptics = UIDevice.current.userInterfaceIdiom == .phone
             var lastReplyHaptic: TimeInterval?
             var replyHaptics: UIImpactFeedbackGenerator?
@@ -2123,6 +2234,7 @@ final class ChatStore: ObservableObject {
                                     try await executeCreationDirectorTurn(
                                         generation: generation,
                                         sourceDraft: sourceDraft,
+                                        mayExtractRules: routeIndex == 0 && sourceDraft != nil,
                                         sessionId: sessionId,
                                         assistantId: assistantId,
                                         currentHistory: prepared.history,
@@ -2139,6 +2251,7 @@ final class ChatStore: ObservableObject {
                                         fileStyle: currentOpenAIFileStyle,
                                         openAISearchMode: activeOpenAISearchMode,
                                         openAIIncludeThinking: activeOpenAIIncludeThinking,
+                                        searchEnabled: searchEnabled, searchReference: searchReference,
                                         route: route, hasNextQuota: hasNextQuota, imageMemoryPlan: cachedImageMemory
                                     )
                                     return
@@ -2175,8 +2288,13 @@ final class ChatStore: ObservableObject {
                         let hasUrlInQuestion = prepared.question.content.range(of: "https?://", options: [.regularExpression, .caseInsensitive]) != nil
                         if !hasUrlInQuestion {
                             let historySnapshot = prepared.history
-                            let questionText = requestQuestion.content
+                            let questionText = requestQuestion.content + (searchReference?.prompt ?? "")
+                            let documentRequest = DocumentRecall(query: prepared.question.content,
+                                context: attachmentContext, currentFiles: prepared.question.files)
                             let currentFiles = requestQuestion.files
+                            let fixedMemories = latestSessionForStats?.fixedMemories ?? []
+                            let canFocusPins = currentFiles.isEmpty && cachedImageMemory?.hits.isEmpty != false
+                                && cachedImageMemory?.focused != true
                             let compactionsUpdatedAt = latestSessionForStats?.compactionsUpdatedAt
                             let isCurrently1M = sessionsRequiring1M.contains(sessionId)
                             let check1M = await Task.detached(priority: .userInitiated) { () -> (estimatedTokens: Int, shouldRelease: Bool) in
@@ -2185,12 +2303,17 @@ final class ChatStore: ObservableObject {
                                     compactions: sessionCompactions,
                                     compactionsUpdatedAt: compactionsUpdatedAt
                                 )
-                                let qTok = ContextCompaction.estimateTextTokens(questionText)
+                                let pins = FixedMemory.projection(fixedMemories, history: historySnapshot,
+                                    query: documentRequest.query, allowFocus: canFocusPins).prompt
+                                let qTok = ContextCompaction.estimateTextTokens(questionText) +
+                                    (pins.map { ContextCompaction.estimateTextTokens($0) } ?? 0)
                                 let release: Bool
                                 if isCurrently1M {
                                     let projected = ContextCompaction.projectContextItems(
                                         history: historySnapshot,
                                         compactions: sessionCompactions,
+                                        documentRequest: documentRequest,
+                                        fixedMemories: fixedMemories,
                                         readRuleText: { AttachmentStore.readCompleteRuleOriginal(for: $0) }
                                     )
                                     release = ContextCompaction.shouldRelease1MMode(
@@ -2249,7 +2372,11 @@ final class ChatStore: ObservableObject {
                         openAIIncludeThinking: activeOpenAIIncludeThinking,
                         requestScope: recovery.scope,
                         maxOutputTokens: settings.maxOutputTokens,
-                        imageMemory: cachedImageMemory, markUnsent: hasNextQuota
+                        imageMemory: cachedImageMemory, markUnsent: hasNextQuota,
+                        originalDocumentQuery: prepared.question.content,
+                        fixedMemories: session(withId: sessionId)?.fixedMemories ?? [],
+                        searchReference: searchReference,
+                        allowAutomaticLinkReading: allowAutomaticLinkReading
                     )
 
                     guard let initSIdx = sessions.firstIndex(where: { $0.id == sessionId }),
@@ -2633,6 +2760,8 @@ final class ChatStore: ObservableObject {
                     commitReply(draft, sessionId: sessionId, title: pendingTitle ?? (wantsTitle ? provisionalTitle : nil))
                     if routeIndex == 0, sourceDraft != nil, route.current(settings) {
                         describeNewImages(in: sessionId, question: prepared.question, reply: draft, settings: settings)
+                        extractNewRules(session: sessionId, history: history, question: question,
+                                        reply: draft, route: route, settings: settings)
                     }
                     if requestAiTitle && !parallelTitleLaunched && pendingTitle == nil && draft.stopReason != "refusal" && !questionForTitle.isEmpty {
                         scheduleParallelTitleGeneration(
@@ -2731,16 +2860,20 @@ final class ChatStore: ObservableObject {
             }
 
             guard generationID == generation else { return }
-            generationID = nil
-            streamingSessionId = nil
-            streamingAssistantId = nil
-            liveReply.message = nil
-            isGenerating = false
-            activeTask = nil
-            listStore.sync(from: sessions)
-            scheduleSave(immediate: true)
+            finishStream()
             settings.schedulePostReplyBalanceRefresh()
         }
+    }
+
+    private func finishStream() {
+        generationID = nil
+        streamingSessionId = nil
+        streamingAssistantId = nil
+        liveReply.message = nil
+        isGenerating = false
+        activeTask = nil
+        listStore.sync(from: sessions)
+        scheduleSave(immediate: true)
     }
 
     /// Offline deterministic streaming loop strictly for `-NUWA_UI_TEST_STRESS` real-device runs.
@@ -2950,6 +3083,7 @@ final class ChatStore: ObservableObject {
 
     func cancelProviderWork(keeping generation: UUID) {
         imageMemory.cancel()
+        fixedRules.cancel()
         prepareDraftTask?.cancel()
         prepareDraftTicket = nil
         prepareDraftTask = nil
@@ -3054,6 +3188,7 @@ final class ChatStore: ObservableObject {
             let baseConcurrency = initialTargets.count <= 3 ? 1 : ContextCompaction.batchCompactConcurrency
             var openingAnchorBarrier = initialTargets.count > 3 && initialTargets.first?.startRoundNumber == 1
 
+            let branchSnapshot = visible
             await withTaskGroup(of: (CompactionTarget, SponsoredCompactionWorker.Result).self) { group in
                 func enqueueUpToCapacity(liveSpans: [CompactionSpan]?) {
                     let allowedConcurrency = openingAnchorBarrier ? 1 : baseConcurrency
@@ -3061,10 +3196,10 @@ final class ChatStore: ObservableObject {
                             && !circuitBroken && !queuePaused
                             && inFlight < allowedConcurrency
                             && !queue.isEmpty {
-                        let item = queue.removeFirst().resolvingPrevious(in: visible, spans: liveSpans)
+                        let item = queue.removeFirst().resolvingPrevious(in: branchSnapshot, spans: liveSpans)
                         inFlight += 1
                         group.addTask {
-                            (item.target, await worker.run(item))
+                            (item.target, await worker.run(item, visible: branchSnapshot, compactions: liveSpans))
                         }
                     }
                 }
@@ -3224,6 +3359,43 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    private func extractNewRules(session: UUID, history: [ChatMessage], question: ChatMessage,
+                                 reply: ChatMessage, route: ChatQuotaRoute, settings: SettingsStore) {
+        guard settings.automaticRuleExtraction, route.mode == settings.authMode,
+              !question.files.isEmpty || history.dropLast().last?.files.isEmpty == false,
+              CharacterCreationService.isCompletedReplyForMemory(reply) else { return }
+        fixedRules.schedule(session: session, question: question.id, route: route, store: self, settings: settings)
+    }
+
+    func saveFixedMemory(_ entry: FixedMemory, session: UUID, replacing original: FixedMemory? = nil) throws {
+        guard !importingHistory, let index = sessionIndex(for: session), sessions[index].hasLoadedMessages else {
+            throw FixedMemoryError.changed
+        }
+        try sessions[index].saveFixedMemory(entry, replacing: original)
+        bumpSessionRevision(session)
+        scheduleSave(immediate: true)
+    }
+
+    func removeFixedMemory(_ entry: FixedMemory, session: UUID) throws {
+        guard !importingHistory, let index = sessionIndex(for: session), sessions[index].hasLoadedMessages else {
+            throw FixedMemoryError.changed
+        }
+        try sessions[index].removeFixedMemory(entry)
+        bumpSessionRevision(session)
+        scheduleSave(immediate: true)
+    }
+
+    func clearFixedRules(for key: ImageMemoryKey) {
+        fixedRules.cancel(key.session)
+        guard let index = sessionIndex(for: key.session), sessions[index].hasLoadedMessages else { return }
+        let previous = sessions[index].fixedMemoriesUpdatedAt
+        sessions[index].discardFixedMemories(referencing: [key.message], file: key.attachment)
+        if previous != sessions[index].fixedMemoriesUpdatedAt {
+            bumpSessionRevision(key.session)
+            scheduleSave(immediate: true)
+        }
+    }
+
     @discardableResult
     func removeImage(_ row: ImageMemoryRow, settings: SettingsStore) -> Bool {
         guard !row.external, row.owner == settings.imageMemoryOwner, !row.owner.isEmpty,
@@ -3237,6 +3409,7 @@ final class ChatStore: ObservableObject {
             return false
         }
         imageMemory.cancel(row.id)
+        clearFixedRules(for: row.id)
         stopCompaction(row.id.session)
         sessions[index].messages[message].files.remove(at: file)
         bumpSessionRevision(row.id.session)
@@ -3258,6 +3431,7 @@ final class ChatStore: ObservableObject {
               sessions[s].messages[m].files[fileIndex].id == fileID else { return }
         stopCompaction(sessionID)
         imageMemory.cancel(ImageMemoryKey(session: sessionID, message: messageID, attachment: fileID))
+        fixedRules.cancel(sessionID)
         sessions[s].messages[m].files[fileIndex].excludeFromMemory = excluded ? true : nil
         bumpSessionRevision(sessionID)
         scheduleSave(immediate: true)
@@ -3654,7 +3828,8 @@ final class ChatStore: ObservableObject {
                         recalledMemory: r.reply.recalledMemory,
                         usage: r.reply.usage,
                         createdAt: r.reply.createdAt,
-                        errorMessage: r.reply.errorMessage
+                        errorMessage: r.reply.errorMessage,
+                        replyEdit: r.reply.replyEdit
                     )
                     msgs.append(q)
                     msgs.append(a)
@@ -4822,6 +4997,8 @@ final class ChatStore: ObservableObject {
                     pinnedAt: item.pinnedAt
                 )
                 incomingBranched.archiveAutoCompact = item.archiveAutoCompact
+                incomingBranched.fixedMemories = item.fixedMemories
+                incomingBranched.fixedMemoriesUpdatedAt = item.fixedMemoriesUpdatedAt
                 incomingBranched.archiveCompactionsUpdatedAtMS = item.archiveCompactionsUpdatedAtMS
                 existingById[incomingBranched.id] = merged.count
                 merged.append(try staging?.append(incomingBranched) ?? incomingBranched)
@@ -5301,6 +5478,7 @@ final class ChatStore: ObservableObject {
     private func executeCreationDirectorTurn(
         generation: UUID,
         sourceDraft: DraftEntry?,
+        mayExtractRules: Bool,
         sessionId: UUID,
         assistantId: UUID,
         currentHistory: [ChatMessage],
@@ -5317,6 +5495,8 @@ final class ChatStore: ObservableObject {
         fileStyle: OpenAIFileBlockStyle,
         openAISearchMode: OpenAISearchMode,
         openAIIncludeThinking: Bool,
+        searchEnabled: Bool,
+        searchReference: SearchReference?,
         route: ChatQuotaRoute,
         hasNextQuota: Bool,
         imageMemoryPlan: ImageMemoryPlan?
@@ -5361,7 +5541,6 @@ final class ChatStore: ObservableObject {
         let secret = route.secret
         let model = route.context.model
         let thinkingEnabled = settings.thinkingEnabled
-        let searchEnabled = settings.searchEnabled
 
         let recentTailText = currentHistory.suffix(4).map {
             let ft = $0.fullTextContent
@@ -5382,7 +5561,8 @@ final class ChatStore: ObservableObject {
             guard validDirector() else { throw CancellationError() }
             return try await refreshSentFiles(
                 ids, in: (request.history, request.question), sessionId: sessionId,
-                context: attachmentContext, secret: secret, settings: settings, route: route, imageMemory: request.imageMemory
+                context: attachmentContext, secret: secret, settings: settings, route: route, imageMemory: request.imageMemory,
+                originalDocumentQuery: request.originalDocumentQuery
             )
         }
         func recordOptions(_ request: AIClient.StreamParams) {
@@ -5433,7 +5613,7 @@ final class ChatStore: ObservableObject {
         let textBlockId = UUID()
 
         func makeLiveSnapshot(visibleText: String, status: ReplyStatus = .streaming) -> ChatMessage {
-            var blocks: [ReplyBlock] = []
+            var blocks = initialDraft.blocks
             if !pass1Thinking.isEmpty {
                 blocks.append(
                     .thinking(
@@ -5509,7 +5689,11 @@ final class ChatStore: ObservableObject {
             openAIFileBlockStyle: fileStyle,
             openAISearchMode: openAISearchMode,
             openAIIncludeThinking: openAIIncludeThinking,
-            maxOutputTokens: settings.maxOutputTokens, imageMemory: imageMemoryPlan, markUnsent: hasNextQuota
+            maxOutputTokens: settings.maxOutputTokens, imageMemory: imageMemoryPlan, markUnsent: hasNextQuota,
+            originalDocumentQuery: rawQuestionText,
+            fixedMemories: session(withId: sessionId)?.fixedMemories ?? [],
+            searchReference: searchReference,
+            allowAutomaticLinkReading: false
         )
 
         let accepted: AIClient.StreamParams
@@ -5598,6 +5782,10 @@ final class ChatStore: ObservableObject {
             let doneDraft = makeLiveSnapshot(visibleText: cleanDirect, status: .done)
             liveReply.message = nil
             commitReply(doneDraft, sessionId: sessionId, title: finalTitle)
+            if mayExtractRules {
+                extractNewRules(session: sessionId, history: currentHistory, question: currentQuestion,
+                                reply: doneDraft, route: route, settings: settings)
+            }
             if requestAiTitle && useAccount && pendingTitle == nil && lastStopReason != "refusal" && !rawQuestionText.isEmpty {
                 scheduleParallelTitleGeneration(
                     sessionId: sessionId,
@@ -5805,6 +5993,10 @@ final class ChatStore: ObservableObject {
         let doneDraft = makeLiveSnapshot(visibleText: finalAnswer, status: .done)
         liveReply.message = nil
         commitReply(doneDraft, sessionId: sessionId, title: finalTitle)
+        if mayExtractRules {
+            extractNewRules(session: sessionId, history: currentHistory, question: currentQuestion,
+                            reply: doneDraft, route: route, settings: settings)
+        }
         if requestAiTitle && useAccount && pendingTitle == nil && lastStopReason != "refusal" && !rawQuestionText.isEmpty {
             scheduleParallelTitleGeneration(
                 sessionId: sessionId,

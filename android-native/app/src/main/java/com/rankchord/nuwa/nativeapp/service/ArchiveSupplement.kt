@@ -1,6 +1,8 @@
 package com.rankchord.nuwa.nativeapp.service
 
 import com.rankchord.nuwa.nativeapp.model.ChatSession
+import com.rankchord.nuwa.nativeapp.model.ChatMessage
+import com.rankchord.nuwa.nativeapp.model.ReplyBlock
 import com.rankchord.nuwa.nativeapp.model.FileAttachment
 
 /**
@@ -63,16 +65,19 @@ import com.rankchord.nuwa.nativeapp.model.FileAttachment
         local: ChatSession, incoming: ChatSession,
         localKeys: Map<String, String>, incomingKeys: Map<String, String>,
     ): ChatSession {
-        if (incoming.compactions.isNullOrEmpty() &&
-            incoming.messages.none { it.files.isNotEmpty() }
+        if (incoming.compactions.isNullOrEmpty() && incoming.fixedMemoriesUpdatedAt == null && incoming.fixedMemories.isEmpty() &&
+            incoming.messages.none { it.files.isNotEmpty() || it.replyEdit?.original != null }
         ) return local
         val byPath = local.messages.groupBy { localKeys[it.id] }
         val remap = mutableMapOf<String, String>()
         val fixed = mutableMapOf<String, List<FileAttachment>>()
+        val edits = mutableMapOf<String, ChatMessage>()
+        val safeRevisions = uniqueRevisionPaths(incoming, localKeys, incomingKeys)
         for (message in incoming.messages) {
             val matches = byPath[incomingKeys[message.id]] ?: continue
             val old = matches.singleOrNull() ?: matches.singleOrNull { it.id == message.id } ?: continue
             remap[message.id] = old.id
+            if (message.id in safeRevisions) recoverOriginal(old, message)?.let { edits[old.id] = it }
             if (message.files.isEmpty() || old.files.isEmpty()) continue
             val incomingById = message.files.associateBy { it.id }
             val files = old.files.mapIndexed { index, file ->
@@ -84,9 +89,49 @@ import com.rankchord.nuwa.nativeapp.model.FileAttachment
             }
             if (files != old.files) fixed[old.id] = files
         }
-        val enriched = if (fixed.isEmpty()) local else local.copy(
-            messages = local.messages.map { msg -> fixed[msg.id]?.let { msg.copy(files = it) } ?: msg },
+        val enriched = if (fixed.isEmpty() && edits.isEmpty()) local else local.copy(
+            messages = local.messages.map { msg ->
+                val enriched = edits[msg.id] ?: msg
+                fixed[msg.id]?.let { enriched.copy(files = it) } ?: enriched
+            },
         )
         return ArchiveMemoryMetadata.merge(enriched, incoming, remap)
+    }
+
+    /** Imported IDs may simply be positions in a ZIP. Equal text in sibling branches,
+     * including a repeated ancestor, never authorizes transferring a private original. */
+    fun uniqueRevisionPaths(incoming: ChatSession, localKeys: Map<String, String>,
+                            incomingKeys: Map<String, String>): Set<String> {
+        if (incoming.messages.none { it.replyEdit?.original != null }) return emptySet()
+        val localCount = localKeys.values.groupingBy { it }.eachCount()
+        val incomingCount = incomingKeys.values.groupingBy { it }.eachCount()
+        val children = incoming.messages.groupBy { it.parentId }
+        val pending = ArrayDeque(children[null].orEmpty())
+        val matches = hashSetOf<String>()
+        while (pending.isNotEmpty()) {
+            val current = pending.removeLast()
+            val path = incomingKeys[current.id] ?: continue
+            if (localCount[path] != 1 || incomingCount[path] != 1 || !matches.add(current.id)) continue
+            pending.addAll(children[current.id].orEmpty())
+        }
+        return matches
+    }
+
+    /** A subsequent private backup can fill in an omitted original for exactly the same revision. */
+    fun recoverOriginal(old: ChatMessage, incoming: ChatMessage): ChatMessage? {
+        val from = incoming.replyEdit ?: return null
+        val to = old.replyEdit ?: return null
+        if (to.editedAt != from.editedAt || to.original != null || from.original == null ||
+            !ReplyEdits.eligible(old) || !ReplyEdits.eligible(incoming) ||
+            old.fullTextContent != incoming.fullTextContent
+        ) return null
+        val restored = old.copy(replyEdit = from)
+        if (old.fullThinkingContent.isNotEmpty() || incoming.fullThinkingContent.isEmpty()) return restored
+        val thoughts = incoming.blocks.filterIsInstance<ReplyBlock.Thinking>()
+        return restored.copy(
+            reasoning = incoming.fullThinkingContent,
+            thinkingSeconds = incoming.thinkingSeconds,
+            blocks = if (old.blocks.isEmpty()) emptyList() else thoughts + old.blocks.filterNot { it is ReplyBlock.Thinking },
+        )
     }
 }

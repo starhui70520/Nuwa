@@ -77,7 +77,10 @@ internal class CompactionResponse {
             originalTokensEstimate = target.rounds.sumOf(ContextCompaction::estimateRoundTokens),
             summaryTokensEstimate = ContextCompaction.estimateTextTokens(parsed.summary),
             model = model,
-            docTypes = parsed.docTypes,
+            // Known resends did not go back through the classifier. Keep the original
+            // role on the new IDs without passing on an old replacement instruction.
+            docTypes = if (target.repeatedRuleIds.isEmpty()) parsed.docTypes
+                else parsed.docTypes.orEmpty() + target.repeatedRuleIds.associateWith { "rule_or_persona" },
         )
     }
 }

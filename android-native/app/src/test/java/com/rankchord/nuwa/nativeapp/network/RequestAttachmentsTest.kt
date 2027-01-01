@@ -354,4 +354,75 @@ class RequestAttachmentsTest {
             assertEquals(2, counter.get())
         }
     }
+
+    @Test fun targetArchiveRestoresOnlyTheRequestedOriginalEvenWhenRolePrefixMentionsAnotherRound() {
+        for (proto in listOf(ApiProtocol.OPENAI, ApiProtocol.ANTHROPIC)) {
+            val history = (1..20).flatMap { i ->
+                val docs = if (i in 1..6) listOf(file("doc$i", false, proto)) else emptyList()
+                listOf(ChatMessage(id = "q$i", role = "user", content = "资料", files = docs),
+                    ChatMessage(id = "r$i", role = "assistant", content = "收到了"))
+            }
+            val span = CompactionSpan(startMessageId="q1", endMessageId="r12", title="memory", summary="synthetic",
+                coveredRounds=12, originalTokensEstimate=300, summaryTokensEstimate=3)
+            val prompt = "请只看第一轮的 same.pdf，禁止根据同名的第二轮资料猜测。"
+            val p = params(proto).copy(history=history,compactions=listOf(span),documentQuery=prompt,
+                question=ChatMessage(role="user",content="角色知识提到第五轮的文件\n\n$prompt"))
+            val result = capture(p)
+            val wire = result.body?.toString().orEmpty()
+            assertTrue("$proto " + result.error,wire.contains("file-doc1"))
+            assertTrue("原对话第1轮" in wire)
+            assertFalse((2..6).any { "file-doc$it" in wire })
+            assertEquals(1,result.trace?.referencedCount)
+            val stale = history.map { m ->
+                if (m.id!="q1") m else m.copy(files=m.files.map { it.copy(serverIdScope="different") })
+            }
+            val blocked = capture(p.copy(history=stale))
+            assertNull(blocked.body)
+            assertEquals(AiFailureKind.MissingCurrentAttachments, (blocked.error as? AiStreamException)?.kind)
+        }
+    }
+
+    @Test fun explicitHistoricalDocumentMustNotBeAdvertisedAsFullySentAfterClipping() {
+        val f = file("selected",false)
+        val trace = RequestAttachments.Builder(emptyList(), null, null)
+        val row = com.rankchord.nuwa.nativeapp.service.ContextRound(
+            ChatMessage(role="user",content="历史文档",files=listOf(f)), ChatMessage(role="assistant",content="收到"))
+        trace.historyFiles(ProjectedContextItem.Round(row,requestedDocument=true))
+        val error = runCatching { trace.inlineText(f,false,complete=false) }.exceptionOrNull()
+        assertEquals(AiFailureKind.MissingCurrentAttachments, (error as? AiStreamException)?.kind)
+    }
+
+    @Test fun threeResendsOfTwoImagesAndTwoDocsConsumeOneBundleOnTheWire() {
+        for (protocol in listOf(ApiProtocol.OPENAI, ApiProtocol.ANTHROPIC)) {
+            fun bundle(i: Int) = (0..3).map { j ->
+                file("$i-$j", j < 2, protocol).copy(localFileName = (j + 1).toString().repeat(24) + "_$i.dat")
+            }
+            val history = (1..3).flatMap { n ->
+                listOf(ChatMessage(id = "q$n", role = "user", content = "以后按这些规则继续", files = bundle(n)),
+                    ChatMessage(id = "a$n", role = "assistant", content = "收到"))
+            }
+            val p = params(protocol).copy(history = history)
+            val result = capture(p)
+            val wire = checkNotNull(result.body).toString()
+            assertEquals(4, result.trace!!.referencedCount)
+            for (j in 0..3) {
+                assertFalse(wire.contains("file-1-$j"))
+                assertFalse(wire.contains("file-2-$j"))
+                assertEquals(1, wire.split("file-3-$j").size - 1)
+            }
+            // A new, unrelated document must cost an extra slot. The existing current-only
+            // safeguard still hides both old namesakes when the draft itself supplies same.pdf.
+            val next = bundle(4)[2].copy(localFileName = "b".repeat(24) + "_new.pdf")
+            val changed = capture(p.copy(question = p.question.copy(files = listOf(next.copy(name = "new.pdf")))))
+            assertEquals(5, changed.trace!!.referencedCount)
+            val namesake = capture(p.copy(question = p.question.copy(files = listOf(next))))
+            assertEquals(3, namesake.trace!!.referencedCount)
+            assertTrue(namesake.body.toString().contains("file-4-2"))
+            assertFalse(namesake.body.toString().contains("file-3-2"))
+            val same = bundle(4)[0]
+            val current = capture(p.copy(question = p.question.copy(files = listOf(same, same))))
+            assertEquals(5, current.trace!!.referencedCount)
+            assertEquals(2, current.trace.currentImages)
+        }
+    }
 }

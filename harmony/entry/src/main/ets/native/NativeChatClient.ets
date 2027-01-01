@@ -81,6 +81,8 @@ export interface NativeChatConfig {
   system?: string;
   thinking?: boolean;
   search?: boolean;
+  /** An external search already ran, or a role chat has not enabled network tools. */
+  suppressNativeTools?: boolean;
   prefill?: NativeReplyPrefill;
   omitExtended?: boolean;
   /** A sponsored operation can require a single attempt even on compatibility errors. */
@@ -1025,7 +1027,7 @@ export class NativeChatClient {
         turns.push({ role: 'user', content: [{ type: 'text', text: NATIVE_CONTINUATION_PROMPT }] });
       }
       body = buildNativeClaudeRequest<AnthropicChatMessage>(model, turns, config.system,
-        thinkingEnabled, config.search === true && !config.omitExtended, clampedMaxOut);
+        thinkingEnabled, config.search === true && !config.omitExtended && !config.suppressNativeTools, clampedMaxOut);
     } else if (protocol === 'anthropic') {
       const tools: AnthropicTool[] = [
         { type: 'deepseek_read_url', name: 'deepseek_read_url' },
@@ -1049,7 +1051,7 @@ export class NativeChatClient {
         stream: true,
         thinking: { type: config.thinking ? 'enabled' : 'disabled' },
         safety_check: { level: extended ? 'high' : 'low' },
-        tools: extended ? tools : undefined,
+        tools: extended && !config.suppressNativeTools ? tools : undefined,
         title: extended && config.requestTitle ? { enabled: true } : undefined,
       };
       if (clampedMaxOut !== undefined) dsBody.max_tokens = clampedMaxOut;
@@ -1120,9 +1122,7 @@ export class NativeChatClient {
         }
         geminiBody.generationConfig = genCfg;
       }
-      const enableSearch = config.geminiEnableSearch !== undefined
-        ? config.geminiEnableSearch
-        : (config.search === true);
+      const enableSearch = !config.suppressNativeTools && (config.geminiEnableSearch ?? config.search === true);
       if (enableSearch) {
         const searchTool: GeminiGoogleSearchTool = {};
         geminiBody.tools = [{ google_search: searchTool }];
@@ -1199,7 +1199,7 @@ export class NativeChatClient {
       const includeThinking = config.openAIIncludeThinking !== undefined
         ? config.openAIIncludeThinking
         : (isRankAINativeHost(config.baseUrl) || isDeepSeekOfficialNativeHost(config.baseUrl));
-      const searchMode: NativeOpenAISearchMode = config.openAISearchMode ?? 'none';
+      const searchMode: NativeOpenAISearchMode = config.suppressNativeTools ? 'none' : config.openAISearchMode ?? 'none';
       const chatBody: ChatRequestBody = {
         model: model,
         messages: openAIMessages,

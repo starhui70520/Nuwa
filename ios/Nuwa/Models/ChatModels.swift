@@ -294,6 +294,7 @@ struct WebSearchResultItem: Identifiable, Codable, Equatable {
     let siteName: String?
     let siteIcon: String?
     let pageAge: String?
+    var searchProvider: WebSearchProvider? = nil
 }
 
 /// 网页抓取工具（`web_fetch` / `read_link`）返回的正文与元信息。
@@ -444,6 +445,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var billingSource: String?
     var createdAt: Date
     var errorMessage: String?
+    var replyEdit: ReplyEdit?
     // Only the first message of a branching v3 ZIP entry carries this hint.
     // Keep it out of the catalog and out of the identity of cloned messages.
     var archiveEntryDigest: Data? = nil
@@ -456,7 +458,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
             files: files, blocks: blocks, status: status, stopReason: stopReason,
             thinkingEnabled: thinkingEnabled, searchEnabled: searchEnabled, prefixEnabled: prefixEnabled,
             latestReminder: latestReminder, recalledMemory: recalledMemory, usage: usage, model: model,
-            billingSource: billingSource, createdAt: createdAt, errorMessage: errorMessage
+            billingSource: billingSource, createdAt: createdAt, errorMessage: errorMessage, replyEdit: replyEdit
         )
     }
 
@@ -511,7 +513,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
             default: return false
             }
         }
-        if hasServerTools { return false }
+        if hasServerTools && existingSearchReference == nil { return false }
         return status == .stopped
             || (status == .done && stopReason == "max_tokens")
             || (status == .error && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -539,7 +541,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         billingSource: String? = nil,
         createdAt: Date = Date(),
         isStreaming: Bool = false,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        replyEdit: ReplyEdit? = nil
     ) {
         self.id = id
         self.parentId = parentId
@@ -562,12 +565,14 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.billingSource = billingSource
         self.createdAt = createdAt
         self.errorMessage = errorMessage
+        self.replyEdit = replyEdit
     }
 
     enum CodingKeys: String, CodingKey {
         case id, parentId, selectedChildId, role, content, reasoning, thinkingSeconds
         case files, blocks, status, stopReason, thinkingEnabled, searchEnabled, prefixEnabled
         case latestReminder, recalledMemory, usage, model, billingSource, createdAt, errorMessage, archiveEntryDigest
+        case replyEdit = "nuwa_reply_edit"
     }
 
     init(from decoder: Decoder) throws {
@@ -594,6 +599,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         billingSource = try c.decodeIfPresent(String.self, forKey: .billingSource)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        if role == .assistant { replyEdit = try? c.decode(ReplyEdit.self, forKey: .replyEdit) }
         if c.contains(.archiveEntryDigest), let digest = try? c.decode(Data.self, forKey: .archiveEntryDigest), digest.count == 32 {
             archiveEntryDigest = digest
         }
@@ -618,6 +624,8 @@ struct ChatSession: Identifiable, Codable, Equatable {
     var compactions: [CompactionSpan]?
     var compactionsUpdatedAt: Date?
     var compactionRetry: CompactionRetryState?
+    var fixedMemories: [FixedMemory]?
+    var fixedMemoriesUpdatedAt: Int64?
     var autoCompact: Bool?
     // Preserve backup preferences without turning on local automatic processing.
     var archiveAutoCompact: Bool?
@@ -630,6 +638,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, rootMessageId, messages, compactions, compactionsUpdatedAt, compactionRetry, autoCompact, archiveAutoCompact, archiveCompactionsUpdatedAtMS, createdAt, updatedAt, isPinned, pinnedAt
+        case fixedMemories, fixedMemoriesUpdatedAt
     }
 
     /// 生成剥离全部消息体与压缩摘要的轻量级会话目录元数据副本（`hasLoadedMessages = false`），用于低内存列表展示与后台页面卸载。
@@ -639,6 +648,8 @@ struct ChatSession: Identifiable, Codable, Equatable {
         result.compactions = nil
         result.compactionsUpdatedAt = nil
         result.compactionRetry = nil
+        result.fixedMemories = nil
+        result.fixedMemoriesUpdatedAt = nil
         result.autoCompact = nil
         result.archiveAutoCompact = nil
         result.archiveCompactionsUpdatedAtMS = nil
@@ -855,6 +866,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
             }
         }
         messages = surviving
+        discardFixedMemories(referencing: removedIds)
         if resolvedParent == nil || (rootMessageId.map { removedIds.contains($0) } ?? true) {
             rootMessageId = nextSelectedId
         }
@@ -922,13 +934,16 @@ struct ChatSession: Identifiable, Codable, Equatable {
         }
 
         var clonedCompactions: [CompactionSpan]? = nil
+        var spanMap: [String: String] = [:]
         if let compactions, !compactions.isEmpty {
             let remapped: [CompactionSpan] = compactions.compactMap { span in
                 guard let newStart = idMap[span.startMessageId],
                       let newEnd = idMap[span.endMessageId]
                 else { return nil }
+                let newSpanID = UUID()
+                spanMap[span.archiveID ?? span.id.uuidString.lowercased()] = newSpanID.uuidString.lowercased()
                 return CompactionSpan(
-                    id: UUID(),
+                    id: newSpanID,
                     startMessageId: newStart,
                     endMessageId: newEnd,
                     title: span.title,
@@ -959,7 +974,7 @@ struct ChatSession: Identifiable, Codable, Equatable {
             branchSuffix: branchSuffix
         )
 
-        return ChatSession(
+        var branch = ChatSession(
             id: UUID(),
             title: newTitle,
             rootMessageId: newRoot,
@@ -972,6 +987,9 @@ struct ChatSession: Identifiable, Codable, Equatable {
             isPinned: false,
             pinnedAt: nil
         )
+        branch.fixedMemories = fixedMemories?.compactMap { $0.remapped(by: idMap, spans: spanMap) }
+        branch.fixedMemoriesUpdatedAt = fixedMemoriesUpdatedAt
+        return branch
     }
 }
 

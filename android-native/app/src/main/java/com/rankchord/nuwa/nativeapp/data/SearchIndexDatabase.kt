@@ -265,7 +265,7 @@ class SearchIndexDatabase(
                         complete = false
                         continue
                     }
-                    val body = buildMessageIndexableText(msg.fullTextContent, msg.fullThinkingContent)
+                    val body = buildMessageIndexableText(msg.fullTextContent, msg.searchableThinking)
                     val time = if (msg.createdAt > 0L) msg.createdAt else session.updatedAt
                     upsert(msg.id, rounds[msg.id] ?: 0, msg.role, time, body, SearchTokenizer.historyHash(body))
                 }

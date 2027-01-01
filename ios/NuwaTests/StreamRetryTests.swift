@@ -24,6 +24,21 @@ final class StreamRetryTests: XCTestCase {
     private let lengthError = "user input too long, exceeds max 32768 tokens"
     private let rejection = "messages.0.content.0: unsupported image"
 
+    func testExternalEvidenceReachesAllModelProtocolsWithoutNativeTools() async throws {
+        let item = WebSearchResultItem(url: "https://fixture-external.test.invalid/article", title: "Result", snippet: "Excerpt",
+                                       siteName: nil, siteIcon: nil, pageAge: nil, searchProvider: .tavily)
+        for api in [ApiProtocol.openai, .anthropic, .gemini] {
+            let observed = try await send(api, failures: []) { request in
+                // Even an old capability snapshot cannot re-enable native tools.
+                request.searchEnabled = true
+                request.openAISearchMode = .deepseekTools
+                request.searchReference = SearchReference(provider: .tavily, query: "question", items: [item])
+            }
+            XCTAssertEqual(observed.map(\.hasSearch), [false])
+            XCTAssertEqual(observed.map(\.hasExternalFixture), [true])
+        }
+    }
+
     /// 构造绑定指定请求 Provider 作用域的合成图片或文档 `FileAttachment`。
     private func file(_ id: String, in params: AIClient.StreamParams, image: Bool = true) -> FileAttachment {
         var file = FileAttachment(serverId: "file-fixture-" + id, name: id + (image ? ".png" : ".pdf"), size: 8, isImage: image)

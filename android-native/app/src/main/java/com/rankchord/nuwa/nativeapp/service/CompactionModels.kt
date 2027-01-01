@@ -35,6 +35,8 @@ data class CompactionTarget(
     val previousSummaries: List<CompactionSpan>,
     val strippedPreviousSummaries: Boolean = false,
     val byteLimitExclusive: Long = Long.MAX_VALUE,
+    // Only complete, earlier, still-anchored originals qualify. Recompute per retry.
+    val repeatedRuleIds: Set<String> = emptySet(),
 )
 
 /** 当前会话可见分支的上下文容量、压缩覆盖率、实测/估算 Token、手动/自动触发条件及透传附件清点快照。 */
@@ -66,8 +68,13 @@ sealed class ProjectedContextItem {
     data class Compaction(
         val span: CompactionSpan,
         val carriedFiles: List<FileAttachment> = emptyList(),
+        // Internal provenance only. Never infer a rule source from a matching display name.
+        val anchoredFileIds: Set<String> = emptySet(),
     ) : ProjectedContextItem()
-    data class Round(val round: ContextRound) : ProjectedContextItem()
+    data class Round(
+        val round: ContextRound,
+        val requestedDocument: Boolean = false,
+    ) : ProjectedContextItem()
 }
 
 /** 本地 IDF 历史细节召回命中的原始轮次编号（1-based）、所属摘要标题与注入提示词的 `<recalled_memory>` 文本块。 */

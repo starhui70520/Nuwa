@@ -244,7 +244,7 @@ internal class HistorySearch(
                 checkActive()
                 val m = visible[i]
                 val body = m.fullTextContent
-                val thinking = m.fullThinkingContent
+                val thinking = m.searchableThinking
                 val text = if (thinking.isBlank()) body else "$body\n$thinking"
                 val snippet = SearchTokenizer.extractSnippet(text, parsed.clauses)
                 if (snippet != null) return SearchHit(
